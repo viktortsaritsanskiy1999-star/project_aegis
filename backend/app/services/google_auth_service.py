@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models.beta_whitelist import BetaAccessWhitelist
 from app.models.patient_google_identity import PatientGoogleIdentity
+from app.security.orm_encryption import build_beta_whitelist_lookup_clause
 
 logger = logging.getLogger("aegis.google_auth")
 
@@ -219,32 +220,45 @@ def is_patient_beta_revoked(db: Session, patient_id: str) -> bool:
     if google_id is None:
         return False
 
-    ident_values = [google_id.google_sub]
+    revocation_clauses = [
+        build_beta_whitelist_lookup_clause("google_sub", google_id.google_sub)
+    ]
     if google_id.email:
-        ident_values.append(google_id.email.lower().strip())
+        revocation_clauses.append(
+            build_beta_whitelist_lookup_clause("email", google_id.email)
+        )
 
     # 1. Check for explicit revocation (active = False OR revoked_at is not None)
-    revoked = db.scalar(
-        select(BetaAccessWhitelist.id).where(
-            BetaAccessWhitelist.identifier_value.in_(ident_values),
+    # Load full ORM entity so AEAD verification runs on encrypted email entries.
+    revoked = db.scalars(
+        select(BetaAccessWhitelist).where(
+            or_(*revocation_clauses),
             or_(
                 BetaAccessWhitelist.is_active.is_(False),
                 BetaAccessWhitelist.revoked_at.isnot(None),
             ),
         )
-    )
+    ).first()
     if revoked is not None:
         return True
 
     # 2. In closed beta mode, verify that an active whitelist grant exists
+    # Email-based whitelist allowance requires verified email; google_sub always matches.
     if not settings.beta_registration_open:
-        allowed = db.scalar(
-            select(BetaAccessWhitelist.id).where(
-                BetaAccessWhitelist.identifier_value.in_(ident_values),
+        allowance_clauses = [
+            build_beta_whitelist_lookup_clause("google_sub", google_id.google_sub)
+        ]
+        if google_id.email and google_id.email_verified:
+            allowance_clauses.append(
+                build_beta_whitelist_lookup_clause("email", google_id.email)
+            )
+        allowed = db.scalars(
+            select(BetaAccessWhitelist).where(
+                or_(*allowance_clauses),
                 BetaAccessWhitelist.is_active.is_(True),
                 BetaAccessWhitelist.revoked_at.is_(None),
             )
-        )
+        ).first()
         if allowed is None:
             return True
 

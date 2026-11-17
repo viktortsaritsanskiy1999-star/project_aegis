@@ -50,6 +50,7 @@ from app.security.auth import (
     require_service_admin_session,
     security_scheme,
 )
+from app.security.orm_encryption import build_beta_whitelist_lookup_clause
 from app.services.audit_trail_service import (
     AuditTrailService,
     get_audit_trail_service,
@@ -331,12 +332,11 @@ def create_beta_whitelist_entry(
         if payload.identifier_type == "email"
         else payload.identifier_value.strip()
     )
-    existing = db.scalar(
+    existing = db.scalars(
         select(BetaAccessWhitelist).where(
-            BetaAccessWhitelist.identifier_type == payload.identifier_type,
-            BetaAccessWhitelist.identifier_value == clean_val,
+            build_beta_whitelist_lookup_clause(payload.identifier_type, clean_val)
         )
-    )
+    ).first()
     if existing:
         existing.is_active = True
         existing.revoked_at = None

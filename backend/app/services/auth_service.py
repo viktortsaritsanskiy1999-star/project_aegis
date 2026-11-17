@@ -17,6 +17,7 @@ from app.models.patient_google_identity import PatientGoogleIdentity
 from app.repositories.device_repository import DeviceRepository
 from app.repositories.pairing_repository import PairingRepository
 from app.repositories.token_repository import DeviceTokenRepository
+from app.security.orm_encryption import build_beta_whitelist_lookup_clause
 from app.security.rate_limiter import (
     PersistentRateLimiter,
     RateLimitAttemptTicket,
@@ -474,18 +475,22 @@ class AuthService:
             )
 
             # Check for explicit closed-beta revocation
-            revocation_check = self.db.scalar(
+            revocation_clauses = [
+                build_beta_whitelist_lookup_clause("google_sub", claims.sub)
+            ]
+            if claims.email:
+                revocation_clauses.append(
+                    build_beta_whitelist_lookup_clause("email", claims.email)
+                )
+            revocation_check = self.db.scalars(
                 select(BetaAccessWhitelist).where(
-                    BetaAccessWhitelist.identifier_type.in_(["google_sub", "email"]),
-                    BetaAccessWhitelist.identifier_value.in_(
-                        [claims.sub] + ([claims.email.lower()] if claims.email else [])
-                    ),
+                    or_(*revocation_clauses),
                     or_(
                         BetaAccessWhitelist.is_active.is_(False),
                         BetaAccessWhitelist.revoked_at.isnot(None),
                     ),
                 )
-            )
+            ).first()
             if revocation_check is not None:
                 self.db.rollback()
                 raise ClosedBetaAccessDeniedError(
@@ -514,25 +519,23 @@ class AuthService:
                 if not settings.beta_registration_open:
                     allowed = False
                     # Sub-based whitelist
-                    sub_entry = self.db.scalar(
+                    sub_entry = self.db.scalars(
                         select(BetaAccessWhitelist).where(
-                            BetaAccessWhitelist.identifier_type == "google_sub",
-                            BetaAccessWhitelist.identifier_value == claims.sub,
+                            build_beta_whitelist_lookup_clause("google_sub", claims.sub),
                             BetaAccessWhitelist.is_active.is_(True),
                             BetaAccessWhitelist.revoked_at.is_(None),
                         )
-                    )
+                    ).first()
                     if sub_entry is not None:
                         allowed = True
-                    elif claims.email:
-                        email_entry = self.db.scalar(
+                    elif claims.email and claims.email_verified:
+                        email_entry = self.db.scalars(
                             select(BetaAccessWhitelist).where(
-                                BetaAccessWhitelist.identifier_type == "email",
-                                BetaAccessWhitelist.identifier_value == claims.email.lower(),
+                                build_beta_whitelist_lookup_clause("email", claims.email),
                                 BetaAccessWhitelist.is_active.is_(True),
                                 BetaAccessWhitelist.revoked_at.is_(None),
                             )
-                        )
+                        ).first()
                         if email_entry is not None:
                             allowed = True
 

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+import uuid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -60,6 +61,7 @@ class AnamnesisDraftRepository:
                 # Create at version 1 only when caller started fresh or passed 0.
                 pass
             draft = AnamnesisDraft(
+                draft_id=str(uuid.uuid4()),
                 patient_id=patient_id,
                 draft_version=1,
                 client_sequence=client_sequence,
@@ -148,6 +150,7 @@ class AnamnesisDraftRepository:
         existing = self.get_by_patient_id(patient_id)
         if existing is None:
             draft = AnamnesisDraft(
+                draft_id=str(uuid.uuid4()),
                 patient_id=patient_id,
                 draft_version=1,
                 client_sequence=1,
@@ -161,6 +164,14 @@ class AnamnesisDraftRepository:
             )
             self.db.add(draft)
             self.db.commit()
+            return
+
+        if (
+            existing.is_finalized
+            and existing.finalized_cycle_id == cycle_id
+            and existing.payload_hash == canonical_hash
+            and existing.last_completed_card == 16
+        ):
             return
 
         existing.is_finalized = True

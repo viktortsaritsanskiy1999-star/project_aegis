@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Optional, TYPE_CHECKING
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -49,9 +49,8 @@ class PatientGoogleIdentity(Base):
         index=True,
     )
     email: Mapped[Optional[str]] = mapped_column(
-        String(255),
+        Text,
         nullable=True,
-        index=True,
     )
     email_verified: Mapped[bool] = mapped_column(
         Boolean,

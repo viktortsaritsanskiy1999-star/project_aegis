@@ -86,14 +86,18 @@ class HealthMeasurementRepository:
             HealthMeasurement.cycle_id == cycle_id,
             HealthMeasurement.measured_at == norm_dt,
             HealthMeasurement.source == source,
-            HealthMeasurement.pulse == pulse,
-            HealthMeasurement.systolic == systolic,
-            HealthMeasurement.diastolic == diastolic,
-            HealthMeasurement.spo2 == spo2,
             HealthMeasurement.is_historical == is_historical,
             HealthMeasurement.is_simulated == is_simulated,
         )
-        return self.db.execute(stmt).scalars().first()
+        for candidate in self.db.execute(stmt).scalars().all():
+            if (
+                candidate.pulse == pulse
+                and candidate.systolic == systolic
+                and candidate.diastolic == diastolic
+                and candidate.spo2 == spo2
+            ):
+                return candidate
+        return None
 
     def ingest_single(
         self,

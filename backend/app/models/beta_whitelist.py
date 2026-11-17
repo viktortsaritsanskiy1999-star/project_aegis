@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
-from sqlalchemy import Boolean, DateTime, String
+from sqlalchemy import Boolean, DateTime, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -31,10 +31,15 @@ class BetaAccessWhitelist(Base):
         nullable=False,
     )  # "google_sub" or "email"
     identifier_value: Mapped[str] = mapped_column(
-        String(255),
+        Text,
         nullable=False,
         index=True,
-    )  # exact google_sub or lowercased email
+    )  # encrypted email envelope or google_sub
+    identifier_blind_index: Mapped[Optional[str]] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

@@ -65,10 +65,11 @@ def assert_safe_migration_target(db_path: Optional[Path]) -> None:
 
 @event.listens_for(Engine, "connect")
 def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
-    """Enforces referential integrity (PRAGMA foreign_keys=ON) and default busy_timeout on every SQLite connection."""
+    """Enforces referential integrity (PRAGMA foreign_keys=ON), secure_delete=ON, and busy_timeout on SQLite."""
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA secure_delete=ON")
         cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
@@ -253,3 +254,8 @@ def assert_no_duplicate_report_versions(
             "Automatic deletion or merging of clinical reports is forbidden. "
             "Manual data inspection is required before applying the UNIQUE constraint."
         )
+
+
+from app.security.orm_encryption import register_orm_encryption  # noqa: E402
+
+register_orm_encryption()

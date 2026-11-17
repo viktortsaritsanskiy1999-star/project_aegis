@@ -224,6 +224,21 @@ class Settings(BaseSettings):
         default=False,
         alias="AEGIS_REQUIRE_DATA_ENCRYPTION",
     )
+    # Stage 3.2B.1 Controlled Migration Window (fail-closed by default)
+    allow_plaintext_legacy_read: bool = Field(
+        default=False,
+        alias="AEGIS_ALLOW_PLAINTEXT_LEGACY_READ",
+    )
+    # Stage 3.2B.2 Keyed HMAC Blind Index Configuration (supports key rotation)
+    blind_index_keys: str = Field(
+        default="",
+        repr=False,
+        alias="AEGIS_BLIND_INDEX_KEYS",
+    )
+    active_blind_index_kid: str = Field(
+        default="",
+        alias="AEGIS_ACTIVE_BLIND_INDEX_KID",
+    )
 
     @property
     def parsed_google_client_ids(self) -> list[str]:

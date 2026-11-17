@@ -5,6 +5,7 @@ import sys
 os.environ["AEGIS_ENV"] = "testing"
 os.environ["AEGIS_DATABASE_URL"] = "sqlite:///:memory:"
 
+import httpx
 import pytest
 from typing import Generator
 from fastapi.testclient import TestClient
@@ -41,22 +42,65 @@ TestingSessionLocal = sessionmaker(
 
 
 @pytest.fixture(scope="function", autouse=True)
+def forbid_live_external_http_in_tests(monkeypatch: pytest.MonkeyPatch):
+    """
+    Fail-closed guard preventing unmocked external HTTP / live AI API calls in tests.
+    Loopback addresses (127.0.0.1 / localhost / ::1) remain permitted for local integration test servers.
+    """
+    orig_async_handle = httpx.AsyncHTTPTransport.handle_async_request
+    orig_sync_handle = httpx.HTTPTransport.handle_request
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+
+    async def _guarded_async_transport(self, request):
+        host = (request.url.host or "").lower()
+        if host in loopback_hosts:
+            return await orig_async_handle(self, request)
+        raise RuntimeError(
+            "Forbidden live external HTTP/AI API request attempted during test execution. "
+            "All AI calls in tests must use deterministic mocks or httpx.MockTransport."
+        )
+
+    def _guarded_sync_transport(self, request):
+        host = (request.url.host or "").lower()
+        if host in loopback_hosts:
+            return orig_sync_handle(self, request)
+        raise RuntimeError(
+            "Forbidden live external HTTP/AI API request attempted during test execution. "
+            "All AI calls in tests must use deterministic mocks or httpx.MockTransport."
+        )
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", _guarded_async_transport
+    )
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _guarded_sync_transport)
+
+
+@pytest.fixture(scope="function", autouse=True)
 def configure_test_settings():
     """Sets deterministic test settings for isolated execution and strictly restores state."""
     original_secret = settings.api_secret
     original_env = settings.env
     original_db_url = settings.database_url
     original_backup_dir = settings.backup_dir
+    original_gemini_api_key = settings.gemini_api_key
     original_state_engine = getattr(app.state, "engine", None)
     original_state_backup_dir = getattr(app.state, "backup_dir", None)
     original_env_vars = {
         k: os.environ.get(k)
-        for k in ("AEGIS_ENV", "AEGIS_DATABASE_URL", "AEGIS_BACKUP_DIR", "AEGIS_API_SECRET")
+        for k in (
+            "AEGIS_ENV",
+            "AEGIS_DATABASE_URL",
+            "AEGIS_BACKUP_DIR",
+            "AEGIS_API_SECRET",
+            "GEMINI_API_KEY",
+        )
     }
 
     settings.api_secret = TEST_API_SECRET
     settings.env = "testing"
     settings.database_url = TEST_DATABASE_URL
+    settings.gemini_api_key = ""
+    os.environ.pop("GEMINI_API_KEY", None)
     app.state.engine = test_engine
 
     try:
@@ -66,6 +110,7 @@ def configure_test_settings():
         settings.env = original_env
         settings.database_url = original_db_url
         settings.backup_dir = original_backup_dir
+        settings.gemini_api_key = original_gemini_api_key
         app.state.engine = original_state_engine
         if original_state_backup_dir is not None:
             app.state.backup_dir = original_state_backup_dir

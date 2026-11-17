@@ -14,8 +14,19 @@ from app.security.encryption import (
     EnvEncryptionKeyProvider,
     is_encrypted_envelope,
 )
+from app.security.orm_encryption import (
+    AUTOMATION_JOB_REPORT_PREFIX,
+    HEALTH_MEASUREMENT_ENCRYPTED_FIELDS,
+    NON_MEDICAL_LOCK_REPORT_TYPES,
+    build_beta_whitelist_lookup_clause,
+    get_active_encryption_service,
+    is_non_medical_operational_report_type,
+    register_orm_encryption,
+    reset_encryption_service_cache,
+)
 
 __all__ = [
+    "AUTOMATION_JOB_REPORT_PREFIX",
     "ENVELOPE_ALGORITHM",
     "ENVELOPE_MARKER_KEY",
     "ENVELOPE_VERSION",
@@ -28,6 +39,13 @@ __all__ = [
     "EncryptionKeyProvider",
     "EncryptionService",
     "EnvEncryptionKeyProvider",
+    "HEALTH_MEASUREMENT_ENCRYPTED_FIELDS",
+    "NON_MEDICAL_LOCK_REPORT_TYPES",
+    "build_beta_whitelist_lookup_clause",
+    "get_active_encryption_service",
     "is_encrypted_envelope",
+    "is_non_medical_operational_report_type",
+    "register_orm_encryption",
+    "reset_encryption_service_cache",
     "verify_client_token",
 ]

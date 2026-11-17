@@ -4,6 +4,7 @@ import base64
 import binascii
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ _ALLOWED_AAD_TABLES = frozenset(
         "health_measurements",
         "clinical_ai_audit_reviews",
         "patient_google_identities",
+        "beta_access_whitelist",
     }
 )
 _ENVELOPE_KEYS = frozenset({ENVELOPE_MARKER_KEY, "alg", "kid", "nonce", "ct"})
@@ -410,11 +412,13 @@ class EncryptionService:
         self,
         key_provider: EncryptionKeyProvider,
         *,
+        blind_index_provider: Optional[EncryptionKeyProvider] = None,
         max_plaintext_bytes: int = DEFAULT_MAX_PLAINTEXT_BYTES,
     ) -> None:
         if max_plaintext_bytes < 1024:
             raise ValueError("max_plaintext_bytes must be at least 1024 bytes.")
         self._key_provider = key_provider
+        self._blind_index_provider = blind_index_provider
         self._max_plaintext_bytes = max_plaintext_bytes
 
     @classmethod
@@ -440,7 +444,114 @@ class EncryptionService:
                 )
             return None
         provider = EnvEncryptionKeyProvider()
-        return cls(provider, max_plaintext_bytes=max_plaintext_bytes)
+
+        blind_provider: Optional[EncryptionKeyProvider] = None
+        has_bidx_keys = bool(settings.blind_index_keys.strip())
+        has_bidx_kid = bool(settings.active_blind_index_kid.strip())
+        if has_bidx_keys or has_bidx_kid:
+            if not has_bidx_keys:
+                raise EncryptionConfigurationError(
+                    "AEGIS_BLIND_INDEX_KEYS must be set when AEGIS_ACTIVE_BLIND_INDEX_KID is configured."
+                )
+            blind_provider = EnvEncryptionKeyProvider(
+                raw_keys=settings.blind_index_keys,
+                active_kid=settings.active_blind_index_kid,
+                enforce_secret_separation=True,
+            )
+            aes_digests = {
+                hashlib.sha256(provider.get_key(kid)).hexdigest(): kid
+                for kid in provider.list_kids()
+            }
+            for bkid in blind_provider.list_kids():
+                b_digest = hashlib.sha256(blind_provider.get_key(bkid)).hexdigest()
+                if b_digest in aes_digests:
+                    raise EncryptionConfigurationError(
+                        f"Blind index key '{bkid}' must NOT match AES encryption key '{aes_digests[b_digest]}'."
+                    )
+
+        return cls(
+            provider,
+            blind_index_provider=blind_provider,
+            max_plaintext_bytes=max_plaintext_bytes,
+        )
+
+    def _get_blind_index_key(self, kid: str) -> bytes:
+        if self._blind_index_provider is not None:
+            return self._blind_index_provider.get_key(kid)
+        aes_key = self._key_provider.get_key(kid)
+        return hmac.new(
+            aes_key,
+            f"aegis-blind-index-subkey-v1:{kid}".encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+
+    def _get_active_blind_index_kid(self) -> str:
+        if self._blind_index_provider is not None:
+            return self._blind_index_provider.get_active_kid()
+        return self._key_provider.get_active_kid()
+
+    def _list_blind_index_kids(self) -> Tuple[str, ...]:
+        if self._blind_index_provider is not None:
+            return self._blind_index_provider.list_kids()
+        return self._key_provider.list_kids()
+
+    @staticmethod
+    def _build_blind_index_message(
+        *, table: str, field_type: str, normalized_value: str
+    ) -> bytes:
+        clean_table = _require_non_empty_str(table, "table")
+        if clean_table not in _ALLOWED_AAD_TABLES:
+            raise EncryptionContextError(
+                f"Unsupported blind index table '{clean_table}'."
+            )
+        clean_field = _require_non_empty_str(field_type, "field_type").lower()
+        clean_val = normalized_value.strip()
+        if not clean_val:
+            raise EncryptionContextError("Blind index value must not be empty.")
+        return f"aegis-bidx-v1:{clean_table}:{clean_field}:{clean_val}".encode("utf-8")
+
+    def compute_blind_index(
+        self,
+        *,
+        table: str,
+        field_type: str,
+        normalized_value: str,
+    ) -> str:
+        """
+        Computes a rotatable keyed HMAC-SHA256 blind index (`{kid}:{hex_digest}`)
+        using the active blind index key.
+        """
+        kid = self._get_active_blind_index_kid()
+        key = self._get_blind_index_key(kid)
+        msg = self._build_blind_index_message(
+            table=table, field_type=field_type, normalized_value=normalized_value
+        )
+        digest_hex = hmac.new(key, msg, hashlib.sha256).hexdigest()
+        return f"{kid}:{digest_hex}"
+
+    def compute_blind_index_candidates(
+        self,
+        *,
+        table: str,
+        field_type: str,
+        normalized_value: str,
+    ) -> list[str]:
+        """
+        Computes candidate `{kid}:{hex_digest}` tokens across all configured blind
+        index keys (active key first) so equality lookups remain valid across rotation.
+        """
+        msg = self._build_blind_index_message(
+            table=table, field_type=field_type, normalized_value=normalized_value
+        )
+        active_kid = self._get_active_blind_index_kid()
+        all_kids = self._list_blind_index_kids()
+        ordered_kids = [active_kid] + [k for k in all_kids if k != active_kid]
+        candidates: list[str] = []
+        for kid in ordered_kids:
+            key = self._get_blind_index_key(kid)
+            digest_hex = hmac.new(key, msg, hashlib.sha256).hexdigest()
+            candidates.append(f"{kid}:{digest_hex}")
+        return candidates
 
     def encrypt_json(
         self,

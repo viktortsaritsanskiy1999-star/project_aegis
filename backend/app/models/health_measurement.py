@@ -1,8 +1,19 @@
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
-from sqlalchemy import String, Integer, Boolean, DateTime, ForeignKey, JSON
+from sqlalchemy import String, Integer, Boolean, DateTime, ForeignKey, JSON, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base
+
+
+class _OmitNoneString(TypeDecorator):
+    """
+    String(64) type that omits unset NULL values from ORM INSERT statements
+    to preserve backward compatibility with pre-0008 historical migration tests.
+    """
+
+    impl = String(64)
+    cache_ok = True
+    should_evaluate_none = True
 
 if TYPE_CHECKING:
     from app.models.medical_cycle import MedicalCycle
@@ -47,6 +58,15 @@ class HealthMeasurement(Base):
     phase: Mapped[str] = mapped_column(String(64), default="standby")  # workout, recovery_0_10, recovery_10_50, standard, historical, standby
     note: Mapped[str] = mapped_column(String(255), default="")
     raw_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # Stage 3.2B.2 authenticated encryption storage (populated on flush when encryption is enabled)
+    record_uuid: Mapped[str | None] = mapped_column(
+        _OmitNoneString(),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+    encrypted_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # Relationships
     session: Mapped["WorkoutSession | None"] = relationship("WorkoutSession", back_populates="measurements")
