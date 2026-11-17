@@ -1,6 +1,7 @@
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:image_picker/image_picker.dart';
+import 'vitals_api_models.dart';
 
 /// Raw answers submitted from the 17 Flutter anamnesis cards.
 /// Matches backend AnamnesisQuestionnaireAnswers schema.
@@ -2295,4 +2296,103 @@ class NeoActivationResponse {
     'post_primary_init_enqueued': postPrimaryInitEnqueued,
     'is_idempotent_replay': isIdempotentReplay,
   };
+}
+
+/// Request payload for `PUT /api/v1/client/anamnesis/draft`.
+@immutable
+class AnamnesisDraftPutRequest {
+  final Map<String, dynamic> answers;
+  final int lastCompletedCard;
+  final int clientSequence;
+  final String? payloadHash;
+  final int? expectedVersion;
+
+  const AnamnesisDraftPutRequest({
+    required this.answers,
+    required this.lastCompletedCard,
+    required this.clientSequence,
+    this.payloadHash,
+    this.expectedVersion,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'answers': answers,
+    'last_completed_card': lastCompletedCard,
+    'client_sequence': clientSequence,
+    if (payloadHash != null) 'payload_hash': payloadHash,
+    if (expectedVersion != null) 'expected_version': expectedVersion,
+  };
+}
+
+/// Response from `GET` / `PUT /api/v1/client/anamnesis/draft`.
+@immutable
+class AnamnesisDraftResponse {
+  final bool exists;
+  final int draftVersion;
+  final int clientSequence;
+  final int lastCompletedCard;
+  final String? payloadHash;
+  final bool applied;
+  final bool staleIgnored;
+  final bool isFinalized;
+  final Map<String, dynamic> answers;
+  final String? updatedAtUtc;
+
+  const AnamnesisDraftResponse({
+    required this.exists,
+    this.draftVersion = 0,
+    this.clientSequence = 0,
+    this.lastCompletedCard = 0,
+    this.payloadHash,
+    this.applied = true,
+    this.staleIgnored = false,
+    this.isFinalized = false,
+    this.answers = const {},
+    this.updatedAtUtc,
+  });
+
+  factory AnamnesisDraftResponse.fromJson(Map<String, dynamic> json) {
+    final rawAnswers = json['answers'];
+    return AnamnesisDraftResponse(
+      exists: json['exists'] == true,
+      draftVersion: (json['draft_version'] as num?)?.toInt() ?? 0,
+      clientSequence: (json['client_sequence'] as num?)?.toInt() ?? 0,
+      lastCompletedCard: (json['last_completed_card'] as num?)?.toInt() ?? 0,
+      payloadHash: json['payload_hash'] as String?,
+      applied: json['applied'] != false,
+      staleIgnored: json['stale_ignored'] == true,
+      isFinalized: json['is_finalized'] == true,
+      answers: rawAnswers is Map
+          ? Map<String, dynamic>.from(rawAnswers)
+          : const <String, dynamic>{},
+      updatedAtUtc: json['updated_at_utc'] as String?,
+    );
+  }
+}
+
+/// Structured HTTP 409 exception thrown when server draft conflicts with local draft
+/// or when M1 has already finalized the active cycle's anamnesis.
+class AnamnesisDraftConflictException extends AegisConflictException {
+  final String reason;
+  final int serverDraftVersion;
+  final int serverClientSequence;
+  final int serverLastCompletedCard;
+  final String serverPayloadHash;
+  final bool isFinalized;
+  final Map<String, dynamic> serverAnswers;
+  final String? updatedAtUtc;
+
+  const AnamnesisDraftConflictException(
+    super.message, {
+    super.statusCode = 409,
+    super.responseBody,
+    required this.reason,
+    required this.serverDraftVersion,
+    required this.serverClientSequence,
+    required this.serverLastCompletedCard,
+    required this.serverPayloadHash,
+    required this.isFinalized,
+    required this.serverAnswers,
+    this.updatedAtUtc,
+  });
 }

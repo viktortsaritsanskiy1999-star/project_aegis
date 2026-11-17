@@ -18,6 +18,7 @@ class SmartWatchImportScreen extends StatefulWidget {
   final HealthDataProvider? healthDataProvider;
   final VitalsSyncQueue? syncQueue;
   final VoidCallback? onNavigateToAtlas;
+  final bool managedByRootGate;
 
   const SmartWatchImportScreen({
     super.key,
@@ -27,6 +28,7 @@ class SmartWatchImportScreen extends StatefulWidget {
     this.healthDataProvider,
     this.syncQueue,
     this.onNavigateToAtlas,
+    this.managedByRootGate = false,
   });
 
   static bool isValidBloodPressure(int? sys, int? dia) {
@@ -153,6 +155,8 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
       final signature = '$validSys/$validDia-$validPulse-$validSpo2';
       if (_lastSavedSignature == signature) {
         // Repeated save with exact same data: do not create duplicate measurements
+        await vault.markOnboardingTelemetryDone(skipped: false);
+        if (!mounted) return;
         _navigateToAtlas();
         return;
       }
@@ -233,6 +237,8 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
       return;
     }
 
+    await vault.markOnboardingTelemetryDone(skipped: false);
+    if (!mounted) return;
     _navigateToAtlas();
   }
 
@@ -836,6 +842,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
                 width: double.infinity,
                 height: 55,
                 child: ElevatedButton(
+                  key: const Key('telemetry_save_button'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: (_isEcgAnalyzing || _isSaving)
                         ? Colors.white10
@@ -876,7 +883,16 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
 
               // SKIP ALL BUTTON
               TextButton(
-                onPressed: (_isEcgAnalyzing || _isSaving) ? null : () => _navigateToAtlas(),
+                key: const Key('telemetry_skip_button'),
+                onPressed: (_isEcgAnalyzing || _isSaving)
+                    ? null
+                    : () async {
+                        final vault =
+                            Provider.of<VaultService>(context, listen: false);
+                        await vault.markOnboardingTelemetryDone(skipped: true);
+                        if (!mounted) return;
+                        _navigateToAtlas();
+                      },
                 child: Text(
                   "Skip this step",
                   style: TextStyle(color: (_isEcgAnalyzing || _isSaving) ? Colors.white12 : Colors.white38, fontSize: 14),
@@ -899,6 +915,10 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
   void _navigateToAtlas() {
     if (widget.onNavigateToAtlas != null) {
       widget.onNavigateToAtlas!();
+      return;
+    }
+    if (widget.managedByRootGate) {
+      // RootGateScreen listens to VaultService telemetry marker and transitions cleanly.
       return;
     }
     Navigator.pushReplacement(

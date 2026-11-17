@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:aegis_health/main.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
+import 'package:aegis_health/services/api/vitals_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
@@ -164,7 +165,7 @@ void main() {
       await tester.tap(find.byKey(const Key('trigger_button')));
       await tester.pumpAndSettle();
 
-      expect(find.text('PAIR AEGIS PROFILE'), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsOneWidget);
       expect(find.byKey(const Key('pairing_code_input')), findsOneWidget);
       expect(find.byKey(const Key('device_name_input')), findsOneWidget);
       expect(find.byKey(const Key('pair_device_button')), findsOneWidget);
@@ -437,7 +438,7 @@ void main() {
 
       expect(revokeCalled, isTrue);
       expect(harness.authManager.status, equals(AuthSessionStatus.unauthenticated));
-      expect(find.text('PAIR AEGIS PROFILE'), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsOneWidget);
 
       harness.dispose();
     });
@@ -735,7 +736,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(harness.authManager.status, equals(AuthSessionStatus.unauthenticated));
-      expect(find.text('PAIR AEGIS PROFILE'), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsOneWidget);
 
       // 2. Intermediate measurement before B is paired -> must be quarantined
       await harness.healthProvider.dispatchManualInput(pulse: 70, systolic: 120, diastolic: 80, spo2: 98);
@@ -908,7 +909,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // AegisDevicePairingModal is opened
-      expect(find.text('PAIR AEGIS PROFILE'), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsOneWidget);
       expect(find.byKey(const Key('pairing_code_input')), findsOneWidget);
 
       harness.dispose();
@@ -1105,6 +1106,270 @@ void main() {
       expect(find.byKey(const Key('paired_status_view')), findsOneWidget);
 
       harness.dispose();
+    });
+  });
+
+  // =========================================================================
+  // GROUP 4: FULL-SCREEN DEEP OBSIDIAN / BIO-CYAN REDESIGN TESTS (D1–D4)
+  // =========================================================================
+  group('Full-Screen Pairing Redesign (D1–D4)', () {
+    testWidgets('D1: Full-screen route displays header, 100% progress bar, and pops on back tap',
+        (tester) async {
+      final harness = await PairingTestHarness.create(
+        handler: (req) async => http.Response('{}', 200),
+      );
+
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+
+      await tester.pumpWidget(
+        _wrapWidget(
+          harness: harness,
+          child: Builder(
+            builder: (ctx) => ElevatedButton(
+              key: const Key('open_fullscreen_pairing'),
+              onPressed: () => AegisDevicePairingModal.show(ctx),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('open_fullscreen_pairing')));
+      await tester.pumpAndSettle();
+
+      // Verify full-screen presentation (occupies full 390x844 screen)
+      final screenRect = tester.getRect(find.byType(AegisDevicePairingModal));
+      expect(screenRect.size, equals(const Size(390, 844)));
+
+      expect(find.text('AEGIS // TELEMETRY UPLINK'), findsOneWidget);
+      expect(find.byKey(const Key('pairing_progress_bar')), findsOneWidget);
+      expect(find.byKey(const Key('pairing_progress_fill')), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsOneWidget);
+      expect(find.byKey(const Key('continue_with_google_button')), findsOneWidget);
+      expect(find.byKey(const Key('pairing_device_panel')), findsOneWidget);
+
+      // Back button pops the full-screen route
+      await tester.tap(find.byKey(const Key('pairing_back_button')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AegisDevicePairingModal), findsNothing);
+      expect(find.byKey(const Key('open_fullscreen_pairing')), findsOneWidget);
+
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      harness.dispose();
+    });
+
+    testWidgets('D2: Six pairing cells display placeholders, typed digits, and backspace deletion',
+        (tester) async {
+      final harness = await PairingTestHarness.create(
+        handler: (req) async => http.Response('{}', 200),
+      );
+
+      await tester.pumpWidget(
+        _wrapWidget(
+          harness: harness,
+          child: const AegisDevicePairingModal(),
+        ),
+      );
+
+      for (int i = 0; i < 6; i++) {
+        final cellFinder = find.byKey(Key('pairing_code_cell_$i'));
+        expect(cellFinder, findsOneWidget);
+        expect(
+          find.descendant(of: cellFinder, matching: find.text('0')),
+          findsOneWidget,
+        );
+      }
+
+      // Enter 3 digits -> cells 0..2 updated, cells 3..5 keep placeholder '0'
+      await tester.enterText(find.byKey(const Key('pairing_code_input')), '482');
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('pairing_code_cell_0')),
+          matching: find.text('4'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('pairing_code_cell_1')),
+          matching: find.text('8'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('pairing_code_cell_2')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('pairing_code_cell_3')),
+          matching: find.text('0'),
+        ),
+        findsOneWidget,
+      );
+
+      // Enter full 6 digits (paste / full entry)
+      await tester.enterText(find.byKey(const Key('pairing_code_input')), '042918');
+      await tester.pump();
+      final expectedDigits = ['0', '4', '2', '9', '1', '8'];
+      for (int i = 0; i < 6; i++) {
+        expect(
+          find.descendant(
+            of: find.byKey(Key('pairing_code_cell_$i')),
+            matching: find.text(expectedDigits[i]),
+          ),
+          findsOneWidget,
+        );
+      }
+
+      // Simulate backspace -> 5 digits
+      await tester.enterText(find.byKey(const Key('pairing_code_input')), '04291');
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('pairing_code_cell_5')),
+          matching: find.text('0'),
+        ),
+        findsOneWidget,
+      );
+
+      harness.dispose();
+    });
+
+    testWidgets('D3: Entering 6th digit automatically unfocuses pairing code field',
+        (tester) async {
+      final harness = await PairingTestHarness.create(
+        handler: (req) async => http.Response('{}', 200),
+      );
+
+      await tester.pumpWidget(
+        _wrapWidget(
+          harness: harness,
+          child: const AegisDevicePairingModal(),
+        ),
+      );
+
+      final codeFinder = find.byKey(const Key('pairing_code_input'));
+      await tester.tap(codeFinder);
+      await tester.pump();
+
+      final EditableText editableAfterTap = tester.widget(
+        find.descendant(of: codeFinder, matching: find.byType(EditableText)),
+      );
+      expect(editableAfterTap.focusNode.hasFocus, isTrue);
+
+      await tester.enterText(codeFinder, '123456');
+      await tester.pump();
+
+      final EditableText editableAfterSix = tester.widget(
+        find.descendant(of: codeFinder, matching: find.byType(EditableText)),
+      );
+      expect(editableAfterSix.focusNode.hasFocus, isFalse);
+
+      harness.dispose();
+    });
+
+    testWidgets('D4: Renders cleanly without overflow on 360x640 and 390x844 viewports',
+        (tester) async {
+      for (final size in [const Size(360, 640), const Size(390, 844)]) {
+        final harness = await PairingTestHarness.create(
+          handler: (req) async => http.Response('{}', 200),
+        );
+
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            harness: harness,
+            child: const AegisDevicePairingModal(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('pairing_code_cells_row')), findsOneWidget);
+        expect(find.byKey(const Key('pair_device_button')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        harness.dispose();
+      }
+    });
+  });
+
+  group('AegisApiClient configurable baseUrl separation', () {
+    test('Uses configured HTTP URL in non-release, fails closed on missing/HTTP in release, preserves dev/profile defaults', () {
+      expect(
+        AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: 'http://127.0.0.1:8000',
+          isRelease: false,
+          isAndroidOverride: true,
+        ),
+        equals('http://127.0.0.1:8000'),
+      );
+      expect(
+        () => AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: 'http://192.168.1.50:8000',
+          isRelease: true,
+          isAndroidOverride: true,
+        ),
+        throwsA(isA<AegisConfigurationException>()),
+      );
+      expect(
+        () => AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: '',
+          isRelease: true,
+          isAndroidOverride: true,
+        ),
+        throwsA(isA<AegisConfigurationException>()),
+      );
+      expect(
+        () => AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: '',
+          isRelease: true,
+          isAndroidOverride: false,
+        ),
+        throwsA(isA<AegisConfigurationException>()),
+      );
+      expect(
+        () => AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: 'https://',
+          isRelease: true,
+          isAndroidOverride: true,
+        ),
+        throwsA(isA<AegisConfigurationException>()),
+      );
+      expect(
+        AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: 'https://api.aegis.example',
+          isRelease: true,
+          isAndroidOverride: true,
+        ),
+        equals('https://api.aegis.example'),
+      );
+      expect(
+        AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: '',
+          isRelease: false,
+          isAndroidOverride: true,
+        ),
+        equals('http://10.0.2.2:8000'),
+      );
+      expect(
+        AegisApiClient.resolveDefaultBaseUrl(
+          configuredOverride: '',
+          isRelease: false,
+          isAndroidOverride: false,
+        ),
+        equals('http://127.0.0.1:8000'),
+      );
     });
   });
 }

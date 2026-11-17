@@ -10,6 +10,12 @@ import 'vitals_api_models.dart';
 typedef TokenProvider = Future<String?> Function();
 
 class AegisApiClient {
+  /// Compile-time backend URL override (`--dart-define=AEGIS_API_BASE_URL=...`).
+  /// Enables physical-device / local development builds without altering defaults.
+  static const String environmentBaseUrl = String.fromEnvironment(
+    'AEGIS_API_BASE_URL',
+  );
+
   final String baseUrl;
   TokenProvider? _tokenProvider;
   Object? _attachedSessionManager;
@@ -47,13 +53,44 @@ class AegisApiClient {
     _onSessionManagerChanged = listener;
   }
 
-  static String _defaultBaseUrl() {
+  /// Resolves the backend base URL with explicit dev/production separation.
+  /// Release builds enforce fail-closed HTTPS: missing or non-HTTPS URLs throw
+  /// [AegisConfigurationException] and never fall back to cleartext HTTP.
+  @visibleForTesting
+  static String resolveDefaultBaseUrl({
+    String configuredOverride = environmentBaseUrl,
+    bool isRelease = kReleaseMode,
+    bool? isAndroidOverride,
+  }) {
+    final String trimmed = configuredOverride.trim();
+    if (isRelease) {
+      final Uri? parsed = Uri.tryParse(trimmed);
+      final bool isValidHttps = trimmed.isNotEmpty &&
+          parsed != null &&
+          parsed.scheme.toLowerCase() == 'https' &&
+          parsed.hasAuthority &&
+          parsed.host.isNotEmpty;
+      if (!isValidHttps) {
+        throw const AegisConfigurationException(
+          'Release build requires a valid HTTPS backend URL via '
+          '--dart-define=AEGIS_API_BASE_URL=https://<host>. '
+          'Cleartext http:// fallback is forbidden in release builds.',
+        );
+      }
+      return trimmed;
+    }
+    if (trimmed.isNotEmpty) {
+      return trimmed;
+    }
+    final bool isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
     // Android emulator loopback alias is 10.0.2.2; desktop / iOS / tests use 127.0.0.1
-    if (!kIsWeb && Platform.isAndroid) {
+    if (isAndroid) {
       return 'http://10.0.2.2:8000';
     }
     return 'http://127.0.0.1:8000';
   }
+
+  static String _defaultBaseUrl() => resolveDefaultBaseUrl();
 
   Map<String, String> _buildJsonHeaders() {
     return <String, String>{
@@ -1307,6 +1344,99 @@ class AegisApiClient {
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
       throw AegisTimeoutException('Activate neo consilium timed out after ${timeout.inSeconds}s');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Fetches the authenticated patient's intermediate anamnesis draft (`GET /api/v1/client/anamnesis/draft`).
+  /// Requires `cycle:read` scope.
+  Future<AnamnesisDraftResponse> getAnamnesisDraft({
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/anamnesis/draft');
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(timeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AnamnesisDraftResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException('Anamnesis draft fetch timed out after ${timeout.inSeconds}s');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Saves/updates the authenticated patient's progressive anamnesis draft (`PUT /api/v1/client/anamnesis/draft`).
+  /// Requires `cascade:intake` scope. Never invokes AI or logs draft contents.
+  Future<AnamnesisDraftResponse> saveAnamnesisDraft(
+    AnamnesisDraftPutRequest request, {
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/anamnesis/draft');
+    final payloadJson = json.encode(request.toJson());
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('PUT $uri (seq: ${request.clientSequence}, card: ${request.lastCompletedCard})');
+          return await _client.put(uri, headers: headers, body: payloadJson).timeout(timeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AnamnesisDraftResponse.fromJson(data);
+      }
+      if (response.statusCode == 409) {
+        try {
+          final decoded = json.decode(response.body);
+          final detail = decoded is Map ? decoded['detail'] : null;
+          if (detail is Map) {
+            final serverAnswersRaw = detail['server_answers'];
+            throw AnamnesisDraftConflictException(
+              detail['error']?.toString() ?? 'Anamnesis draft conflict',
+              responseBody: decoded,
+              reason: detail['reason']?.toString() ?? 'version_conflict',
+              serverDraftVersion: (detail['server_draft_version'] as num?)?.toInt() ?? 0,
+              serverClientSequence: (detail['server_client_sequence'] as num?)?.toInt() ?? 0,
+              serverLastCompletedCard: (detail['server_last_completed_card'] as num?)?.toInt() ?? 0,
+              serverPayloadHash: detail['server_payload_hash']?.toString() ?? '',
+              isFinalized: detail['is_finalized'] == true,
+              serverAnswers: serverAnswersRaw is Map
+                  ? Map<String, dynamic>.from(serverAnswersRaw)
+                  : const <String, dynamic>{},
+              updatedAtUtc: detail['updated_at_utc']?.toString(),
+            );
+          }
+        } on AnamnesisDraftConflictException {
+          rethrow;
+        } catch (_) {}
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException('Anamnesis draft save timed out after ${timeout.inSeconds}s');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');

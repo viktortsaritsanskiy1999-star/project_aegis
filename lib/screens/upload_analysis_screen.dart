@@ -15,12 +15,14 @@ class UploadAnalysisScreen extends StatefulWidget {
   final AegisApiClient? apiClient;
   final AuthSessionManager? authSessionManager;
   final List<XFile>? initialFiles;
+  final bool managedByRootGate;
 
   const UploadAnalysisScreen({
     super.key,
     this.apiClient,
     this.authSessionManager,
     this.initialFiles,
+    this.managedByRootGate = false,
   });
 
   @override
@@ -267,11 +269,33 @@ class _UploadAnalysisScreenState extends State<UploadAnalysisScreen> {
     }
   }
 
+  void _navigateToConsilium() {
+    if (!mounted || widget.managedByRootGate) {
+      // RootGateScreen listens to VaultService labs marker and transitions cleanly.
+      return;
+    }
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (context) => const AegisConsiliumScreen()),
+      (r) => false,
+    );
+  }
+
+  Future<void> _skipLabsAndContinue() async {
+    if (_isLoading) return;
+    try {
+      final vault = Provider.of<VaultService?>(context, listen: false);
+      await vault?.markOnboardingLabsDone(skipped: true);
+    } catch (_) {}
+    if (!mounted) return;
+    _navigateToConsilium();
+  }
+
   void _showSuccessDialog(LabVisionIntakeClientResponse response, LabLedgerStateResponse? ledgerState) {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF242424),
         title: Row(
           children: [
@@ -365,12 +389,17 @@ class _UploadAnalysisScreenState extends State<UploadAnalysisScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () {
-              Navigator.pushAndRemoveUntil(
-                context,
-                MaterialPageRoute(builder: (context) => const AegisConsiliumScreen()),
-                (r) => false,
-              );
+            key: const Key('labs_to_consilium_button'),
+            onPressed: () async {
+              try {
+                final vault = Provider.of<VaultService?>(context, listen: false);
+                await vault?.markOnboardingLabsDone(skipped: false);
+              } catch (_) {}
+              if (dialogContext.mounted && widget.managedByRootGate) {
+                Navigator.of(dialogContext).pop();
+              }
+              if (!mounted) return;
+              _navigateToConsilium();
             },
             child: const Text("To Consilium", style: TextStyle(color: Colors.blueAccent)),
           ),
@@ -462,6 +491,7 @@ class _UploadAnalysisScreenState extends State<UploadAnalysisScreen> {
                 width: double.infinity,
                 height: 55,
                 child: ElevatedButton(
+                  key: const Key('labs_analyze_button'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.blueAccent,
                     disabledBackgroundColor: Colors.grey.shade800,
@@ -470,6 +500,23 @@ class _UploadAnalysisScreenState extends State<UploadAnalysisScreen> {
                   child: _isLoading
                       ? const CircularProgressIndicator(color: Colors.white)
                       : const Text("Analyze 🤖", style: TextStyle(fontSize: 16, color: Colors.white)),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: TextButton(
+                  key: const Key('labs_skip_button'),
+                  onPressed: _isLoading ? null : _skipLabsAndContinue,
+                  child: Text(
+                    "Skip for now (continue without labs)",
+                    style: TextStyle(
+                      color: _isLoading ? Colors.white24 : Colors.white60,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
                 ),
               ),
               if (_errorMessage != null && _isRetryable && !_isLoading && _selectedFiles.isNotEmpty) ...[

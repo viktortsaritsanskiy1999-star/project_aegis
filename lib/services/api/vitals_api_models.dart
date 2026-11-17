@@ -65,6 +65,10 @@ class AegisValidationException extends AegisApiException {
   const AegisValidationException(super.message, {super.statusCode, super.responseBody});
 }
 
+class AegisConfigurationException extends AegisApiException {
+  const AegisConfigurationException(super.message, {super.statusCode, super.responseBody});
+}
+
 class AegisServerException extends AegisApiException {
   const AegisServerException(super.message, {super.statusCode, super.responseBody});
 }

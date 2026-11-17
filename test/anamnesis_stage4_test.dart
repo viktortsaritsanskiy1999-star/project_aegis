@@ -221,7 +221,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Next -> navigates to Card 13 and persists multiple diagnoses + onco_status
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
@@ -306,7 +306,7 @@ void main() {
       await tester.tap(find.text("Save and collapse"));
       await tester.pumpAndSettle();
 
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
@@ -353,7 +353,7 @@ void main() {
       await tester.tap(find.text("I have been diagnosed with one or more of these infections"));
       await tester.pumpAndSettle();
 
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
@@ -382,7 +382,7 @@ void main() {
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Family Archive 🌳"), findsOneWidget);
+      expect(find.text("Family Archive"), findsOneWidget);
       var global = vault.getSystemContext('global');
       expect(global['infectious_history_status'], 'I have had negative test results');
       expect(global['infectious_diagnosed'], isNull);
@@ -391,7 +391,7 @@ void main() {
       expect(global['critical_infections'], 'Negative test results reported');
 
       // Go back via Back button and test "Prefer not to answer"
-      await tester.tap(find.byIcon(Icons.arrow_back));
+      await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(find.text("Prefer not to answer"));

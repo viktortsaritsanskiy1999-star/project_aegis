@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -6,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import 'package:aegis_health/anamnesis_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
+import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
 import 'package:aegis_health/services/vault_service.dart';
@@ -34,6 +36,55 @@ Widget _buildTestApp({
     );
   }
   return app;
+}
+
+Future<void> _seedAuthForSyncErrorTests(
+  VaultService vault,
+  AuthSessionManager authManager,
+) async {
+  vault.saveAnamnesis('age_confirmation', 'Confirmed');
+  vault.saveAnamnesis('gender', 'Female');
+  vault.saveAnamnesis('age', '34');
+  vault.saveAnamnesis('height', '168');
+  vault.saveAnamnesis('weight', '61');
+  vault.saveAnamnesis('nicotine_status', 'Non-user');
+  vault.saveAnamnesis('alcohol_status', 'Non-drinker');
+  vault.saveAnamnesis('spec_factors', 'None');
+  vault.saveAnamnesis('sleep_quality', 'Normal');
+  vault.saveAnamnesis('diet_types', 'Balanced');
+  vault.saveAnamnesis('diet_habits', 'Regular');
+  vault.saveAnamnesis('gi_signals', 'None');
+  vault.saveAnamnesis('work_type', 'Mostly sitting');
+  vault.saveAnamnesis('chronic_diseases', 'No diagnosed chronic conditions');
+  vault.saveAnamnesis('recent_illness', 'None of the above');
+  vault.saveAnamnesis('critical_infections', 'No diagnosed chronic infections');
+  vault.saveAnamnesis('family_history_status', 'No, as far as I know');
+  vault.saveAnamnesis('heredity_risks', 'No, as far as I know');
+
+  final header = base64Url.encode(utf8.encode('{"alg":"HS256","typ":"JWT"}')).replaceAll('=', '');
+  final exp = DateTime.now().toUtc().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000;
+  final payload = base64Url.encode(utf8.encode(json.encode({
+    'sub': 'dev_ux',
+    'patient_id': 'pat_ux',
+    'device_id': 'dev_ux',
+    'scope': AegisScopes.standardDeviceScopes.join(' '),
+    'exp': exp,
+  }))).replaceAll('=', '');
+  authManager.setSessionForTesting(
+    AuthSession(
+      accessToken: '$header.$payload.sig',
+      refreshToken: 'rt_ux',
+      expiresIn: 3600,
+      expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      refreshExpiresAt: DateTime.now().toUtc().add(const Duration(days: 30)),
+      patientId: 'pat_ux',
+      deviceId: 'dev_ux',
+      scope: AegisScopes.standardDeviceScopes.join(' '),
+    ),
+    status: AuthSessionStatus.authenticated,
+  );
+  await vault.setActivePatientId('pat_ux');
+  await vault.associateGuestDraftToActivePatient();
 }
 
 Future<void> _jumpToCard(WidgetTester tester, int pageIndex) async {
@@ -99,7 +150,7 @@ void main() {
       await _jumpToCard(tester, 4);
 
       // Step 0 -> select frequency to enter beverage selection
-      await tester.tap(find.text("4️⃣ 1–2 times a week"));
+      await tester.tap(find.text("1–2 times a week"));
       await tester.pumpAndSettle();
 
       // Deselect Wine first so we start clean, then select Beer WITHOUT volume -> blocked
@@ -108,12 +159,12 @@ void main() {
       await tester.tap(find.text("Beer"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Please select the average serving volume for «Beer»"), findsOneWidget);
-      expect(find.text("Alcohol 🍷"), findsOneWidget);
+      expect(find.text("Select average serving volume for «Beer»"), findsOneWidget);
+      expect(find.text("Alcohol"), findsOneWidget);
 
       // Select volume for Beer, also select Wine without volume -> blocked naming Wine
       await tester.tap(find.text("0.5 L"));
@@ -122,12 +173,12 @@ void main() {
       await tester.tap(find.text("Wine"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Please select the average serving volume for «Wine»"), findsOneWidget);
-      expect(find.text("Alcohol 🍷"), findsOneWidget);
+      expect(find.text("Select average serving volume for «Wine»"), findsOneWidget);
+      expect(find.text("Alcohol"), findsOneWidget);
 
       // Now select Wine volume, then deselect Beer -> only Wine volume should remain active & saved
       await tester.ensureVisible(find.text("150 ml (glass)"));
@@ -138,12 +189,12 @@ void main() {
       await tester.tap(find.text("Beer"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       // Should advance to Card 5
-      expect(find.text("Alcohol 🍷"), findsNothing);
+      expect(find.text("Alcohol"), findsNothing);
       final ctx = vault.getSystemContext('global');
       expect(ctx['alcohol_types'], ['Wine']);
       expect(ctx['alcohol_volumes'], {'Wine': '150 ml (glass)'});
@@ -301,11 +352,12 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
 
-      final mockClient = MockClient((request) async => http.Response('{}', 200));
+      final mockClient = MockClient((request) async => http.Response('{"detail":"Sync unavailable"}', 500));
       final apiClient = AegisApiClient(client: mockClient);
       final authManager = AuthSessionManager(apiClient: apiClient, storage: memoryAuthStorage);
       final vault = VaultService(storage: memoryVaultStorage, authSessionManager: authManager);
       await vault.initFuture;
+      await _seedAuthForSyncErrorTests(vault, authManager);
 
       const mediaWithInsets = MediaQueryData(
         size: Size(1080, 2000),
@@ -323,19 +375,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Go to Card 7 (Diet) which is tall/scrollable and has Next button below
-      await _jumpToCard(tester, 7);
+      // Card 16 triggers floating HUD error banner for non-section global sync failures
+      await _jumpToCard(tester, 16);
+      await tester.tap(find.text("No"));
+      await tester.pumpAndSettle();
       final scrollableState = tester.state<ScrollableState>(find.byType(Scrollable).first);
 
-      // Tap Next without picking diet -> triggers validation error
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
 
       final scrollOffsetRightAfterError = scrollableState.position.pixels;
       final bannerFinder = find.byKey(const Key('anamnesis_error_banner'));
       expect(bannerFinder, findsOneWidget);
-      expect(find.text("Please select your primary diet pattern"), findsOneWidget);
 
       // Verify banner stays within visible viewport above keyboard & bottom inset (2000 - 280 - 34 = 1686)
       final bannerRect = tester.getRect(bannerFinder);
@@ -344,12 +395,17 @@ void main() {
       // Confirm no extra jump/scroll occurred after triggering error
       expect(scrollableState.position.pixels, scrollOffsetRightAfterError);
 
-      // Check dark-red styling on banner Container
-      final bannerContainer = tester.widget<Container>(
-        find.descendant(of: bannerFinder, matching: find.byType(Container)).first,
+      // Check Obsidian glass HUD styling on banner Container
+      expect(find.text('REQUIRED //'), findsOneWidget);
+      final surfaceContainer = tester.widget<Container>(
+        find.byKey(const Key('anamnesis_error_banner_surface')),
       );
-      final decoration = bannerContainer.decoration as BoxDecoration;
-      expect(decoration.color, const Color(0xFF8E1C1C));
+      final decoration = surfaceContainer.decoration as BoxDecoration;
+      expect(
+        (decoration.gradient! as LinearGradient).colors,
+        const [Color(0xEB1A0B10), Color(0xF211070A)],
+      );
+      expect((decoration.border! as Border).top.color, const Color(0xA6FF5252));
 
       // Still visible before 3 seconds elapse (2.5s elapsed + 250ms = 2.75s)
       await tester.pump(const Duration(milliseconds: 2500));
@@ -361,30 +417,32 @@ void main() {
       expect(bannerFinder, findsNothing);
     });
 
-    testWidgets('5. Re-tapping Next with existing error replays notification & resets 3s timer (and reappears after dismissal)', (tester) async {
+    testWidgets('5. Re-tapping Finish with existing error replays notification & resets 3s timer (and reappears after dismissal)', (tester) async {
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
 
-      final mockClient = MockClient((request) async => http.Response('{}', 200));
+      final mockClient = MockClient((request) async => http.Response('{"detail":"Sync unavailable"}', 500));
       final apiClient = AegisApiClient(client: mockClient);
       final authManager = AuthSessionManager(apiClient: apiClient, storage: memoryAuthStorage);
       final vault = VaultService(storage: memoryVaultStorage, authSessionManager: authManager);
       await vault.initFuture;
+      await _seedAuthForSyncErrorTests(vault, authManager);
 
       await tester.pumpWidget(_buildTestApp(vault: vault, authManager: authManager, apiClient: apiClient));
       await tester.pumpAndSettle();
-      await _jumpToCard(tester, 1);
+      await _jumpToCard(tester, 16);
+      await tester.tap(find.text("No"));
+      await tester.pumpAndSettle();
 
-      // First Next tap without selecting gender -> shows error
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      // First FINISH tap triggers sync error banner
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('anamnesis_error_banner')), findsOneWidget);
 
-      // Advance 2 seconds, then tap Next AGAIN with same invalid state -> timer resets for another 3s
+      // Advance 2 seconds, then tap FINISH AGAIN -> timer resets for another 3s
       await tester.pump(const Duration(seconds: 2));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
 
       // After 2 more seconds (4.25s since first tap, 2.25s since second tap), banner MUST still be visible
@@ -396,8 +454,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('anamnesis_error_banner')), findsNothing);
 
-      // Tap Next a third time after dismissal -> banner appears again smoothly
-      await tester.tap(find.text("Next ➡️"));
+      // Tap FINISH a third time after dismissal -> banner appears again smoothly
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('anamnesis_error_banner')), findsOneWidget);
 
@@ -411,35 +469,42 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
 
-      final mockClient = MockClient((request) async => http.Response('{}', 200));
+      final mockClient = MockClient((request) async => http.Response('{"detail":"Sync unavailable"}', 500));
       final apiClient = AegisApiClient(client: mockClient);
       final authManager = AuthSessionManager(apiClient: apiClient, storage: memoryAuthStorage);
       final vault = VaultService(storage: memoryVaultStorage, authSessionManager: authManager);
       await vault.initFuture;
+      await _seedAuthForSyncErrorTests(vault, authManager);
 
       await tester.pumpWidget(_buildTestApp(vault: vault, authManager: authManager, apiClient: apiClient));
       await tester.pumpAndSettle();
-      await _jumpToCard(tester, 1);
 
-      // Trigger validation error on Card 1
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      // Cards 1-16 form validations use inline validation (no bottom HUD banner)
+      await _jumpToCard(tester, 1);
+      await tester.tap(find.text("NEXT"));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const Key('anamnesis_error_banner')), findsNothing);
+      expect(find.text('REQUIRED // SELECT OPTION'), findsOneWidget);
+
+      // Navigate to Card 16, trigger global sync error banner, then tap Back -> clears immediately
+      await _jumpToCard(tester, 16);
+      await tester.tap(find.text("No"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('anamnesis_error_banner')), findsOneWidget);
 
-      // Tap Back button -> notification clears immediately
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('anamnesis_error_banner')), findsNothing);
 
-      // Navigate to Card 2, trigger error, then switch page -> clears immediately
-      await _jumpToCard(tester, 2);
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      // Navigate to Card 16 again, trigger sync error, then jumpToPage -> clears immediately
+      await _jumpToCard(tester, 16);
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('anamnesis_error_banner')), findsOneWidget);
 
-      await _jumpToCard(tester, 3);
+      await _jumpToCard(tester, 15);
       expect(find.byKey(const Key('anamnesis_error_banner')), findsNothing);
     });
   });

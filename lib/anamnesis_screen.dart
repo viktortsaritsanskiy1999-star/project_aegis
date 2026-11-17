@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/auth/auth_session_manager.dart';
@@ -8,16 +10,28 @@ import 'services/vault_service.dart';
 import 'services/brain_service.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
 import 'widgets/anamnesis_error_banner.dart';
+import 'widgets/anamnesis_obsidian_ui.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 
 class AnamnesisScreen extends StatefulWidget {
+  final int? initialPage;
+  final bool managedByRootGate;
+  final VoidCallback? onM1Completed;
+
+  const AnamnesisScreen({
+    super.key,
+    this.initialPage,
+    this.managedByRootGate = false,
+    this.onM1Completed,
+  });
+
   @override
   _AnamnesisScreenState createState() => _AnamnesisScreenState();
 }
 
 class _AnamnesisScreenState extends State<AnamnesisScreen>
     with SingleTickerProviderStateMixin {
-  final PageController _controller = PageController();
+  late final PageController _controller;
   int _currentPage = 0;
   final int _totalPages = 17;
 
@@ -40,6 +54,18 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   // --- STAGE 1 ENHANCED STATES ---
   // Card 1: Bio Profile
+  final GlobalKey _bioGenderKey = GlobalKey();
+  final GlobalKey _bioAgeKey = GlobalKey();
+  final GlobalKey _bioPregnancyKey = GlobalKey();
+  final GlobalKey _bioPregnancyTrimesterKey = GlobalKey();
+  final GlobalKey _bioPregnancyWeeksKey = GlobalKey();
+  final GlobalKey _bioBreastfeedingKey = GlobalKey();
+  String? _bioGenderError;
+  String? _bioAgeError;
+  String? _bioPregnancyError;
+  String? _bioPregnancyTrimesterError;
+  String? _bioPregnancyWeeksError;
+  String? _bioBreastfeedingError;
   bool _ageConfirmedUnusual = false;
   String? _pregnancyStatus;
   String? _pregnancyTrimester;
@@ -47,6 +73,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   String? _breastfeedingStatus;
 
   // Card 2: Dimensions & Dynamics
+  final GlobalKey _dimHeightKey = GlobalKey();
+  final GlobalKey _dimWeightKey = GlobalKey();
+  final GlobalKey _dimWeightChangeAmountKey = GlobalKey();
+  final GlobalKey _dimWeightChangeIntentionalKey = GlobalKey();
+  String? _dimHeightError;
+  String? _dimWeightError;
+  String? _dimWeightChangeAmountError;
+  String? _dimWeightChangeIntentionalError;
   bool _heightConfirmedUnusual = false;
   bool _weightConfirmedUnusual = false;
   String? _weightChangeStatus;
@@ -54,6 +88,17 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   String? _weightChangeIntentional;
 
   // Card 3: Nicotine
+  final GlobalKey _nicProductsKey = GlobalKey();
+  final Map<String, GlobalKey> _nicTenureKeys = {};
+  final GlobalKey _nicFreqKey = GlobalKey();
+  final GlobalKey _nicCigarettesPerDayKey = GlobalKey();
+  final GlobalKey _nicQuitKey = GlobalKey();
+  String? _nicProductsError;
+  String? _nicTenureErrorProd;
+  String? _nicTenureError;
+  String? _nicFreqError;
+  String? _nicCigarettesPerDayError;
+  String? _nicQuitError;
   String? _nicotineStatus;
   final Set<String> _nicotineProducts = {};
   final Map<String, String> _nicotineProductTenure = {};
@@ -63,6 +108,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   int _nicotineSubStep = 0;
 
   // Card 4: Alcohol
+  final GlobalKey _alcTypesKey = GlobalKey();
+  final Map<String, GlobalKey> _alcVolumeKeys = {};
+  String? _alcTypesError;
+  String? _alcVolumeErrorType;
+  String? _alcVolumeError;
   String? _alcoholStatus;
   final Set<String> _alcoholTypes = {};
   final Map<String, String> _alcoholVolumes = {};
@@ -70,12 +120,24 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   int _alcoholSubStep = 0;
 
   // Card 5: Additional Health Factors (Substances)
+  final GlobalKey _specTypesKey = GlobalKey();
+  final GlobalKey _specLastUseKey = GlobalKey();
+  String? _specTypesError;
+  String? _specLastUseError;
   final Set<String> _substanceTypes = {};
   String? _substanceLastUse;
   final TextEditingController _substanceNotesController = TextEditingController();
 
   // --- STAGE 2 ENHANCED STATES ---
   // Card 6: Sleep & Recovery
+  final GlobalKey _sleepDurationKey = GlobalKey();
+  final GlobalKey _sleepQualityKey = GlobalKey();
+  final GlobalKey _sleepSymptomsKey = GlobalKey();
+  final GlobalKey _sleepScheduleKey = GlobalKey();
+  String? _sleepDurationError;
+  String? _sleepQualityError;
+  String? _sleepSymptomsError;
+  String? _sleepScheduleError;
   String? _sleepDuration;
   String? _sleepQuality;
   final Set<String> _selectedSleepSymptoms = {};
@@ -83,6 +145,20 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _sleepNotesController = TextEditingController();
 
   // Card 7: Diet & Eating Habits (merged)
+  final GlobalKey _dietTypeKey = GlobalKey();
+  final GlobalKey _dietCustomKey = GlobalKey();
+  final GlobalKey _dietExcludedKey = GlobalKey();
+  final GlobalKey _dietMealsKey = GlobalKey();
+  final GlobalKey _dietSnacksKey = GlobalKey();
+  final GlobalKey _dietStaplesKey = GlobalKey();
+  final GlobalKey _dietOccasionalKey = GlobalKey();
+  String? _dietTypeError;
+  String? _dietCustomError;
+  String? _dietExcludedError;
+  String? _dietMealsError;
+  String? _dietSnacksError;
+  String? _dietStaplesError;
+  String? _dietOccasionalError;
   String? _dietType;
   final TextEditingController _dietCustomDetailsController = TextEditingController();
   bool _hasExcludedFoods = false;
@@ -97,6 +173,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _dietDayDescriptionController = TextEditingController();
 
   // Card 8: Drinks & Hydration
+  final GlobalKey _drinksVolumeKey = GlobalKey();
+  final GlobalKey _drinksTypesKey = GlobalKey();
+  final GlobalKey _drinksCoffeeKey = GlobalKey();
+  String? _drinksVolumeError;
+  String? _drinksTypesError;
+  String? _drinksCoffeeError;
   String? _drinksTotalVolume;
   final Set<String> _drinksTypes = {};
   bool _drinksCoffeeCollapsed = false;
@@ -107,6 +189,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   // --- STAGE 3 ENHANCED STATES ---
   // Card 9: Digestion & Gastrointestinal Health
+  final GlobalKey _giSymptomsKey = GlobalKey();
+  String? _giSymptomsError;
   final Set<String> _giSymptoms = {};
   final Map<String, String> _giSymptomFrequencies = {};
   final Map<String, String> _giSymptomDurations = {};
@@ -114,6 +198,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _giDetailsController = TextEditingController();
 
   // Card 10: Work & Daily Routine
+  final GlobalKey _workActivityKey = GlobalKey();
+  final GlobalKey _workScheduleKey = GlobalKey();
+  final GlobalKey _workStressKey = GlobalKey();
+  String? _workActivityError;
+  String? _workScheduleError;
+  String? _workStressError;
   final TextEditingController _workOccupationController = TextEditingController();
   String? _workActivity;
   String? _workSchedule;
@@ -121,6 +211,16 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _workNotesController = TextEditingController();
 
   // Card 11: Physical Activity
+  final GlobalKey _sportLevelKey = GlobalKey();
+  final GlobalKey _sportDaysKey = GlobalKey();
+  final GlobalKey _sportDurationKey = GlobalKey();
+  final GlobalKey _sportTypesKey = GlobalKey();
+  final GlobalKey _sportOtherKey = GlobalKey();
+  String? _sportLevelError;
+  String? _sportDaysError;
+  String? _sportDurationError;
+  String? _sportTypesError;
+  String? _sportOtherError;
   String? _sportLevel;
   String? _activityDaysPerWeek;
   String? _activityDurationMinutes;
@@ -130,6 +230,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   // --- STAGE 4 ENHANCED STATES ---
   // Card 12: Chronic Conditions & Medical History
+  final GlobalKey _chronicKey = GlobalKey();
+  String? _chronicError;
   final Set<String> _chronicCategories = {};
   final Map<String, Map<String, String>> _chronicConditionDetails = {};
   final Map<String, TextEditingController> _chronicDiagnosisControllers = {};
@@ -139,6 +241,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _chronicNotesController = TextEditingController();
 
   // Card 13: Recent Illnesses & Health Events
+  final GlobalKey _recentKey = GlobalKey();
+  String? _recentError;
   final Set<String> _recentEvents = {};
   final Map<String, Map<String, String>> _recentEventDetails = {};
   final Map<String, TextEditingController> _recentDetailsControllers = {};
@@ -146,6 +250,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final TextEditingController _recentNotesController = TextEditingController();
 
   // Card 14: Infectious Disease History
+  final GlobalKey _infectiousStatusKey = GlobalKey();
+  final GlobalKey _infectiousDiagnosedKey = GlobalKey();
+  String? _infectiousStatusError;
+  String? _infectiousDiagnosedError;
   String? _infectiousHistoryStatus;
   final Set<String> _infectiousDiagnosed = {};
   final TextEditingController _infectiousDiagnosedNotesController = TextEditingController();
@@ -154,6 +262,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   // --- STAGE 5 ENHANCED STATES ---
   // Card 15: Family History & Heredity
+  final GlobalKey _familyStatusKey = GlobalKey();
+  final GlobalKey _familyRelativesKey = GlobalKey();
+  String? _familyStatusError;
+  String? _familyRelativesError;
   String? _familyHistoryStatus;
   final Set<String> _familyRelatives = {};
   final Map<String, Set<String>> _familyRelativeConditions = {};
@@ -162,6 +274,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   String? _activeFamilyRelative;
 
   // Card 16: Medications, Vitamins & Supplements
+  final GlobalKey _medsStatusKey = GlobalKey();
+  final GlobalKey _medsCategoriesKey = GlobalKey();
+  String? _medsStatusError;
+  String? _medsCategoriesError;
   String? _medicationsStatus;
   final Set<String> _medicationCategories = {};
   final Map<String, TextEditingController> _medicationNameControllers = {};
@@ -188,11 +304,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final vault = Provider.of<VaultService>(context, listen: true);
+    final bool isInitialDependencies = _lastSeenEpoch == null;
     final patientOrEpochChanged =
         _lastSeenPatientId != vault.activePatientId ||
         (_lastSeenEpoch != null && _lastSeenEpoch != vault.sessionEpoch);
     if (patientOrEpochChanged) {
-      _resetLocalState();
+      final int resetPage =
+          isInitialDependencies ? (widget.initialPage ?? 0).clamp(0, _totalPages - 1) : 0;
+      _resetLocalState(targetPage: resetPage);
       _restoreLocalStateFromVault(vault);
     } else if (_lastSeenHydrationRevision == null ||
         _lastSeenHydrationRevision != vault.hydrationRevision) {
@@ -715,7 +834,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     }
   }
 
-  void _resetLocalState() {
+  void _resetLocalState({int targetPage = 0}) {
     _ageGateSelectedCards.clear();
     _selectedGender = null;
     _multiSelect.clear();
@@ -723,6 +842,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     hController.clear();
     wController.clear();
     _ageConfirmedUnusual = false;
+    _ageConfirmedUnusual = false;
+    _clearBioInlineErrors();
+    _clearStage2InlineErrors();
+    _clearStage3InlineErrors();
+    _clearStage4InlineErrors();
     _pregnancyStatus = null;
     _pregnancyTrimester = null;
     _pregnancyWeeksController.clear();
@@ -820,9 +944,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     _isSmokingFrequencyBranch = false;
     _isAlcoholBranch = false;
     _clearError(immediate: true);
-    _currentPage = 0;
+    _currentPage = targetPage;
     if (_controller.hasClients) {
-      _controller.jumpToPage(0);
+      _controller.jumpToPage(targetPage);
     }
   }
 
@@ -910,62 +1034,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     vault.saveAnamnesis(vaultMapKey, updatedOuter);
   }
 
-  Widget _buildClearableTextField({
-    required TextEditingController controller,
-    required InputDecoration decoration,
-    ValueChanged<String>? onChanged,
-    int? maxLines = 1,
-    TextInputType? keyboardType,
-    VoidCallback? onClear,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        TextField(
-          controller: controller,
-          style: const TextStyle(color: Colors.white),
-          maxLines: maxLines,
-          keyboardType: keyboardType,
-          onChanged: onChanged,
-          decoration: decoration,
-        ),
-        ValueListenableBuilder<TextEditingValue>(
-          valueListenable: controller,
-          builder: (context, value, _) {
-            if (value.text.isEmpty) {
-              return const SizedBox.shrink();
-            }
-            return Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: () {
-                  controller.clear();
-                  onClear?.call();
-                },
-                style: TextButton.styleFrom(
-                  foregroundColor: Colors.redAccent,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  minimumSize: const Size(0, 32),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: const Icon(Icons.close_rounded, size: 15),
-                label: const Text(
-                  "Clear text",
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
-                ),
-              ),
-            );
-          },
-        ),
-      ],
-    );
-  }
-
   void _previousPage() {
     if (_currentPage == 3 && _nicotineSubStep > 0) {
       _clearError(immediate: true);
       setState(() {
         _nicotineSubStep = 0;
+        _clearStage2InlineErrors();
       });
       return;
     }
@@ -973,12 +1047,16 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       _clearError(immediate: true);
       setState(() {
         _alcoholSubStep = 0;
+        _clearStage2InlineErrors();
       });
       return;
     }
     if (_currentPage > 0) {
       _clearError(immediate: true);
       setState(() {
+        _clearStage2InlineErrors();
+        _clearStage3InlineErrors();
+        _clearStage4InlineErrors();
         _nicotineSubStep = 0;
         _alcoholSubStep = 0;
         _activeOccasionalFood = null;
@@ -988,6 +1066,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
         _activeFamilyRelative = null;
         _activeMedicationCategory = null;
       });
+      final int prevPage = _currentPage - 1;
+      if (prevPage >= 1 && prevPage <= 16) {
+        context.read<VaultService>().saveAnamnesis('anamnesis_last_page', prevPage);
+      }
       _controller.previousPage(
         duration: const Duration(milliseconds: 400),
         curve: Curves.easeInOut,
@@ -1005,6 +1087,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   @override
   void initState() {
     super.initState();
+    _currentPage = (widget.initialPage ?? 0).clamp(0, _totalPages - 1);
+    _controller = PageController(initialPage: _currentPage);
     _errorAnimationController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
@@ -1062,26 +1146,142 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     super.dispose();
   }
 
+  void _dismissKeyboard() {
+    final FocusScopeNode currentScope = FocusScope.of(context);
+    if (!currentScope.hasPrimaryFocus && currentScope.focusedChild != null) {
+      currentScope.unfocus();
+    } else {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
+  }
+
+  Future<void> _handleUseServerDraftConflict() async {
+    final VaultService vault = context.read<VaultService>();
+    await vault.resolveDraftConflictUseServer();
+    if (!mounted) return;
+    final int savedPage =
+        (vault.getSystemContext('global')['anamnesis_last_page'] as num?)
+                ?.toInt() ??
+            (vault.draftConfirmedCard + 1);
+    final int targetPage = savedPage.clamp(1, _totalPages - 1);
+    _resetLocalState(targetPage: targetPage);
+    _restoreLocalStateFromVault(vault);
+    if (_controller.hasClients) {
+      _controller.jumpToPage(targetPage);
+    }
+  }
+
+  Future<void> _handleKeepLocalDraftConflict() async {
+    final VaultService vault = context.read<VaultService>();
+    AegisApiClient? apiClient;
+    AuthSessionManager? auth;
+    try {
+      apiClient = Provider.of<AegisApiClient>(context, listen: false);
+    } catch (_) {}
+    try {
+      auth = Provider.of<AuthSessionManager>(context, listen: false);
+    } catch (_) {}
+    if (apiClient == null) return;
+    await vault.resolveDraftConflictKeepLocal(
+      apiClient: apiClient,
+      authSessionManager: auth,
+    );
+  }
+
+  Widget _buildDraftConflictBanner() {
+    return Container(
+      key: const Key('anamnesis_draft_conflict_banner'),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF141D2B),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF00E5FF), width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Synced Anamnesis Draft Differs',
+            style: TextStyle(
+              color: Color(0xFF00E5FF),
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'A newer draft exists on the server. Choose which draft to keep before continuing.',
+            style: TextStyle(
+              color: Colors.white70,
+              fontSize: 12,
+              height: 1.3,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  key: const Key('draft_conflict_use_server_btn'),
+                  onPressed: _handleUseServerDraftConflict,
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Color(0xFF00E5FF)),
+                    foregroundColor: const Color(0xFF00E5FF),
+                  ),
+                  child: const Text('Use Server Draft'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ElevatedButton(
+                  key: const Key('draft_conflict_keep_local_btn'),
+                  onPressed: _handleKeepLocalDraftConflict,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF00E5FF),
+                    foregroundColor: const Color(0xFF0A0E17),
+                  ),
+                  child: const Text('Keep Device Draft'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget build(BuildContext context) {
     final double progress = ((_currentPage) / (_totalPages - 1)).clamp(0.0, 1.0);
+    final bool hasDraftConflict = context.watch<VaultService>().hasDraftSyncConflict;
 
     return Scaffold(
-      backgroundColor: _currentPage == 0
-          ? const Color(0xFF070B12)
+      backgroundColor: (_currentPage >= 0 && _currentPage <= 16)
+          ? AegisAnamnesisTokens.bgDeepObsidian
           : const Color(0xFF1A1A1A),
-      body: SafeArea(
-        child: Stack(
+      body: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: _dismissKeyboard,
+        child: SafeArea(
+          child: Stack(
           children: [
             Column(
               children: [
-                if (_currentPage > 0)
+                if (_currentPage >= 1 && _currentPage <= 16)
+                  AnamnesisStepHeader(
+                    stepNumber: _currentPage,
+                    totalSteps: _totalPages - 1,
+                    stepName: AnamnesisStepHeader.stepNameForPage(_currentPage),
+                    progress: progress,
+                    onBack: _previousPage,
+                  )
+                else if (_currentPage > 0) ...[
                   LinearProgressIndicator(
                     value: progress,
                     backgroundColor: Colors.white10,
                     valueColor: const AlwaysStoppedAnimation<Color>(Colors.greenAccent),
                     minHeight: 4,
                   ),
-                if (_currentPage > 0)
                   Align(
                     alignment: Alignment.centerLeft,
                     child: IconButton(
@@ -1090,6 +1290,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       tooltip: 'Back',
                     ),
                   ),
+                ],
+                if (hasDraftConflict) _buildDraftConflictBanner(),
                 Expanded(
                   child: PageView(
                     controller: _controller,
@@ -1126,7 +1328,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               Positioned(
                 left: 16,
                 right: 16,
-                bottom: 12,
+                bottom: (_currentPage >= 1 && _currentPage <= 16) ? 90 : 12,
                 child: SlideTransition(
                   position: _errorSlide,
                   child: FadeTransition(
@@ -1144,6 +1346,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -1674,6 +1877,212 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     );
   }
 
+  void _scrollToBioFieldPostFrame(GlobalKey targetKey) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _ensureBioFieldVisible(targetKey);
+    });
+  }
+
+  void _ensureBioFieldVisible(GlobalKey targetKey) {
+    final targetContext = targetKey.currentContext;
+    if (targetContext == null) return;
+    final scrollable = Scrollable.maybeOf(targetContext);
+    final renderObject = targetContext.findRenderObject();
+    if (scrollable == null || renderObject == null) return;
+    final viewport = RenderAbstractViewport.maybeOf(renderObject);
+    if (viewport == null) return;
+    final offsetToTop = viewport.getOffsetToReveal(renderObject, 0.0).offset;
+    final offsetToBottom = viewport.getOffsetToReveal(renderObject, 1.0).offset;
+    final currentPixels = scrollable.position.pixels;
+    if (currentPixels > offsetToTop || currentPixels < offsetToBottom) {
+      Scrollable.ensureVisible(
+        targetContext,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+        alignment: 0.2,
+      );
+    }
+  }
+
+  void _clearBioInlineErrors() {
+    _bioGenderError = null;
+    _bioAgeError = null;
+    _bioPregnancyError = null;
+    _bioPregnancyTrimesterError = null;
+    _bioPregnancyWeeksError = null;
+    _bioBreastfeedingError = null;
+  }
+
+  String? _validateBioAgeError() {
+    final String ageInput = _customInputController.text.trim();
+    if (ageInput.isEmpty) {
+      return AegisAnamnesisValidationLabels.enterValue;
+    }
+    final num? ageNum = num.tryParse(ageInput.replaceAll(',', '.'));
+    if (ageNum == null ||
+        ageNum != ageNum.toInt() ||
+        ageNum < 18 ||
+        ageNum > 120) {
+      return 'Age must be an integer between 18 and 120 years';
+    }
+    final int age = ageNum.toInt();
+    if (age >= 100 && age <= 120 && !_ageConfirmedUnusual) {
+      return 'Please verify age $age below';
+    }
+    return null;
+  }
+
+  String? _validateBioPregnancyWeeksError() {
+    if (_selectedGender != 'f' ||
+        (_pregnancyStatus != 'Yes' && _pregnancyStatus != 'possible')) {
+      return null;
+    }
+    final String raw = _pregnancyWeeksController.text.trim();
+    if (raw.isEmpty) return null;
+    final num? w = num.tryParse(raw.replaceAll(',', '.'));
+    if (w == null || w < 1 || w > 45) {
+      return 'Pregnancy duration must be 1–45 weeks';
+    }
+    if (_pregnancyTrimester == '1st trimester' && w > 13) {
+      return 'Entered weeks ($w) do not match the 1st trimester (up to 13w 6d)';
+    }
+    if (_pregnancyTrimester == '2nd trimester' && (w < 14 || w > 27)) {
+      return 'Entered weeks ($w) do not match the 2nd trimester (14–27w 6d)';
+    }
+    if (_pregnancyTrimester == '3rd trimester' && w < 28) {
+      return 'Entered weeks ($w) do not match the 3rd trimester (28w+)';
+    }
+    return null;
+  }
+
+  void _triggerBioInlineError({
+    required GlobalKey targetKey,
+    required VoidCallback applyError,
+  }) {
+    _clearError(immediate: true);
+    setState(() {
+      _clearBioInlineErrors();
+      applyError();
+    });
+    HapticFeedback.lightImpact();
+    _scrollToBioFieldPostFrame(targetKey);
+  }
+
+  void _handleBioProfileNext() {
+    final vault = context.read<VaultService>();
+    FocusScope.of(context).unfocus();
+
+    if (_selectedGender == null) {
+      _triggerBioInlineError(
+        targetKey: _bioGenderKey,
+        applyError: () {
+          _bioGenderError = AegisAnamnesisValidationLabels.selectOption;
+        },
+      );
+      return;
+    }
+
+    final String? ageError = _validateBioAgeError();
+    if (ageError != null) {
+      _triggerBioInlineError(
+        targetKey: _bioAgeKey,
+        applyError: () {
+          _bioAgeError = ageError;
+        },
+      );
+      return;
+    }
+
+    if (_selectedGender == 'f') {
+      if (_pregnancyStatus == null) {
+        _triggerBioInlineError(
+          targetKey: _bioPregnancyKey,
+          applyError: () {
+            _bioPregnancyError = AegisAnamnesisValidationLabels.selectOption;
+          },
+        );
+        return;
+      }
+      if (_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') {
+        if (_pregnancyTrimester == null) {
+          _triggerBioInlineError(
+            targetKey: _bioPregnancyTrimesterKey,
+            applyError: () {
+              _bioPregnancyTrimesterError =
+                  AegisAnamnesisValidationLabels.selectOption;
+            },
+          );
+          return;
+        }
+        final String? weeksError = _validateBioPregnancyWeeksError();
+        if (weeksError != null) {
+          _triggerBioInlineError(
+            targetKey: _bioPregnancyWeeksKey,
+            applyError: () {
+              _bioPregnancyWeeksError = weeksError;
+            },
+          );
+          return;
+        }
+      }
+      if (_breastfeedingStatus == null) {
+        _triggerBioInlineError(
+          targetKey: _bioBreastfeedingKey,
+          applyError: () {
+            _bioBreastfeedingError = AegisAnamnesisValidationLabels.selectOption;
+          },
+        );
+        return;
+      }
+    }
+
+    setState(_clearBioInlineErrors);
+    _clearError();
+
+    final int age =
+        num.parse(_customInputController.text.replaceAll(',', '.').trim())
+            .toInt();
+
+    vault.saveAnamnesis('gender', _selectedGender == 'm' ? 'Male' : 'Female');
+    vault.saveAnamnesis('age', age.toString());
+    if (_ageConfirmedUnusual) {
+      vault.saveAnamnesis('age_confirmed_unusual', true);
+    } else {
+      vault.removeAnamnesisKeys(['age_confirmed_unusual']);
+    }
+    if (_selectedGender == 'f') {
+      vault.saveAnamnesis('pregnancy_status', _pregnancyStatus);
+      if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') &&
+          _pregnancyTrimester != null) {
+        vault.saveAnamnesis('pregnancy_trimester', _pregnancyTrimester);
+      } else {
+        vault.removeAnamnesisKeys(['pregnancy_trimester']);
+      }
+      if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') &&
+          _pregnancyWeeksController.text.trim().isNotEmpty) {
+        vault.saveAnamnesis(
+          'pregnancy_weeks',
+          num.parse(
+            _pregnancyWeeksController.text.replaceAll(',', '.').trim(),
+          ),
+        );
+      } else {
+        vault.removeAnamnesisKeys(['pregnancy_weeks']);
+      }
+      vault.saveAnamnesis('breastfeeding_status', _breastfeedingStatus);
+    } else {
+      vault.removeAnamnesisKeys([
+        'pregnancy_status',
+        'pregnancy_trimester',
+        'pregnancy_weeks',
+        'breastfeeding_status',
+      ]);
+    }
+
+    _nextPage();
+  }
+
   Widget _stepBioProfile() {
     final vault = context.read<VaultService>();
     final isUnusualAge = () {
@@ -1681,240 +2090,639 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return val != null && val >= 100 && val <= 120;
     }();
 
-    return _wrapper(children: [
-      _buildTitle("Biological Profile"),
-      _buildSubtitle("«Where shall we start? Gender and age determine your baseline health metrics.»"),
-
-      Row(children: [
-        Expanded(child: _buildSelectableOption("🧔 Male", _selectedGender == 'm', () {
-          setState(() {
-            _selectedGender = 'm';
-            _pregnancyStatus = null;
-            _pregnancyTrimester = null;
-            _pregnancyWeeksController.clear();
-            _breastfeedingStatus = null;
-          });
-          vault.removeAnamnesisKeys(['pregnancy_status', 'pregnancy_trimester', 'pregnancy_weeks', 'breastfeeding_status']);
-        })),
-        const SizedBox(width: 10),
-        Expanded(child: _buildSelectableOption("👩 Female", _selectedGender == 'f', () {
-          setState(() => _selectedGender = 'f');
-        })),
-      ]),
-
-      TextField(
-        controller: _customInputController,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        style: const TextStyle(color: Colors.white),
-        onChanged: (_) {
-          if (_ageConfirmedUnusual) {
-            setState(() => _ageConfirmedUnusual = false);
-          }
-        },
-        decoration: const InputDecoration(
-          labelText: "Age (18-99)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-        ),
+    return AnamnesisObsidianStepContainer(
+      title: 'Biological Profile',
+      subtitle:
+          '«Where shall we start? Gender and age determine your baseline health metrics.»',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('bio_profile_next_button'),
+        label: 'NEXT',
+        onPressed: _handleBioProfileNext,
       ),
-
-      if (isUnusualAge && !_ageConfirmedUnusual) ...[
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.amber.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.amberAccent),
-          ),
-          child: Column(
+      children: [
+        AnamnesisSectionCard(
+          key: _bioGenderKey,
+          title: 'Biological sex',
+          hasError: _bioGenderError != null,
+          errorText: _bioGenderError,
+          errorBadgeKey: const Key('bio_profile_gender_error_badge'),
+          child: Row(
             children: [
-              Text(
-                "You entered age: ${_customInputController.text.trim()}. Please verify this is accurate.",
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.amberAccent, fontSize: 13),
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  side: const BorderSide(color: Colors.amberAccent),
+              Expanded(
+                child: AnamnesisObsidianOptionCard(
+                  cardKey: const Key('bio_profile_gender_male'),
+                  label: 'Male',
+                  leadingIcon: Icons.male_rounded,
+                  isSelected: _selectedGender == 'm',
+                  compact: true,
+                  onTap: () {
+                    setState(() {
+                      _selectedGender = 'm';
+                      _bioGenderError = null;
+                      _pregnancyStatus = null;
+                      _bioPregnancyError = null;
+                      _pregnancyTrimester = null;
+                      _bioPregnancyTrimesterError = null;
+                      _pregnancyWeeksController.clear();
+                      _bioPregnancyWeeksError = null;
+                      _breastfeedingStatus = null;
+                      _bioBreastfeedingError = null;
+                    });
+                    vault.removeAnamnesisKeys([
+                      'pregnancy_status',
+                      'pregnancy_trimester',
+                      'pregnancy_weeks',
+                      'breastfeeding_status',
+                    ]);
+                  },
                 ),
-                onPressed: () {
-                  setState(() {
-                    _ageConfirmedUnusual = true;
-                  });
-                  _clearError();
-                },
-                child: const Text("Confirm age", style: TextStyle(color: Colors.amberAccent)),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: AnamnesisObsidianOptionCard(
+                  cardKey: const Key('bio_profile_gender_female'),
+                  label: 'Female',
+                  leadingIcon: Icons.female_rounded,
+                  isSelected: _selectedGender == 'f',
+                  compact: true,
+                  onTap: () {
+                    setState(() {
+                      _selectedGender = 'f';
+                      _bioGenderError = null;
+                    });
+                  },
+                ),
               ),
             ],
           ),
         ),
-      ],
-
-      if (_selectedGender == 'f') ...[
-        const SizedBox(height: 24),
-        const Text("Are you currently pregnant?", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-        _buildSelectableOption("Yes", _pregnancyStatus == 'Yes', () {
-          setState(() => _pregnancyStatus = 'Yes');
-        }),
-        _buildSelectableOption("Possibly, but not confirmed", _pregnancyStatus == 'possible', () {
-          setState(() => _pregnancyStatus = 'possible');
-        }),
-        _buildSelectableOption("No", _pregnancyStatus == 'No', () {
-          setState(() {
-            _pregnancyStatus = 'No';
-            _pregnancyTrimester = null;
-            _pregnancyWeeksController.clear();
-          });
-          vault.removeAnamnesisKeys(['pregnancy_trimester', 'pregnancy_weeks']);
-        }),
-        _buildSelectableOption("Prefer not to answer", _pregnancyStatus == 'prefer_not_to_say', () {
-          setState(() {
-            _pregnancyStatus = 'prefer_not_to_say';
-            _pregnancyTrimester = null;
-            _pregnancyWeeksController.clear();
-          });
-          vault.removeAnamnesisKeys(['pregnancy_trimester', 'pregnancy_weeks']);
-        }),
-
-        if (_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') ...[
-          const SizedBox(height: 12),
-          const Text("Pregnancy trimester:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          _buildSelectableOption("1st trimester (up to 13 weeks 6 days)", _pregnancyTrimester == '1st trimester', () {
-            setState(() => _pregnancyTrimester = '1st trimester');
-          }),
-          _buildSelectableOption("2nd trimester (14–27 weeks 6 days)", _pregnancyTrimester == '2nd trimester', () {
-            setState(() => _pregnancyTrimester = '2nd trimester');
-          }),
-          _buildSelectableOption("3rd trimester (28 weeks or more)", _pregnancyTrimester == '3rd trimester', () {
-            setState(() => _pregnancyTrimester = '3rd trimester');
-          }),
-          _buildSelectableOption("Not sure", _pregnancyTrimester == 'Unknown', () {
-            setState(() => _pregnancyTrimester = 'Unknown');
-          }),
-          TextField(
-            controller: _pregnancyWeeksController,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            style: const TextStyle(color: Colors.white),
-            decoration: const InputDecoration(
-              labelText: "Pregnancy duration (weeks, 1–45, optional)",
-              labelStyle: TextStyle(color: Colors.white38),
-              enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _bioAgeKey,
+          hasError: _bioAgeError != null,
+          errorText: _bioAgeError,
+          errorBadgeKey: const Key('bio_profile_age_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AnamnesisObsidianInputWell(
+                key: const Key('bio_profile_age_input'),
+                controller: _customInputController,
+                caption: 'AGE (18–99)',
+                hintText: 'Age (18-99)',
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                hasError: _bioAgeError != null,
+                onChanged: (_) {
+                  setState(() {
+                    _ageConfirmedUnusual = false;
+                    if (_bioAgeError != null) {
+                      _bioAgeError = _validateBioAgeError();
+                    }
+                  });
+                },
+              ),
+              if (isUnusualAge && !_ageConfirmedUnusual) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: AegisAnamnesisTokens.warningBg,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: AegisAnamnesisTokens.warningBorder,
+                      width: 1.0,
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      Text(
+                        'You entered age: ${_customInputController.text.trim()}. Please verify this is accurate.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: AegisAnamnesisTokens.warningText,
+                          fontSize: 13.5,
+                          height: 1.35,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(
+                            color: AegisAnamnesisTokens.warningBorder,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _ageConfirmedUnusual = true;
+                            if (_bioAgeError != null) {
+                              _bioAgeError = _validateBioAgeError();
+                            }
+                          });
+                        },
+                        child: const Text(
+                          'Confirm age',
+                          style: TextStyle(
+                            color: AegisAnamnesisTokens.warningText,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (_selectedGender == 'f') ...[
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _bioPregnancyKey,
+            title: 'Are you currently pregnant?',
+            hasError: _bioPregnancyError != null,
+            errorText: _bioPregnancyError,
+            errorBadgeKey: const Key('bio_profile_pregnancy_error_badge'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AnamnesisObsidianOptionCard(
+                  label: 'Yes',
+                  isSelected: _pregnancyStatus == 'Yes',
+                  onTap: () => setState(() {
+                    _pregnancyStatus = 'Yes';
+                    _bioPregnancyError = null;
+                  }),
+                ),
+                const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: 'Possibly, but not confirmed',
+                  isSelected: _pregnancyStatus == 'possible',
+                  onTap: () => setState(() {
+                    _pregnancyStatus = 'possible';
+                    _bioPregnancyError = null;
+                  }),
+                ),
+                const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: 'No',
+                  isSelected: _pregnancyStatus == 'No',
+                  onTap: () {
+                    setState(() {
+                      _pregnancyStatus = 'No';
+                      _bioPregnancyError = null;
+                      _pregnancyTrimester = null;
+                      _bioPregnancyTrimesterError = null;
+                      _pregnancyWeeksController.clear();
+                      _bioPregnancyWeeksError = null;
+                    });
+                    vault.removeAnamnesisKeys([
+                      'pregnancy_trimester',
+                      'pregnancy_weeks',
+                    ]);
+                  },
+                ),
+                const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: 'Prefer not to answer',
+                  isSelected: _pregnancyStatus == 'prefer_not_to_say',
+                  onTap: () {
+                    setState(() {
+                      _pregnancyStatus = 'prefer_not_to_say';
+                      _bioPregnancyError = null;
+                      _pregnancyTrimester = null;
+                      _bioPregnancyTrimesterError = null;
+                      _pregnancyWeeksController.clear();
+                      _bioPregnancyWeeksError = null;
+                    });
+                    vault.removeAnamnesisKeys([
+                      'pregnancy_trimester',
+                      'pregnancy_weeks',
+                    ]);
+                  },
+                ),
+                if (_pregnancyStatus == 'Yes' ||
+                    _pregnancyStatus == 'possible') ...[
+                  const SizedBox(height: 16),
+                  AnamnesisInlineValidationBox(
+                    key: _bioPregnancyTrimesterKey,
+                    title: 'Pregnancy trimester:',
+                    hasError: _bioPregnancyTrimesterError != null,
+                    errorText: _bioPregnancyTrimesterError,
+                    errorBadgeKey:
+                        const Key('bio_profile_trimester_error_badge'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        AnamnesisObsidianOptionCard(
+                          label: '1st trimester (up to 13 weeks 6 days)',
+                          isSelected: _pregnancyTrimester == '1st trimester',
+                          compact: true,
+                          onTap: () => setState(() {
+                            _pregnancyTrimester = '1st trimester';
+                            _bioPregnancyTrimesterError = null;
+                            if (_bioPregnancyWeeksError != null) {
+                              _bioPregnancyWeeksError =
+                                  _validateBioPregnancyWeeksError();
+                            }
+                          }),
+                        ),
+                        const SizedBox(height: 10),
+                        AnamnesisObsidianOptionCard(
+                          label: '2nd trimester (14–27 weeks 6 days)',
+                          isSelected: _pregnancyTrimester == '2nd trimester',
+                          compact: true,
+                          onTap: () => setState(() {
+                            _pregnancyTrimester = '2nd trimester';
+                            _bioPregnancyTrimesterError = null;
+                            if (_bioPregnancyWeeksError != null) {
+                              _bioPregnancyWeeksError =
+                                  _validateBioPregnancyWeeksError();
+                            }
+                          }),
+                        ),
+                        const SizedBox(height: 10),
+                        AnamnesisObsidianOptionCard(
+                          label: '3rd trimester (28 weeks or more)',
+                          isSelected: _pregnancyTrimester == '3rd trimester',
+                          compact: true,
+                          onTap: () => setState(() {
+                            _pregnancyTrimester = '3rd trimester';
+                            _bioPregnancyTrimesterError = null;
+                            if (_bioPregnancyWeeksError != null) {
+                              _bioPregnancyWeeksError =
+                                  _validateBioPregnancyWeeksError();
+                            }
+                          }),
+                        ),
+                        const SizedBox(height: 10),
+                        AnamnesisObsidianOptionCard(
+                          label: 'Not sure',
+                          isSelected: _pregnancyTrimester == 'Unknown',
+                          compact: true,
+                          onTap: () => setState(() {
+                            _pregnancyTrimester = 'Unknown';
+                            _bioPregnancyTrimesterError = null;
+                            if (_bioPregnancyWeeksError != null) {
+                              _bioPregnancyWeeksError =
+                                  _validateBioPregnancyWeeksError();
+                            }
+                          }),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  AnamnesisInlineValidationBox(
+                    key: _bioPregnancyWeeksKey,
+                    hasError: _bioPregnancyWeeksError != null,
+                    errorText: _bioPregnancyWeeksError,
+                    errorBadgeKey:
+                        const Key('bio_profile_pregnancy_weeks_error_badge'),
+                    child: AnamnesisObsidianInputWell(
+                      key: const Key('bio_profile_pregnancy_weeks_input'),
+                      controller: _pregnancyWeeksController,
+                      caption: 'PREGNANCY DURATION (OPTIONAL)',
+                      hintText: 'Pregnancy duration (weeks, 1–45, optional)',
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      hasError: _bioPregnancyWeeksError != null,
+                      onChanged: (_) {
+                        if (_bioPregnancyWeeksError != null) {
+                          setState(() {
+                            _bioPregnancyWeeksError =
+                                _validateBioPregnancyWeeksError();
+                          });
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _bioBreastfeedingKey,
+            title: 'Are you currently breastfeeding?',
+            hasError: _bioBreastfeedingError != null,
+            errorText: _bioBreastfeedingError,
+            errorBadgeKey: const Key('bio_profile_breastfeeding_error_badge'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AnamnesisObsidianOptionCard(
+                  label: 'Yes',
+                  isSelected: _breastfeedingStatus == 'Yes',
+                  onTap: () => setState(() {
+                    _breastfeedingStatus = 'Yes';
+                    _bioBreastfeedingError = null;
+                  }),
+                ),
+                const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: 'No',
+                  isSelected: _breastfeedingStatus == 'No',
+                  onTap: () => setState(() {
+                    _breastfeedingStatus = 'No';
+                    _bioBreastfeedingError = null;
+                  }),
+                ),
+                const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: 'Prefer not to answer',
+                  isSelected: _breastfeedingStatus == 'Prefer not to say',
+                  onTap: () => setState(() {
+                    _breastfeedingStatus = 'Prefer not to say';
+                    _bioBreastfeedingError = null;
+                  }),
+                ),
+              ],
             ),
           ),
         ],
-
-        const SizedBox(height: 20),
-        const Text("Are you currently breastfeeding?", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-        _buildSelectableOption("Yes", _breastfeedingStatus == 'Yes', () {
-          setState(() => _breastfeedingStatus = 'Yes');
-        }),
-        _buildSelectableOption("No", _breastfeedingStatus == 'No', () {
-          setState(() => _breastfeedingStatus = 'No');
-        }),
-        _buildSelectableOption("Prefer not to answer", _breastfeedingStatus == 'Prefer not to say', () {
-          setState(() => _breastfeedingStatus = 'Prefer not to say');
-        }),
       ],
+    );
+  }
 
-      const SizedBox(height: 20),
+  void _clearStage2InlineErrors() {
+    _dimHeightError = null;
+    _dimWeightError = null;
+    _dimWeightChangeAmountError = null;
+    _dimWeightChangeIntentionalError = null;
+    _nicProductsError = null;
+    _nicTenureErrorProd = null;
+    _nicTenureError = null;
+    _nicFreqError = null;
+    _nicCigarettesPerDayError = null;
+    _nicQuitError = null;
+    _alcTypesError = null;
+    _alcVolumeErrorType = null;
+    _alcVolumeError = null;
+    _specTypesError = null;
+    _specLastUseError = null;
+    _sleepDurationError = null;
+    _sleepQualityError = null;
+    _sleepSymptomsError = null;
+    _sleepScheduleError = null;
+  }
 
-      _buildSelectableOption("Next ➡️", false, () {
-        FocusScope.of(context).unfocus();
-        final String ageInput = _customInputController.text.trim();
-        final String ageNorm = ageInput.replaceAll(',', '.');
-        final num? ageNum = num.tryParse(ageNorm);
+  void _triggerStage2InlineError({
+    required GlobalKey targetKey,
+    required VoidCallback applyError,
+  }) {
+    _clearError(immediate: true);
+    setState(() {
+      _clearStage2InlineErrors();
+      applyError();
+    });
+    HapticFeedback.lightImpact();
+    _scrollToBioFieldPostFrame(targetKey);
+  }
 
-        if (_selectedGender == null) {
-          _showError("Please select your gender");
-          return;
-        }
+  void _clearStage3InlineErrors() {
+    _dietTypeError = null;
+    _dietCustomError = null;
+    _dietExcludedError = null;
+    _dietMealsError = null;
+    _dietSnacksError = null;
+    _dietStaplesError = null;
+    _dietOccasionalError = null;
+    _drinksVolumeError = null;
+    _drinksTypesError = null;
+    _drinksCoffeeError = null;
+    _giSymptomsError = null;
+    _workActivityError = null;
+    _workScheduleError = null;
+    _workStressError = null;
+    _sportLevelError = null;
+    _sportDaysError = null;
+    _sportDurationError = null;
+    _sportTypesError = null;
+    _sportOtherError = null;
+  }
 
-        if (ageInput.isEmpty) {
-          _showError("Please enter your age");
-          return;
-        }
+  void _triggerStage3InlineError({
+    required GlobalKey targetKey,
+    required VoidCallback applyError,
+  }) {
+    _clearError(immediate: true);
+    setState(() {
+      _clearStage3InlineErrors();
+      applyError();
+    });
+    HapticFeedback.lightImpact();
+    _scrollToBioFieldPostFrame(targetKey);
+  }
 
-        if (ageNum == null || ageNum != ageNum.toInt() || ageNum < 18 || ageNum > 120) {
-          _showError("Age must be an integer between 18 and 120 years");
-          return;
-        }
+  void _clearStage4InlineErrors() {
+    _chronicError = null;
+    _recentError = null;
+    _infectiousStatusError = null;
+    _infectiousDiagnosedError = null;
+    _familyStatusError = null;
+    _familyRelativesError = null;
+    _medsStatusError = null;
+    _medsCategoriesError = null;
+  }
 
-        final int age = ageNum.toInt();
-        if (age >= 100 && age <= 120 && !_ageConfirmedUnusual) {
-          _showError("You entered age: $age. Please verify this is accurate.");
-          return;
-        }
+  void _triggerStage4InlineError({
+    required GlobalKey targetKey,
+    required VoidCallback applyError,
+  }) {
+    _clearError(immediate: true);
+    setState(() {
+      _clearStage4InlineErrors();
+      applyError();
+    });
+    HapticFeedback.lightImpact();
+    _scrollToBioFieldPostFrame(targetKey);
+  }
 
-        if (_selectedGender == 'f') {
-          if (_pregnancyStatus == null) {
-            _showError("Please select your pregnancy status");
-            return;
-          }
-          if (_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') {
-            if (_pregnancyTrimester == null) {
-              _showError("Please select your pregnancy trimester");
-              return;
-            }
-            if (_pregnancyWeeksController.text.trim().isNotEmpty) {
-              final w = num.tryParse(_pregnancyWeeksController.text.replaceAll(',', '.').trim());
-              if (w == null || w < 1 || w > 45) {
-                _showError("Pregnancy duration must be between 1 and 45 weeks");
-                return;
-              }
-              if (_pregnancyTrimester == '1st trimester' && w > 13) {
-                _showError("Entered weeks ($w) do not match the 1st trimester (up to 13 weeks 6 days)");
-                return;
-              }
-              if (_pregnancyTrimester == '2nd trimester' && (w < 14 || w > 27)) {
-                _showError("Entered weeks ($w) do not match the 2nd trimester (14–27 weeks 6 days)");
-                return;
-              }
-              if (_pregnancyTrimester == '3rd trimester' && w < 28) {
-                _showError("Entered weeks ($w) do not match the 3rd trimester (28 weeks or more)");
-                return;
-              }
-            }
-          }
-          if (_breastfeedingStatus == null) {
-            _showError("Please select your breastfeeding status");
-            return;
-          }
-        }
+  Widget _buildObsidianUnusualWarningCard({
+    required String message,
+    required String buttonLabel,
+    required VoidCallback onConfirm,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AegisAnamnesisTokens.warningBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: AegisAnamnesisTokens.warningBorder,
+          width: 1.0,
+        ),
+      ),
+      child: Column(
+        children: [
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: AegisAnamnesisTokens.warningText,
+              fontSize: 13.5,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              side: const BorderSide(
+                color: AegisAnamnesisTokens.warningBorder,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            onPressed: onConfirm,
+            child: Text(
+              buttonLabel,
+              style: const TextStyle(
+                color: AegisAnamnesisTokens.warningText,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
-        _clearError();
+  String? _validateDimHeightError() {
+    final String hInput = hController.text.trim();
+    if (hInput.isEmpty) {
+      return AegisAnamnesisValidationLabels.enterValue;
+    }
+    final num? height = num.tryParse(hInput.replaceAll(',', '.'));
+    if (height == null || height < 50 || height > 260) {
+      return 'Please enter a valid height (50-260 cm)';
+    }
+    if (((height >= 50 && height < 100) || (height > 220 && height <= 260)) &&
+        !_heightConfirmedUnusual) {
+      return 'Please verify height $height cm below';
+    }
+    return null;
+  }
 
-        vault.saveAnamnesis('gender', _selectedGender == 'm' ? 'Male' : 'Female');
-        vault.saveAnamnesis('age', age.toString());
-        if (_ageConfirmedUnusual) {
-          vault.saveAnamnesis('age_confirmed_unusual', true);
-        } else {
-          vault.removeAnamnesisKeys(['age_confirmed_unusual']);
-        }
-        if (_selectedGender == 'f') {
-          vault.saveAnamnesis('pregnancy_status', _pregnancyStatus);
-          if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') && _pregnancyTrimester != null) {
-            vault.saveAnamnesis('pregnancy_trimester', _pregnancyTrimester);
-          } else {
-            vault.removeAnamnesisKeys(['pregnancy_trimester']);
-          }
-          if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') && _pregnancyWeeksController.text.trim().isNotEmpty) {
-            vault.saveAnamnesis('pregnancy_weeks', num.parse(_pregnancyWeeksController.text.replaceAll(',', '.').trim()));
-          } else {
-            vault.removeAnamnesisKeys(['pregnancy_weeks']);
-          }
-          vault.saveAnamnesis('breastfeeding_status', _breastfeedingStatus);
-        } else {
-          vault.removeAnamnesisKeys(['pregnancy_status', 'pregnancy_trimester', 'pregnancy_weeks', 'breastfeeding_status']);
-        }
+  String? _validateDimWeightError() {
+    final String wInput = wController.text.trim();
+    if (wInput.isEmpty) {
+      return AegisAnamnesisValidationLabels.enterValue;
+    }
+    final num? weight = num.tryParse(wInput.replaceAll(',', '.'));
+    if (weight == null || weight < 20 || weight > 500) {
+      return 'Please enter a valid weight (20-500 kg)';
+    }
+    if (((weight >= 20 && weight < 30) || (weight > 250 && weight <= 500)) &&
+        !_weightConfirmedUnusual) {
+      return 'Please verify weight $weight kg below';
+    }
+    return null;
+  }
 
-        _nextPage();
-      }),
-    ]);
+  String? _validateDimWeightChangeAmountError(num? currentWeight) {
+    if (_weightChangeStatus != 'Gained' && _weightChangeStatus != 'Lost') {
+      return null;
+    }
+    final amtStr = _weightChangeAmountController.text.trim();
+    if (amtStr.isEmpty) {
+      return AegisAnamnesisValidationLabels.enterValue;
+    }
+    final amt = num.tryParse(amtStr.replaceAll(',', '.'));
+    if (amt == null || amt <= 0) {
+      return 'Please enter a positive number of kilograms for your weight change';
+    }
+    if (_weightChangeStatus == 'Lost' &&
+        currentWeight != null &&
+        amt >= currentWeight) {
+      return 'Weight loss ($amt kg) cannot exceed or equal your current weight ($currentWeight kg)';
+    }
+    return null;
+  }
+
+  void _handleDimensionsNext() {
+    final vault = context.read<VaultService>();
+    FocusScope.of(context).unfocus();
+
+    final String? hErr = _validateDimHeightError();
+    if (hErr != null) {
+      _triggerStage2InlineError(
+        targetKey: _dimHeightKey,
+        applyError: () => _dimHeightError = hErr,
+      );
+      return;
+    }
+
+    final String? wErr = _validateDimWeightError();
+    if (wErr != null) {
+      _triggerStage2InlineError(
+        targetKey: _dimWeightKey,
+        applyError: () => _dimWeightError = wErr,
+      );
+      return;
+    }
+
+    final num height = num.parse(hController.text.trim().replaceAll(',', '.'));
+    final num weight = num.parse(wController.text.trim().replaceAll(',', '.'));
+
+    if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') {
+      final String? amtErr = _validateDimWeightChangeAmountError(weight);
+      if (amtErr != null) {
+        _triggerStage2InlineError(
+          targetKey: _dimWeightChangeAmountKey,
+          applyError: () => _dimWeightChangeAmountError = amtErr,
+        );
+        return;
+      }
+      if (_weightChangeIntentional == null) {
+        _triggerStage2InlineError(
+          targetKey: _dimWeightChangeIntentionalKey,
+          applyError: () => _dimWeightChangeIntentionalError =
+              AegisAnamnesisValidationLabels.selectOption,
+        );
+        return;
+      }
+    }
+
+    setState(_clearStage2InlineErrors);
+    _clearError();
+
+    vault.saveAnamnesis('height', height.toString());
+    vault.saveAnamnesis('weight', weight.toString());
+    if (_heightConfirmedUnusual) {
+      vault.saveAnamnesis('height_confirmed_unusual', true);
+    } else {
+      vault.removeAnamnesisKeys(['height_confirmed_unusual']);
+    }
+    if (_weightConfirmedUnusual) {
+      vault.saveAnamnesis('weight_confirmed_unusual', true);
+    } else {
+      vault.removeAnamnesisKeys(['weight_confirmed_unusual']);
+    }
+
+    if (_weightChangeStatus != null) {
+      vault.saveAnamnesis('weight_change_status', _weightChangeStatus);
+      if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') {
+        final amt = num.parse(
+          _weightChangeAmountController.text.replaceAll(',', '.').trim(),
+        );
+        vault.saveAnamnesis('weight_change_amount', amt);
+        vault.saveAnamnesis(
+          'weight_change_intentional',
+          _weightChangeIntentional,
+        );
+      } else {
+        vault.removeAnamnesisKeys([
+          'weight_change_amount',
+          'weight_change_intentional',
+        ]);
+      }
+    }
+
+    _nextPage();
   }
 
   Widget _stepDimensions() {
@@ -1930,234 +2738,356 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return w != null && ((w >= 20 && w < 30) || (w > 250 && w <= 500));
     }();
 
-    return _wrapper(children: [
-      _buildTitle("Your Dimensions"),
-      _buildSubtitle("«Your height and weight are needed to calculate metabolic load.»"),
+    final bool showWeightChangeSubpanel =
+        _weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost';
 
-      TextField(
-        controller: hController,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        style: const TextStyle(color: Colors.white),
-        onChanged: (_) {
-          if (_heightConfirmedUnusual) {
-            setState(() => _heightConfirmedUnusual = false);
-          }
-        },
-        decoration: const InputDecoration(
-          labelText: "Height (cm)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-        ),
+    return AnamnesisObsidianStepContainer(
+      title: 'Your Dimensions',
+      subtitle:
+          '«Your height and weight are needed to calculate metabolic load.»',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('dimensions_next_button'),
+        label: 'NEXT',
+        onPressed: _handleDimensionsNext,
       ),
-
-      if (isUnusualHeight && !_heightConfirmedUnusual) ...[
-        const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: Colors.amber.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.amberAccent),
-          ),
+      children: [
+        AnamnesisSectionCard(
+          key: _dimHeightKey,
+          hasError: _dimHeightError != null,
+          errorText: _dimHeightError,
+          errorBadgeKey: const Key('dim_height_error_badge'),
+          flashOnError: true,
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                "You entered height: ${hController.text.trim()} cm. Please verify this is accurate.",
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.amberAccent, fontSize: 13),
-              ),
-              const SizedBox(height: 6),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(side: const BorderSide(color: Colors.amberAccent)),
-                onPressed: () {
+              AnamnesisObsidianInputWell(
+                key: const Key('dim_height_input'),
+                controller: hController,
+                caption: 'HEIGHT (CM)',
+                hintText: 'Height (cm)',
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                hasError: _dimHeightError != null,
+                flashOnError: true,
+                onChanged: (_) {
                   setState(() {
-                    _heightConfirmedUnusual = true;
+                    _heightConfirmedUnusual = false;
+                    if (_dimHeightError != null) {
+                      _dimHeightError = _validateDimHeightError();
+                    }
                   });
-                  _clearError();
                 },
-                child: const Text("Confirm height", style: TextStyle(color: Colors.amberAccent)),
               ),
+              if (isUnusualHeight && !_heightConfirmedUnusual) ...[
+                const SizedBox(height: 14),
+                _buildObsidianUnusualWarningCard(
+                  message:
+                      'You entered height: ${hController.text.trim()} cm. Please verify this is accurate.',
+                  buttonLabel: 'Confirm height',
+                  onConfirm: () {
+                    setState(() {
+                      _heightConfirmedUnusual = true;
+                      if (_dimHeightError != null) {
+                        _dimHeightError = _validateDimHeightError();
+                      }
+                    });
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dimWeightKey,
+          hasError: _dimWeightError != null,
+          errorText: _dimWeightError,
+          errorBadgeKey: const Key('dim_weight_error_badge'),
+          flashOnError: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AnamnesisObsidianInputWell(
+                key: const Key('dim_weight_input'),
+                controller: wController,
+                caption: 'WEIGHT (KG)',
+                hintText: 'Weight (kg)',
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                hasError: _dimWeightError != null,
+                flashOnError: true,
+                onChanged: (_) {
+                  setState(() {
+                    _weightConfirmedUnusual = false;
+                    if (_dimWeightError != null) {
+                      _dimWeightError = _validateDimWeightError();
+                    }
+                  });
+                },
+              ),
+              if (isUnusualWeight && !_weightConfirmedUnusual) ...[
+                const SizedBox(height: 14),
+                _buildObsidianUnusualWarningCard(
+                  message:
+                      'You entered weight: ${wController.text.trim()} kg. Please verify this is accurate.',
+                  buttonLabel: 'Confirm weight',
+                  onConfirm: () {
+                    setState(() {
+                      _weightConfirmedUnusual = true;
+                      if (_dimWeightError != null) {
+                        _dimWeightError = _validateDimWeightError();
+                      }
+                    });
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Has your weight changed over the past 3–6 months?',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AnamnesisObsidianOptionCard(
+                label: 'Weight stayed roughly the same',
+                isSelected: _weightChangeStatus == 'Stable',
+                onTap: () {
+                  setState(() {
+                    _weightChangeStatus = 'Stable';
+                    _weightChangeAmountController.clear();
+                    _weightChangeIntentional = null;
+                    _dimWeightChangeAmountError = null;
+                    _dimWeightChangeIntentionalError = null;
+                  });
+                  vault.removeAnamnesisKeys([
+                    'weight_change_amount',
+                    'weight_change_intentional',
+                  ]);
+                },
+              ),
+              const SizedBox(height: 10),
+              AnamnesisObsidianOptionCard(
+                label: 'Gained weight',
+                isSelected: _weightChangeStatus == 'Gained',
+                onTap: () => setState(() => _weightChangeStatus = 'Gained'),
+              ),
+              const SizedBox(height: 10),
+              AnamnesisObsidianOptionCard(
+                label: 'Lost weight',
+                isSelected: _weightChangeStatus == 'Lost',
+                onTap: () => setState(() => _weightChangeStatus = 'Lost'),
+              ),
+              const SizedBox(height: 10),
+              AnamnesisObsidianOptionCard(
+                label: "Not sure / don't track",
+                isSelected: _weightChangeStatus == 'Unknown',
+                onTap: () {
+                  setState(() {
+                    _weightChangeStatus = 'Unknown';
+                    _weightChangeAmountController.clear();
+                    _weightChangeIntentional = null;
+                    _dimWeightChangeAmountError = null;
+                    _dimWeightChangeIntentionalError = null;
+                  });
+                  vault.removeAnamnesisKeys([
+                    'weight_change_amount',
+                    'weight_change_intentional',
+                  ]);
+                },
+              ),
+              if (showWeightChangeSubpanel)
+                AnamnesisArgonSubpanel(
+                  headerTag: 'PARAMETERS // WEIGHT DYNAMICS',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      AnamnesisInlineValidationBox(
+                        key: _dimWeightChangeAmountKey,
+                        hasError: _dimWeightChangeAmountError != null,
+                        errorText: _dimWeightChangeAmountError,
+                        errorBadgeKey:
+                            const Key('dim_weight_change_amount_error_badge'),
+                        flashOnError: true,
+                        child: AnamnesisObsidianInputWell(
+                          key: const Key('dim_weight_change_amount_input'),
+                          controller: _weightChangeAmountController,
+                          caption: 'CHANGE AMOUNT (KG)',
+                          hintText: 'By how many kilograms? (e.g., 5)',
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          hasError: _dimWeightChangeAmountError != null,
+                          flashOnError: true,
+                          onChanged: (_) {
+                            if (_dimWeightChangeAmountError != null) {
+                              final w = num.tryParse(
+                                wController.text.trim().replaceAll(',', '.'),
+                              );
+                              setState(() {
+                                _dimWeightChangeAmountError =
+                                    _validateDimWeightChangeAmountError(w);
+                              });
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      AnamnesisInlineValidationBox(
+                        key: _dimWeightChangeIntentionalKey,
+                        title: 'Was this change intentional?',
+                        hasError: _dimWeightChangeIntentionalError != null,
+                        errorText: _dimWeightChangeIntentionalError,
+                        errorBadgeKey: const Key(
+                          'dim_weight_change_intentional_error_badge',
+                        ),
+                        flashOnError: true,
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: ['Yes', 'No', 'Not sure'].map((opt) {
+                            return AnamnesisObsidianChip(
+                              label: opt,
+                              isSelected: _weightChangeIntentional == opt,
+                              onTap: () => setState(() {
+                                _weightChangeIntentional = opt;
+                                _dimWeightChangeIntentionalError = null;
+                              }),
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
         ),
       ],
+    );
+  }
 
-      TextField(
-        controller: wController,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        style: const TextStyle(color: Colors.white),
-        onChanged: (_) {
-          if (_weightConfirmedUnusual) {
-            setState(() => _weightConfirmedUnusual = false);
-          }
-        },
-        decoration: const InputDecoration(
-          labelText: "Weight (kg)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-        ),
-      ),
+  void _handleNicotineNext() {
+    final vault = context.read<VaultService>();
 
-      if (isUnusualWeight && !_weightConfirmedUnusual) ...[
-        const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: Colors.amber.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.amberAccent),
-          ),
-          child: Column(
-            children: [
-              Text(
-                "You entered weight: ${wController.text.trim()} kg. Please verify this is accurate.",
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.amberAccent, fontSize: 13),
-              ),
-              const SizedBox(height: 6),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(side: const BorderSide(color: Colors.amberAccent)),
-                onPressed: () {
-                  setState(() {
-                    _weightConfirmedUnusual = true;
-                  });
-                  _clearError();
-                },
-                child: const Text("Confirm weight", style: TextStyle(color: Colors.amberAccent)),
-              ),
-            ],
-          ),
-        ),
-      ],
+    if (_nicotineProducts.isEmpty) {
+      _triggerStage2InlineError(
+        targetKey: _nicProductsKey,
+        applyError: () =>
+            _nicProductsError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-      const SizedBox(height: 20),
-      const Text("Has your weight changed over the past 3–6 months?", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-      const SizedBox(height: 8),
+    for (final prod in _nicotineProducts) {
+      if (_nicotineProductTenure[prod] == null) {
+        final key = _nicTenureKeys.putIfAbsent(prod, () => GlobalKey());
+        _triggerStage2InlineError(
+          targetKey: key,
+          applyError: () {
+            _nicTenureErrorProd = prod;
+            _nicTenureError = 'Select duration for «$prod»';
+          },
+        );
+        return;
+      }
+    }
 
-      _buildSelectableOption("Weight stayed roughly the same", _weightChangeStatus == 'Stable', () {
-        setState(() {
-          _weightChangeStatus = 'Stable';
-          _weightChangeAmountController.clear();
-          _weightChangeIntentional = null;
-        });
-        vault.removeAnamnesisKeys(['weight_change_amount', 'weight_change_intentional']);
-      }),
-      _buildSelectableOption("Gained weight", _weightChangeStatus == 'Gained', () {
-        setState(() => _weightChangeStatus = 'Gained');
-      }),
-      _buildSelectableOption("Lost weight", _weightChangeStatus == 'Lost', () {
-        setState(() => _weightChangeStatus = 'Lost');
-      }),
-      _buildSelectableOption("Not sure / don't track", _weightChangeStatus == 'Unknown', () {
-        setState(() {
-          _weightChangeStatus = 'Unknown';
-          _weightChangeAmountController.clear();
-          _weightChangeIntentional = null;
-        });
-        vault.removeAnamnesisKeys(['weight_change_amount', 'weight_change_intentional']);
-      }),
+    if ((_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') &&
+        _nicotineCurrentFrequency == null) {
+      _triggerStage2InlineError(
+        targetKey: _nicFreqKey,
+        applyError: () =>
+            _nicFreqError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-      if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') ...[
-        TextField(
-          controller: _weightChangeAmountController,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(
-            labelText: "By how many kilograms? (e.g., 5)",
-            labelStyle: TextStyle(color: Colors.white38),
-            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-          ),
-        ),
-        const SizedBox(height: 12),
-        const Text("Was this change intentional?", style: TextStyle(color: Colors.white70, fontSize: 14)),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            Expanded(child: _buildSelectableOption("Yes", _weightChangeIntentional == 'Yes', () => setState(() => _weightChangeIntentional = 'Yes'))),
-            const SizedBox(width: 6),
-            Expanded(child: _buildSelectableOption("No", _weightChangeIntentional == 'No', () => setState(() => _weightChangeIntentional = 'No'))),
-            const SizedBox(width: 6),
-            Expanded(child: _buildSelectableOption("Not sure", _weightChangeIntentional == 'Not sure', () => setState(() => _weightChangeIntentional = 'Not sure'))),
-          ],
-        ),
-      ],
+    final bool isCigarettesDailyQtyRequired =
+        _nicotineProducts.contains('Conventional cigarettes') &&
+            _nicotineStatus == 'Regular' &&
+            _nicotineCurrentFrequency == 'Daily';
+    final String? cigQty =
+        _nicotineQuantities['cigarettes_per_day']?.toString().trim();
+    if (isCigarettesDailyQtyRequired && (cigQty == null || cigQty.isEmpty)) {
+      _triggerStage2InlineError(
+        targetKey: _nicCigarettesPerDayKey,
+        applyError: () =>
+            _nicCigarettesPerDayError = AegisAnamnesisValidationLabels.enterValue,
+      );
+      return;
+    }
 
-      const SizedBox(height: 20),
+    if (_nicotineStatus == 'Former' && _nicotineQuitWhen == null) {
+      _triggerStage2InlineError(
+        targetKey: _nicQuitKey,
+        applyError: () =>
+            _nicQuitError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-      _buildSelectableOption("Next ➡️", false, () {
-        FocusScope.of(context).unfocus();
+    setState(_clearStage2InlineErrors);
+    _clearError();
 
-        final String hInput = hController.text.trim();
-        final String wInput = wController.text.trim();
-        final num? height = num.tryParse(hInput.replaceAll(',', '.'));
-        final num? weight = num.tryParse(wInput.replaceAll(',', '.'));
+    final String statusToSave = _nicotineStatus == 'Former'
+        ? 'Quit'
+        : (_nicotineStatus == 'Occasional' ? 'Occasional' : 'Regular');
+    vault.saveAnamnesis('nicotine_status', statusToSave);
+    vault.saveAnamnesis('nicotine_products', _nicotineProducts.toList());
+    vault.saveAnamnesis(
+      'nicotine_product_tenure',
+      Map<String, dynamic>.from(_nicotineProductTenure),
+    );
+    if (_nicotineProductTenure.isNotEmpty) {
+      vault.saveAnamnesis(
+        'nicotine_years',
+        _nicotineProductTenure.values.first,
+      );
+    }
 
-        if (hInput.isEmpty || height == null || height < 50 || height > 260) {
-          _showError("Please enter a valid height (50-260 cm)");
-          return;
-        }
+    if (statusToSave == 'Quit') {
+      _nicotineCurrentFrequency = null;
+      _nicotineQuantities.clear();
+      vault.removeAnamnesisKeys([
+        'nicotine_current_frequency',
+        'nicotine_quantities',
+        'nicotine_freq',
+      ]);
+      if (_nicotineQuitWhen != null) {
+        vault.saveAnamnesis('nicotine_quit_when', _nicotineQuitWhen);
+      }
+    } else {
+      _nicotineQuitWhen = null;
+      vault.removeAnamnesisKeys(['nicotine_quit_when']);
+      if (!_nicotineProducts.contains('Conventional cigarettes')) {
+        _nicotineQuantities.remove('cigarettes_per_day');
+      }
+      if (!_nicotineProducts.contains('Heated tobacco (IQOS, etc.)')) {
+        _nicotineQuantities.remove('sticks_per_day');
+      }
+      if (!_nicotineProducts.contains('E-cigarettes / vape')) {
+        _nicotineQuantities.remove('vape_nicotine_type');
+      }
+      if (_nicotineCurrentFrequency != null) {
+        vault.saveAnamnesis(
+          'nicotine_current_frequency',
+          _nicotineCurrentFrequency,
+        );
+        vault.saveAnamnesis('nicotine_freq', _nicotineCurrentFrequency);
+      }
+      if (_nicotineQuantities.isNotEmpty) {
+        vault.saveAnamnesis(
+          'nicotine_quantities',
+          Map<String, dynamic>.from(_nicotineQuantities),
+        );
+      } else {
+        vault.removeAnamnesisKeys(['nicotine_quantities']);
+      }
+    }
 
-        if (wInput.isEmpty || weight == null || weight < 20 || weight > 500) {
-          _showError("Please enter a valid weight (20-500 kg)");
-          return;
-        }
-
-        if (((height >= 50 && height < 100) || (height > 220 && height <= 260)) && !_heightConfirmedUnusual) {
-          _showError("You entered height: $height cm. Please verify this is accurate.");
-          return;
-        }
-
-        if (((weight >= 20 && weight < 30) || (weight > 250 && weight <= 500)) && !_weightConfirmedUnusual) {
-          _showError("You entered weight: $weight kg. Please verify this is accurate.");
-          return;
-        }
-
-        if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') {
-          final amtStr = _weightChangeAmountController.text.trim();
-          final amt = num.tryParse(amtStr.replaceAll(',', '.'));
-          if (amtStr.isEmpty || amt == null || amt <= 0) {
-            _showError("Please enter a positive number of kilograms for your weight change");
-            return;
-          }
-          if (_weightChangeStatus == 'Lost' && amt >= weight) {
-            _showError("Weight loss ($amt kg) cannot exceed or equal your current weight ($weight kg)");
-            return;
-          }
-          if (_weightChangeIntentional == null) {
-            _showError("Please indicate whether the weight change was intentional");
-            return;
-          }
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('height', height.toString());
-        vault.saveAnamnesis('weight', weight.toString());
-        if (_heightConfirmedUnusual) {
-          vault.saveAnamnesis('height_confirmed_unusual', true);
-        } else {
-          vault.removeAnamnesisKeys(['height_confirmed_unusual']);
-        }
-        if (_weightConfirmedUnusual) {
-          vault.saveAnamnesis('weight_confirmed_unusual', true);
-        } else {
-          vault.removeAnamnesisKeys(['weight_confirmed_unusual']);
-        }
-
-        if (_weightChangeStatus != null) {
-          vault.saveAnamnesis('weight_change_status', _weightChangeStatus);
-          if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') {
-            final amt = num.parse(_weightChangeAmountController.text.replaceAll(',', '.').trim());
-            vault.saveAnamnesis('weight_change_amount', amt);
-            vault.saveAnamnesis('weight_change_intentional', _weightChangeIntentional);
-          } else {
-            vault.removeAnamnesisKeys(['weight_change_amount', 'weight_change_intentional']);
-          }
-        }
-
-        _nextPage();
-      }),
-    ]);
+    _nextPage();
   }
 
   Widget _stepNicotine() {
@@ -2195,274 +3125,517 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'More than 5 years ago',
     ];
 
-    return _wrapper(children: [
-      _buildTitle("Nicotine 🚬"),
-      _buildSubtitle("«Nicotine interaction directly affects blood viscosity.»"),
+    final bool isCigarettesDailyQtyRequired =
+        _nicotineProducts.contains('Conventional cigarettes') &&
+            _nicotineStatus == 'Regular' &&
+            _nicotineCurrentFrequency == 'Daily';
+    final bool hasIntakeQuantities =
+        (_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') &&
+            (_nicotineProducts.contains('Conventional cigarettes') ||
+                _nicotineProducts.contains('Heated tobacco (IQOS, etc.)') ||
+                _nicotineProducts.contains('E-cigarettes / vape'));
 
-      if (_nicotineSubStep == 0) ...[
-        _buildSelectableOption("1️⃣ Never used", _nicotineStatus == 'Never', () {
-          setState(() {
-            _nicotineStatus = 'Never';
-            _nicotineProducts.clear();
-            _nicotineProductTenure.clear();
-            _nicotineCurrentFrequency = null;
-            _nicotineQuantities.clear();
-            _nicotineQuitWhen = null;
-          });
-          vault.saveAnamnesis('nicotine_status', 'Non-user');
-          vault.removeAnamnesisKeys(['nicotine_products', 'nicotine_product_tenure', 'nicotine_current_frequency', 'nicotine_quantities', 'nicotine_quit_when', 'nicotine_years', 'nicotine_freq']);
-          _nextPage();
-        }),
-        _buildSelectableOption("2️⃣ Occasionally", _nicotineStatus == 'Occasional', () {
-          _clearError();
-          setState(() {
-            _nicotineStatus = 'Occasional';
-            _nicotineQuitWhen = null;
-            _nicotineSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("3️⃣ Regularly", _nicotineStatus == 'Regular', () {
-          _clearError();
-          setState(() {
-            _nicotineStatus = 'Regular';
-            _nicotineQuitWhen = null;
-            _nicotineSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("4️⃣ Former smoker / user", _nicotineStatus == 'Former', () {
-          _clearError();
-          setState(() {
-            _nicotineStatus = 'Former';
-            _nicotineCurrentFrequency = null;
-            _nicotineQuantities.clear();
-            _nicotineSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("5️⃣ Prefer not to answer", _nicotineStatus == 'Prefer not to say', () {
-          setState(() {
-            _nicotineStatus = 'Prefer not to say';
-            _nicotineProducts.clear();
-            _nicotineProductTenure.clear();
-            _nicotineCurrentFrequency = null;
-            _nicotineQuantities.clear();
-            _nicotineQuitWhen = null;
-          });
-          vault.saveAnamnesis('nicotine_status', 'Prefer not to say');
-          vault.removeAnamnesisKeys(['nicotine_products', 'nicotine_product_tenure', 'nicotine_current_frequency', 'nicotine_quantities', 'nicotine_quit_when', 'nicotine_years', 'nicotine_freq']);
-          _nextPage();
-        }),
-      ] else ...[
-        const Text("Select products:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-        ...productOptions.map((prod) {
-          final isSel = _nicotineProducts.contains(prod);
-          return _buildSelectableOption(prod, isSel, () {
-            setState(() {
-              if (isSel) {
-                _nicotineProducts.remove(prod);
-                _nicotineProductTenure.remove(prod);
-                if (prod == 'Conventional cigarettes') {
-                  _nicotineQuantities.remove('cigarettes_per_day');
-                } else if (prod == 'Heated tobacco (IQOS, etc.)') {
-                  _nicotineQuantities.remove('sticks_per_day');
-                } else if (prod == 'E-cigarettes / vape') {
-                  _nicotineQuantities.remove('vape_nicotine_type');
-                }
-              } else {
-                _nicotineProducts.add(prod);
-              }
-            });
-          });
-        }),
-
-        if (_nicotineProducts.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          const Text("Duration of use for selected products:", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          ..._nicotineProducts.map((prod) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("• $prod:", style: const TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 4),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: tenureOptions.map((t) {
-                    final isTenureSel = _nicotineProductTenure[prod] == t;
-                    return ChoiceChip(
-                      label: Text(t, style: TextStyle(color: isTenureSel ? Colors.black : Colors.white, fontSize: 12)),
-                      selected: isTenureSel,
-                      selectedColor: Colors.greenAccent,
-                      backgroundColor: Colors.white12,
-                      onSelected: (val) => setState(() => _nicotineProductTenure[prod] = t),
-                    );
-                  }).toList(),
+    return AnamnesisObsidianStepContainer(
+      title: 'Nicotine',
+      subtitle: '«Nicotine interaction directly affects blood viscosity.»',
+      bottomBar: _nicotineSubStep == 0
+          ? null
+          : AnamnesisObsidianActionButton(
+              buttonKey: const Key('nicotine_next_button'),
+              label: 'NEXT',
+              onPressed: _handleNicotineNext,
+            ),
+      children: _nicotineSubStep == 0
+          ? [
+              AnamnesisSectionCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    AnamnesisObsidianOptionCard(
+                      label: 'Never used',
+                      leadingIcon: Icons.smoke_free_rounded,
+                      isSelected: _nicotineStatus == 'Never',
+                      onTap: () {
+                        setState(() {
+                          _nicotineStatus = 'Never';
+                          _nicotineProducts.clear();
+                          _nicotineProductTenure.clear();
+                          _nicotineCurrentFrequency = null;
+                          _nicotineQuantities.clear();
+                          _nicotineQuitWhen = null;
+                          _clearStage2InlineErrors();
+                        });
+                        vault.saveAnamnesis('nicotine_status', 'Non-user');
+                        vault.removeAnamnesisKeys([
+                          'nicotine_products',
+                          'nicotine_product_tenure',
+                          'nicotine_current_frequency',
+                          'nicotine_quantities',
+                          'nicotine_quit_when',
+                          'nicotine_years',
+                          'nicotine_freq',
+                        ]);
+                        _nextPage();
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Occasionally',
+                      leadingIcon: Icons.timelapse_rounded,
+                      isSelected: _nicotineStatus == 'Occasional',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _nicotineStatus = 'Occasional';
+                          _nicotineQuitWhen = null;
+                          _nicotineSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Regularly',
+                      leadingIcon: Icons.smoking_rooms_rounded,
+                      isSelected: _nicotineStatus == 'Regular',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _nicotineStatus = 'Regular';
+                          _nicotineQuitWhen = null;
+                          _nicotineSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Former smoker / user',
+                      leadingIcon: Icons.history_rounded,
+                      isSelected: _nicotineStatus == 'Former',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _nicotineStatus = 'Former';
+                          _nicotineCurrentFrequency = null;
+                          _nicotineQuantities.clear();
+                          _nicotineSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Prefer not to answer',
+                      leadingIcon: Icons.visibility_off_outlined,
+                      isSelected: _nicotineStatus == 'Prefer not to say',
+                      onTap: () {
+                        setState(() {
+                          _nicotineStatus = 'Prefer not to say';
+                          _nicotineProducts.clear();
+                          _nicotineProductTenure.clear();
+                          _nicotineCurrentFrequency = null;
+                          _nicotineQuantities.clear();
+                          _nicotineQuitWhen = null;
+                          _clearStage2InlineErrors();
+                        });
+                        vault.saveAnamnesis(
+                          'nicotine_status',
+                          'Prefer not to say',
+                        );
+                        vault.removeAnamnesisKeys([
+                          'nicotine_products',
+                          'nicotine_product_tenure',
+                          'nicotine_current_frequency',
+                          'nicotine_quantities',
+                          'nicotine_quit_when',
+                          'nicotine_years',
+                          'nicotine_freq',
+                        ]);
+                        _nextPage();
+                      },
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 10),
+              ),
+            ]
+          : [
+              AnamnesisSectionCard(
+                key: _nicProductsKey,
+                title: 'Select products:',
+                hasError: _nicProductsError != null,
+                errorText: _nicProductsError,
+                errorBadgeKey: const Key('nic_products_error_badge'),
+                flashOnError: true,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (int i = 0; i < productOptions.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 10),
+                      AnamnesisObsidianOptionCard(
+                        label: productOptions[i],
+                        isSelected:
+                            _nicotineProducts.contains(productOptions[i]),
+                        onTap: () {
+                          final prod = productOptions[i];
+                          final isSel = _nicotineProducts.contains(prod);
+                          setState(() {
+                            _nicProductsError = null;
+                            if (isSel) {
+                              _nicotineProducts.remove(prod);
+                              _nicotineProductTenure.remove(prod);
+                              if (_nicTenureErrorProd == prod) {
+                                _nicTenureErrorProd = null;
+                                _nicTenureError = null;
+                              }
+                              if (prod == 'Conventional cigarettes') {
+                                _nicotineQuantities.remove('cigarettes_per_day');
+                                _nicCigarettesPerDayError = null;
+                              } else if (prod == 'Heated tobacco (IQOS, etc.)') {
+                                _nicotineQuantities.remove('sticks_per_day');
+                              } else if (prod == 'E-cigarettes / vape') {
+                                _nicotineQuantities
+                                    .remove('vape_nicotine_type');
+                              }
+                            } else {
+                              _nicotineProducts.add(prod);
+                            }
+                          });
+                        },
+                      ),
+                    ],
+                    if (_nicotineProducts.isNotEmpty)
+                      AnamnesisArgonSubpanel(
+                        headerTag: 'PARAMETERS // PRODUCT TENURE',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Text(
+                              'Duration of use for selected products:',
+                              style: TextStyle(
+                                color: AegisAnamnesisTokens.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            for (final prod in _nicotineProducts) ...[
+                              AnamnesisInlineValidationBox(
+                                key: _nicTenureKeys.putIfAbsent(
+                                  prod,
+                                  () => GlobalKey(),
+                                ),
+                                title: '• $prod:',
+                                hasError: _nicTenureErrorProd == prod &&
+                                    _nicTenureError != null,
+                                errorText: _nicTenureErrorProd == prod
+                                    ? _nicTenureError
+                                    : null,
+                                flashOnError: true,
+                                child: Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: tenureOptions.map((t) {
+                                    return AnamnesisObsidianChip(
+                                      label: t,
+                                      isSelected:
+                                          _nicotineProductTenure[prod] == t,
+                                      onTap: () => setState(() {
+                                        _nicotineProductTenure[prod] = t;
+                                        if (_nicTenureErrorProd == prod) {
+                                          _nicTenureErrorProd = null;
+                                          _nicTenureError = null;
+                                        }
+                                      }),
+                                    );
+                                  }).toList(),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (_nicotineStatus == 'Occasional' ||
+                  _nicotineStatus == 'Regular') ...[
+                const SizedBox(height: 16),
+                AnamnesisSectionCard(
+                  key: _nicFreqKey,
+                  title: 'Frequency of use:',
+                  hasError: _nicFreqError != null,
+                  errorText: _nicFreqError,
+                  errorBadgeKey: const Key('nic_freq_error_badge'),
+                  flashOnError: true,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (int i = 0; i < freqOptions.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 10),
+                        AnamnesisObsidianOptionCard(
+                          label: freqOptions[i],
+                          isSelected:
+                              _nicotineCurrentFrequency == freqOptions[i],
+                          onTap: () => setState(() {
+                            _nicotineCurrentFrequency = freqOptions[i];
+                            _nicFreqError = null;
+                            if (_nicotineCurrentFrequency != 'Daily') {
+                              _nicCigarettesPerDayError = null;
+                            }
+                          }),
+                        ),
+                      ],
+                      if (hasIntakeQuantities)
+                        AnamnesisArgonSubpanel(
+                          headerTag: isCigarettesDailyQtyRequired
+                              ? 'PARAMETERS // INTAKE QUANTITIES'
+                              : 'PARAMETERS // INTAKE QUANTITIES (OPTIONAL)',
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (_nicotineProducts
+                                  .contains('Conventional cigarettes')) ...[
+                                AnamnesisInlineValidationBox(
+                                  key: _nicCigarettesPerDayKey,
+                                  title: 'Cigarettes per day:',
+                                  titleColor: AegisAnamnesisTokens.textSecondary,
+                                  hasError: _nicCigarettesPerDayError != null,
+                                  errorText: _nicCigarettesPerDayError,
+                                  errorBadgeKey: const Key(
+                                    'nic_cigarettes_per_day_error_badge',
+                                  ),
+                                  child: Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: ['1–5', '6–10', '11–20', '20+']
+                                        .map((q) {
+                                      final isSel =
+                                          _nicotineQuantities[
+                                                  'cigarettes_per_day'] ==
+                                              q;
+                                      return AnamnesisObsidianChip(
+                                        label: q,
+                                        isSelected: isSel,
+                                        onTap: () => setState(() {
+                                          if (isSel) {
+                                            _nicotineQuantities
+                                                .remove('cigarettes_per_day');
+                                          } else {
+                                            _nicotineQuantities[
+                                                'cigarettes_per_day'] = q;
+                                            _nicCigarettesPerDayError = null;
+                                          }
+                                        }),
+                                      );
+                                    }).toList(),
+                                  ),
+                                ),
+                              ],
+                              if (_nicotineProducts.contains(
+                                  'Heated tobacco (IQOS, etc.)')) ...[
+                                if (_nicotineProducts
+                                    .contains('Conventional cigarettes'))
+                                  const SizedBox(height: 14),
+                                const Text(
+                                  'Heated tobacco sticks per day:',
+                                  style: TextStyle(
+                                    color: AegisAnamnesisTokens.textSecondary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: ['1–5', '6–10', '11–20', '20+']
+                                      .map((q) {
+                                    final isSel =
+                                        _nicotineQuantities['sticks_per_day'] ==
+                                            q;
+                                    return AnamnesisObsidianChip(
+                                      label: q,
+                                      isSelected: isSel,
+                                      onTap: () => setState(() {
+                                        if (isSel) {
+                                          _nicotineQuantities
+                                              .remove('sticks_per_day');
+                                        } else {
+                                          _nicotineQuantities[
+                                              'sticks_per_day'] = q;
+                                        }
+                                      }),
+                                    );
+                                  }).toList(),
+                                ),
+                              ],
+                              if (_nicotineProducts
+                                  .contains('E-cigarettes / vape')) ...[
+                                if (_nicotineProducts
+                                        .contains('Conventional cigarettes') ||
+                                    _nicotineProducts.contains(
+                                        'Heated tobacco (IQOS, etc.)'))
+                                  const SizedBox(height: 14),
+                                const Text(
+                                  'Vape nicotine type:',
+                                  style: TextStyle(
+                                    color: AegisAnamnesisTokens.textSecondary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [
+                                    'Salt nicotine',
+                                    'Freebase nicotine',
+                                    'Nicotine-free',
+                                    'Not sure',
+                                  ].map((q) {
+                                    final isSel =
+                                        _nicotineQuantities['vape_nicotine_type'] ==
+                                            q;
+                                    return AnamnesisObsidianChip(
+                                      label: q,
+                                      isSelected: isSel,
+                                      onTap: () => setState(() {
+                                        if (isSel) {
+                                          _nicotineQuantities
+                                              .remove('vape_nicotine_type');
+                                        } else {
+                                          _nicotineQuantities[
+                                              'vape_nicotine_type'] = q;
+                                        }
+                                      }),
+                                    );
+                                  }).toList(),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ],
-            );
-          }),
-        ],
+              if (_nicotineStatus == 'Former') ...[
+                const SizedBox(height: 16),
+                AnamnesisSectionCard(
+                  key: _nicQuitKey,
+                  title: 'When did you quit?',
+                  hasError: _nicQuitError != null,
+                  errorText: _nicQuitError,
+                  errorBadgeKey: const Key('nic_quit_error_badge'),
+                  flashOnError: true,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (int i = 0; i < quitOptions.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 10),
+                        AnamnesisObsidianOptionCard(
+                          label: quitOptions[i],
+                          isSelected: _nicotineQuitWhen == quitOptions[i],
+                          onTap: () => setState(() {
+                            _nicotineQuitWhen = quitOptions[i];
+                            _nicQuitError = null;
+                          }),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+    );
+  }
 
-        if (_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') ...[
-          const SizedBox(height: 12),
-          const Text("Frequency of use:", style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 6),
-          ...freqOptions.map((f) => _buildSelectableOption(f, _nicotineCurrentFrequency == f, () {
-            setState(() => _nicotineCurrentFrequency = f);
-          })),
+  static const List<String> _alcoholTypesOrder = [
+    'Beer',
+    'Wine',
+    'Sparkling wine / Champagne',
+    'Cocktails / Cider',
+    'Alcoholic energy drinks',
+    'Strong spirits (40%+)',
+    'Spirits (<40%)',
+    'Other',
+  ];
 
-          if (_nicotineProducts.contains('Conventional cigarettes')) ...[
-            const SizedBox(height: 6),
-            const Text("Cigarettes per day:", style: TextStyle(color: Colors.white70)),
-            Wrap(
-              spacing: 6,
-              children: ['1–5', '6–10', '11–20', '20+'].map((q) {
-                final isQ = _nicotineQuantities['cigarettes_per_day'] == q;
-                return ChoiceChip(
-                  label: Text(q, style: TextStyle(color: isQ ? Colors.black : Colors.white, fontSize: 12)),
-                  selected: isQ,
-                  selectedColor: Colors.greenAccent,
-                  backgroundColor: Colors.white12,
-                  onSelected: (val) => setState(() => _nicotineQuantities['cigarettes_per_day'] = q),
-                );
-              }).toList(),
-            ),
-          ],
-          if (_nicotineProducts.contains('Heated tobacco (IQOS, etc.)')) ...[
-            const SizedBox(height: 6),
-            const Text("Heated tobacco sticks per day:", style: TextStyle(color: Colors.white70)),
-            Wrap(
-              spacing: 6,
-              children: ['1–5', '6–10', '11–20', '20+'].map((q) {
-                final isQ = _nicotineQuantities['sticks_per_day'] == q;
-                return ChoiceChip(
-                  label: Text(q, style: TextStyle(color: isQ ? Colors.black : Colors.white, fontSize: 12)),
-                  selected: isQ,
-                  selectedColor: Colors.greenAccent,
-                  backgroundColor: Colors.white12,
-                  onSelected: (val) => setState(() => _nicotineQuantities['sticks_per_day'] = q),
-                );
-              }).toList(),
-            ),
-          ],
-          if (_nicotineProducts.contains('E-cigarettes / vape')) ...[
-            const SizedBox(height: 6),
-            const Text("Vape nicotine type:", style: TextStyle(color: Colors.white70)),
-            Wrap(
-              spacing: 6,
-              children: ['Salt nicotine', 'Freebase nicotine', 'Nicotine-free', 'Not sure'].map((q) {
-                final isQ = _nicotineQuantities['vape_nicotine_type'] == q;
-                return ChoiceChip(
-                  label: Text(q, style: TextStyle(color: isQ ? Colors.black : Colors.white, fontSize: 12)),
-                  selected: isQ,
-                  selectedColor: Colors.greenAccent,
-                  backgroundColor: Colors.white12,
-                  onSelected: (val) => setState(() => _nicotineQuantities['vape_nicotine_type'] = q),
-                );
-              }).toList(),
-            ),
-          ],
-        ],
+  void _handleAlcoholNext() {
+    final vault = context.read<VaultService>();
+    FocusScope.of(context).unfocus();
 
-        if (_nicotineStatus == 'Former') ...[
-          const SizedBox(height: 12),
-          const Text("When did you quit?", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 6),
-          ...quitOptions.map((q) => _buildSelectableOption(q, _nicotineQuitWhen == q, () {
-            setState(() => _nicotineQuitWhen = q);
-          })),
-        ],
+    if (_alcoholTypes.isEmpty) {
+      _triggerStage2InlineError(
+        targetKey: _alcTypesKey,
+        applyError: () =>
+            _alcTypesError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-        const SizedBox(height: 20),
+    final orderedTypes =
+        _alcoholTypesOrder.where((t) => _alcoholTypes.contains(t)).toList();
+    final missingVolumeTypes = orderedTypes
+        .where((t) => (_alcoholVolumes[t] ?? '').trim().isEmpty)
+        .toList();
+    if (missingVolumeTypes.isNotEmpty) {
+      final firstMissing = missingVolumeTypes.first;
+      final key = _alcVolumeKeys.putIfAbsent(firstMissing, () => GlobalKey());
+      final drinkLabel = missingVolumeTypes.length == 1
+          ? '«$firstMissing»'
+          : missingVolumeTypes.map((t) => '«$t»').join(', ');
+      _triggerStage2InlineError(
+        targetKey: key,
+        applyError: () {
+          _alcVolumeErrorType = firstMissing;
+          _alcVolumeError = 'Select average serving volume for $drinkLabel';
+        },
+      );
+      return;
+    }
 
-        _buildSelectableOption("Next ➡️", false, () {
-          if (_nicotineProducts.isEmpty) {
-            _showError("Please select at least one nicotine product");
-            return;
-          }
-          for (final prod in _nicotineProducts) {
-            if (_nicotineProductTenure[prod] == null) {
-              _showError("Please select duration of use for «$prod»");
-              return;
-            }
-          }
-          if ((_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') && _nicotineCurrentFrequency == null) {
-            _showError("Please select frequency of use");
-            return;
-          }
-          if (_nicotineStatus == 'Former' && _nicotineQuitWhen == null) {
-            _showError("Please select when you quit");
-            return;
-          }
+    setState(_clearStage2InlineErrors);
+    _clearError();
+    _alcoholVolumes.removeWhere((k, _) => !_alcoholTypes.contains(k));
+    final activeVolumes = <String, dynamic>{
+      for (final t in orderedTypes) t: _alcoholVolumes[t]!,
+    };
 
-          _clearError();
+    vault.saveAnamnesis('alcohol_status', _alcoholStatus ?? 'Rarely');
+    vault.saveAnamnesis('alcohol_types', orderedTypes);
+    vault.saveAnamnesis('alcohol_volumes', activeVolumes);
+    vault.saveAnamnesis('alcohol_type', orderedTypes.first);
 
-          final String statusToSave = _nicotineStatus == 'Former'
-              ? 'Quit'
-              : (_nicotineStatus == 'Occasional' ? 'Occasional' : 'Regular');
-          vault.saveAnamnesis('nicotine_status', statusToSave);
-          vault.saveAnamnesis('nicotine_products', _nicotineProducts.toList());
-          vault.saveAnamnesis('nicotine_product_tenure', Map<String, dynamic>.from(_nicotineProductTenure));
-          if (_nicotineProductTenure.isNotEmpty) {
-            vault.saveAnamnesis('nicotine_years', _nicotineProductTenure.values.first);
-          }
+    final comment = _alcoholCommentController.text.trim();
+    if (comment.isNotEmpty) {
+      vault.saveAnamnesis('alcohol_comment', comment, userText: comment);
+      vault.saveAnamnesis('user_text_alcohol', comment);
+    } else {
+      vault.removeAnamnesisKeys([
+        'alcohol_comment',
+        'user_text_alcohol',
+        'text_alcohol',
+      ]);
+    }
 
-          if (statusToSave == 'Quit') {
-            _nicotineCurrentFrequency = null;
-            _nicotineQuantities.clear();
-            vault.removeAnamnesisKeys(['nicotine_current_frequency', 'nicotine_quantities', 'nicotine_freq']);
-            if (_nicotineQuitWhen != null) {
-              vault.saveAnamnesis('nicotine_quit_when', _nicotineQuitWhen);
-            }
-          } else {
-            _nicotineQuitWhen = null;
-            vault.removeAnamnesisKeys(['nicotine_quit_when']);
-            if (!_nicotineProducts.contains('Conventional cigarettes')) {
-              _nicotineQuantities.remove('cigarettes_per_day');
-            }
-            if (!_nicotineProducts.contains('Heated tobacco (IQOS, etc.)')) {
-              _nicotineQuantities.remove('sticks_per_day');
-            }
-            if (!_nicotineProducts.contains('E-cigarettes / vape')) {
-              _nicotineQuantities.remove('vape_nicotine_type');
-            }
-            if (_nicotineCurrentFrequency != null) {
-              vault.saveAnamnesis('nicotine_current_frequency', _nicotineCurrentFrequency);
-              vault.saveAnamnesis('nicotine_freq', _nicotineCurrentFrequency);
-            }
-            if (_nicotineQuantities.isNotEmpty) {
-              vault.saveAnamnesis('nicotine_quantities', Map<String, dynamic>.from(_nicotineQuantities));
-            } else {
-              vault.removeAnamnesisKeys(['nicotine_quantities']);
-            }
-          }
-
-          _nextPage();
-        }),
-      ],
-    ]);
+    _nextPage();
   }
 
   Widget _stepAlcohol() {
     final vault = context.read<VaultService>();
 
-    const alcoholTypesList = [
-      'Beer',
-      'Wine',
-      'Sparkling wine / Champagne',
-      'Cocktails / Cider',
-      'Alcoholic energy drinks',
-      'Strong spirits (40%+)',
-      'Spirits (<40%)',
-      'Other',
-    ];
-
     final volumePresets = {
       'Beer': ['0.33 L', '0.5 L', '1 L', '1.5 L+'],
       'Wine': ['150 ml (glass)', '300 ml', '750 ml (bottle)'],
-      'Sparkling wine / Champagne': ['150 ml (glass)', '300 ml', '750 ml (bottle)'],
+      'Sparkling wine / Champagne': [
+        '150 ml (glass)',
+        '300 ml',
+        '750 ml (bottle)',
+      ],
       'Cocktails / Cider': ['200 ml', '400 ml', '600 ml+'],
       'Alcoholic energy drinks': ['250 ml', '500 ml', '1 L+'],
       'Strong spirits (40%+)': ['50 ml (shot)', '100 ml', '200 ml', '500 ml+'],
@@ -2470,181 +3643,314 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'Other': ['100 ml', '250 ml', '500 ml+'],
     };
 
-    return _wrapper(children: [
-      _buildTitle("Alcohol 🍷"),
-      _buildSubtitle("«Frequency helps distinguish temporary noise from systemic issues.»"),
-
-      if (_alcoholSubStep == 0) ...[
-        _buildSelectableOption("1️⃣ Non-drinker (I do not drink alcohol)", _alcoholStatus == 'Non-drinker', () {
-          setState(() {
-            _alcoholStatus = 'Non-drinker';
-            _alcoholTypes.clear();
-            _alcoholVolumes.clear();
-            _alcoholCommentController.clear();
-          });
-          vault.saveAnamnesis('alcohol_status', 'Non-drinker');
-          vault.removeAnamnesisKeys(['alcohol_types', 'alcohol_volumes', 'alcohol_comment', 'alcohol_type', 'user_text_alcohol']);
-          _nextPage();
-        }),
-        _buildSelectableOption("2️⃣ Less than once a month", _alcoholStatus == 'Rarely', () {
-          _clearError();
-          setState(() {
-            _alcoholStatus = 'Rarely';
-            _alcoholSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("3️⃣ 1–3 times a month", _alcoholStatus == '1-3/month', () {
-          _clearError();
-          setState(() {
-            _alcoholStatus = '1-3/month';
-            _alcoholSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("4️⃣ 1–2 times a week", _alcoholStatus == '1-2/week', () {
-          _clearError();
-          setState(() {
-            _alcoholStatus = '1-2/week';
-            _alcoholSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("5️⃣ 3 or more times a week", _alcoholStatus == '>=3/week', () {
-          _clearError();
-          setState(() {
-            _alcoholStatus = '>=3/week';
-            _alcoholSubStep = 1;
-          });
-        }),
-        _buildSelectableOption("6️⃣ Prefer not to answer", _alcoholStatus == 'Prefer not to say', () {
-          _clearError();
-          setState(() {
-            _alcoholStatus = 'Prefer not to say';
-            _alcoholTypes.clear();
-            _alcoholVolumes.clear();
-            _alcoholCommentController.clear();
-          });
-          vault.saveAnamnesis('alcohol_status', 'Prefer not to say');
-          vault.removeAnamnesisKeys(['alcohol_types', 'alcohol_volumes', 'alcohol_comment', 'alcohol_type', 'user_text_alcohol', 'text_alcohol']);
-          _nextPage();
-        }),
-      ] else ...[
-        const Text("What do you usually drink?", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-
-        ...alcoholTypesList.map((type) {
-          final isSel = _alcoholTypes.contains(type);
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildSelectableOption(type, isSel, () {
-                _clearError();
-                setState(() {
-                  if (isSel) {
-                    _alcoholTypes.remove(type);
-                    _alcoholVolumes.remove(type);
-                  } else {
-                    _alcoholTypes.add(type);
-                  }
-                });
-              }),
-              if (isSel) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 8, bottom: 8),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: (volumePresets[type] ?? ['100 ml', '250 ml', '500 ml']).map((vol) {
-                      final isVol = _alcoholVolumes[type] == vol;
-                      return ChoiceChip(
-                        label: Text(vol, style: TextStyle(color: isVol ? Colors.black : Colors.white, fontSize: 12)),
-                        selected: isVol,
-                        selectedColor: Colors.orangeAccent,
-                        backgroundColor: Colors.white12,
-                        onSelected: (val) {
-                          _clearError();
-                          setState(() {
-                            if (val) {
-                              _alcoholVolumes[type] = vol;
-                            } else {
-                              _alcoholVolumes.remove(type);
-                            }
-                          });
-                        },
-                      );
-                    }).toList(),
-                  ),
+    return AnamnesisObsidianStepContainer(
+      title: 'Alcohol',
+      subtitle:
+          '«Frequency helps distinguish temporary noise from systemic issues.»',
+      bottomBar: _alcoholSubStep == 0
+          ? null
+          : AnamnesisObsidianActionButton(
+              buttonKey: const Key('alcohol_next_button'),
+              label: 'NEXT',
+              onPressed: _handleAlcoholNext,
+            ),
+      children: _alcoholSubStep == 0
+          ? [
+              AnamnesisSectionCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    AnamnesisObsidianOptionCard(
+                      label: 'Non-drinker (I do not drink alcohol)',
+                      leadingIcon: Icons.no_drinks_rounded,
+                      isSelected: _alcoholStatus == 'Non-drinker',
+                      onTap: () {
+                        setState(() {
+                          _alcoholStatus = 'Non-drinker';
+                          _alcoholTypes.clear();
+                          _alcoholVolumes.clear();
+                          _alcoholCommentController.clear();
+                          _clearStage2InlineErrors();
+                        });
+                        vault.saveAnamnesis('alcohol_status', 'Non-drinker');
+                        vault.removeAnamnesisKeys([
+                          'alcohol_types',
+                          'alcohol_volumes',
+                          'alcohol_comment',
+                          'alcohol_type',
+                          'user_text_alcohol',
+                        ]);
+                        _nextPage();
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Less than once a month',
+                      leadingIcon: Icons.local_bar_outlined,
+                      isSelected: _alcoholStatus == 'Rarely',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _alcoholStatus = 'Rarely';
+                          _alcoholSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: '1–3 times a month',
+                      leadingIcon: Icons.local_bar_outlined,
+                      isSelected: _alcoholStatus == '1-3/month',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _alcoholStatus = '1-3/month';
+                          _alcoholSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: '1–2 times a week',
+                      leadingIcon: Icons.local_bar_rounded,
+                      isSelected: _alcoholStatus == '1-2/week',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _alcoholStatus = '1-2/week';
+                          _alcoholSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: '3 or more times a week',
+                      leadingIcon: Icons.wine_bar_rounded,
+                      isSelected: _alcoholStatus == '>=3/week',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _alcoholStatus = '>=3/week';
+                          _alcoholSubStep = 1;
+                          _clearStage2InlineErrors();
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    AnamnesisObsidianOptionCard(
+                      label: 'Prefer not to answer',
+                      leadingIcon: Icons.visibility_off_outlined,
+                      isSelected: _alcoholStatus == 'Prefer not to say',
+                      onTap: () {
+                        _clearError();
+                        setState(() {
+                          _alcoholStatus = 'Prefer not to say';
+                          _alcoholTypes.clear();
+                          _alcoholVolumes.clear();
+                          _alcoholCommentController.clear();
+                          _clearStage2InlineErrors();
+                        });
+                        vault.saveAnamnesis(
+                          'alcohol_status',
+                          'Prefer not to say',
+                        );
+                        vault.removeAnamnesisKeys([
+                          'alcohol_types',
+                          'alcohol_volumes',
+                          'alcohol_comment',
+                          'alcohol_type',
+                          'user_text_alcohol',
+                          'text_alcohol',
+                        ]);
+                        _nextPage();
+                      },
+                    ),
+                  ],
                 ),
-              ],
+              ),
+            ]
+          : [
+              AnamnesisSectionCard(
+                key: _alcTypesKey,
+                title: 'What do you usually drink?',
+                hasError: _alcTypesError != null,
+                errorText: _alcTypesError,
+                errorBadgeKey: const Key('alc_types_error_badge'),
+                flashOnError: true,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (int i = 0; i < _alcoholTypesOrder.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 10),
+                      Builder(
+                        builder: (context) {
+                          final type = _alcoholTypesOrder[i];
+                          final isSel = _alcoholTypes.contains(type);
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              AnamnesisObsidianOptionCard(
+                                label: type,
+                                isSelected: isSel,
+                                onTap: () {
+                                  _clearError();
+                                  setState(() {
+                                    _alcTypesError = null;
+                                    if (isSel) {
+                                      _alcoholTypes.remove(type);
+                                      _alcoholVolumes.remove(type);
+                                      if (_alcVolumeErrorType == type) {
+                                        _alcVolumeErrorType = null;
+                                        _alcVolumeError = null;
+                                      }
+                                    } else {
+                                      _alcoholTypes.add(type);
+                                    }
+                                  });
+                                },
+                              ),
+                              if (isSel)
+                                AnamnesisArgonSubpanel(
+                                  headerTag: 'PARAMETERS // SERVING VOLUME',
+                                  child: AnamnesisInlineValidationBox(
+                                    key: _alcVolumeKeys.putIfAbsent(
+                                      type,
+                                      () => GlobalKey(),
+                                    ),
+                                    hasError: _alcVolumeErrorType == type &&
+                                        _alcVolumeError != null,
+                                    errorText: _alcVolumeErrorType == type
+                                        ? _alcVolumeError
+                                        : null,
+                                    flashOnError: true,
+                                    child: Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: (volumePresets[type] ??
+                                              ['100 ml', '250 ml', '500 ml'])
+                                          .map((vol) {
+                                        final isVol =
+                                            _alcoholVolumes[type] == vol;
+                                        return AnamnesisObsidianChip(
+                                          label: vol,
+                                          isSelected: isVol,
+                                          onTap: () {
+                                            _clearError();
+                                            setState(() {
+                                              if (!isVol) {
+                                                _alcoholVolumes[type] = vol;
+                                                if (_alcVolumeErrorType ==
+                                                    type) {
+                                                  _alcVolumeErrorType = null;
+                                                  _alcVolumeError = null;
+                                                }
+                                              } else {
+                                                _alcoholVolumes.remove(type);
+                                              }
+                                            });
+                                          },
+                                        );
+                                      }).toList(),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              AnamnesisSectionCard(
+                child: AnamnesisObsidianInputWell(
+                  key: const Key('alc_comment_input'),
+                  controller: _alcoholCommentController,
+                  caption: 'NOTES OR COMMENTS (OPTIONAL)',
+                  hintText: 'Notes or comments (optional)',
+                  showClearAction: true,
+                  onClear: () => _clearVaultTextKeysIfPresent(vault, [
+                    'alcohol_comment',
+                    'user_text_alcohol',
+                    'text_alcohol',
+                  ]),
+                ),
+              ),
             ],
-          );
-        }),
+    );
+  }
 
-        const SizedBox(height: 12),
-        _buildClearableTextField(
-          controller: _alcoholCommentController,
-          decoration: const InputDecoration(
-            labelText: "Notes or comments (optional)",
-            labelStyle: TextStyle(color: Colors.white38),
-            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-          ),
-          onClear: () => _clearVaultTextKeysIfPresent(vault, ['alcohol_comment', 'user_text_alcohol', 'text_alcohol']),
-        ),
+  static const List<String> _specSubstanceOptions = [
+    'Cannabis / Marijuana',
+    'Stimulants',
+    'Non-prescribed sedatives',
+    'Non-prescribed opioids',
+    'Other psychoactive substances',
+    'Used in the past, not currently',
+  ];
 
-        const SizedBox(height: 20),
+  void _handleSpecFactorsNext() {
+    final vault = context.read<VaultService>();
+    FocusScope.of(context).unfocus();
 
-        _buildSelectableOption("Next ➡️", false, () {
-          if (_alcoholTypes.isEmpty) {
-            _showError("Please select at least one beverage type");
-            return;
-          }
+    final hasSubstanceSelected =
+        _substanceTypes.any((s) => _specSubstanceOptions.contains(s));
 
-          final orderedTypes = alcoholTypesList.where((t) => _alcoholTypes.contains(t)).toList();
-          final missingVolumeTypes = orderedTypes
-              .where((t) => (_alcoholVolumes[t] ?? '').trim().isEmpty)
-              .toList();
-          if (missingVolumeTypes.isNotEmpty) {
-            final drinkLabel = missingVolumeTypes.length == 1
-                ? "«${missingVolumeTypes.first}»"
-                : missingVolumeTypes.map((t) => "«$t»").join(', ');
-            _showError("Please select the average serving volume for $drinkLabel");
-            return;
-          }
+    if (_substanceTypes.isEmpty) {
+      _triggerStage2InlineError(
+        targetKey: _specTypesKey,
+        applyError: () =>
+            _specTypesError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-          _clearError();
-          _alcoholVolumes.removeWhere((k, _) => !_alcoholTypes.contains(k));
-          final activeVolumes = <String, dynamic>{
-            for (final t in orderedTypes) t: _alcoholVolumes[t]!,
-          };
+    if (hasSubstanceSelected && _substanceLastUse == null) {
+      _triggerStage2InlineError(
+        targetKey: _specLastUseKey,
+        applyError: () =>
+            _specLastUseError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-          vault.saveAnamnesis('alcohol_status', _alcoholStatus ?? 'Rarely');
-          vault.saveAnamnesis('alcohol_types', orderedTypes);
-          vault.saveAnamnesis('alcohol_volumes', activeVolumes);
-          vault.saveAnamnesis('alcohol_type', orderedTypes.first);
+    setState(_clearStage2InlineErrors);
+    _clearError();
 
-          final comment = _alcoholCommentController.text.trim();
-          if (comment.isNotEmpty) {
-            vault.saveAnamnesis('alcohol_comment', comment, userText: comment);
-            vault.saveAnamnesis('user_text_alcohol', comment);
-          } else {
-            vault.removeAnamnesisKeys(['alcohol_comment', 'user_text_alcohol', 'text_alcohol']);
-          }
+    vault.saveAnamnesis('substance_types', _substanceTypes.toList());
+    vault.saveAnamnesis('spec_factors', _substanceTypes.join(', '));
 
-          _nextPage();
-        }),
-      ],
-    ]);
+    if (hasSubstanceSelected) {
+      vault.saveAnamnesis('substance_last_use', _substanceLastUse);
+      final note = _substanceNotesController.text.trim();
+      if (note.isNotEmpty) {
+        vault.saveAnamnesis('substance_notes', note, userText: note);
+        vault.saveAnamnesis('user_text_spec_factors', note);
+      } else {
+        vault.removeAnamnesisKeys([
+          'substance_notes',
+          'user_text_spec_factors',
+          'text_spec_factors',
+        ]);
+      }
+    } else {
+      vault.removeAnamnesisKeys([
+        'substance_last_use',
+        'substance_notes',
+        'user_text_spec_factors',
+        'text_spec_factors',
+      ]);
+    }
+
+    _nextPage();
   }
 
   Widget _stepSpecFactors() {
     final vault = context.read<VaultService>();
-
-    const substanceOptions = [
-      'Cannabis / Marijuana',
-      'Stimulants',
-      'Non-prescribed sedatives',
-      'Non-prescribed opioids',
-      'Other psychoactive substances',
-      'Used in the past, not currently',
-    ];
 
     const lastUseOptions = [
       'Less than 7 days ago',
@@ -2653,107 +3959,227 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'Prefer not to say',
     ];
 
-    final hasSubstanceSelected = _substanceTypes.any((s) => substanceOptions.contains(s));
+    final selectedSubstances = _specSubstanceOptions
+        .where((s) => _substanceTypes.contains(s))
+        .toList();
+    final hasSubstanceSelected = selectedSubstances.isNotEmpty;
 
-    return _wrapper(children: [
-      _buildTitle("Additional Health Factors 🛡️"),
-      _buildSubtitle("«Certain substances can affect sleep, heart rate, blood pressure, and lab results. You may choose Prefer not to answer.»"),
-
-      ...substanceOptions.map((sub) {
-        final isSel = _substanceTypes.contains(sub);
-        return _buildSelectableOption(sub, isSel, () {
-          setState(() {
-            _substanceTypes.remove('None');
-            _substanceTypes.remove('Prefer not to say');
-            _substanceTypes.remove('Не употребляю');
-            _substanceTypes.remove('Предпочитаю не отвечать');
-            if (isSel) {
-              _substanceTypes.remove(sub);
-            } else {
-              _substanceTypes.add(sub);
-            }
-          });
-        });
-      }),
-
-      _buildSelectableOption("🚫 None (I do not use any)", _substanceTypes.contains('None'), () {
-        _clearError();
-        setState(() {
-          _substanceTypes.clear();
-          _substanceTypes.add('None');
-          _substanceLastUse = null;
-          _substanceNotesController.clear();
-        });
-        vault.removeAnamnesisKeys(['substance_last_use', 'substance_notes', 'user_text_spec_factors', 'text_spec_factors']);
-      }),
-
-      _buildSelectableOption("🤐 Prefer not to answer", _substanceTypes.contains('Prefer not to say'), () {
-        _clearError();
-        setState(() {
-          _substanceTypes.clear();
-          _substanceTypes.add('Prefer not to say');
-          _substanceLastUse = null;
-          _substanceNotesController.clear();
-        });
-        vault.removeAnamnesisKeys(['substance_last_use', 'substance_notes', 'user_text_spec_factors', 'text_spec_factors']);
-      }),
-
-      if (hasSubstanceSelected) ...[
-        const SizedBox(height: 16),
-        const Text("When was the last time?", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 8),
-        ...lastUseOptions.map((opt) => _buildSelectableOption(opt, _substanceLastUse == opt, () {
-          setState(() => _substanceLastUse = opt);
-        })),
-
-        const SizedBox(height: 10),
-        _buildClearableTextField(
-          controller: _substanceNotesController,
-          decoration: const InputDecoration(
-            labelText: "Notes or comments (optional)",
-            labelStyle: TextStyle(color: Colors.white38),
-            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-          ),
-          onClear: () => _clearVaultTextKeysIfPresent(
-            vault,
-            ['substance_notes', 'user_text_spec_factors', 'text_spec_factors'],
+    return AnamnesisObsidianStepContainer(
+      title: 'Additional Health Factors',
+      subtitle:
+          '«Certain substances can affect sleep, heart rate, blood pressure, and lab results. You may choose Prefer not to answer.»',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('spec_factors_next_button'),
+        label: 'NEXT',
+        onPressed: _handleSpecFactorsNext,
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _specTypesKey,
+          title: 'Exposure / substance screening:',
+          hasError: _specTypesError != null,
+          errorText: _specTypesError,
+          errorBadgeKey: const Key('spec_types_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < _specSubstanceOptions.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: _specSubstanceOptions[i],
+                  isSelected:
+                      _substanceTypes.contains(_specSubstanceOptions[i]),
+                  onTap: () {
+                    final sub = _specSubstanceOptions[i];
+                    final isSel = _substanceTypes.contains(sub);
+                    setState(() {
+                      _specTypesError = null;
+                      _substanceTypes.remove('None');
+                      _substanceTypes.remove('Prefer not to say');
+                      _substanceTypes.remove('Не употребляю');
+                      _substanceTypes.remove('Предпочитаю не отвечать');
+                      if (isSel) {
+                        _substanceTypes.remove(sub);
+                        if (!_substanceTypes
+                            .any((s) => _specSubstanceOptions.contains(s))) {
+                          _specLastUseError = null;
+                        }
+                      } else {
+                        _substanceTypes.add(sub);
+                      }
+                    });
+                  },
+                ),
+              ],
+              if (hasSubstanceSelected) ...[
+                AnamnesisArgonSubpanel(
+                  headerTag: 'PARAMETERS // LAST EXPOSURE (SHARED)',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Applies to selected (${selectedSubstances.length}): ${selectedSubstances.join(', ')}',
+                        key: const Key('spec_shared_factors_summary'),
+                        style: const TextStyle(
+                          color: AegisAnamnesisTokens.textSecondary,
+                          fontSize: 12.5,
+                          height: 1.35,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      AnamnesisInlineValidationBox(
+                        key: _specLastUseKey,
+                        title: 'When was the last time?',
+                        hasError: _specLastUseError != null,
+                        errorText: _specLastUseError,
+                        errorBadgeKey: const Key('spec_last_use_error_badge'),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (int i = 0; i < lastUseOptions.length; i++) ...[
+                              if (i > 0) const SizedBox(height: 10),
+                              AnamnesisObsidianOptionCard(
+                                label: lastUseOptions[i],
+                                isSelected:
+                                    _substanceLastUse == lastUseOptions[i],
+                                compact: true,
+                                onTap: () => setState(() {
+                                  _substanceLastUse = lastUseOptions[i];
+                                  _specLastUseError = null;
+                                }),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      AnamnesisObsidianInputWell(
+                        key: const Key('spec_notes_input'),
+                        controller: _substanceNotesController,
+                        caption: 'NOTES OR COMMENTS (OPTIONAL)',
+                        hintText: 'Notes or comments (optional)',
+                        showClearAction: true,
+                        onClear: () => _clearVaultTextKeysIfPresent(vault, [
+                          'substance_notes',
+                          'user_text_spec_factors',
+                          'text_spec_factors',
+                        ]),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              AnamnesisObsidianOptionCard(
+                label: 'None (I do not use any)',
+                leadingIcon: Icons.block_rounded,
+                isSelected: _substanceTypes.contains('None'),
+                onTap: () {
+                  _clearError();
+                  setState(() {
+                    _substanceTypes.clear();
+                    _substanceTypes.add('None');
+                    _substanceLastUse = null;
+                    _substanceNotesController.clear();
+                    _specTypesError = null;
+                    _specLastUseError = null;
+                  });
+                  vault.removeAnamnesisKeys([
+                    'substance_last_use',
+                    'substance_notes',
+                    'user_text_spec_factors',
+                    'text_spec_factors',
+                  ]);
+                },
+              ),
+              const SizedBox(height: 10),
+              AnamnesisObsidianOptionCard(
+                label: 'Prefer not to answer',
+                leadingIcon: Icons.visibility_off_outlined,
+                isSelected: _substanceTypes.contains('Prefer not to say'),
+                onTap: () {
+                  _clearError();
+                  setState(() {
+                    _substanceTypes.clear();
+                    _substanceTypes.add('Prefer not to say');
+                    _substanceLastUse = null;
+                    _substanceNotesController.clear();
+                    _specTypesError = null;
+                    _specLastUseError = null;
+                  });
+                  vault.removeAnamnesisKeys([
+                    'substance_last_use',
+                    'substance_notes',
+                    'user_text_spec_factors',
+                    'text_spec_factors',
+                  ]);
+                },
+              ),
+            ],
           ),
         ),
       ],
+    );
+  }
 
-      const SizedBox(height: 20),
+  void _handleSleepNext() {
+    final vault = context.read<VaultService>();
+    FocusScope.of(context).unfocus();
 
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_substanceTypes.isEmpty) {
-          _showError("Please select an option, or choose «None» / «Prefer not to answer»");
-          return;
-        }
-        if (hasSubstanceSelected && _substanceLastUse == null) {
-          _showError("Please specify when the last use occurred");
-          return;
-        }
+    if (_sleepDuration == null) {
+      _triggerStage2InlineError(
+        targetKey: _sleepDurationKey,
+        applyError: () =>
+            _sleepDurationError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
+    if (_sleepQuality == null) {
+      _triggerStage2InlineError(
+        targetKey: _sleepQualityKey,
+        applyError: () =>
+            _sleepQualityError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
+    if (_selectedSleepSymptoms.isEmpty) {
+      _triggerStage2InlineError(
+        targetKey: _sleepSymptomsKey,
+        applyError: () =>
+            _sleepSymptomsError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
+    if (_sleepSchedule == null) {
+      _triggerStage2InlineError(
+        targetKey: _sleepScheduleKey,
+        applyError: () =>
+            _sleepScheduleError = AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
 
-        _clearError();
+    setState(_clearStage2InlineErrors);
+    _clearError();
 
-        vault.saveAnamnesis('substance_types', _substanceTypes.toList());
-        vault.saveAnamnesis('spec_factors', _substanceTypes.join(', '));
+    vault.saveAnamnesis('sleep_duration', _sleepDuration);
+    vault.saveAnamnesis('sleep_quality', _sleepQuality);
+    vault.saveAnamnesis('sleep_symptoms', _selectedSleepSymptoms.toList());
+    vault.saveAnamnesis('sleep_schedule', _sleepSchedule);
 
-        if (hasSubstanceSelected) {
-          vault.saveAnamnesis('substance_last_use', _substanceLastUse);
-          final note = _substanceNotesController.text.trim();
-          if (note.isNotEmpty) {
-            vault.saveAnamnesis('substance_notes', note, userText: note);
-            vault.saveAnamnesis('user_text_spec_factors', note);
-          } else {
-            vault.removeAnamnesisKeys(['substance_notes', 'user_text_spec_factors', 'text_spec_factors']);
-          }
-        } else {
-          vault.removeAnamnesisKeys(['substance_last_use', 'substance_notes', 'user_text_spec_factors', 'text_spec_factors']);
-        }
+    final note = _sleepNotesController.text.trim();
+    if (note.isNotEmpty) {
+      vault.saveAnamnesis('sleep_schedule_notes', note, userText: note);
+      vault.saveAnamnesis('user_text_sleep', note);
+    } else {
+      vault.removeAnamnesisKeys([
+        'sleep_schedule_notes',
+        'user_text_sleep',
+        'text_sleep',
+      ]);
+    }
 
-        _nextPage();
-      }),
-    ]);
+    _nextPage();
   }
 
   Widget _stepSleep() {
@@ -2788,126 +4214,145 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'Irregular / Jet lag',
     ];
 
-    return _wrapper(children: [
-      _buildTitle("Sleep 🌙"),
-      _buildSubtitle("«Restorative sleep is essential for hormonal balance, cellular repair, and cardiovascular health.»"),
-
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Average sleep duration per night:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
+    return AnamnesisObsidianStepContainer(
+      title: 'Sleep',
+      subtitle:
+          '«Restorative sleep is essential for hormonal balance, cellular repair, and cardiovascular health.»',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('sleep_next_button'),
+        label: 'NEXT',
+        onPressed: _handleSleepNext,
       ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: durationOptions.map((opt) {
-          final isSel = _sleepDuration == opt;
-          return ChoiceChip(
-            label: Text(opt, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-            selected: isSel,
-            selectedColor: Colors.greenAccent,
-            backgroundColor: Colors.white12,
-            onSelected: (val) => setState(() => _sleepDuration = opt),
-          );
-        }).toList(),
-      ),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Overall sleep quality:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...qualityOptions.map((q) => _buildSelectableOption(q, _sleepQuality == q, () {
-        setState(() => _sleepQuality = q);
-      })),
-
-      const SizedBox(height: 16),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Sleep symptoms / disturbances:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...symptomOptions.map((sym) {
-        final isSel = _selectedSleepSymptoms.contains(sym);
-        return _buildSelectableOption(sym, isSel, () {
-          setState(() {
-            if (sym == 'None of the above') {
-              _selectedSleepSymptoms.clear();
-              _selectedSleepSymptoms.add('None of the above');
-            } else {
-              _selectedSleepSymptoms.remove('None of the above');
-              if (isSel) {
-                _selectedSleepSymptoms.remove(sym);
-              } else {
-                _selectedSleepSymptoms.add(sym);
-              }
-            }
-          });
-        });
-      }),
-
-      const SizedBox(height: 16),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Sleep schedule regularity:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...scheduleOptions.map((sch) => _buildSelectableOption(sch, _sleepSchedule == sch, () {
-        setState(() => _sleepSchedule = sch);
-      })),
-
-      const SizedBox(height: 12),
-      _buildClearableTextField(
-        controller: _sleepNotesController,
-        decoration: const InputDecoration(
-          labelText: "Sleep notes or comments (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+      children: [
+        AnamnesisSectionCard(
+          key: _sleepDurationKey,
+          title: 'Average sleep duration per night:',
+          hasError: _sleepDurationError != null,
+          errorText: _sleepDurationError,
+          errorBadgeKey: const Key('sleep_duration_error_badge'),
+          flashOnError: true,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: durationOptions.map((opt) {
+              return AnamnesisObsidianChip(
+                label: opt,
+                isSelected: _sleepDuration == opt,
+                onTap: () => setState(() {
+                  _sleepDuration = opt;
+                  _sleepDurationError = null;
+                }),
+              );
+            }).toList(),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(
-          vault,
-          ['sleep_schedule_notes', 'user_text_sleep', 'text_sleep'],
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _sleepQualityKey,
+          title: 'Overall sleep quality:',
+          hasError: _sleepQualityError != null,
+          errorText: _sleepQualityError,
+          errorBadgeKey: const Key('sleep_quality_error_badge'),
+          flashOnError: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < qualityOptions.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: qualityOptions[i],
+                  isSelected: _sleepQuality == qualityOptions[i],
+                  onTap: () => setState(() {
+                    _sleepQuality = qualityOptions[i];
+                    _sleepQualityError = null;
+                  }),
+                ),
+              ],
+            ],
+          ),
         ),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_sleepDuration == null) {
-          _showError("Please select your average sleep duration");
-          return;
-        }
-        if (_sleepQuality == null) {
-          _showError("Please select your sleep quality");
-          return;
-        }
-        if (_selectedSleepSymptoms.isEmpty) {
-          _showError("Please select sleep symptoms or «None of the above»");
-          return;
-        }
-        if (_sleepSchedule == null) {
-          _showError("Please select your sleep schedule");
-          return;
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('sleep_duration', _sleepDuration);
-        vault.saveAnamnesis('sleep_quality', _sleepQuality);
-        vault.saveAnamnesis('sleep_symptoms', _selectedSleepSymptoms.toList());
-        vault.saveAnamnesis('sleep_schedule', _sleepSchedule);
-
-        final note = _sleepNotesController.text.trim();
-        if (note.isNotEmpty) {
-          vault.saveAnamnesis('sleep_schedule_notes', note, userText: note);
-          vault.saveAnamnesis('user_text_sleep', note);
-        } else {
-          vault.removeAnamnesisKeys(['sleep_schedule_notes', 'user_text_sleep', 'text_sleep']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _sleepSymptomsKey,
+          title: 'Sleep symptoms / disturbances:',
+          hasError: _sleepSymptomsError != null,
+          errorText: _sleepSymptomsError,
+          errorBadgeKey: const Key('sleep_symptoms_error_badge'),
+          flashOnError: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < symptomOptions.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: symptomOptions[i],
+                  isSelected:
+                      _selectedSleepSymptoms.contains(symptomOptions[i]),
+                  onTap: () {
+                    final sym = symptomOptions[i];
+                    final isSel = _selectedSleepSymptoms.contains(sym);
+                    setState(() {
+                      _sleepSymptomsError = null;
+                      if (sym == 'None of the above') {
+                        _selectedSleepSymptoms.clear();
+                        _selectedSleepSymptoms.add('None of the above');
+                      } else {
+                        _selectedSleepSymptoms.remove('None of the above');
+                        if (isSel) {
+                          _selectedSleepSymptoms.remove(sym);
+                        } else {
+                          _selectedSleepSymptoms.add(sym);
+                        }
+                      }
+                    });
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _sleepScheduleKey,
+          title: 'Sleep schedule regularity:',
+          hasError: _sleepScheduleError != null,
+          errorText: _sleepScheduleError,
+          errorBadgeKey: const Key('sleep_schedule_error_badge'),
+          flashOnError: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < scheduleOptions.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                AnamnesisObsidianOptionCard(
+                  label: scheduleOptions[i],
+                  isSelected: _sleepSchedule == scheduleOptions[i],
+                  onTap: () => setState(() {
+                    _sleepSchedule = scheduleOptions[i];
+                    _sleepScheduleError = null;
+                  }),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          child: AnamnesisObsidianInputWell(
+            key: const Key('sleep_notes_input'),
+            controller: _sleepNotesController,
+            caption: 'SLEEP NOTES OR COMMENTS (OPTIONAL)',
+            hintText: 'Sleep notes or comments (optional)',
+            showClearAction: true,
+            onClear: () => _clearVaultTextKeysIfPresent(vault, [
+              'sleep_schedule_notes',
+              'user_text_sleep',
+              'text_sleep',
+            ]),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _stepDiet() {
@@ -2954,413 +4399,692 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'Daily',
     ];
 
-    return _wrapper(children: [
-      _buildTitle("Your Diet 🍽️"),
-      _buildSubtitle("«Your nutritional pattern directly influences metabolic rate, lipid panels, and microbiome resilience.»"),
-
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Primary diet pattern:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...dietTypeOptions.map((type) => _buildSelectableOption(type, _dietType == type, () {
-        setState(() {
-          _dietType = type;
-          if (type == 'Vegan') {
-            _dietStaples.removeWhere((s) => ['Meat and poultry', 'Fish and seafood', 'Dairy products', 'Eggs'].contains(s));
-          } else if (type == 'Vegetarian') {
-            _dietStaples.removeWhere((s) => ['Meat and poultry', 'Fish and seafood'].contains(s));
-          } else if (type == 'Pescatarian') {
-            _dietStaples.removeWhere((s) => s == 'Meat and poultry');
+    return AnamnesisObsidianStepContainer(
+      key: const Key('diet_step_container'),
+      title: 'Your Diet',
+      subtitle:
+          'Your nutritional pattern directly influences metabolic rate, lipid panels, and microbiome resilience.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('diet_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_dietType == null) {
+            _triggerStage3InlineError(
+              targetKey: _dietTypeKey,
+              applyError: () =>
+                  _dietTypeError = 'Please select your primary diet pattern',
+            );
+            return;
           }
-        });
-      })),
+          if (_dietType == 'Special diet / Other' &&
+              _dietCustomDetailsController.text.trim().isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _dietCustomKey,
+              applyError: () =>
+                  _dietCustomError = 'Please specify your diet details',
+            );
+            return;
+          }
+          if (_dietMealsPerDay == null) {
+            _triggerStage3InlineError(
+              targetKey: _dietMealsKey,
+              applyError: () =>
+                  _dietMealsError = 'Please select your daily meal frequency',
+            );
+            return;
+          }
+          if (_dietSnacksPerDay == null) {
+            _triggerStage3InlineError(
+              targetKey: _dietSnacksKey,
+              applyError: () =>
+                  _dietSnacksError = 'Please select your snack frequency',
+            );
+            return;
+          }
+          if (_dietStaples.isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _dietStaplesKey,
+              applyError: () =>
+                  _dietStaplesError = 'Please select at least one core staple',
+            );
+            return;
+          }
 
-      if (_dietType == 'Special diet / Other') ...[
-        const SizedBox(height: 8),
-        _buildClearableTextField(
-          controller: _dietCustomDetailsController,
-          decoration: const InputDecoration(
-            labelText: "Please specify your diet details (required)",
-            labelStyle: TextStyle(color: Colors.orangeAccent),
-            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.orangeAccent)),
-          ),
-          onClear: () => _clearVaultTextKeysIfPresent(vault, ['diet_custom_details']),
-        ),
-      ],
+          if (_dietType == 'Vegan') {
+            final invalid = _dietStaples
+                .where(
+                  (s) => [
+                    'Meat and poultry',
+                    'Fish and seafood',
+                    'Dairy products',
+                    'Eggs',
+                  ].contains(s),
+                )
+                .toList();
+            if (invalid.isNotEmpty) {
+              _triggerStage3InlineError(
+                targetKey: _dietStaplesKey,
+                applyError: () => _dietStaplesError =
+                    'Vegan diet cannot include animal products: ${invalid.join(', ')}',
+              );
+              return;
+            }
+          } else if (_dietType == 'Vegetarian') {
+            final invalid = _dietStaples
+                .where(
+                  (s) => ['Meat and poultry', 'Fish and seafood'].contains(s),
+                )
+                .toList();
+            if (invalid.isNotEmpty) {
+              _triggerStage3InlineError(
+                targetKey: _dietStaplesKey,
+                applyError: () => _dietStaplesError =
+                    'Vegetarian diet cannot include: ${invalid.join(', ')}',
+              );
+              return;
+            }
+          } else if (_dietType == 'Pescatarian') {
+            if (_dietStaples.contains('Meat and poultry')) {
+              _triggerStage3InlineError(
+                targetKey: _dietStaplesKey,
+                applyError: () => _dietStaplesError =
+                    'Pescatarian diet cannot include meat and poultry',
+              );
+              return;
+            }
+          }
 
-      const SizedBox(height: 20),
-      Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: _hasExcludedFoods ? Colors.orangeAccent.withOpacity(0.5) : Colors.white12),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text("I avoid specific foods or ingredients (allergies, intolerances)", style: TextStyle(color: Colors.white, fontSize: 14)),
-              value: _hasExcludedFoods,
-              activeColor: Colors.orangeAccent,
-              onChanged: (val) {
-                setState(() {
-                  _hasExcludedFoods = val ?? false;
-                  if (!_hasExcludedFoods) {
-                    _excludedFoodsCollapsed = false;
-                    _excludedFoodsController.clear();
-                  } else {
-                    _excludedFoodsCollapsed = false;
-                  }
-                });
+          if (_hasExcludedFoods &&
+              _excludedFoodsController.text.trim().isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _dietExcludedKey,
+              applyError: () {
+                _excludedFoodsCollapsed = false;
+                _dietExcludedError =
+                    'Please specify the foods you avoid or uncheck the excluded foods option';
               },
-            ),
-            if (_hasExcludedFoods) ...[
-              if (!_excludedFoodsCollapsed) ...[
-                _buildClearableTextField(
-                  controller: _excludedFoodsController,
-                  decoration: const InputDecoration(
-                    hintText: "E.g., gluten, lactose, peanuts, shellfish",
-                    hintStyle: TextStyle(color: Colors.white38),
-                    enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                  ),
-                  onClear: () => _clearVaultTextKeysIfPresent(vault, ['diet_excluded_foods_text']),
+            );
+            return;
+          }
+
+          if (_dietOccasionalFoods.isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _dietOccasionalKey,
+              applyError: () => _dietOccasionalError =
+                  'Please select occasional foods or «None of the above»',
+            );
+            return;
+          }
+
+          if (!_dietOccasionalFoods.contains('None of the above')) {
+            for (final prod in _dietOccasionalFoods) {
+              if (_dietFoodFrequencies[prod] == null ||
+                  _dietFoodFrequencies[prod]!.isEmpty) {
+                _triggerStage3InlineError(
+                  targetKey: _dietOccasionalKey,
+                  applyError: () {
+                    _activeOccasionalFood = prod;
+                    _dietOccasionalError =
+                        'Please select consumption frequency for «$prod»';
+                  },
+                );
+                return;
+              }
+            }
+          }
+
+          _clearError();
+          setState(_clearStage3InlineErrors);
+
+          vault.saveAnamnesis('diet_types', _dietType);
+          if (_dietType == 'Special diet / Other') {
+            vault.saveAnamnesis(
+              'diet_custom_details',
+              _dietCustomDetailsController.text.trim(),
+            );
+          } else {
+            vault.removeAnamnesisKeys(['diet_custom_details']);
+          }
+
+          vault.saveAnamnesis('diet_meals_per_day', _dietMealsPerDay);
+          vault.saveAnamnesis('diet_snacks_per_day', _dietSnacksPerDay);
+          vault.saveAnamnesis('diet_staples', _dietStaples.toList());
+          vault.saveAnamnesis(
+            'diet_occasional_foods',
+            _dietOccasionalFoods.toList(),
+          );
+          vault.saveAnamnesis('diet_food_frequencies', _dietFoodFrequencies);
+
+          final excludedText = _excludedFoodsController.text.trim();
+          if (_hasExcludedFoods && excludedText.isNotEmpty) {
+            vault.saveAnamnesis('diet_excluded_foods_text', excludedText);
+          } else {
+            vault.removeAnamnesisKeys(['diet_excluded_foods_text']);
+          }
+
+          final dayDesc = _dietDayDescriptionController.text.trim();
+          if (dayDesc.isNotEmpty) {
+            vault.saveAnamnesis(
+              'diet_day_description',
+              dayDesc,
+              userText: dayDesc,
+            );
+          } else {
+            vault.removeAnamnesisKeys([
+              'diet_day_description',
+              'text_diet_day',
+            ]);
+          }
+
+          vault.saveAnamnesis(
+            'diet_habits',
+            '$_dietMealsPerDay meals, $_dietSnacksPerDay snacks/day; ${_dietStaples.join(", ")}',
+          );
+
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _dietTypeKey,
+          title: 'Primary diet pattern:',
+          hasError: _dietTypeError != null,
+          errorText: _dietTypeError,
+          errorBadgeKey: const Key('diet_type_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < dietTypeOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: dietTypeOptions[i],
+                  isSelected: _dietType == dietTypeOptions[i],
+                  onTap: () => setState(() {
+                    final type = dietTypeOptions[i];
+                    _dietType = type;
+                    _dietTypeError = null;
+                    _dietStaplesError = null;
+                    if (type != 'Special diet / Other') {
+                      _dietCustomError = null;
+                    }
+                    if (type == 'Vegan') {
+                      _dietStaples.removeWhere(
+                        (s) => [
+                          'Meat and poultry',
+                          'Fish and seafood',
+                          'Dairy products',
+                          'Eggs',
+                        ].contains(s),
+                      );
+                    } else if (type == 'Vegetarian') {
+                      _dietStaples.removeWhere(
+                        (s) => [
+                          'Meat and poultry',
+                          'Fish and seafood',
+                        ].contains(s),
+                      );
+                    } else if (type == 'Pescatarian') {
+                      _dietStaples.removeWhere((s) => s == 'Meat and poultry');
+                    }
+                  }),
                 ),
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                    onPressed: () {
-                      if (_excludedFoodsController.text.trim().isEmpty) {
-                        _showError("Please list the foods you avoid or uncheck the option");
-                        return;
-                      }
-                      _clearError();
-                      setState(() {
-                        _excludedFoodsCollapsed = true;
-                      });
-                    },
-                    child: const Text("Save and collapse", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
+                if (i < dietTypeOptions.length - 1) const SizedBox(height: 10),
+              ],
+              if (_dietType == 'Special diet / Other') ...[
+                const SizedBox(height: 8),
+                AnamnesisArgonSubpanel(
+                  headerTag: 'CUSTOM DIET DETAILS',
+                  showConnectorStem: true,
+                  child: AnamnesisInlineValidationBox(
+                    key: _dietCustomKey,
+                    hasError: _dietCustomError != null,
+                    errorText: _dietCustomError,
+                    errorBadgeKey: const Key('diet_custom_error_badge'),
+                    padding: EdgeInsets.zero,
+                    child: AnamnesisObsidianInputWell(
+                      controller: _dietCustomDetailsController,
+                      caption: 'SPECIFY DIET DETAILS (REQUIRED)',
+                      hintText: 'Please specify your diet details (required)',
+                      showClearAction: true,
+                      hasError: _dietCustomError != null,
+                      onChanged: (_) {
+                        if (_dietCustomError != null) {
+                          setState(() => _dietCustomError = null);
+                        }
+                      },
+                      onClear: () => setState(() {
+                        _dietCustomError = null;
+                        _clearVaultTextKeysIfPresent(
+                          vault,
+                          ['diet_custom_details'],
+                        );
+                      }),
+                    ),
                   ),
-                ),
-              ] else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        "Excluded: ${_excludedFoodsController.text.trim().isEmpty ? 'None specified' : _excludedFoodsController.text.trim()}",
-                        style: const TextStyle(color: Colors.orangeAccent, fontSize: 13),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => setState(() => _excludedFoodsCollapsed = false),
-                      child: const Text("Edit / Expand", style: TextStyle(color: Colors.greenAccent)),
-                    ),
-                  ],
                 ),
               ],
             ],
-          ],
+          ),
         ),
-      ),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Main meals per day:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: mealOptions.map((m) {
-          final isSel = _dietMealsPerDay == m;
-          return ChoiceChip(
-            label: Text(m, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-            selected: isSel,
-            selectedColor: Colors.greenAccent,
-            backgroundColor: Colors.white12,
-            onSelected: (val) => setState(() => _dietMealsPerDay = m),
-          );
-        }).toList(),
-      ),
-
-      const SizedBox(height: 16),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Snacks per day:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: snackOptions.map((s) {
-          final isSel = _dietSnacksPerDay == s;
-          return ChoiceChip(
-            label: Text(s, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-            selected: isSel,
-            selectedColor: Colors.greenAccent,
-            backgroundColor: Colors.white12,
-            onSelected: (val) => setState(() => _dietSnacksPerDay = s),
-          );
-        }).toList(),
-      ),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Core staples in your regular diet:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...stapleOptions.map((staple) {
-        final isSel = _dietStaples.contains(staple);
-        return _buildSelectableOption(staple, isSel, () {
-          if (!isSel) {
-            if (_dietType == 'Vegan' && ['Meat and poultry', 'Fish and seafood', 'Dairy products', 'Eggs'].contains(staple)) {
-              _showError("Vegan diet is incompatible with animal products ($staple)");
-              return;
-            }
-            if (_dietType == 'Vegetarian' && ['Meat and poultry', 'Fish and seafood'].contains(staple)) {
-              _showError("Vegetarian diet is incompatible with $staple");
-              return;
-            }
-            if (_dietType == 'Pescatarian' && staple == 'Meat and poultry') {
-              _showError("Pescatarian diet is incompatible with meat and poultry");
-              return;
-            }
-          }
-          _clearError();
-          setState(() {
-            if (isSel) {
-              _dietStaples.remove(staple);
-            } else {
-              _dietStaples.add(staple);
-            }
-          });
-        });
-      }),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Occasional or indulgence foods:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...occasionalOptions.map((prod) {
-        if (prod == 'None of the above') {
-          final isNoneSel = _dietOccasionalFoods.contains('None of the above');
-          return _buildSelectableOption(prod, isNoneSel, () {
-            setState(() {
-              _dietOccasionalFoods.clear();
-              _dietFoodFrequencies.clear();
-              _activeOccasionalFood = null;
-              if (!isNoneSel) {
-                _dietOccasionalFoods.add('None of the above');
-              }
-            });
-          });
-        }
-
-        final isSel = _dietOccasionalFoods.contains(prod);
-        final isActive = _activeOccasionalFood == prod;
-        final selectedFreq = _dietFoodFrequencies[prod];
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildMatryoshkaCardHeader(
-              checkboxKey: ValueKey('occasional_checkbox_$prod'),
-              label: prod,
-              isSelected: isSel,
-              onToggleCheckbox: () {
-                _clearError();
-                setState(() {
-                  _dietOccasionalFoods.remove('None of the above');
-                  if (isSel) {
-                    _dietOccasionalFoods.remove(prod);
-                    _dietFoodFrequencies.remove(prod);
-                    if (_activeOccasionalFood == prod) _activeOccasionalFood = null;
-                  } else {
-                    _dietOccasionalFoods.add(prod);
-                    _activeOccasionalFood = prod;
-                  }
-                });
-              },
-              onTapTitle: () {
-                _clearError();
-                setState(() {
-                  _dietOccasionalFoods.remove('None of the above');
-                  if (!isSel) {
-                    _dietOccasionalFoods.add(prod);
-                    _activeOccasionalFood = prod;
-                  } else {
-                    _activeOccasionalFood = isActive ? null : prod;
-                  }
-                });
-              },
-            ),
-            if (isSel && isActive) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dietExcludedKey,
+          hasError: _dietExcludedError != null,
+          errorText: _dietExcludedError,
+          errorBadgeKey: const Key('diet_excluded_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              InkWell(
+                onTap: () {
+                  setState(() {
+                    _hasExcludedFoods = !_hasExcludedFoods;
+                    _dietExcludedError = null;
+                    if (!_hasExcludedFoods) {
+                      _excludedFoodsCollapsed = false;
+                      _excludedFoodsController.clear();
+                    } else {
+                      _excludedFoodsCollapsed = false;
+                    }
+                  });
+                },
+                borderRadius: BorderRadius.circular(10),
+                child: Row(
                   children: [
-                    const Text("How often do you eat this?", style: TextStyle(color: Colors.orangeAccent, fontSize: 13, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: freqOptions.map((freq) {
-                        final isFreqSel = _dietFoodFrequencies[prod] == freq;
-                        return ChoiceChip(
-                          label: Text(freq, style: TextStyle(color: isFreqSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isFreqSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (val) {
+                    Checkbox(
+                      value: _hasExcludedFoods,
+                      activeColor: AegisAnamnesisTokens.bioCyan,
+                      checkColor: AegisAnamnesisTokens.ctaDarkText,
+                      side: BorderSide(
+                        color: _hasExcludedFoods
+                            ? AegisAnamnesisTokens.bioCyan
+                            : AegisAnamnesisTokens.textMuted,
+                        width: 1.5,
+                      ),
+                      onChanged: (val) {
+                        setState(() {
+                          _hasExcludedFoods = val ?? false;
+                          _dietExcludedError = null;
+                          if (!_hasExcludedFoods) {
+                            _excludedFoodsCollapsed = false;
+                            _excludedFoodsController.clear();
+                          } else {
+                            _excludedFoodsCollapsed = false;
+                          }
+                        });
+                      },
+                    ),
+                    const Expanded(
+                      child: Text(
+                        'I avoid specific foods or ingredients (allergies, intolerances)',
+                        style: TextStyle(
+                          color: AegisAnamnesisTokens.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_hasExcludedFoods) ...[
+                if (!_excludedFoodsCollapsed)
+                  AnamnesisArgonSubpanel(
+                    headerTag: 'EXCLUDED FOODS',
+                    showConnectorStem: true,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        AnamnesisObsidianInputWell(
+                          controller: _excludedFoodsController,
+                          hintText: 'E.g., gluten, lactose, peanuts, shellfish',
+                          showClearAction: false,
+                          hasError: _dietExcludedError != null,
+                          onChanged: (_) => setState(() {
+                            _dietExcludedError = null;
+                          }),
+                        ),
+                        const SizedBox(height: 12),
+                        AnamnesisObsidianSaveClearRow(
+                          saveLabel: 'Save and collapse',
+                          canSave:
+                              _excludedFoodsController.text.trim().isNotEmpty,
+                          showClear:
+                              _excludedFoodsController.text.isNotEmpty,
+                          onClear: () {
+                            _excludedFoodsController.clear();
+                            _clearVaultTextKeysIfPresent(
+                              vault,
+                              ['diet_excluded_foods_text'],
+                            );
                             setState(() {
-                              _dietFoodFrequencies[prod] = freq;
-                              _activeOccasionalFood = null;
+                              _dietExcludedError = null;
                             });
                           },
+                          onSave: () {
+                            setState(() {
+                              _excludedFoodsCollapsed = true;
+                              _dietExcludedError = null;
+                            });
+                          },
+                        ),
+                      ],
+                    ),
+                  )
+                else ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          AegisAnamnesisTokens.glassSelectedStart,
+                          AegisAnamnesisTokens.glassSelectedEnd,
+                        ],
+                      ),
+                      border: Border.all(
+                        color: AegisAnamnesisTokens.argonBorder,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.no_food_outlined,
+                          size: 16,
+                          color: AegisAnamnesisTokens.stepHeaderCyan,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            "Excluded: ${_excludedFoodsController.text.trim().isEmpty ? 'None specified' : _excludedFoodsController.text.trim()}",
+                            style: const TextStyle(
+                              color: AegisAnamnesisTokens.stepHeaderCyan,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: () => setState(() {
+                            _excludedFoodsCollapsed = false;
+                            _dietExcludedError = null;
+                          }),
+                          borderRadius: BorderRadius.circular(8),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.edit_outlined,
+                                  size: 14,
+                                  color: AegisAnamnesisTokens.secondaryCyan,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Edit / Expand',
+                                  style: TextStyle(
+                                    color: AegisAnamnesisTokens.secondaryCyan,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dietMealsKey,
+          title: 'Main meals per day:',
+          hasError: _dietMealsError != null,
+          errorText: _dietMealsError,
+          errorBadgeKey: const Key('diet_meals_error_badge'),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: mealOptions.map((m) {
+              return AnamnesisObsidianChip(
+                label: m,
+                isSelected: _dietMealsPerDay == m,
+                onTap: () => setState(() {
+                  _dietMealsPerDay = m;
+                  _dietMealsError = null;
+                }),
+              );
+            }).toList(),
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dietSnacksKey,
+          title: 'Snacks per day:',
+          hasError: _dietSnacksError != null,
+          errorText: _dietSnacksError,
+          errorBadgeKey: const Key('diet_snacks_error_badge'),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: snackOptions.map((s) {
+              return AnamnesisObsidianChip(
+                label: s,
+                isSelected: _dietSnacksPerDay == s,
+                onTap: () => setState(() {
+                  _dietSnacksPerDay = s;
+                  _dietSnacksError = null;
+                }),
+              );
+            }).toList(),
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dietStaplesKey,
+          title: 'Core staples in your regular diet:',
+          hasError: _dietStaplesError != null,
+          errorText: _dietStaplesError,
+          errorBadgeKey: const Key('diet_staples_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < stapleOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: stapleOptions[i],
+                  isSelected: _dietStaples.contains(stapleOptions[i]),
+                  onTap: () {
+                    final staple = stapleOptions[i];
+                    final isSel = _dietStaples.contains(staple);
+                    if (!isSel) {
+                      if (_dietType == 'Vegan' &&
+                          [
+                            'Meat and poultry',
+                            'Fish and seafood',
+                            'Dairy products',
+                            'Eggs',
+                          ].contains(staple)) {
+                        _triggerStage3InlineError(
+                          targetKey: _dietStaplesKey,
+                          applyError: () => _dietStaplesError =
+                              'Vegan diet is incompatible with animal products ($staple)',
+                        );
+                        return;
+                      }
+                      if (_dietType == 'Vegetarian' &&
+                          ['Meat and poultry', 'Fish and seafood']
+                              .contains(staple)) {
+                        _triggerStage3InlineError(
+                          targetKey: _dietStaplesKey,
+                          applyError: () => _dietStaplesError =
+                              'Vegetarian diet is incompatible with $staple',
+                        );
+                        return;
+                      }
+                      if (_dietType == 'Pescatarian' &&
+                          staple == 'Meat and poultry') {
+                        _triggerStage3InlineError(
+                          targetKey: _dietStaplesKey,
+                          applyError: () => _dietStaplesError =
+                              'Pescatarian diet is incompatible with meat and poultry',
+                        );
+                        return;
+                      }
+                    }
+                    _clearError();
+                    setState(() {
+                      _dietStaplesError = null;
+                      if (isSel) {
+                        _dietStaples.remove(staple);
+                      } else {
+                        _dietStaples.add(staple);
+                      }
+                    });
+                  },
+                ),
+                if (i < stapleOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _dietOccasionalKey,
+          title: 'Occasional or indulgence foods:',
+          hasError: _dietOccasionalError != null,
+          errorText: _dietOccasionalError,
+          errorBadgeKey: const Key('diet_occasional_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: occasionalOptions.map((prod) {
+              if (prod == 'None of the above') {
+                final isNoneSel =
+                    _dietOccasionalFoods.contains('None of the above');
+                return AnamnesisObsidianOptionCard(
+                  label: prod,
+                  isSelected: isNoneSel,
+                  onTap: () => setState(() {
+                    _dietOccasionalFoods.clear();
+                    _dietFoodFrequencies.clear();
+                    _activeOccasionalFood = null;
+                    _dietOccasionalError = null;
+                    if (!isNoneSel) {
+                      _dietOccasionalFoods.add('None of the above');
+                    }
+                  }),
+                );
+              }
+
+              final isSel = _dietOccasionalFoods.contains(prod);
+              final isActive = _activeOccasionalFood == prod;
+              final selectedFreq = _dietFoodFrequencies[prod];
+
+              return AnamnesisObsidianMatryoshkaCard(
+                checkboxKey: ValueKey('occasional_checkbox_$prod'),
+                label: prod,
+                isSelected: isSel,
+                isExpanded: isActive,
+                collapsedSummary:
+                    selectedFreq != null ? 'Frequency: $selectedFreq' : null,
+                editLabel: 'Edit',
+                expandedHeaderTag: 'CONSUMPTION FREQUENCY',
+                onToggleCheckbox: () {
+                  _clearError();
+                  setState(() {
+                    _dietOccasionalError = null;
+                    _dietOccasionalFoods.remove('None of the above');
+                    if (isSel) {
+                      _dietOccasionalFoods.remove(prod);
+                      _dietFoodFrequencies.remove(prod);
+                      if (_activeOccasionalFood == prod) {
+                        _activeOccasionalFood = null;
+                      }
+                    } else {
+                      _dietOccasionalFoods.add(prod);
+                      _activeOccasionalFood = prod;
+                    }
+                  });
+                },
+                onTapTitle: () {
+                  _clearError();
+                  setState(() {
+                    _dietOccasionalError = null;
+                    _dietOccasionalFoods.remove('None of the above');
+                    if (!isSel) {
+                      _dietOccasionalFoods.add(prod);
+                      _activeOccasionalFood = prod;
+                    } else {
+                      _activeOccasionalFood = isActive ? null : prod;
+                    }
+                  });
+                },
+                expandedChild: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'How often do you eat this?',
+                      style: TextStyle(
+                        color: AegisAnamnesisTokens.textPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: freqOptions.map((freq) {
+                        return AnamnesisObsidianChip(
+                          label: freq,
+                          isSelected: _dietFoodFrequencies[prod] == freq,
+                          onTap: () => setState(() {
+                            _dietFoodFrequencies[prod] = freq;
+                            _activeOccasionalFood = null;
+                            _dietOccasionalError = null;
+                          }),
                         );
                       }).toList(),
                     ),
                   ],
                 ),
-              ),
-            ] else if (isSel && !isActive && selectedFreq != null) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: Row(
-                  children: [
-                    Text("Frequency: $selectedFreq", style: const TextStyle(color: Colors.orangeAccent, fontSize: 12)),
-                    const SizedBox(width: 8),
-                    InkWell(
-                      onTap: () => setState(() => _activeOccasionalFood = prod),
-                      child: const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-
-      const SizedBox(height: 12),
-      _buildClearableTextField(
-        controller: _dietDayDescriptionController,
-        decoration: const InputDecoration(
-          labelText: "Describe a typical day of eating (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+              );
+            }).toList(),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(
-          vault,
-          ['diet_day_description', 'text_diet_day'],
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          child: AnamnesisObsidianInputWell(
+            controller: _dietDayDescriptionController,
+            caption: 'DAILY EATING NOTES (OPTIONAL)',
+            hintText: 'Describe a typical day of eating (optional)',
+            maxLines: 2,
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['diet_day_description', 'text_diet_day'],
+              );
+            }),
+          ),
         ),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_dietType == null) {
-          _showError("Please select your primary diet pattern");
-          return;
-        }
-        if (_dietType == 'Special diet / Other' && _dietCustomDetailsController.text.trim().isEmpty) {
-          _showError("Please specify your diet details");
-          return;
-        }
-        if (_dietMealsPerDay == null) {
-          _showError("Please select your daily meal frequency");
-          return;
-        }
-        if (_dietSnacksPerDay == null) {
-          _showError("Please select your snack frequency");
-          return;
-        }
-        if (_dietStaples.isEmpty) {
-          _showError("Please select at least one core staple");
-          return;
-        }
-
-        // Contradiction checks
-        if (_dietType == 'Vegan') {
-          final invalid = _dietStaples.where((s) => ['Meat and poultry', 'Fish and seafood', 'Dairy products', 'Eggs'].contains(s)).toList();
-          if (invalid.isNotEmpty) {
-            _showError("Vegan diet cannot include animal products: ${invalid.join(', ')}");
-            return;
-          }
-        } else if (_dietType == 'Vegetarian') {
-          final invalid = _dietStaples.where((s) => ['Meat and poultry', 'Fish and seafood'].contains(s)).toList();
-          if (invalid.isNotEmpty) {
-            _showError("Vegetarian diet cannot include: ${invalid.join(', ')}");
-            return;
-          }
-        } else if (_dietType == 'Pescatarian') {
-          if (_dietStaples.contains('Meat and poultry')) {
-            _showError("Pescatarian diet cannot include meat and poultry");
-            return;
-          }
-        }
-
-        if (_hasExcludedFoods && _excludedFoodsController.text.trim().isEmpty) {
-          _showError("Please specify the foods you avoid or uncheck the excluded foods option");
-          return;
-        }
-
-        if (_dietOccasionalFoods.isEmpty) {
-          _showError("Please select occasional foods or «None of the above»");
-          return;
-        }
-
-        if (!_dietOccasionalFoods.contains('None of the above')) {
-          for (final prod in _dietOccasionalFoods) {
-            if (_dietFoodFrequencies[prod] == null || _dietFoodFrequencies[prod]!.isEmpty) {
-              _showError("Please select consumption frequency for «$prod»");
-              return;
-            }
-          }
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('diet_types', _dietType);
-        if (_dietType == 'Special diet / Other') {
-          vault.saveAnamnesis('diet_custom_details', _dietCustomDetailsController.text.trim());
-        } else {
-          vault.removeAnamnesisKeys(['diet_custom_details']);
-        }
-
-        vault.saveAnamnesis('diet_meals_per_day', _dietMealsPerDay);
-        vault.saveAnamnesis('diet_snacks_per_day', _dietSnacksPerDay);
-        vault.saveAnamnesis('diet_staples', _dietStaples.toList());
-        vault.saveAnamnesis('diet_occasional_foods', _dietOccasionalFoods.toList());
-        vault.saveAnamnesis('diet_food_frequencies', _dietFoodFrequencies);
-
-        final excludedText = _excludedFoodsController.text.trim();
-        if (_hasExcludedFoods && excludedText.isNotEmpty) {
-          vault.saveAnamnesis('diet_excluded_foods_text', excludedText);
-        } else {
-          vault.removeAnamnesisKeys(['diet_excluded_foods_text']);
-        }
-
-        final dayDesc = _dietDayDescriptionController.text.trim();
-        if (dayDesc.isNotEmpty) {
-          vault.saveAnamnesis('diet_day_description', dayDesc, userText: dayDesc);
-        } else {
-          vault.removeAnamnesisKeys(['diet_day_description', 'text_diet_day']);
-        }
-
-        vault.saveAnamnesis('diet_habits', '$_dietMealsPerDay meals, $_dietSnacksPerDay snacks/day; ${_dietStaples.join(", ")}');
-
-        _nextPage();
-      }),
-    ]);
+      ],
+    );
   }
 
   Widget _stepDrinks() {
@@ -3408,253 +5132,392 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     ];
 
     final hasCoffee = _drinksTypes.contains('Coffee and coffee beverages');
-    final hasCaffeinatedTeaOrEnergy = _drinksTypes.contains('Black / Green tea') || _drinksTypes.contains('Energy drinks');
+    final hasCaffeinatedTeaOrEnergy =
+        _drinksTypes.contains('Black / Green tea') ||
+            _drinksTypes.contains('Energy drinks');
 
-    return _wrapper(children: [
-      _buildTitle("Drinks & Hydration 💧"),
-      _buildSubtitle("«Fluid balance and caffeine consumption impact renal filtration, blood pressure, and autonomic tone.»"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('drinks_step_container'),
+      title: 'Drinks & Hydration',
+      subtitle:
+          'Fluid balance and caffeine consumption impact renal filtration, blood pressure, and autonomic tone.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('drinks_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_drinksTotalVolume == null) {
+            _triggerStage3InlineError(
+              targetKey: _drinksVolumeKey,
+              applyError: () => _drinksVolumeError =
+                  'Please select your total daily fluid intake',
+            );
+            return;
+          }
+          if (_drinksTypes.isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _drinksTypesKey,
+              applyError: () =>
+                  _drinksTypesError = 'Please select at least one beverage type',
+            );
+            return;
+          }
 
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Total daily fluid intake (excluding alcohol):", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: volumeOptions.map((v) {
-          final isSel = _drinksTotalVolume == v;
-          return ChoiceChip(
-            label: Text(v, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-            selected: isSel,
-            selectedColor: Colors.greenAccent,
-            backgroundColor: Colors.white12,
-            onSelected: (val) => setState(() => _drinksTotalVolume = v),
-          );
-        }).toList(),
-      ),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("What beverages do you regularly drink?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...drinkTypeOptions.map((drink) {
-        final isSel = _drinksTypes.contains(drink);
-        return _buildSelectableOption(drink, isSel, () {
-          setState(() {
-            if (isSel) {
-              _drinksTypes.remove(drink);
-              if (drink == 'Coffee and coffee beverages') {
-                _drinksCoffeeTypes.clear();
-                _drinksCoffeeFrequency = null;
-                _drinksCoffeeCollapsed = false;
-              }
-              if (!_drinksTypes.contains('Black / Green tea') &&
-                  !_drinksTypes.contains('Energy drinks')) {
-                _drinksCaffeineFrequency = null;
-              }
-            } else {
-              _drinksTypes.add(drink);
-              if (drink == 'Coffee and coffee beverages') {
-                _drinksCoffeeCollapsed = false;
-              }
+          if (hasCoffee) {
+            if (_drinksCoffeeTypes.isEmpty) {
+              _triggerStage3InlineError(
+                targetKey: _drinksCoffeeKey,
+                applyError: () {
+                  _drinksCoffeeCollapsed = false;
+                  _drinksCoffeeError = 'Please select at least one coffee type';
+                },
+              );
+              return;
             }
-          });
-        });
-      }),
+            if (_drinksCoffeeFrequency == null) {
+              _triggerStage3InlineError(
+                targetKey: _drinksCoffeeKey,
+                applyError: () {
+                  _drinksCoffeeCollapsed = false;
+                  _drinksCoffeeError = 'Please select your coffee frequency';
+                },
+              );
+              return;
+            }
+          }
 
-      if (hasCoffee) ...[
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.brown.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.orangeAccent.withOpacity(0.5)),
+          _clearError();
+          setState(_clearStage3InlineErrors);
+
+          vault.saveAnamnesis('drinks_total_volume', _drinksTotalVolume);
+          vault.saveAnamnesis('drinks_types', _drinksTypes.toList());
+
+          if (hasCoffee) {
+            vault.saveAnamnesis(
+              'drinks_coffee_types',
+              _drinksCoffeeTypes.toList(),
+            );
+            vault.saveAnamnesis(
+              'drinks_coffee_frequency',
+              _drinksCoffeeFrequency,
+            );
+          } else {
+            vault.removeAnamnesisKeys([
+              'drinks_coffee_types',
+              'drinks_coffee_frequency',
+            ]);
+          }
+
+          if (hasCaffeinatedTeaOrEnergy && _drinksCaffeineFrequency != null) {
+            vault.saveAnamnesis(
+              'drinks_caffeine_frequency',
+              _drinksCaffeineFrequency,
+            );
+          } else {
+            _drinksCaffeineFrequency = null;
+            vault.removeAnamnesisKeys(['drinks_caffeine_frequency']);
+          }
+
+          final desc = _drinksDayDescriptionController.text.trim();
+          if (desc.isNotEmpty) {
+            vault.saveAnamnesis(
+              'drinks_day_description',
+              desc,
+              userText: desc,
+            );
+            vault.saveAnamnesis('user_text_drinks', desc);
+          } else {
+            vault.removeAnamnesisKeys([
+              'drinks_day_description',
+              'user_text_drinks',
+              'text_drinks',
+            ]);
+          }
+
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _drinksVolumeKey,
+          title: 'Total daily fluid intake (excluding alcohol):',
+          hasError: _drinksVolumeError != null,
+          errorText: _drinksVolumeError,
+          errorBadgeKey: const Key('drinks_volume_error_badge'),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: volumeOptions.map((v) {
+              return AnamnesisObsidianChip(
+                label: v,
+                isSelected: _drinksTotalVolume == v,
+                onTap: () => setState(() {
+                  _drinksTotalVolume = v;
+                  _drinksVolumeError = null;
+                }),
+              );
+            }).toList(),
           ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _drinksTypesKey,
+          title: 'What beverages do you regularly drink?',
+          hasError: _drinksTypesError != null,
+          errorText: _drinksTypesError,
+          errorBadgeKey: const Key('drinks_types_error_badge'),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!_drinksCoffeeCollapsed) ...[
-                const Text("Coffee details ☕", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-                const SizedBox(height: 8),
-                const Text("Coffee types (select all that apply):", style: TextStyle(color: Colors.white70, fontSize: 13)),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: coffeeTypeOptions.map((cType) {
-                    final isCTypeSel = _drinksCoffeeTypes.contains(cType);
-                    return FilterChip(
-                      label: Text(cType, style: TextStyle(color: isCTypeSel ? Colors.black : Colors.white, fontSize: 12)),
-                      selected: isCTypeSel,
-                      selectedColor: Colors.orangeAccent,
-                      backgroundColor: Colors.white12,
-                      onSelected: (val) {
-                        setState(() {
-                          if (isCTypeSel) {
-                            _drinksCoffeeTypes.remove(cType);
-                          } else {
-                            _drinksCoffeeTypes.add(cType);
-                          }
-                        });
-                      },
-                    );
-                  }).toList(),
-                ),
-
-                const SizedBox(height: 12),
-                const Text("Coffee consumption frequency:", style: TextStyle(color: Colors.white70, fontSize: 13)),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: coffeeFreqOptions.map((freq) {
-                    final isFreqSel = _drinksCoffeeFrequency == freq;
-                    return ChoiceChip(
-                      label: Text(freq, style: TextStyle(color: isFreqSel ? Colors.black : Colors.white, fontSize: 12)),
-                      selected: isFreqSel,
-                      selectedColor: Colors.orangeAccent,
-                      backgroundColor: Colors.white12,
-                      onSelected: (val) => setState(() => _drinksCoffeeFrequency = freq),
-                    );
-                  }).toList(),
-                ),
-
-                const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                    onPressed: () {
-                      if (_drinksCoffeeTypes.isEmpty) {
-                        _showError("Please select at least one coffee type");
-                        return;
+              for (int i = 0; i < drinkTypeOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: drinkTypeOptions[i],
+                  isSelected: _drinksTypes.contains(drinkTypeOptions[i]),
+                  onTap: () {
+                    final drink = drinkTypeOptions[i];
+                    final isSel = _drinksTypes.contains(drink);
+                    setState(() {
+                      _drinksTypesError = null;
+                      if (isSel) {
+                        _drinksTypes.remove(drink);
+                        if (drink == 'Coffee and coffee beverages') {
+                          _drinksCoffeeTypes.clear();
+                          _drinksCoffeeFrequency = null;
+                          _drinksCoffeeCollapsed = false;
+                          _drinksCoffeeError = null;
+                        }
+                        if (!_drinksTypes.contains('Black / Green tea') &&
+                            !_drinksTypes.contains('Energy drinks')) {
+                          _drinksCaffeineFrequency = null;
+                        }
+                      } else {
+                        _drinksTypes.add(drink);
+                        if (drink == 'Coffee and coffee beverages') {
+                          _drinksCoffeeCollapsed = false;
+                        }
                       }
-                      if (_drinksCoffeeFrequency == null) {
-                        _showError("Please select your coffee frequency");
-                        return;
-                      }
-                      _clearError();
-                      setState(() {
-                        _drinksCoffeeCollapsed = true;
-                      });
-                    },
-                    child: const Text("Save and collapse coffee details", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-                  ),
+                    });
+                  },
                 ),
-              ] else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        "Coffee: ${_drinksCoffeeTypes.join(', ')} (${_drinksCoffeeFrequency ?? 'No frequency'})",
-                        style: const TextStyle(color: Colors.orangeAccent, fontSize: 13),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => setState(() => _drinksCoffeeCollapsed = false),
-                      child: const Text("Edit coffee details", style: TextStyle(color: Colors.greenAccent)),
-                    ),
-                  ],
-                ),
+                if (i < drinkTypeOptions.length - 1) const SizedBox(height: 10),
               ],
             ],
           ),
         ),
-      ],
-
-      if (hasCaffeinatedTeaOrEnergy) ...[
+        if (hasCoffee) ...[
+          const SizedBox(height: 12),
+          AnamnesisInlineValidationBox(
+            key: _drinksCoffeeKey,
+            hasError: _drinksCoffeeError != null,
+            errorText: _drinksCoffeeError,
+            errorBadgeKey: const Key('drinks_coffee_error_badge'),
+            padding: EdgeInsets.zero,
+            child: !_drinksCoffeeCollapsed
+                ? AnamnesisArgonSubpanel(
+                    headerTag: 'COFFEE DETAILS',
+                    showConnectorStem: true,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const Row(
+                          children: [
+                            Icon(
+                              Icons.coffee_rounded,
+                              size: 16,
+                              color: AegisAnamnesisTokens.stepHeaderCyan,
+                            ),
+                            SizedBox(width: 8),
+                            Text(
+                              'Coffee details',
+                              style: TextStyle(
+                                color: AegisAnamnesisTokens.textPrimary,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Coffee types (select all that apply):',
+                          style: TextStyle(
+                            color: AegisAnamnesisTokens.textSecondary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: coffeeTypeOptions.map((cType) {
+                            final isCTypeSel =
+                                _drinksCoffeeTypes.contains(cType);
+                            return AnamnesisObsidianChip(
+                              label: cType,
+                              isSelected: isCTypeSel,
+                              onTap: () => setState(() {
+                                _drinksCoffeeError = null;
+                                if (isCTypeSel) {
+                                  _drinksCoffeeTypes.remove(cType);
+                                } else {
+                                  _drinksCoffeeTypes.add(cType);
+                                }
+                              }),
+                            );
+                          }).toList(),
+                        ),
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Coffee consumption frequency:',
+                          style: TextStyle(
+                            color: AegisAnamnesisTokens.textSecondary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: coffeeFreqOptions.map((freq) {
+                            return AnamnesisObsidianChip(
+                              label: freq,
+                              isSelected: _drinksCoffeeFrequency == freq,
+                              onTap: () => setState(() {
+                                _drinksCoffeeFrequency = freq;
+                                _drinksCoffeeError = null;
+                              }),
+                            );
+                          }).toList(),
+                        ),
+                        const SizedBox(height: 14),
+                        AnamnesisObsidianSaveClearRow(
+                          saveLabel: 'Save and collapse coffee details',
+                          canSave: _drinksCoffeeTypes.isNotEmpty &&
+                              _drinksCoffeeFrequency != null,
+                          showClear: false,
+                          onSave: () => setState(() {
+                            _drinksCoffeeCollapsed = true;
+                            _drinksCoffeeError = null;
+                          }),
+                        ),
+                      ],
+                    ),
+                  )
+                : Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(14),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          AegisAnamnesisTokens.glassSelectedStart,
+                          AegisAnamnesisTokens.glassSelectedEnd,
+                        ],
+                      ),
+                      border: Border.all(
+                        color: AegisAnamnesisTokens.argonBorder,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.coffee_rounded,
+                          size: 16,
+                          color: AegisAnamnesisTokens.stepHeaderCyan,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            "Coffee: ${_drinksCoffeeTypes.join(', ')} (${_drinksCoffeeFrequency ?? 'No frequency'})",
+                            style: const TextStyle(
+                              color: AegisAnamnesisTokens.stepHeaderCyan,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: () => setState(() {
+                            _drinksCoffeeCollapsed = false;
+                            _drinksCoffeeError = null;
+                          }),
+                          borderRadius: BorderRadius.circular(8),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.edit_outlined,
+                                  size: 14,
+                                  color: AegisAnamnesisTokens.secondaryCyan,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Edit coffee details',
+                                  style: TextStyle(
+                                    color: AegisAnamnesisTokens.secondaryCyan,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+        if (hasCaffeinatedTeaOrEnergy) ...[
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            title: 'Tea / Energy drinks frequency (optional):',
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: caffeineFreqOptions.map((freq) {
+                final isFreqSel = _drinksCaffeineFrequency == freq;
+                return AnamnesisObsidianChip(
+                  label: freq,
+                  isSelected: isFreqSel,
+                  onTap: () => setState(() {
+                    _drinksCaffeineFrequency = isFreqSel ? null : freq;
+                  }),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text("Tea / Energy drinks frequency (optional):", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 14)),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: caffeineFreqOptions.map((freq) {
-            final isFreqSel = _drinksCaffeineFrequency == freq;
-            return ChoiceChip(
-              label: Text(freq, style: TextStyle(color: isFreqSel ? Colors.black : Colors.white, fontSize: 12)),
-              selected: isFreqSel,
-              selectedColor: Colors.greenAccent,
-              backgroundColor: Colors.white12,
-              onSelected: (val) => setState(() => _drinksCaffeineFrequency = val ? freq : null),
-            );
-          }).toList(),
+        AnamnesisSectionCard(
+          child: AnamnesisObsidianInputWell(
+            controller: _drinksDayDescriptionController,
+            caption: 'HYDRATION NOTES (OPTIONAL)',
+            hintText: 'Hydration notes or routine (optional)',
+            maxLines: 2,
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['drinks_day_description', 'user_text_drinks', 'text_drinks'],
+              );
+            }),
+          ),
         ),
       ],
-
-      const SizedBox(height: 12),
-      _buildClearableTextField(
-        controller: _drinksDayDescriptionController,
-        decoration: const InputDecoration(
-          labelText: "Hydration notes or routine (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-        ),
-        onClear: () => _clearVaultTextKeysIfPresent(
-          vault,
-          ['drinks_day_description', 'user_text_drinks', 'text_drinks'],
-        ),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_drinksTotalVolume == null) {
-          _showError("Please select your total daily fluid intake");
-          return;
-        }
-        if (_drinksTypes.isEmpty) {
-          _showError("Please select at least one beverage type");
-          return;
-        }
-
-        if (hasCoffee) {
-          if (_drinksCoffeeTypes.isEmpty) {
-            _showError("Please select at least one coffee type");
-            return;
-          }
-          if (_drinksCoffeeFrequency == null) {
-            _showError("Please select your coffee frequency");
-            return;
-          }
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('drinks_total_volume', _drinksTotalVolume);
-        vault.saveAnamnesis('drinks_types', _drinksTypes.toList());
-
-        if (hasCoffee) {
-          vault.saveAnamnesis('drinks_coffee_types', _drinksCoffeeTypes.toList());
-          vault.saveAnamnesis('drinks_coffee_frequency', _drinksCoffeeFrequency);
-        } else {
-          vault.removeAnamnesisKeys(['drinks_coffee_types', 'drinks_coffee_frequency']);
-        }
-
-        if (hasCaffeinatedTeaOrEnergy && _drinksCaffeineFrequency != null) {
-          vault.saveAnamnesis('drinks_caffeine_frequency', _drinksCaffeineFrequency);
-        } else {
-          _drinksCaffeineFrequency = null;
-          vault.removeAnamnesisKeys(['drinks_caffeine_frequency']);
-        }
-
-        final desc = _drinksDayDescriptionController.text.trim();
-        if (desc.isNotEmpty) {
-          vault.saveAnamnesis('drinks_day_description', desc, userText: desc);
-          vault.saveAnamnesis('user_text_drinks', desc);
-        } else {
-          vault.removeAnamnesisKeys(['drinks_day_description', 'user_text_drinks', 'text_drinks']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+    );
   }
 
   Widget _stepGISignals() {
@@ -3687,258 +5550,259 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'For more than a year',
     ];
 
-    return _wrapper(children: [
-      _buildTitle("Digestion & Gastrointestinal Health 🎈"),
-      _buildSubtitle("«Select any digestive symptoms you experience occasionally or currently.»"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('gi_step_container'),
+      title: 'Digestion & Gastrointestinal Health',
+      subtitle:
+          'Select any digestive symptoms you experience occasionally or currently.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('gi_next_button'),
+        label: 'NEXT',
+        onPressed: () async {
+          FocusScope.of(context).unfocus();
+          if (_giSymptoms.isEmpty) {
+            _triggerStage3InlineError(
+              targetKey: _giSymptomsKey,
+              applyError: () => _giSymptomsError =
+                  'Please select your digestive symptoms or «None of the above»',
+            );
+            return;
+          }
 
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("Digestive symptoms:", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-
-      ...symptomOptions.map((sym) {
-        if (sym == 'None of the above') {
-          final isNoneSel = _giSymptoms.contains('None of the above');
-          return _buildSelectableOption(sym, isNoneSel, () {
-            setState(() {
-              _giSymptoms.clear();
-              _giSymptomFrequencies.clear();
-              _giSymptomDurations.clear();
-              _activeGiSymptom = null;
-              if (!isNoneSel) {
-                _giSymptoms.add('None of the above');
+          if (!_giSymptoms.contains('None of the above')) {
+            for (final sym in _giSymptoms) {
+              if (_giSymptomFrequencies[sym] == null ||
+                  _giSymptomDurations[sym] == null) {
+                _triggerStage3InlineError(
+                  targetKey: _giSymptomsKey,
+                  applyError: () {
+                    _activeGiSymptom = sym;
+                    _giSymptomsError =
+                        'Please complete frequency and duration for «$sym»';
+                  },
+                );
+                return;
               }
-            });
-          });
-        }
-
-        final isSel = _giSymptoms.contains(sym);
-        final isActive = _activeGiSymptom == sym;
-        final chosenFreq = _giSymptomFrequencies[sym];
-        final chosenDur = _giSymptomDurations[sym];
-        final isComplete = chosenFreq != null && chosenDur != null;
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildMatryoshkaCardHeader(
-              checkboxKey: ValueKey('gi_checkbox_$sym'),
-              label: sym,
-              isSelected: isSel,
-              onToggleCheckbox: () {
-                _clearError();
-                setState(() {
-                  _giSymptoms.remove('None of the above');
-                  if (isSel) {
-                    _giSymptoms.remove(sym);
-                    _giSymptomFrequencies.remove(sym);
-                    _giSymptomDurations.remove(sym);
-                    if (_activeGiSymptom == sym) _activeGiSymptom = null;
-                  } else {
-                    _giSymptoms.add(sym);
-                    _activeGiSymptom = sym;
-                  }
-                });
-              },
-              onTapTitle: () {
-                _clearError();
-                setState(() {
-                  _giSymptoms.remove('None of the above');
-                  if (!isSel) {
-                    _giSymptoms.add(sym);
-                    _activeGiSymptom = sym;
-                  } else {
-                    _activeGiSymptom = isActive ? null : sym;
-                  }
-                });
-              },
-            ),
-
-            if (isSel && isActive) ...[
-              Container(
-                margin: const EdgeInsets.only(left: 8, right: 8, bottom: 16),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.04),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.orangeAccent.withOpacity(0.5)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text("Details for: $sym", style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 14)),
-                    const SizedBox(height: 10),
-                    const Text("How often does this happen?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: freqOptions.map((f) {
-                        final isFSel = _giSymptomFrequencies[sym] == f;
-                        return ChoiceChip(
-                          label: Text(f, style: TextStyle(color: isFSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isFSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (val) {
-                            setState(() => _giSymptomFrequencies[sym] = f);
-                          },
-                        );
-                      }).toList(),
-                    ),
-
-                    const SizedBox(height: 12),
-                    const Text("How long have you been experiencing this?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: durationOptions.map((d) {
-                        final isDSel = _giSymptomDurations[sym] == d;
-                        return ChoiceChip(
-                          label: Text(d, style: TextStyle(color: isDSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isDSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (val) {
-                            setState(() => _giSymptomDurations[sym] = d);
-                          },
-                        );
-                      }).toList(),
-                    ),
-
-                    const SizedBox(height: 12),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                        onPressed: () {
-                          if (_giSymptomFrequencies[sym] == null) {
-                            _showError("Please select frequency for «$sym»");
-                            return;
-                          }
-                          if (_giSymptomDurations[sym] == null) {
-                            _showError("Please select duration for «$sym»");
-                            return;
-                          }
-                          _clearError();
-                          setState(() {
-                            _activeGiSymptom = null;
-                          });
-                        },
-                        child: const Text("Save and collapse", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ] else if (isSel && !isActive && isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        "Details: $chosenFreq, $chosenDur",
-                        style: const TextStyle(color: Colors.orangeAccent, fontSize: 12),
-                      ),
-                    ),
-                    InkWell(
-                      onTap: () => setState(() => _activeGiSymptom = sym),
-                      child: const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                    ),
-                  ],
-                ),
-              ),
-            ] else if (isSel && !isActive && !isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: InkWell(
-                  onTap: () => setState(() => _activeGiSymptom = sym),
-                  child: const Text("⚠️ Incomplete details: tap to complete", style: TextStyle(color: Colors.amberAccent, fontSize: 12)),
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-
-      const SizedBox(height: 16),
-      _buildClearableTextField(
-        controller: _giDetailsController,
-        decoration: const InputDecoration(
-          labelText: "Additional details (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          hintText: "For example: stomach discomfort after certain foods, heartburn at night, or bloating after dairy products.",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-        ),
-        onClear: () => _clearVaultTextKeysIfPresent(
-          vault,
-          ['user_text_gi_signals', 'text_gi_signals'],
-        ),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () async {
-        if (_giSymptoms.isEmpty) {
-          _showError("Please select your digestive symptoms or «None of the above»");
-          return;
-        }
-
-        if (!_giSymptoms.contains('None of the above')) {
-          for (final sym in _giSymptoms) {
-            if (_giSymptomFrequencies[sym] == null || _giSymptomDurations[sym] == null) {
-              setState(() {
-                _activeGiSymptom = sym;
-              });
-              _showError("Please complete frequency and duration for «$sym»");
-              return;
             }
           }
-        }
 
-        _clearError();
+          _clearError();
+          setState(_clearStage3InlineErrors);
 
-        final detailsText = _giDetailsController.text.trim();
-        if (detailsText.isNotEmpty && brain != null) {
-          await brain.identifySystems(detailsText);
-        }
-
-        final bool isNone = _giSymptoms.contains('None of the above');
-        final String giSignals = isNone ? 'None' : _giSymptoms.join(', ');
-
-        vault.saveAnamnesis(
-          'gi_signals',
-          giSignals,
-          userText: detailsText,
-        );
-        vault.saveAnamnesis('gi_symptoms', _giSymptoms.toList());
-
-        if (!isNone) {
-          final Map<String, Map<String, String>> detailsMap = {};
-          for (final sym in _giSymptoms) {
-            detailsMap[sym] = {
-              'frequency': _giSymptomFrequencies[sym]!,
-              'duration': _giSymptomDurations[sym]!,
-            };
+          final detailsText = _giDetailsController.text.trim();
+          if (detailsText.isNotEmpty && brain != null) {
+            await brain.identifySystems(detailsText);
           }
-          vault.saveAnamnesis('gi_symptom_details', detailsMap);
-        } else {
-          vault.removeAnamnesisKeys(['gi_symptom_details']);
-        }
 
-        if (detailsText.isNotEmpty) {
-          vault.saveAnamnesis('user_text_gi_signals', detailsText, userText: detailsText);
-          vault.saveAnamnesis('text_gi_signals', detailsText);
-        } else {
-          vault.removeAnamnesisKeys(['user_text_gi_signals', 'text_gi_signals']);
-        }
+          final bool isNone = _giSymptoms.contains('None of the above');
+          final String giSignals = isNone ? 'None' : _giSymptoms.join(', ');
 
-        _nextPage();
-      }),
-    ]);
+          vault.saveAnamnesis(
+            'gi_signals',
+            giSignals,
+            userText: detailsText,
+          );
+          vault.saveAnamnesis('gi_symptoms', _giSymptoms.toList());
+
+          if (!isNone) {
+            final Map<String, Map<String, String>> detailsMap = {};
+            for (final sym in _giSymptoms) {
+              detailsMap[sym] = {
+                'frequency': _giSymptomFrequencies[sym]!,
+                'duration': _giSymptomDurations[sym]!,
+              };
+            }
+            vault.saveAnamnesis('gi_symptom_details', detailsMap);
+          } else {
+            vault.removeAnamnesisKeys(['gi_symptom_details']);
+          }
+
+          if (detailsText.isNotEmpty) {
+            vault.saveAnamnesis(
+              'user_text_gi_signals',
+              detailsText,
+              userText: detailsText,
+            );
+            vault.saveAnamnesis('text_gi_signals', detailsText);
+          } else {
+            vault.removeAnamnesisKeys([
+              'user_text_gi_signals',
+              'text_gi_signals',
+            ]);
+          }
+
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _giSymptomsKey,
+          title: 'Digestive symptoms:',
+          hasError: _giSymptomsError != null,
+          errorText: _giSymptomsError,
+          errorBadgeKey: const Key('gi_symptoms_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: symptomOptions.map((sym) {
+              if (sym == 'None of the above') {
+                final isNoneSel = _giSymptoms.contains('None of the above');
+                return AnamnesisObsidianOptionCard(
+                  label: sym,
+                  isSelected: isNoneSel,
+                  onTap: () => setState(() {
+                    _giSymptomsError = null;
+                    _giSymptoms.clear();
+                    _giSymptomFrequencies.clear();
+                    _giSymptomDurations.clear();
+                    _activeGiSymptom = null;
+                    if (!isNoneSel) {
+                      _giSymptoms.add('None of the above');
+                    }
+                  }),
+                );
+              }
+
+              final isSel = _giSymptoms.contains(sym);
+              final isActive = _activeGiSymptom == sym;
+              final chosenFreq = _giSymptomFrequencies[sym];
+              final chosenDur = _giSymptomDurations[sym];
+              final isComplete = chosenFreq != null && chosenDur != null;
+
+              return AnamnesisObsidianMatryoshkaCard(
+                checkboxKey: ValueKey('gi_checkbox_$sym'),
+                label: sym,
+                isSelected: isSel,
+                isExpanded: isActive,
+                collapsedSummary: isComplete
+                    ? 'Details: $chosenFreq, $chosenDur'
+                    : 'Incomplete details: tap to complete',
+                isSummaryIncomplete: !isComplete,
+                editLabel: 'Edit',
+                expandedHeaderTag: 'SYMPTOM DETAILS',
+                onToggleCheckbox: () {
+                  _clearError();
+                  setState(() {
+                    _giSymptomsError = null;
+                    _giSymptoms.remove('None of the above');
+                    if (isSel) {
+                      _giSymptoms.remove(sym);
+                      _giSymptomFrequencies.remove(sym);
+                      _giSymptomDurations.remove(sym);
+                      if (_activeGiSymptom == sym) _activeGiSymptom = null;
+                    } else {
+                      _giSymptoms.add(sym);
+                      _activeGiSymptom = sym;
+                    }
+                  });
+                },
+                onTapTitle: () {
+                  _clearError();
+                  setState(() {
+                    _giSymptomsError = null;
+                    _giSymptoms.remove('None of the above');
+                    if (!isSel) {
+                      _giSymptoms.add(sym);
+                      _activeGiSymptom = sym;
+                    } else {
+                      _activeGiSymptom = isActive ? null : sym;
+                    }
+                  });
+                },
+                expandedChild: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Details for: $sym',
+                      style: const TextStyle(
+                        color: AegisAnamnesisTokens.stepHeaderCyan,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'How often does this happen?',
+                      style: TextStyle(
+                        color: AegisAnamnesisTokens.textSecondary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: freqOptions.map((f) {
+                        return AnamnesisObsidianChip(
+                          label: f,
+                          isSelected: _giSymptomFrequencies[sym] == f,
+                          onTap: () => setState(() {
+                            _giSymptomFrequencies[sym] = f;
+                            _giSymptomsError = null;
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'How long have you been experiencing this?',
+                      style: TextStyle(
+                        color: AegisAnamnesisTokens.textSecondary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: durationOptions.map((d) {
+                        return AnamnesisObsidianChip(
+                          label: d,
+                          isSelected: _giSymptomDurations[sym] == d,
+                          onTap: () => setState(() {
+                            _giSymptomDurations[sym] = d;
+                            _giSymptomsError = null;
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    AnamnesisObsidianSaveClearRow(
+                      saveLabel: 'Save and collapse',
+                      canSave: _giSymptomFrequencies[sym] != null &&
+                          _giSymptomDurations[sym] != null,
+                      showClear: false,
+                      onSave: () => setState(() {
+                        _activeGiSymptom = null;
+                        _giSymptomsError = null;
+                      }),
+                    ),
+                  ],
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Additional details (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _giDetailsController,
+            hintText:
+                'For example: stomach discomfort after certain foods, heartburn at night, or bloating after dairy products.',
+            maxLines: 2,
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['user_text_gi_signals', 'text_gi_signals'],
+              );
+            }),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _stepWorkMode() {
@@ -3965,104 +5829,170 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'High',
     ];
 
-    return _wrapper(children: [
-      _buildTitle("Work & Daily Routine 💼"),
-      _buildSubtitle("«Your daily environment and occupational stress significantly affect muscular load and circadian rhythm.»"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('work_step_container'),
+      title: 'Work & Daily Routine',
+      subtitle:
+          'Your daily environment and occupational stress significantly affect muscular load and circadian rhythm.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('work_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_workActivity == null) {
+            _triggerStage3InlineError(
+              targetKey: _workActivityKey,
+              applyError: () => _workActivityError =
+                  'Please select how you spend most of your day',
+            );
+            return;
+          }
+          if (_workSchedule == null) {
+            _triggerStage3InlineError(
+              targetKey: _workScheduleKey,
+              applyError: () =>
+                  _workScheduleError = 'Please select your usual schedule',
+            );
+            return;
+          }
+          if (_workStress == null) {
+            _triggerStage3InlineError(
+              targetKey: _workStressKey,
+              applyError: () =>
+                  _workStressError = 'Please rate your daily stress level',
+            );
+            return;
+          }
 
-      _buildClearableTextField(
-        controller: _workOccupationController,
-        decoration: const InputDecoration(
-          labelText: "What is your occupation or profession? (optional)",
-          labelStyle: TextStyle(color: Colors.white70),
-          hintText: "e.g. Software developer, teacher, driver, student, retired",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 13),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+          _clearError();
+          setState(_clearStage3InlineErrors);
+
+          vault.saveAnamnesis('work_type', _workActivity);
+          vault.saveAnamnesis('work_schedule', _workSchedule);
+          vault.saveAnamnesis('work_stress', _workStress);
+
+          final occ = _workOccupationController.text.trim();
+          if (occ.isNotEmpty) {
+            vault.saveAnamnesis('work_occupation', occ);
+          } else {
+            vault.removeAnamnesisKeys(['work_occupation']);
+          }
+
+          final notes = _workNotesController.text.trim();
+          if (notes.isNotEmpty) {
+            vault.saveAnamnesis('user_text_work', notes, userText: notes);
+            vault.saveAnamnesis('text_work', notes);
+          } else {
+            vault.removeAnamnesisKeys(['user_text_work', 'text_work']);
+          }
+
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          title: 'What is your occupation or profession? (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _workOccupationController,
+            hintText:
+                'e.g. Software developer, teacher, driver, student, retired',
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(vault, ['work_occupation']);
+            }),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(vault, ['work_occupation']),
-      ),
-
-      const SizedBox(height: 20),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("How do you spend most of your day?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...activityOptions.map((opt) => _buildSelectableOption(opt, _workActivity == opt, () {
-        setState(() => _workActivity = opt);
-      })),
-
-      const SizedBox(height: 16),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("What is your usual schedule?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...scheduleOptions.map((opt) => _buildSelectableOption(opt, _workSchedule == opt, () {
-        setState(() => _workSchedule = opt);
-      })),
-
-      const SizedBox(height: 16),
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("How would you rate your daily stress?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...stressOptions.map((opt) => _buildSelectableOption(opt, _workStress == opt, () {
-        setState(() => _workStress = opt);
-      })),
-
-      const SizedBox(height: 16),
-      _buildClearableTextField(
-        controller: _workNotesController,
-        decoration: const InputDecoration(
-          labelText: "Additional details (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          hintText: "e.g. I work remotely and sit for about 9 hours a day. Some weeks involve night shifts.",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _workActivityKey,
+          title: 'How do you spend most of your day?',
+          hasError: _workActivityError != null,
+          errorText: _workActivityError,
+          errorBadgeKey: const Key('work_activity_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < activityOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: activityOptions[i],
+                  isSelected: _workActivity == activityOptions[i],
+                  onTap: () => setState(() {
+                    _workActivity = activityOptions[i];
+                    _workActivityError = null;
+                  }),
+                ),
+                if (i < activityOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(vault, ['user_text_work', 'text_work']),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_workActivity == null) {
-          _showError("Please select how you spend most of your day");
-          return;
-        }
-        if (_workSchedule == null) {
-          _showError("Please select your usual schedule");
-          return;
-        }
-        if (_workStress == null) {
-          _showError("Please rate your daily stress level");
-          return;
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('work_type', _workActivity);
-        vault.saveAnamnesis('work_schedule', _workSchedule);
-        vault.saveAnamnesis('work_stress', _workStress);
-
-        final occ = _workOccupationController.text.trim();
-        if (occ.isNotEmpty) {
-          vault.saveAnamnesis('work_occupation', occ);
-        } else {
-          vault.removeAnamnesisKeys(['work_occupation']);
-        }
-
-        final notes = _workNotesController.text.trim();
-        if (notes.isNotEmpty) {
-          vault.saveAnamnesis('user_text_work', notes, userText: notes);
-          vault.saveAnamnesis('text_work', notes);
-        } else {
-          vault.removeAnamnesisKeys(['user_text_work', 'text_work']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _workScheduleKey,
+          title: 'What is your usual schedule?',
+          hasError: _workScheduleError != null,
+          errorText: _workScheduleError,
+          errorBadgeKey: const Key('work_schedule_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < scheduleOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: scheduleOptions[i],
+                  isSelected: _workSchedule == scheduleOptions[i],
+                  onTap: () => setState(() {
+                    _workSchedule = scheduleOptions[i];
+                    _workScheduleError = null;
+                  }),
+                ),
+                if (i < scheduleOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          key: _workStressKey,
+          title: 'How would you rate your daily stress?',
+          hasError: _workStressError != null,
+          errorText: _workStressError,
+          errorBadgeKey: const Key('work_stress_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < stressOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: stressOptions[i],
+                  isSelected: _workStress == stressOptions[i],
+                  onTap: () => setState(() {
+                    _workStress = stressOptions[i];
+                    _workStressError = null;
+                  }),
+                ),
+                if (i < stressOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Additional details (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _workNotesController,
+            hintText:
+                'e.g. I work remotely and sit for about 9 hours a day. Some weeks involve night shifts.',
+            maxLines: 2,
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['user_text_work', 'text_work'],
+              );
+            }),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _stepSport() {
@@ -4103,175 +6033,275 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     final isAlmostNoActivity = _sportLevel == 'Almost no physical activity';
     final hasSportActive = _sportLevel != null && !isAlmostNoActivity;
 
-    return _wrapper(children: [
-      _buildTitle("Physical Activity 🏃"),
-      _buildSubtitle("«Regular movement supports cardiovascular reserve, insulin sensitivity, and musculoskeletal health.»"),
-
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text("How would you describe your physical activity outside work?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-      ),
-      const SizedBox(height: 8),
-      ...sportLevelOptions.map((opt) => _buildSelectableOption(opt, _sportLevel == opt, () {
-        setState(() {
-          _sportLevel = opt;
-          if (opt == 'Almost no physical activity') {
-            _activityDaysPerWeek = null;
-            _activityDurationMinutes = null;
-            _activityTypes.clear();
-            _activityOtherController.clear();
+    return AnamnesisObsidianStepContainer(
+      key: const Key('sport_step_container'),
+      title: 'Physical Activity',
+      subtitle:
+          'Regular movement supports cardiovascular reserve, insulin sensitivity, and musculoskeletal health.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('sport_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_sportLevel == null) {
+            _triggerStage3InlineError(
+              targetKey: _sportLevelKey,
+              applyError: () => _sportLevelError =
+                  'Please select your physical activity level',
+            );
+            return;
           }
-        });
-      })),
 
-      if (hasSportActive) ...[
-        const SizedBox(height: 20),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text("How many days per week are you usually active?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: daysOptions.map((d) {
-            final isSel = _activityDaysPerWeek == d;
-            return ChoiceChip(
-              label: Text(d, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-              selected: isSel,
-              selectedColor: Colors.greenAccent,
-              backgroundColor: Colors.white12,
-              onSelected: (val) => setState(() => _activityDaysPerWeek = d),
+          if (hasSportActive) {
+            if (_activityDaysPerWeek == null) {
+              _triggerStage3InlineError(
+                targetKey: _sportDaysKey,
+                applyError: () => _sportDaysError =
+                    'Please select how many days per week you are active',
+              );
+              return;
+            }
+            if (_activityDurationMinutes == null) {
+              _triggerStage3InlineError(
+                targetKey: _sportDurationKey,
+                applyError: () => _sportDurationError =
+                    'Please select how long your activity usually lasts',
+              );
+              return;
+            }
+            if (_activityTypes.isEmpty) {
+              _triggerStage3InlineError(
+                targetKey: _sportTypesKey,
+                applyError: () =>
+                    _sportTypesError = 'Please select at least one activity type',
+              );
+              return;
+            }
+            if (_activityTypes.contains('Other') &&
+                _activityOtherController.text.trim().isEmpty) {
+              _triggerStage3InlineError(
+                targetKey: _sportOtherKey,
+                applyError: () => _sportOtherError =
+                    'Please specify your activity for «Other»',
+              );
+              return;
+            }
+          }
+
+          _clearError();
+          setState(_clearStage3InlineErrors);
+
+          vault.saveAnamnesis('sport_level', _sportLevel);
+
+          if (hasSportActive) {
+            vault.saveAnamnesis(
+              'activity_days_per_week',
+              _activityDaysPerWeek,
             );
-          }).toList(),
-        ),
-
-        const SizedBox(height: 20),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text("How long does your activity usually last on those days?", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: durationOptions.map((d) {
-            final isSel = _activityDurationMinutes == d;
-            return ChoiceChip(
-              label: Text(d, style: TextStyle(color: isSel ? Colors.black : Colors.white, fontSize: 13)),
-              selected: isSel,
-              selectedColor: Colors.greenAccent,
-              backgroundColor: Colors.white12,
-              onSelected: (val) => setState(() => _activityDurationMinutes = d),
+            vault.saveAnamnesis(
+              'activity_duration_minutes',
+              _activityDurationMinutes,
             );
-          }).toList(),
-        ),
+            vault.saveAnamnesis('activity_types', _activityTypes.toList());
+            if (_activityTypes.contains('Other')) {
+              vault.saveAnamnesis(
+                'activity_other_details',
+                _activityOtherController.text.trim(),
+              );
+            } else {
+              vault.removeAnamnesisKeys(['activity_other_details']);
+            }
+          } else {
+            vault.removeAnamnesisKeys([
+              'activity_days_per_week',
+              'activity_duration_minutes',
+              'activity_types',
+              'activity_other_details',
+            ]);
+          }
 
-        const SizedBox(height: 20),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text("What activities do you do? (select all that apply)", style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 15)),
-        ),
-        const SizedBox(height: 8),
-        ...activityOptions.map((act) {
-          final isSel = _activityTypes.contains(act);
-          return _buildSelectableOption(act, isSel, () {
-            setState(() {
-              if (isSel) {
-                _activityTypes.remove(act);
-                if (act == 'Other') {
-                  _activityOtherController.clear();
-                }
-              } else {
-                _activityTypes.add(act);
-              }
-            });
-          });
-        }),
+          final notes = _activityNotesController.text.trim();
+          if (notes.isNotEmpty) {
+            vault.saveAnamnesis('user_text_sport', notes, userText: notes);
+            vault.saveAnamnesis('text_sport', notes);
+          } else {
+            vault.removeAnamnesisKeys(['user_text_sport', 'text_sport']);
+          }
 
-        if (_activityTypes.contains('Other')) ...[
-          const SizedBox(height: 10),
-          _buildClearableTextField(
-            controller: _activityOtherController,
-            decoration: const InputDecoration(
-              labelText: "Please specify your activity",
-              labelStyle: TextStyle(color: Colors.orangeAccent),
-              hintText: "e.g. Martial arts, climbing, Pilates",
-              hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-              enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.orangeAccent)),
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _sportLevelKey,
+          title: 'How would you describe your physical activity outside work?',
+          hasError: _sportLevelError != null,
+          errorText: _sportLevelError,
+          errorBadgeKey: const Key('sport_level_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < sportLevelOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: sportLevelOptions[i],
+                  isSelected: _sportLevel == sportLevelOptions[i],
+                  onTap: () => setState(() {
+                    final opt = sportLevelOptions[i];
+                    _sportLevel = opt;
+                    _sportLevelError = null;
+                    if (opt == 'Almost no physical activity') {
+                      _activityDaysPerWeek = null;
+                      _activityDurationMinutes = null;
+                      _activityTypes.clear();
+                      _activityOtherController.clear();
+                      _sportDaysError = null;
+                      _sportDurationError = null;
+                      _sportTypesError = null;
+                      _sportOtherError = null;
+                    }
+                  }),
+                ),
+                if (i < sportLevelOptions.length - 1)
+                  const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        if (hasSportActive) ...[
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _sportDaysKey,
+            title: 'How many days per week are you usually active?',
+            hasError: _sportDaysError != null,
+            errorText: _sportDaysError,
+            errorBadgeKey: const Key('sport_days_error_badge'),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: daysOptions.map((d) {
+                return AnamnesisObsidianChip(
+                  label: d,
+                  isSelected: _activityDaysPerWeek == d,
+                  onTap: () => setState(() {
+                    _activityDaysPerWeek = d;
+                    _sportDaysError = null;
+                  }),
+                );
+              }).toList(),
             ),
-            onClear: () => _clearVaultTextKeysIfPresent(vault, ['activity_other_details']),
+          ),
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _sportDurationKey,
+            title: 'How long does your activity usually last on those days?',
+            hasError: _sportDurationError != null,
+            errorText: _sportDurationError,
+            errorBadgeKey: const Key('sport_duration_error_badge'),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: durationOptions.map((d) {
+                return AnamnesisObsidianChip(
+                  label: d,
+                  isSelected: _activityDurationMinutes == d,
+                  onTap: () => setState(() {
+                    _activityDurationMinutes = d;
+                    _sportDurationError = null;
+                  }),
+                );
+              }).toList(),
+            ),
+          ),
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _sportTypesKey,
+            title: 'What activities do you do? (select all that apply)',
+            hasError: _sportTypesError != null,
+            errorText: _sportTypesError,
+            errorBadgeKey: const Key('sport_types_error_badge'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (int i = 0; i < activityOptions.length; i++) ...[
+                  AnamnesisObsidianOptionCard(
+                    label: activityOptions[i],
+                    isSelected: _activityTypes.contains(activityOptions[i]),
+                    onTap: () {
+                      final act = activityOptions[i];
+                      final isSel = _activityTypes.contains(act);
+                      setState(() {
+                        _sportTypesError = null;
+                        if (isSel) {
+                          _activityTypes.remove(act);
+                          if (act == 'Other') {
+                            _activityOtherController.clear();
+                            _sportOtherError = null;
+                          }
+                        } else {
+                          _activityTypes.add(act);
+                        }
+                      });
+                    },
+                  ),
+                  if (i < activityOptions.length - 1)
+                    const SizedBox(height: 10),
+                ],
+                if (_activityTypes.contains('Other')) ...[
+                  const SizedBox(height: 8),
+                  AnamnesisArgonSubpanel(
+                    headerTag: 'CUSTOM ACTIVITY',
+                    showConnectorStem: true,
+                    child: AnamnesisInlineValidationBox(
+                      key: _sportOtherKey,
+                      hasError: _sportOtherError != null,
+                      errorText: _sportOtherError,
+                      errorBadgeKey: const Key('sport_other_error_badge'),
+                      padding: EdgeInsets.zero,
+                      child: AnamnesisObsidianInputWell(
+                        controller: _activityOtherController,
+                        caption: 'PLEASE SPECIFY YOUR ACTIVITY',
+                        hintText: 'e.g. Martial arts, climbing, Pilates',
+                        showClearAction: true,
+                        hasError: _sportOtherError != null,
+                        onChanged: (_) {
+                          if (_sportOtherError != null) {
+                            setState(() => _sportOtherError = null);
+                          }
+                        },
+                        onClear: () => setState(() {
+                          _sportOtherError = null;
+                          _clearVaultTextKeysIfPresent(
+                            vault,
+                            ['activity_other_details'],
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
-      ],
-
-      const SizedBox(height: 20),
-      _buildClearableTextField(
-        controller: _activityNotesController,
-        decoration: const InputDecoration(
-          labelText: "Tell us a little more about your activity (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          hintText: "e.g. I used to go to the gym, but stopped two months ago. Now I mostly stay at home and walk occasionally.",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Tell us a little more about your activity (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _activityNotesController,
+            hintText:
+                'e.g. I used to go to the gym, but stopped two months ago. Now I mostly stay at home and walk occasionally.',
+            maxLines: 2,
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['user_text_sport', 'text_sport'],
+              );
+            }),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(vault, ['user_text_sport', 'text_sport']),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_sportLevel == null) {
-          _showError("Please select your physical activity level");
-          return;
-        }
-
-        if (hasSportActive) {
-          if (_activityDaysPerWeek == null) {
-            _showError("Please select how many days per week you are active");
-            return;
-          }
-          if (_activityDurationMinutes == null) {
-            _showError("Please select how long your activity usually lasts");
-            return;
-          }
-          if (_activityTypes.isEmpty) {
-            _showError("Please select at least one activity type");
-            return;
-          }
-          if (_activityTypes.contains('Other') && _activityOtherController.text.trim().isEmpty) {
-            _showError("Please specify your activity for «Other»");
-            return;
-          }
-        }
-
-        _clearError();
-
-        vault.saveAnamnesis('sport_level', _sportLevel);
-
-        if (hasSportActive) {
-          vault.saveAnamnesis('activity_days_per_week', _activityDaysPerWeek);
-          vault.saveAnamnesis('activity_duration_minutes', _activityDurationMinutes);
-          vault.saveAnamnesis('activity_types', _activityTypes.toList());
-          if (_activityTypes.contains('Other')) {
-            vault.saveAnamnesis('activity_other_details', _activityOtherController.text.trim());
-          } else {
-            vault.removeAnamnesisKeys(['activity_other_details']);
-          }
-        } else {
-          vault.removeAnamnesisKeys(['activity_days_per_week', 'activity_duration_minutes', 'activity_types', 'activity_other_details']);
-        }
-
-        final notes = _activityNotesController.text.trim();
-        if (notes.isNotEmpty) {
-          vault.saveAnamnesis('user_text_sport', notes, userText: notes);
-          vault.saveAnamnesis('text_sport', notes);
-        } else {
-          vault.removeAnamnesisKeys(['user_text_sport', 'text_sport']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+      ],
+    );
   }
 
   Widget _stepChronic() {
@@ -4352,7 +6382,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     bool isCategoryComplete(String cat) {
       final d = _chronicConditionDetails[cat];
       if (d == null) return false;
-      final diag = (d['diagnosis'] ?? '').trim();
+      final diag = ((_chronicDiagnosisControllers[cat]?.text ?? d['diagnosis']) ?? '').trim();
       final status = (d['current_status'] ?? '').trim();
       final bothers = (d['currently_bothers'] ?? '').trim();
       if (diag.isEmpty || status.isEmpty || bothers.isEmpty) return false;
@@ -4363,434 +6393,453 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return true;
     }
 
-    return _wrapper(children: [
-      _buildTitle("Chronic Conditions & Medical History"),
-      _buildSubtitle("Have you ever been diagnosed with any of the following conditions by a healthcare professional?"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('chronic_step_container'),
+      title: 'Chronic Conditions & Medical History',
+      subtitle:
+          'Have you ever been diagnosed with any of the following conditions by a healthcare professional?',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('chronic_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_chronicCategories.isEmpty) {
+            _triggerStage4InlineError(
+              targetKey: _chronicKey,
+              applyError: () => _chronicError =
+                  'Please select at least one option or «No diagnosed chronic conditions»',
+            );
+            return;
+          }
 
-      ...conditionCategories.map((cat) {
-        if (isNegativeCategory(cat)) {
-          final isSel = _chronicCategories.contains(cat);
-          return _buildSelectableOption(cat, isSel, () {
+          final hasNegative = _chronicCategories.any(isNegativeCategory);
+          if (hasNegative) {
             _clearError();
-            setState(() {
-              for (final existing in _chronicCategories.toList()) {
-                _clearChronicCategoryControllers(existing);
-              }
-              _chronicCategories.clear();
-              _chronicConditionDetails.clear();
-              _activeChronicCategory = null;
-              if (!isSel) {
-                _chronicCategories.add(cat);
-              }
-            });
-          });
-        }
-
-        final isSel = _chronicCategories.contains(cat);
-        final isActive = _activeChronicCategory == cat;
-        final isComplete = isCategoryComplete(cat);
-        final detail = _chronicConditionDetails[cat] ?? {};
-        final diagName = (detail['diagnosis'] ?? '').trim();
-        final curStatus = (detail['current_status'] ?? '').trim();
-
-        final diagCtrl = _getMapController(_chronicDiagnosisControllers, cat);
-        final whenCtrl = _getMapController(_chronicWhenControllers, cat);
-        final symCtrl = _getMapController(_chronicSymptomsControllers, cat);
-        final chosenBothers = detail['currently_bothers'];
-        final showSymptomField = chosenBothers == 'Yes, I occasionally experience symptoms' ||
-            chosenBothers == 'Yes, I frequently experience symptoms';
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildMatryoshkaCardHeader(
-              checkboxKey: ValueKey('chronic_checkbox_$cat'),
-              label: cat,
-              isSelected: isSel,
-              onToggleCheckbox: () {
-                _clearError();
-                setState(() {
-                  _chronicCategories.remove('No diagnosed chronic conditions');
-                  _chronicCategories.remove("Not sure / Haven't been evaluated");
-                  if (isSel) {
-                    _chronicCategories.remove(cat);
-                    _chronicConditionDetails.remove(cat);
-                    _clearChronicCategoryControllers(cat);
-                    if (_activeChronicCategory == cat) {
-                      _activeChronicCategory = null;
-                    }
-                  } else {
-                    _chronicCategories.add(cat);
-                    _chronicConditionDetails[cat] ??= {};
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('chronic_categories', _chronicCategories.toList());
+            vault.removeAnamnesisKeys(['chronic_condition_details', 'onco_status']);
+            vault.saveAnamnesis('chronic_diseases', _chronicCategories.first);
+          } else {
+            for (final cat in _chronicCategories) {
+              final map = _chronicConditionDetails[cat];
+              final diagText =
+                  _chronicDiagnosisControllers[cat]?.text.trim() ?? (map?['diagnosis'] ?? '').trim();
+              if (diagText.isEmpty) {
+                _triggerStage4InlineError(
+                  targetKey: _chronicKey,
+                  applyError: () {
                     _activeChronicCategory = cat;
-                  }
-                });
-              },
-              onTapTitle: () {
-                _clearError();
-                setState(() {
-                  _chronicCategories.remove('No diagnosed chronic conditions');
-                  _chronicCategories.remove("Not sure / Haven't been evaluated");
-                  if (!isSel) {
-                    _chronicCategories.add(cat);
-                    _chronicConditionDetails[cat] ??= {};
+                    _chronicError = 'Please enter the diagnosed condition for «$cat»';
+                  },
+                );
+                return;
+              }
+              if (map != null) {
+                map['diagnosis'] = diagText;
+                final whenText = _chronicWhenControllers[cat]?.text.trim() ?? '';
+                if (whenText.isNotEmpty) {
+                  map['diagnosed_when'] = whenText;
+                } else {
+                  map.remove('diagnosed_when');
+                }
+              }
+              if (!isCategoryComplete(cat)) {
+                _triggerStage4InlineError(
+                  targetKey: _chronicKey,
+                  applyError: () {
                     _activeChronicCategory = cat;
-                  } else {
-                    _activeChronicCategory = isActive ? null : cat;
-                  }
-                });
-              },
-            ),
+                    _chronicError = 'Please complete all required details for «$cat»';
+                  },
+                );
+                return;
+              }
+            }
 
-            if (isSel && isActive) ...[
-              Container(
-                margin: const EdgeInsets.only(left: 8, right: 8, bottom: 16),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.04),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.orangeAccent.withValues(alpha: 0.5)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text("Details for: $cat", style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 14)),
-                    const SizedBox(height: 10),
+            final cleanDetails = <String, Map<String, String>>{};
+            final summaryParts = <String>[];
+            String? resolvedOncoStatus;
 
-                    const Text("What condition were you diagnosed with?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    _buildClearableTextField(
-                      controller: diagCtrl,
-                      onChanged: (val) {
-                        _chronicConditionDetails.putIfAbsent(cat, () => {})['diagnosis'] = val.trim();
-                      },
-                      decoration: InputDecoration(
-                        hintText: diagnosisHints[cat] ?? 'e.g. Specify your diagnosed condition',
-                        hintStyle: const TextStyle(color: Colors.white24, fontSize: 12),
-                        enabledBorder: const UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                      ),
-                      onClear: () {
-                        setState(() {
-                          _chronicConditionDetails[cat]?.remove('diagnosis');
-                        });
-                        _clearVaultNestedMapField(vault, 'chronic_condition_details', cat, 'diagnosis');
-                      },
-                    ),
+            for (final cat in _chronicCategories) {
+              final src = _chronicConditionDetails[cat]!;
+              final cleaned = Map<String, String>.from(src);
+              final bothers = cleaned['currently_bothers'];
+              if (bothers == "No, it doesn't currently bother me" || bothers == 'Not sure') {
+                cleaned.remove('current_symptoms_text');
+              }
+              cleanDetails[cat] = cleaned;
+              summaryParts.add("$cat (${cleaned['diagnosis']})");
+              if (cat == 'Cancer or oncological history') {
+                resolvedOncoStatus = cleaned['onco_status'];
+              }
+            }
 
-                    const SizedBox(height: 12),
-                    const Text("When was it diagnosed? (optional)", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    _buildClearableTextField(
-                      controller: whenCtrl,
-                      onChanged: (val) {
-                        final trimmed = val.trim();
-                        final map = _chronicConditionDetails.putIfAbsent(cat, () => {});
-                        if (trimmed.isNotEmpty) {
-                          map['diagnosed_when'] = trimmed;
-                        } else {
-                          map.remove('diagnosed_when');
-                        }
-                      },
-                      decoration: const InputDecoration(
-                        hintText: "e.g. In 2021 or approximately 5 years ago",
-                        hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                        enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                      ),
-                      onClear: () {
-                        setState(() {
-                          _chronicConditionDetails[cat]?.remove('diagnosed_when');
-                        });
-                        _clearVaultNestedMapField(vault, 'chronic_condition_details', cat, 'diagnosed_when');
-                      },
-                    ),
+            _clearError();
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('chronic_categories', _chronicCategories.toList());
+            vault.saveAnamnesis('chronic_condition_details', cleanDetails);
+            vault.saveAnamnesis(
+              'chronic_diseases',
+              _clampSummary(summaryParts.join(', '), maxLen: 1024),
+            );
+            if (resolvedOncoStatus != null) {
+              vault.saveAnamnesis('onco_status', resolvedOncoStatus);
+            } else {
+              vault.removeAnamnesisKeys(['onco_status']);
+            }
+          }
 
-                    if (cat == 'Cancer or oncological history') ...[
-                      const SizedBox(height: 12),
-                      const Text("Oncological stage / clinical status:", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: oncoStatusOptions.map((st) {
-                          final isOSel = detail['onco_status'] == st;
-                          return ChoiceChip(
-                            label: Text(st, style: TextStyle(color: isOSel ? Colors.black : Colors.white, fontSize: 12)),
-                            selected: isOSel,
-                            selectedColor: Colors.orangeAccent,
-                            backgroundColor: Colors.white12,
-                            onSelected: (_) {
-                              setState(() {
-                                _chronicConditionDetails.putIfAbsent(cat, () => {})['onco_status'] = st;
-                              });
-                            },
-                          );
-                        }).toList(),
-                      ),
-                    ],
+          final notes = _chronicNotesController.text.trim();
+          if (notes.isNotEmpty) {
+            vault.saveAnamnesis('user_text_chronic_diseases', notes, userText: notes);
+            vault.saveAnamnesis('text_chronic_diseases', notes);
+          } else {
+            vault.removeAnamnesisKeys(['user_text_chronic_diseases', 'text_chronic_diseases']);
+          }
 
-                    const SizedBox(height: 12),
-                    const Text("What is its current status?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: statusOptions.map((st) {
-                        final isSSel = detail['current_status'] == st;
-                        return ChoiceChip(
-                          label: Text(st, style: TextStyle(color: isSSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isSSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (_) {
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _chronicKey,
+          hasError: _chronicError != null,
+          errorText: _chronicError,
+          errorBadgeKey: const Key('chronic_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < conditionCategories.length; i++)
+                Builder(
+                  builder: (_) {
+                    final cat = conditionCategories[i];
+                    if (isNegativeCategory(cat)) {
+                      final isSel = _chronicCategories.contains(cat);
+                      return Padding(
+                        padding: EdgeInsets.only(
+                          bottom: i < conditionCategories.length - 1 ? 10 : 0,
+                        ),
+                        child: AnamnesisObsidianOptionCard(
+                          label: cat,
+                          isSelected: isSel,
+                          onTap: () {
+                            _clearError();
                             setState(() {
-                              _chronicConditionDetails.putIfAbsent(cat, () => {})['current_status'] = st;
-                            });
-                          },
-                        );
-                      }).toList(),
-                    ),
-
-                    const SizedBox(height: 12),
-                    const Text("Does this condition currently bother you?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: bothersOptions.map((bOpt) {
-                        final isBSel = detail['currently_bothers'] == bOpt;
-                        return ChoiceChip(
-                          label: Text(bOpt, style: TextStyle(color: isBSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isBSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (_) {
-                            setState(() {
-                              final map = _chronicConditionDetails.putIfAbsent(cat, () => {});
-                              map['currently_bothers'] = bOpt;
-                              if (bOpt == "No, it doesn't currently bother me" || bOpt == 'Not sure') {
-                                symCtrl.clear();
-                                map.remove('current_symptoms_text');
+                              _chronicError = null;
+                              for (final existing in _chronicCategories.toList()) {
+                                _clearChronicCategoryControllers(existing);
+                              }
+                              _chronicCategories.clear();
+                              _chronicConditionDetails.clear();
+                              _activeChronicCategory = null;
+                              if (!isSel) {
+                                _chronicCategories.add(cat);
                               }
                             });
                           },
-                        );
-                      }).toList(),
-                    ),
-
-                    if (showSymptomField) ...[
-                      const SizedBox(height: 12),
-                      const Text("What symptoms are you experiencing? (optional)", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                      _buildClearableTextField(
-                        controller: symCtrl,
-                        onChanged: (val) {
-                          final trimmed = val.trim();
-                          final map = _chronicConditionDetails.putIfAbsent(cat, () => {});
-                          if (trimmed.isNotEmpty) {
-                            map['current_symptoms_text'] = trimmed;
-                          } else {
-                            map.remove('current_symptoms_text');
-                          }
-                        },
-                        decoration: InputDecoration(
-                          hintText: symptomHints[cat] ?? 'e.g. Describe any current symptoms you notice',
-                          hintStyle: const TextStyle(color: Colors.white24, fontSize: 12),
-                          enabledBorder: const UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
                         ),
-                        onClear: () {
-                          setState(() {
-                            _chronicConditionDetails[cat]?.remove('current_symptoms_text');
-                          });
-                          _clearVaultNestedMapField(vault, 'chronic_condition_details', cat, 'current_symptoms_text');
-                        },
-                      ),
-                    ],
+                      );
+                    }
 
-                    const SizedBox(height: 12),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                        onPressed: () {
-                          final map = _chronicConditionDetails.putIfAbsent(cat, () => {});
-                          final diagText = diagCtrl.text.trim();
-                          if (diagText.isEmpty) {
-                            _showError("Please enter the diagnosed condition for «$cat»");
-                            return;
-                          }
-                          map['diagnosis'] = diagText;
+                    final isSel = _chronicCategories.contains(cat);
+                    final isActive = _activeChronicCategory == cat;
+                    final isComplete = isCategoryComplete(cat);
+                    final detail = _chronicConditionDetails[cat] ?? {};
+                    final diagName = (detail['diagnosis'] ?? '').trim();
+                    final curStatus = (detail['current_status'] ?? '').trim();
 
-                          final whenText = whenCtrl.text.trim();
-                          if (whenText.isNotEmpty) {
-                            map['diagnosed_when'] = whenText;
-                          } else {
-                            map.remove('diagnosed_when');
-                          }
+                    final diagCtrl = _getMapController(_chronicDiagnosisControllers, cat);
+                    final whenCtrl = _getMapController(_chronicWhenControllers, cat);
+                    final symCtrl = _getMapController(_chronicSymptomsControllers, cat);
+                    final chosenBothers = detail['currently_bothers'];
+                    final showSymptomField =
+                        chosenBothers == 'Yes, I occasionally experience symptoms' ||
+                            chosenBothers == 'Yes, I frequently experience symptoms';
 
-                          if (cat == 'Cancer or oncological history' && (map['onco_status'] ?? '').isEmpty) {
-                            _showError("Please select the oncological status for «$cat»");
-                            return;
-                          }
-
-                          if ((map['current_status'] ?? '').isEmpty) {
-                            _showError("Please select the current status for «$cat»");
-                            return;
-                          }
-
-                          if ((map['currently_bothers'] ?? '').isEmpty) {
-                            _showError("Please indicate whether «$cat» currently bothers you");
-                            return;
-                          }
-
-                          final bothers = map['currently_bothers'];
-                          if (bothers == 'Yes, I occasionally experience symptoms' ||
-                              bothers == 'Yes, I frequently experience symptoms') {
-                            final symText = symCtrl.text.trim();
-                            if (symText.isNotEmpty) {
-                              map['current_symptoms_text'] = symText;
-                            } else {
-                              map.remove('current_symptoms_text');
+                    return AnamnesisObsidianMatryoshkaCard(
+                      checkboxKey: ValueKey('chronic_checkbox_$cat'),
+                      label: cat,
+                      isSelected: isSel,
+                      isExpanded: isActive,
+                      collapsedSummary: isComplete
+                          ? '$diagName • $curStatus'
+                          : 'Incomplete details: tap to complete',
+                      isSummaryIncomplete: !isComplete,
+                      editLabel: 'Edit',
+                      expandedHeaderTag: 'CONDITION DETAILS',
+                      onToggleCheckbox: () {
+                        _clearError();
+                        setState(() {
+                          _chronicError = null;
+                          _chronicCategories.remove('No diagnosed chronic conditions');
+                          _chronicCategories.remove("Not sure / Haven't been evaluated");
+                          if (isSel) {
+                            _chronicCategories.remove(cat);
+                            _chronicConditionDetails.remove(cat);
+                            _clearChronicCategoryControllers(cat);
+                            if (_activeChronicCategory == cat) {
+                              _activeChronicCategory = null;
                             }
                           } else {
-                            symCtrl.clear();
-                            map.remove('current_symptoms_text');
+                            _chronicCategories.add(cat);
+                            _chronicConditionDetails[cat] ??= {};
+                            _activeChronicCategory = cat;
                           }
-
-                          _clearError();
-                          setState(() {
-                            _activeChronicCategory = null;
-                          });
-                        },
-                        child: const Text("Save and collapse", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
+                        });
+                      },
+                      onTapTitle: () {
+                        _clearError();
+                        setState(() {
+                          _chronicError = null;
+                          _chronicCategories.remove('No diagnosed chronic conditions');
+                          _chronicCategories.remove("Not sure / Haven't been evaluated");
+                          if (!isSel) {
+                            _chronicCategories.add(cat);
+                            _chronicConditionDetails[cat] ??= {};
+                            _activeChronicCategory = cat;
+                          } else {
+                            _activeChronicCategory = isActive ? null : cat;
+                          }
+                        });
+                      },
+                      expandedChild: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Details for: $cat',
+                            style: const TextStyle(
+                              color: AegisAnamnesisTokens.stepHeaderCyan,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          AnamnesisObsidianInputWell(
+                            controller: diagCtrl,
+                            caption: 'WHAT CONDITION WERE YOU DIAGNOSED WITH?',
+                            hintText:
+                                diagnosisHints[cat] ?? 'e.g. Specify your diagnosed condition',
+                            showClearAction: true,
+                            onChanged: (val) => setState(() {
+                              _chronicError = null;
+                              _chronicConditionDetails.putIfAbsent(cat, () => {})['diagnosis'] =
+                                  val.trim();
+                            }),
+                            onClear: () {
+                              setState(() {
+                                _chronicError = null;
+                                _chronicConditionDetails[cat]?.remove('diagnosis');
+                              });
+                              _clearVaultNestedMapField(
+                                vault,
+                                'chronic_condition_details',
+                                cat,
+                                'diagnosis',
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                          AnamnesisObsidianInputWell(
+                            controller: whenCtrl,
+                            caption: 'WHEN WAS IT DIAGNOSED? (OPTIONAL)',
+                            hintText: 'e.g. In 2021 or approximately 5 years ago',
+                            showClearAction: true,
+                            onChanged: (val) {
+                              final trimmed = val.trim();
+                              final map = _chronicConditionDetails.putIfAbsent(cat, () => {});
+                              if (trimmed.isNotEmpty) {
+                                map['diagnosed_when'] = trimmed;
+                              } else {
+                                map.remove('diagnosed_when');
+                              }
+                            },
+                            onClear: () {
+                              setState(() {
+                                _chronicConditionDetails[cat]?.remove('diagnosed_when');
+                              });
+                              _clearVaultNestedMapField(
+                                vault,
+                                'chronic_condition_details',
+                                cat,
+                                'diagnosed_when',
+                              );
+                            },
+                          ),
+                          if (cat == 'Cancer or oncological history') ...[
+                            const SizedBox(height: 14),
+                            const Text(
+                              'Oncological stage / clinical status:',
+                              style: TextStyle(
+                                color: AegisAnamnesisTokens.textSecondary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: oncoStatusOptions.map((st) {
+                                return AnamnesisObsidianChip(
+                                  label: st,
+                                  isSelected: detail['onco_status'] == st,
+                                  onTap: () => setState(() {
+                                    _chronicError = null;
+                                    _chronicConditionDetails
+                                        .putIfAbsent(cat, () => {})['onco_status'] = st;
+                                  }),
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          const Text(
+                            'What is its current status?',
+                            style: TextStyle(
+                              color: AegisAnamnesisTokens.textSecondary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: statusOptions.map((st) {
+                              return AnamnesisObsidianChip(
+                                label: st,
+                                isSelected: detail['current_status'] == st,
+                                onTap: () => setState(() {
+                                  _chronicError = null;
+                                  _chronicConditionDetails
+                                      .putIfAbsent(cat, () => {})['current_status'] = st;
+                                }),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 14),
+                          const Text(
+                            'Does this condition currently bother you?',
+                            style: TextStyle(
+                              color: AegisAnamnesisTokens.textSecondary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: bothersOptions.map((bOpt) {
+                              return AnamnesisObsidianChip(
+                                label: bOpt,
+                                isSelected: detail['currently_bothers'] == bOpt,
+                                onTap: () => setState(() {
+                                  _chronicError = null;
+                                  final map =
+                                      _chronicConditionDetails.putIfAbsent(cat, () => {});
+                                  map['currently_bothers'] = bOpt;
+                                  if (bOpt == "No, it doesn't currently bother me" ||
+                                      bOpt == 'Not sure') {
+                                    symCtrl.clear();
+                                    map.remove('current_symptoms_text');
+                                  }
+                                }),
+                              );
+                            }).toList(),
+                          ),
+                          if (showSymptomField) ...[
+                            const SizedBox(height: 12),
+                            AnamnesisObsidianInputWell(
+                              controller: symCtrl,
+                              caption: 'WHAT SYMPTOMS ARE YOU EXPERIENCING? (OPTIONAL)',
+                              hintText: symptomHints[cat] ??
+                                  'e.g. Describe any current symptoms you notice',
+                              showClearAction: true,
+                              onChanged: (val) {
+                                final trimmed = val.trim();
+                                final map =
+                                    _chronicConditionDetails.putIfAbsent(cat, () => {});
+                                if (trimmed.isNotEmpty) {
+                                  map['current_symptoms_text'] = trimmed;
+                                } else {
+                                  map.remove('current_symptoms_text');
+                                }
+                              },
+                              onClear: () {
+                                setState(() {
+                                  _chronicConditionDetails[cat]
+                                      ?.remove('current_symptoms_text');
+                                });
+                                _clearVaultNestedMapField(
+                                  vault,
+                                  'chronic_condition_details',
+                                  cat,
+                                  'current_symptoms_text',
+                                );
+                              },
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          AnamnesisObsidianSaveClearRow(
+                            saveLabel: 'Save and collapse',
+                            canSave: isCategoryComplete(cat),
+                            showClear: false,
+                            onSave: () {
+                              final map =
+                                  _chronicConditionDetails.putIfAbsent(cat, () => {});
+                              map['diagnosis'] = diagCtrl.text.trim();
+                              final whenText = whenCtrl.text.trim();
+                              if (whenText.isNotEmpty) {
+                                map['diagnosed_when'] = whenText;
+                              } else {
+                                map.remove('diagnosed_when');
+                              }
+                              final bothers = map['currently_bothers'];
+                              if (bothers == 'Yes, I occasionally experience symptoms' ||
+                                  bothers == 'Yes, I frequently experience symptoms') {
+                                final symText = symCtrl.text.trim();
+                                if (symText.isNotEmpty) {
+                                  map['current_symptoms_text'] = symText;
+                                } else {
+                                  map.remove('current_symptoms_text');
+                                }
+                              } else {
+                                symCtrl.clear();
+                                map.remove('current_symptoms_text');
+                              }
+                              _clearError();
+                              setState(() {
+                                _chronicError = null;
+                                _activeChronicCategory = null;
+                              });
+                            },
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
+                    );
+                  },
                 ),
-              ),
-            ] else if (isSel && !isActive && isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: InkWell(
-                  onTap: () => setState(() => _activeChronicCategory = cat),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          "$diagName • $curStatus",
-                          style: const TextStyle(color: Colors.orangeAccent, fontSize: 12),
-                        ),
-                      ),
-                      const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                    ],
-                  ),
-                ),
-              ),
-            ] else if (isSel && !isActive && !isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: InkWell(
-                  onTap: () => setState(() => _activeChronicCategory = cat),
-                  child: const Text("⚠️ Incomplete details: tap to complete", style: TextStyle(color: Colors.amberAccent, fontSize: 12)),
-                ),
-              ),
             ],
-          ],
-        );
-      }),
-
-      const SizedBox(height: 16),
-      _buildClearableTextField(
-        controller: _chronicNotesController,
-        decoration: const InputDecoration(
-          labelText: "Additional medical history (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          hintText: "e.g. I have a diagnosed lower back disc problem. Symptoms occasionally return after prolonged sitting.",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(vault, ['user_text_chronic_diseases', 'text_chronic_diseases']),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_chronicCategories.isEmpty) {
-          _showError("Please select at least one option or «No diagnosed chronic conditions»");
-          return;
-        }
-
-        final hasNegative = _chronicCategories.any(isNegativeCategory);
-        if (hasNegative) {
-          _clearError();
-          vault.saveAnamnesis('chronic_categories', _chronicCategories.toList());
-          vault.removeAnamnesisKeys(['chronic_condition_details', 'onco_status']);
-          vault.saveAnamnesis('chronic_diseases', _chronicCategories.first);
-        } else {
-          for (final cat in _chronicCategories) {
-            final map = _chronicConditionDetails[cat];
-            final diagText = _chronicDiagnosisControllers[cat]?.text.trim() ?? (map?['diagnosis'] ?? '').trim();
-            if (diagText.isEmpty) {
-              setState(() {
-                _activeChronicCategory = cat;
-              });
-              _showError("Please enter the diagnosed condition for «$cat»");
-              return;
-            }
-            if (map != null) {
-              map['diagnosis'] = diagText;
-              final whenText = _chronicWhenControllers[cat]?.text.trim() ?? '';
-              if (whenText.isNotEmpty) {
-                map['diagnosed_when'] = whenText;
-              } else {
-                map.remove('diagnosed_when');
-              }
-            }
-            if (!isCategoryComplete(cat)) {
-              setState(() {
-                _activeChronicCategory = cat;
-              });
-              _showError("Please complete all required details for «$cat»");
-              return;
-            }
-          }
-
-          // Clean copy ensuring no extraneous keys
-          final cleanDetails = <String, Map<String, String>>{};
-          final summaryParts = <String>[];
-          String? resolvedOncoStatus;
-
-          for (final cat in _chronicCategories) {
-            final src = _chronicConditionDetails[cat]!;
-            final cleaned = Map<String, String>.from(src);
-            final bothers = cleaned['currently_bothers'];
-            if (bothers == "No, it doesn't currently bother me" || bothers == 'Not sure') {
-              cleaned.remove('current_symptoms_text');
-            }
-            cleanDetails[cat] = cleaned;
-            summaryParts.add("$cat (${cleaned['diagnosis']})");
-            if (cat == 'Cancer or oncological history') {
-              resolvedOncoStatus = cleaned['onco_status'];
-            }
-          }
-
-          _clearError();
-          vault.saveAnamnesis('chronic_categories', _chronicCategories.toList());
-          vault.saveAnamnesis('chronic_condition_details', cleanDetails);
-          vault.saveAnamnesis('chronic_diseases', _clampSummary(summaryParts.join(', '), maxLen: 1024));
-          if (resolvedOncoStatus != null) {
-            vault.saveAnamnesis('onco_status', resolvedOncoStatus);
-          } else {
-            vault.removeAnamnesisKeys(['onco_status']);
-          }
-        }
-
-        final notes = _chronicNotesController.text.trim();
-        if (notes.isNotEmpty) {
-          vault.saveAnamnesis('user_text_chronic_diseases', notes, userText: notes);
-          vault.saveAnamnesis('text_chronic_diseases', notes);
-        } else {
-          vault.removeAnamnesisKeys(['user_text_chronic_diseases', 'text_chronic_diseases']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Additional medical history (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _chronicNotesController,
+            hintText:
+                'e.g. I have a diagnosed lower back disc problem. Symptoms occasionally return after prolonged sitting.',
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['user_text_chronic_diseases', 'text_chronic_diseases'],
+              );
+            }),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _stepRecentEvents() {
@@ -4827,142 +6876,235 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return tf.isNotEmpty && rec.isNotEmpty;
     }
 
-    return _wrapper(children: [
-      _buildTitle("Recent Illnesses & Health Events"),
-      _buildSubtitle("Have you experienced any of the following during the last 3 months?"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('recent_step_container'),
+      title: 'Recent Illnesses & Health Events',
+      subtitle:
+          'Have you experienced any of the following during the last 3 months?',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('recent_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_recentEvents.isEmpty) {
+            _triggerStage4InlineError(
+              targetKey: _recentKey,
+              applyError: () => _recentError =
+                  'Please select your recent events or «None of the above»',
+            );
+            return;
+          }
 
-      ...recentEventOptions.map((ev) {
-        if (ev == 'None of the above') {
-          final isNoneSel = _recentEvents.contains('None of the above');
-          return _buildSelectableOption(ev, isNoneSel, () {
+          if (_recentEvents.contains('None of the above')) {
             _clearError();
-            setState(() {
-              for (final existing in _recentEvents.toList()) {
-                _recentDetailsControllers[existing]?.clear();
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('recent_events', ['None of the above']);
+            vault.removeAnamnesisKeys(['recent_event_details']);
+            vault.saveAnamnesis('recent_illness', 'Healthy (None of the above)');
+          } else {
+            for (final ev in _recentEvents) {
+              if (!isEventComplete(ev)) {
+                _triggerStage4InlineError(
+                  targetKey: _recentKey,
+                  applyError: () {
+                    _activeRecentEvent = ev;
+                    _recentError =
+                        'Please complete timeframe and recovery status for «$ev»';
+                  },
+                );
+                return;
               }
-              _recentEvents.clear();
-              _recentEventDetails.clear();
-              _activeRecentEvent = null;
-              if (!isNoneSel) {
-                _recentEvents.add('None of the above');
+            }
+
+            final cleanDetails = <String, Map<String, String>>{};
+            final summaryParts = <String>[];
+            for (final ev in _recentEvents) {
+              final src = _recentEventDetails[ev]!;
+              final cleaned = Map<String, String>.from(src);
+              final detText =
+                  _recentDetailsControllers[ev]?.text.trim() ?? (cleaned['details'] ?? '').trim();
+              if (detText.isNotEmpty) {
+                cleaned['details'] = detText;
+              } else {
+                cleaned.remove('details');
               }
-            });
-          });
-        }
+              cleanDetails[ev] = cleaned;
+              summaryParts.add("$ev (${cleaned['timeframe']}, ${cleaned['recovery_status']})");
+            }
 
-        final isSel = _recentEvents.contains(ev);
-        final isActive = _activeRecentEvent == ev;
-        final isComplete = isEventComplete(ev);
-        final detail = _recentEventDetails[ev] ?? {};
-        final chosenTfLabel = detail['timeframe'] ?? '';
-        final chosenRecovery = detail['recovery_status'] ?? '';
+            _clearError();
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('recent_events', _recentEvents.toList());
+            vault.saveAnamnesis('recent_event_details', cleanDetails);
+            vault.saveAnamnesis(
+              'recent_illness',
+              _clampSummary(summaryParts.join(', '), maxLen: 512),
+            );
+          }
 
-        final detailsCtrl = _getMapController(_recentDetailsControllers, ev);
+          final notes = _recentNotesController.text.trim();
+          if (notes.isNotEmpty) {
+            vault.saveAnamnesis('user_text_recent_illness', notes, userText: notes);
+            vault.saveAnamnesis('text_recent_illness', notes);
+          } else {
+            vault.removeAnamnesisKeys(['user_text_recent_illness', 'text_recent_illness']);
+          }
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildMatryoshkaCardHeader(
-              checkboxKey: ValueKey('recent_checkbox_$ev'),
-              label: ev,
-              isSelected: isSel,
-              onToggleCheckbox: () {
-                _clearError();
-                setState(() {
-                  _recentEvents.remove('None of the above');
-                  if (isSel) {
-                    _recentEvents.remove(ev);
-                    _recentEventDetails.remove(ev);
-                    _recentDetailsControllers[ev]?.clear();
-                    if (_activeRecentEvent == ev) {
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _recentKey,
+          hasError: _recentError != null,
+          errorText: _recentError,
+          errorBadgeKey: const Key('recent_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: recentEventOptions.map((ev) {
+              if (ev == 'None of the above') {
+                final isNoneSel = _recentEvents.contains('None of the above');
+                return AnamnesisObsidianOptionCard(
+                  label: ev,
+                  isSelected: isNoneSel,
+                  onTap: () {
+                    _clearError();
+                    setState(() {
+                      _recentError = null;
+                      for (final existing in _recentEvents.toList()) {
+                        _recentDetailsControllers[existing]?.clear();
+                      }
+                      _recentEvents.clear();
+                      _recentEventDetails.clear();
                       _activeRecentEvent = null;
+                      if (!isNoneSel) {
+                        _recentEvents.add('None of the above');
+                      }
+                    });
+                  },
+                );
+              }
+
+              final isSel = _recentEvents.contains(ev);
+              final isActive = _activeRecentEvent == ev;
+              final isComplete = isEventComplete(ev);
+              final detail = _recentEventDetails[ev] ?? {};
+              final chosenTfLabel = detail['timeframe'] ?? '';
+              final chosenRecovery = detail['recovery_status'] ?? '';
+              final detailsCtrl = _getMapController(_recentDetailsControllers, ev);
+
+              return AnamnesisObsidianMatryoshkaCard(
+                checkboxKey: ValueKey('recent_checkbox_$ev'),
+                label: ev,
+                isSelected: isSel,
+                isExpanded: isActive,
+                collapsedSummary: isComplete
+                    ? '$chosenTfLabel • $chosenRecovery'
+                    : 'Incomplete details: tap to complete',
+                isSummaryIncomplete: !isComplete,
+                editLabel: 'Edit',
+                expandedHeaderTag: 'EVENT DETAILS',
+                onToggleCheckbox: () {
+                  _clearError();
+                  setState(() {
+                    _recentError = null;
+                    _recentEvents.remove('None of the above');
+                    if (isSel) {
+                      _recentEvents.remove(ev);
+                      _recentEventDetails.remove(ev);
+                      _recentDetailsControllers[ev]?.clear();
+                      if (_activeRecentEvent == ev) {
+                        _activeRecentEvent = null;
+                      }
+                    } else {
+                      _recentEvents.add(ev);
+                      _recentEventDetails[ev] ??= {};
+                      _activeRecentEvent = ev;
                     }
-                  } else {
-                    _recentEvents.add(ev);
-                    _recentEventDetails[ev] ??= {};
-                    _activeRecentEvent = ev;
-                  }
-                });
-              },
-              onTapTitle: () {
-                _clearError();
-                setState(() {
-                  _recentEvents.remove('None of the above');
-                  if (!isSel) {
-                    _recentEvents.add(ev);
-                    _recentEventDetails[ev] ??= {};
-                    _activeRecentEvent = ev;
-                  } else {
-                    _activeRecentEvent = isActive ? null : ev;
-                  }
-                });
-              },
-            ),
-
-            if (isSel && isActive) ...[
-              Container(
-                margin: const EdgeInsets.only(left: 8, right: 8, bottom: 16),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.04),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.orangeAccent.withValues(alpha: 0.5)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  });
+                },
+                onTapTitle: () {
+                  _clearError();
+                  setState(() {
+                    _recentError = null;
+                    _recentEvents.remove('None of the above');
+                    if (!isSel) {
+                      _recentEvents.add(ev);
+                      _recentEventDetails[ev] ??= {};
+                      _activeRecentEvent = ev;
+                    } else {
+                      _activeRecentEvent = isActive ? null : ev;
+                    }
+                  });
+                },
+                expandedChild: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text("Details for: $ev", style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 14)),
+                    Text(
+                      'Details for: $ev',
+                      style: const TextStyle(
+                        color: AegisAnamnesisTokens.stepHeaderCyan,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
                     const SizedBox(height: 10),
-
-                    const Text("When did this happen?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
+                    const Text(
+                      'When did this happen?',
+                      style: TextStyle(
+                        color: AegisAnamnesisTokens.textSecondary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
+                      spacing: 8,
+                      runSpacing: 8,
                       children: timeframeOptions.map((entry) {
-                        final isTfSel = detail['timeframe_code'] == entry.value;
-                        return ChoiceChip(
-                          label: Text(entry.key, style: TextStyle(color: isTfSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isTfSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (_) {
-                            setState(() {
-                              final map = _recentEventDetails.putIfAbsent(ev, () => {});
-                              map['timeframe'] = entry.key;
-                              map['timeframe_code'] = entry.value;
-                            });
-                          },
+                        return AnamnesisObsidianChip(
+                          label: entry.key,
+                          isSelected: detail['timeframe_code'] == entry.value,
+                          onTap: () => setState(() {
+                            _recentError = null;
+                            final map = _recentEventDetails.putIfAbsent(ev, () => {});
+                            map['timeframe'] = entry.key;
+                            map['timeframe_code'] = entry.value;
+                          }),
                         );
                       }).toList(),
                     ),
-
-                    const SizedBox(height: 12),
-                    const Text("How are you feeling now?", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'How are you feeling now?',
+                      style: TextStyle(
+                        color: AegisAnamnesisTokens.textSecondary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
+                      spacing: 8,
+                      runSpacing: 8,
                       children: recoveryOptions.map((rec) {
-                        final isRSel = detail['recovery_status'] == rec;
-                        return ChoiceChip(
-                          label: Text(rec, style: TextStyle(color: isRSel ? Colors.black : Colors.white, fontSize: 12)),
-                          selected: isRSel,
-                          selectedColor: Colors.orangeAccent,
-                          backgroundColor: Colors.white12,
-                          onSelected: (_) {
-                            setState(() {
-                              _recentEventDetails.putIfAbsent(ev, () => {})['recovery_status'] = rec;
-                            });
-                          },
+                        return AnamnesisObsidianChip(
+                          label: rec,
+                          isSelected: detail['recovery_status'] == rec,
+                          onTap: () => setState(() {
+                            _recentError = null;
+                            _recentEventDetails
+                                .putIfAbsent(ev, () => {})['recovery_status'] = rec;
+                          }),
                         );
                       }).toList(),
                     ),
-
                     const SizedBox(height: 12),
-                    const Text("Additional details (optional)", style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)),
-                    _buildClearableTextField(
+                    AnamnesisObsidianInputWell(
                       controller: detailsCtrl,
+                      caption: 'ADDITIONAL DETAILS (OPTIONAL)',
+                      hintText: 'e.g. Fever for 3 days, treated at home',
+                      showClearAction: true,
                       onChanged: (val) {
                         final trimmed = val.trim();
                         final map = _recentEventDetails.putIfAbsent(ev, () => {});
@@ -4972,150 +7114,62 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                           map.remove('details');
                         }
                       },
-                      decoration: const InputDecoration(
-                        hintText: "e.g. Fever for 3 days, treated at home",
-                        hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                        enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                      ),
                       onClear: () {
                         setState(() {
                           _recentEventDetails[ev]?.remove('details');
                         });
-                        _clearVaultNestedMapField(vault, 'recent_event_details', ev, 'details');
+                        _clearVaultNestedMapField(
+                          vault,
+                          'recent_event_details',
+                          ev,
+                          'details',
+                        );
                       },
                     ),
-
-                    const SizedBox(height: 12),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                        onPressed: () {
-                          final map = _recentEventDetails.putIfAbsent(ev, () => {});
-                          if ((map['timeframe_code'] ?? '').isEmpty) {
-                            _showError("Please select when «$ev» happened");
-                            return;
-                          }
-                          if ((map['recovery_status'] ?? '').isEmpty) {
-                            _showError("Please select your recovery status for «$ev»");
-                            return;
-                          }
-                          final detText = detailsCtrl.text.trim();
-                          if (detText.isNotEmpty) {
-                            map['details'] = detText;
-                          } else {
-                            map.remove('details');
-                          }
-                          _clearError();
-                          setState(() {
-                            _activeRecentEvent = null;
-                          });
-                        },
-                        child: const Text("Save and collapse", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-                      ),
+                    const SizedBox(height: 14),
+                    AnamnesisObsidianSaveClearRow(
+                      saveLabel: 'Save and collapse',
+                      canSave: isEventComplete(ev),
+                      showClear: false,
+                      onSave: () {
+                        final map = _recentEventDetails.putIfAbsent(ev, () => {});
+                        final detText = detailsCtrl.text.trim();
+                        if (detText.isNotEmpty) {
+                          map['details'] = detText;
+                        } else {
+                          map.remove('details');
+                        }
+                        _clearError();
+                        setState(() {
+                          _recentError = null;
+                          _activeRecentEvent = null;
+                        });
+                      },
                     ),
                   ],
                 ),
-              ),
-            ] else if (isSel && !isActive && isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: InkWell(
-                  onTap: () => setState(() => _activeRecentEvent = ev),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          "$chosenTfLabel • $chosenRecovery",
-                          style: const TextStyle(color: Colors.orangeAccent, fontSize: 12),
-                        ),
-                      ),
-                      const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                    ],
-                  ),
-                ),
-              ),
-            ] else if (isSel && !isActive && !isComplete) ...[
-              Padding(
-                padding: const EdgeInsets.only(left: 12, bottom: 8),
-                child: InkWell(
-                  onTap: () => setState(() => _activeRecentEvent = ev),
-                  child: const Text("⚠️ Incomplete details: tap to complete", style: TextStyle(color: Colors.amberAccent, fontSize: 12)),
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-
-      const SizedBox(height: 16),
-      _buildClearableTextField(
-        controller: _recentNotesController,
-        decoration: const InputDecoration(
-          labelText: "Anything else you would like to mention? (optional)",
-          labelStyle: TextStyle(color: Colors.white38),
-          hintText: "e.g. I had a bad flu about 6 weeks ago and still feel more tired than usual.",
-          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
+              );
+            }).toList(),
+          ),
         ),
-        onClear: () => _clearVaultTextKeysIfPresent(vault, ['user_text_recent_illness', 'text_recent_illness']),
-      ),
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_recentEvents.isEmpty) {
-          _showError("Please select your recent events or «None of the above»");
-          return;
-        }
-
-        if (_recentEvents.contains('None of the above')) {
-          _clearError();
-          vault.saveAnamnesis('recent_events', ['None of the above']);
-          vault.removeAnamnesisKeys(['recent_event_details']);
-          vault.saveAnamnesis('recent_illness', 'Healthy (None of the above)');
-        } else {
-          for (final ev in _recentEvents) {
-            if (!isEventComplete(ev)) {
-              setState(() {
-                _activeRecentEvent = ev;
-              });
-              _showError("Please complete timeframe and recovery status for «$ev»");
-              return;
-            }
-          }
-
-          final cleanDetails = <String, Map<String, String>>{};
-          final summaryParts = <String>[];
-          for (final ev in _recentEvents) {
-            final src = _recentEventDetails[ev]!;
-            final cleaned = Map<String, String>.from(src);
-            final detText = _recentDetailsControllers[ev]?.text.trim() ?? (cleaned['details'] ?? '').trim();
-            if (detText.isNotEmpty) {
-              cleaned['details'] = detText;
-            } else {
-              cleaned.remove('details');
-            }
-            cleanDetails[ev] = cleaned;
-            summaryParts.add("$ev (${cleaned['timeframe']}, ${cleaned['recovery_status']})");
-          }
-
-          _clearError();
-          vault.saveAnamnesis('recent_events', _recentEvents.toList());
-          vault.saveAnamnesis('recent_event_details', cleanDetails);
-          vault.saveAnamnesis('recent_illness', _clampSummary(summaryParts.join(', '), maxLen: 512));
-        }
-
-        final notes = _recentNotesController.text.trim();
-        if (notes.isNotEmpty) {
-          vault.saveAnamnesis('user_text_recent_illness', notes, userText: notes);
-          vault.saveAnamnesis('text_recent_illness', notes);
-        } else {
-          vault.removeAnamnesisKeys(['user_text_recent_illness', 'text_recent_illness']);
-        }
-
-        _nextPage();
-      }),
-    ]);
+        const SizedBox(height: 16),
+        AnamnesisSectionCard(
+          title: 'Anything else you would like to mention? (optional)',
+          child: AnamnesisObsidianInputWell(
+            controller: _recentNotesController,
+            hintText:
+                'e.g. I had a bad flu about 6 weeks ago and still feel more tired than usual.',
+            showClearAction: true,
+            onClear: () => setState(() {
+              _clearVaultTextKeysIfPresent(
+                vault,
+                ['user_text_recent_illness', 'text_recent_illness'],
+              );
+            }),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _stepSafeSpace() {
@@ -5137,270 +7191,323 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'Syphilis',
     ];
 
-    const diagnosedKey = 'I have been diagnosed with one or more of these infections';
+    const diagnosedKey =
+        'I have been diagnosed with one or more of these infections';
     const negativeKey = 'I have had negative test results';
 
-    return _wrapper(children: [
-      _buildTitle("Infectious Disease History"),
-      Container(
-        margin: const EdgeInsets.only(bottom: 16),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.blueGrey.withValues(alpha: 0.35)),
-        ),
-        child: const Text(
-          "Your health information is personal and treated with care. These questions help us understand your medical history. You can choose not to answer.",
-          style: TextStyle(color: Colors.white70, fontSize: 13.5, height: 1.4),
-        ),
-      ),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('infectious_step_container'),
+      title: 'Infectious Disease History',
+      subtitle: 'Confidential clinical context regarding infectious screening.',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('infectious_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_infectiousHistoryStatus == null) {
+            _triggerStage4InlineError(
+              targetKey: _infectiousStatusKey,
+              applyError: () =>
+                  _infectiousStatusError = 'Please select one of the options above',
+            );
+            return;
+          }
 
-      const Align(
-        alignment: Alignment.centerLeft,
-        child: Text(
-          "Which statement best describes your history?",
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
-        ),
-      ),
-      const SizedBox(height: 10),
+          if (_infectiousHistoryStatus == diagnosedKey &&
+              _infectiousDiagnosed.isEmpty) {
+            _triggerStage4InlineError(
+              targetKey: _infectiousDiagnosedKey,
+              applyError: () => _infectiousDiagnosedError =
+                  'Please select at least one diagnosed infection',
+            );
+            return;
+          }
 
-      ...statusOptions.map((st) {
-        final isSel = _infectiousHistoryStatus == st;
-        return _buildSelectableOption(st, isSel, () {
           _clearError();
-          setState(() {
-            _infectiousHistoryStatus = st;
-            if (st != diagnosedKey) {
-              _infectiousDiagnosed.clear();
-              _infectiousDiagnosedNotesController.clear();
+          setState(_clearStage4InlineErrors);
+          vault.saveAnamnesis(
+            'infectious_history_status',
+            _infectiousHistoryStatus,
+          );
+
+          if (_infectiousHistoryStatus == diagnosedKey) {
+            vault.saveAnamnesis(
+              'infectious_diagnosed',
+              _infectiousDiagnosed.toList(),
+            );
+            vault.removeAnamnesisKeys([
+              'infectious_tested_negative',
+              'infectious_last_tested',
+            ]);
+
+            final legacySummary = _infectiousDiagnosed
+                .map((inf) => inf == 'Tuberculosis' ? 'Tuberculosis (TBC)' : inf)
+                .join(', ');
+            vault.saveAnamnesis('critical_infections', legacySummary);
+
+            final notes = _infectiousDiagnosedNotesController.text.trim();
+            if (notes.isNotEmpty) {
+              vault.saveAnamnesis(
+                'user_text_critical_infections',
+                notes,
+                userText: notes,
+              );
+              vault.saveAnamnesis('text_critical_infections', notes);
+            } else {
+              vault.removeAnamnesisKeys([
+                'user_text_critical_infections',
+                'text_critical_infections',
+              ]);
             }
-            if (st != negativeKey) {
-              _infectiousTestedNegative.clear();
-              _infectiousLastTestedController.clear();
+          } else if (_infectiousHistoryStatus == negativeKey) {
+            vault.removeAnamnesisKeys([
+              'infectious_diagnosed',
+              'user_text_critical_infections',
+              'text_critical_infections',
+            ]);
+
+            if (_infectiousTestedNegative.isNotEmpty) {
+              vault.saveAnamnesis(
+                'infectious_tested_negative',
+                _infectiousTestedNegative.toList(),
+              );
+            } else {
+              vault.removeAnamnesisKeys(['infectious_tested_negative']);
             }
-          });
-        });
-      }),
 
-      if (_infectiousHistoryStatus == diagnosedKey) ...[
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.04),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.blueGrey.withValues(alpha: 0.4)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                "Which infections were diagnosed?",
-                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14),
-              ),
-              const SizedBox(height: 8),
-              ...infectionList.map((inf) {
-                final isInfSel = _infectiousDiagnosed.contains(inf);
-                return _buildSelectableOption(inf, isInfSel, () {
-                  _clearError();
-                  setState(() {
-                    if (isInfSel) {
-                      _infectiousDiagnosed.remove(inf);
-                    } else {
-                      _infectiousDiagnosed.add(inf);
-                    }
-                  });
-                });
-              }),
-              const SizedBox(height: 10),
-              _buildClearableTextField(
-                controller: _infectiousDiagnosedNotesController,
-                decoration: const InputDecoration(
-                  labelText: "Current status or additional details (optional)",
-                  labelStyle: TextStyle(color: Colors.white54, fontSize: 13),
-                  hintText: "e.g. Hepatitis B was diagnosed several years ago, and I currently receive medical follow-up.",
-                  hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                  enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                ),
-                onClear: () => _clearVaultTextKeysIfPresent(
-                  vault,
-                  ['user_text_critical_infections', 'text_critical_infections'],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
+            final lastTested = _infectiousLastTestedController.text.trim();
+            if (lastTested.isNotEmpty) {
+              vault.saveAnamnesis('infectious_last_tested', lastTested);
+            } else {
+              vault.removeAnamnesisKeys(['infectious_last_tested']);
+            }
 
-      if (_infectiousHistoryStatus == negativeKey) ...[
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.04),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.blueGrey.withValues(alpha: 0.4)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                "Which infections were you tested for? (optional)",
-                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14),
-              ),
-              const SizedBox(height: 8),
-              ...infectionList.map((inf) {
-                final isInfSel = _infectiousTestedNegative.contains(inf);
-                return _buildSelectableOption(inf, isInfSel, () {
-                  _clearError();
-                  setState(() {
-                    if (isInfSel) {
-                      _infectiousTestedNegative.remove(inf);
-                    } else {
-                      _infectiousTestedNegative.add(inf);
-                    }
-                  });
-                });
-              }),
-              const SizedBox(height: 10),
-              _buildClearableTextField(
-                controller: _infectiousLastTestedController,
-                decoration: const InputDecoration(
-                  labelText: "When were you last tested? (optional)",
-                  labelStyle: TextStyle(color: Colors.white54, fontSize: 13),
-                  hintText: "e.g. About 6 months ago",
-                  hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                  enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                ),
-                onClear: () => _clearVaultTextKeysIfPresent(vault, ['infectious_last_tested']),
-              ),
-            ],
-          ),
-        ),
-      ],
-
-      const SizedBox(height: 24),
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_infectiousHistoryStatus == null) {
-          _showError("Please select one of the options above");
-          return;
-        }
-
-        if (_infectiousHistoryStatus == diagnosedKey && _infectiousDiagnosed.isEmpty) {
-          _showError("Please select at least one diagnosed infection");
-          return;
-        }
-
-        _clearError();
-        vault.saveAnamnesis('infectious_history_status', _infectiousHistoryStatus);
-
-        if (_infectiousHistoryStatus == diagnosedKey) {
-          vault.saveAnamnesis('infectious_diagnosed', _infectiousDiagnosed.toList());
-          vault.removeAnamnesisKeys(['infectious_tested_negative', 'infectious_last_tested']);
-
-          final legacySummary = _infectiousDiagnosed
-              .map((inf) => inf == 'Tuberculosis' ? 'Tuberculosis (TBC)' : inf)
-              .join(', ');
-          vault.saveAnamnesis('critical_infections', legacySummary);
-
-          final notes = _infectiousDiagnosedNotesController.text.trim();
-          if (notes.isNotEmpty) {
-            vault.saveAnamnesis('user_text_critical_infections', notes, userText: notes);
-            vault.saveAnamnesis('text_critical_infections', notes);
+            vault.saveAnamnesis(
+              'critical_infections',
+              'Negative test results reported',
+            );
           } else {
-            vault.removeAnamnesisKeys(['user_text_critical_infections', 'text_critical_infections']);
-          }
-        } else if (_infectiousHistoryStatus == negativeKey) {
-          vault.removeAnamnesisKeys([
-            'infectious_diagnosed',
-            'user_text_critical_infections',
-            'text_critical_infections',
-          ]);
+            vault.removeAnamnesisKeys([
+              'infectious_diagnosed',
+              'infectious_tested_negative',
+              'infectious_last_tested',
+              'user_text_critical_infections',
+              'text_critical_infections',
+            ]);
 
-          if (_infectiousTestedNegative.isNotEmpty) {
-            vault.saveAnamnesis('infectious_tested_negative', _infectiousTestedNegative.toList());
-          } else {
-            vault.removeAnamnesisKeys(['infectious_tested_negative']);
+            if (_infectiousHistoryStatus == 'Prefer not to answer') {
+              vault.saveAnamnesis(
+                'critical_infections',
+                'User declined to answer',
+              );
+            } else if (_infectiousHistoryStatus ==
+                "I don't know / I haven't been tested") {
+              vault.saveAnamnesis('critical_infections', 'Unknown / Not tested');
+            } else {
+              vault.saveAnamnesis(
+                'critical_infections',
+                'No diagnosed chronic infections',
+              );
+            }
           }
 
-          final lastTested = _infectiousLastTestedController.text.trim();
-          if (lastTested.isNotEmpty) {
-            vault.saveAnamnesis('infectious_last_tested', lastTested);
-          } else {
-            vault.removeAnamnesisKeys(['infectious_last_tested']);
-          }
-
-          vault.saveAnamnesis('critical_infections', 'Negative test results reported');
-        } else {
-          vault.removeAnamnesisKeys([
-            'infectious_diagnosed',
-            'infectious_tested_negative',
-            'infectious_last_tested',
-            'user_text_critical_infections',
-            'text_critical_infections',
-          ]);
-
-          if (_infectiousHistoryStatus == 'Prefer not to answer') {
-            vault.saveAnamnesis('critical_infections', 'User declined to answer');
-          } else if (_infectiousHistoryStatus == "I don't know / I haven't been tested") {
-            vault.saveAnamnesis('critical_infections', "Unknown / Not tested");
-          } else {
-            vault.saveAnamnesis('critical_infections', 'No diagnosed chronic infections');
-          }
-        }
-
-        _nextPage();
-      }),
-    ]);
-  }
-
-  Widget _buildMatryoshkaCardHeader({
-    required Key? checkboxKey,
-    required String label,
-    required bool isSelected,
-    required VoidCallback onToggleCheckbox,
-    required VoidCallback onTapTitle,
-  }) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      decoration: BoxDecoration(
-        color: isSelected ? Colors.greenAccent.withValues(alpha: 0.1) : Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: isSelected ? Colors.greenAccent : Colors.white24,
-          width: isSelected ? 2 : 1,
-        ),
+          _nextPage();
+        },
       ),
-      child: Row(
-        children: [
-          Checkbox(
-            key: checkboxKey,
-            value: isSelected,
-            activeColor: Colors.greenAccent,
-            checkColor: Colors.black,
-            side: const BorderSide(color: Colors.white54),
-            onChanged: (_) => onToggleCheckbox(),
+      children: [
+        Container(
+          margin: const EdgeInsets.only(bottom: 16),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                AegisAnamnesisTokens.glassSelectedStart,
+                AegisAnamnesisTokens.glassSelectedEnd,
+              ],
+            ),
+            border: Border.all(
+              color: AegisAnamnesisTokens.bioCyan.withValues(alpha: 0.35),
+            ),
           ),
-          Expanded(
-            child: InkWell(
-              onTap: onTapTitle,
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+          child: const Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: EdgeInsets.only(top: 2),
+                child: Icon(
+                  Icons.shield_outlined,
+                  size: 18,
+                  color: AegisAnamnesisTokens.stepHeaderCyan,
+                ),
+              ),
+              SizedBox(width: 10),
+              Expanded(
                 child: Text(
-                  label,
+                  'Your health information is personal and treated with care. These questions help us understand your medical history. You can choose not to answer.',
                   style: TextStyle(
-                    color: isSelected ? Colors.greenAccent : Colors.white,
-                    fontSize: 15.5,
-                    fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+                    color: AegisAnamnesisTokens.textSecondary,
+                    fontSize: 13.5,
+                    height: 1.4,
                   ),
                 ),
+              ),
+            ],
+          ),
+        ),
+        AnamnesisSectionCard(
+          key: _infectiousStatusKey,
+          title: 'Which statement best describes your history?',
+          hasError: _infectiousStatusError != null,
+          errorText: _infectiousStatusError,
+          errorBadgeKey: const Key('infectious_status_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < statusOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: statusOptions[i],
+                  isSelected: _infectiousHistoryStatus == statusOptions[i],
+                  onTap: () {
+                    final st = statusOptions[i];
+                    _clearError();
+                    setState(() {
+                      _infectiousStatusError = null;
+                      _infectiousDiagnosedError = null;
+                      _infectiousHistoryStatus = st;
+                      if (st != diagnosedKey) {
+                        _infectiousDiagnosed.clear();
+                        _infectiousDiagnosedNotesController.clear();
+                      }
+                      if (st != negativeKey) {
+                        _infectiousTestedNegative.clear();
+                        _infectiousLastTestedController.clear();
+                      }
+                    });
+                  },
+                ),
+                if (i < statusOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        if (_infectiousHistoryStatus == diagnosedKey) ...[
+          const SizedBox(height: 12),
+          AnamnesisInlineValidationBox(
+            key: _infectiousDiagnosedKey,
+            hasError: _infectiousDiagnosedError != null,
+            errorText: _infectiousDiagnosedError,
+            errorBadgeKey: const Key('infectious_diagnosed_error_badge'),
+            padding: EdgeInsets.zero,
+            child: AnamnesisArgonSubpanel(
+              headerTag: 'DIAGNOSED INFECTIONS',
+              showConnectorStem: true,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Which infections were diagnosed?',
+                    style: TextStyle(
+                      color: AegisAnamnesisTokens.textPrimary,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  for (int i = 0; i < infectionList.length; i++) ...[
+                    AnamnesisObsidianOptionCard(
+                      label: infectionList[i],
+                      isSelected:
+                          _infectiousDiagnosed.contains(infectionList[i]),
+                      onTap: () {
+                        final inf = infectionList[i];
+                        final isInfSel = _infectiousDiagnosed.contains(inf);
+                        _clearError();
+                        setState(() {
+                          _infectiousDiagnosedError = null;
+                          if (isInfSel) {
+                            _infectiousDiagnosed.remove(inf);
+                          } else {
+                            _infectiousDiagnosed.add(inf);
+                          }
+                        });
+                      },
+                    ),
+                    if (i < infectionList.length - 1) const SizedBox(height: 8),
+                  ],
+                  const SizedBox(height: 12),
+                  AnamnesisObsidianInputWell(
+                    controller: _infectiousDiagnosedNotesController,
+                    caption: 'CURRENT STATUS OR ADDITIONAL DETAILS (OPTIONAL)',
+                    hintText:
+                        'e.g. Hepatitis B was diagnosed several years ago, and I currently receive medical follow-up.',
+                    showClearAction: true,
+                    onClear: () => setState(() {
+                      _clearVaultTextKeysIfPresent(
+                        vault,
+                        ['user_text_critical_infections', 'text_critical_infections'],
+                      );
+                    }),
+                  ),
+                ],
               ),
             ),
           ),
         ],
-      ),
+        if (_infectiousHistoryStatus == negativeKey) ...[
+          const SizedBox(height: 12),
+          AnamnesisArgonSubpanel(
+            headerTag: 'TEST HISTORY (OPTIONAL)',
+            showConnectorStem: true,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Which infections were you tested for? (optional)',
+                  style: TextStyle(
+                    color: AegisAnamnesisTokens.textPrimary,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                for (int i = 0; i < infectionList.length; i++) ...[
+                  AnamnesisObsidianOptionCard(
+                    label: infectionList[i],
+                    isSelected:
+                        _infectiousTestedNegative.contains(infectionList[i]),
+                    onTap: () {
+                      final inf = infectionList[i];
+                      final isInfSel = _infectiousTestedNegative.contains(inf);
+                      _clearError();
+                      setState(() {
+                        if (isInfSel) {
+                          _infectiousTestedNegative.remove(inf);
+                        } else {
+                          _infectiousTestedNegative.add(inf);
+                        }
+                      });
+                    },
+                  ),
+                  if (i < infectionList.length - 1) const SizedBox(height: 8),
+                ],
+                const SizedBox(height: 12),
+                AnamnesisObsidianInputWell(
+                  controller: _infectiousLastTestedController,
+                  caption: 'WHEN WERE YOU LAST TESTED? (OPTIONAL)',
+                  hintText: 'e.g. About 6 months ago',
+                  showClearAction: true,
+                  onClear: () => setState(() {
+                    _clearVaultTextKeysIfPresent(vault, ['infectious_last_tested']);
+                  }),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -5443,7 +7550,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     bool isRelativeComplete(String rel) {
       final conds = _familyRelativeConditions[rel];
       if (conds == null || conds.isEmpty) return false;
-      if (rel == 'Other blood relatives' && _familyOtherRelController.text.trim().isEmpty) {
+      if (rel == 'Other blood relatives' &&
+          _familyOtherRelController.text.trim().isEmpty) {
         return false;
       }
       return true;
@@ -5455,7 +7563,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
           .toList();
       final condText = conds.join(', ');
       final extra = _getMapController(_familyDetailsControllers, rel).text.trim();
-      final relSpec = rel == 'Other blood relatives' ? _familyOtherRelController.text.trim() : '';
+      final relSpec =
+          rel == 'Other blood relatives' ? _familyOtherRelController.text.trim() : '';
       final prefix = relSpec.isNotEmpty ? '$relSpec: ' : '';
       if (extra.isNotEmpty) {
         return '$prefix$condText • $extra';
@@ -5463,141 +7572,278 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return '$prefix$condText';
     }
 
-    return _wrapper(children: [
-      _buildTitle("Family Archive 🌳"),
-      _buildSubtitle("Do any of your blood relatives have medical conditions you know about?"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('family_step_container'),
+      title: 'Family Archive',
+      subtitle:
+          'Do any of your blood relatives have medical conditions you know about?',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('family_next_button'),
+        label: 'NEXT',
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          if (_familyHistoryStatus == null) {
+            _triggerStage4InlineError(
+              targetKey: _familyStatusKey,
+              applyError: () =>
+                  _familyStatusError = 'Please select one of the options above',
+            );
+            return;
+          }
 
-      ...statusOptions.map((st) {
-        final isSel = _familyHistoryStatus == st;
-        return _buildSelectableOption(st, isSel, () {
-          _clearError();
-          setState(() {
-            _familyHistoryStatus = st;
-            if (st != 'Yes') {
-              _activeFamilyRelative = null;
+          if (_familyHistoryStatus == 'Yes') {
+            if (_familyRelatives.isEmpty) {
+              _triggerStage4InlineError(
+                targetKey: _familyRelativesKey,
+                applyError: () => _familyRelativesError =
+                    'Please select at least one blood relative or change your answer above',
+              );
+              return;
             }
-          });
-        });
-      }),
 
-      if (_familyHistoryStatus == 'Yes') ...[
-        const SizedBox(height: 16),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text(
-            "Select affected blood relatives and add known conditions:",
-            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
-          ),
-        ),
-        const SizedBox(height: 10),
+            final orderedRelatives = relativeOptions
+                .where((r) => _familyRelatives.contains(r))
+                .toList();
+            final detailsPayload = <String, Map<String, dynamic>>{};
+            final summaryParts = <String>[];
 
-        ...relativeOptions.map((rel) {
-          final isSel = _familyRelatives.contains(rel);
-          final isActive = _activeFamilyRelative == rel;
-          final isComplete = isRelativeComplete(rel);
-          final detailsCtrl = _getMapController(_familyDetailsControllers, rel);
-          final chosenConds = _familyRelativeConditions[rel] ?? <String>{};
+            for (final rel in orderedRelatives) {
+              if (rel == 'Other blood relatives' &&
+                  _familyOtherRelController.text.trim().isEmpty) {
+                _triggerStage4InlineError(
+                  targetKey: _familyRelativesKey,
+                  applyError: () {
+                    _activeFamilyRelative = rel;
+                    _familyRelativesError =
+                        'Please specify the relationship for «Other blood relatives»';
+                  },
+                );
+                return;
+              }
+              final chosen = _familyRelativeConditions[rel] ?? <String>{};
+              final orderedConds =
+                  conditionOptions.where((c) => chosen.contains(c)).toList();
+              if (orderedConds.isEmpty) {
+                _triggerStage4InlineError(
+                  targetKey: _familyRelativesKey,
+                  applyError: () {
+                    _activeFamilyRelative = rel;
+                    _familyRelativesError =
+                        'Please select at least one condition for «$rel»';
+                  },
+                );
+                return;
+              }
 
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+              final relMap = <String, dynamic>{
+                'conditions': orderedConds,
+              };
+              if (rel == 'Other blood relatives') {
+                relMap['relationship_detail'] =
+                    _familyOtherRelController.text.trim();
+              }
+              final notesText =
+                  _getMapController(_familyDetailsControllers, rel).text.trim();
+              if (notesText.isNotEmpty) {
+                relMap['details'] = notesText;
+              }
+              detailsPayload[rel] = relMap;
+
+              final relLabel = (rel == 'Other blood relatives' &&
+                      relMap['relationship_detail'] != null)
+                  ? "$rel (${relMap['relationship_detail']})"
+                  : rel;
+              summaryParts.add("$relLabel: ${orderedConds.join(', ')}");
+            }
+
+            _clearError();
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('family_history_status', 'Yes');
+            vault.saveAnamnesis('family_history_relatives', orderedRelatives);
+            vault.saveAnamnesis('family_history_details', detailsPayload);
+            vault.saveAnamnesis(
+              'heredity_risks',
+              _clampSummary(summaryParts.join('; ')),
+            );
+            vault.removeAnamnesisKeys([
+              'user_text_heredity_risks',
+              'text_heredity_risks',
+            ]);
+          } else {
+            _clearError();
+            setState(_clearStage4InlineErrors);
+            vault.saveAnamnesis('family_history_status', _familyHistoryStatus);
+            vault.saveAnamnesis('heredity_risks', _familyHistoryStatus!);
+            vault.removeAnamnesisKeys([
+              'family_history_relatives',
+              'family_history_details',
+              'user_text_heredity_risks',
+              'text_heredity_risks',
+            ]);
+          }
+
+          _nextPage();
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _familyStatusKey,
+          hasError: _familyStatusError != null,
+          errorText: _familyStatusError,
+          errorBadgeKey: const Key('family_status_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _buildMatryoshkaCardHeader(
-                checkboxKey: ValueKey('fh_checkbox_$rel'),
-                label: rel,
-                isSelected: isSel,
-                onToggleCheckbox: () {
-                  _clearError();
-                  setState(() {
-                    if (isSel) {
-                      _familyRelatives.remove(rel);
-                      _familyRelativeConditions.remove(rel);
-                      detailsCtrl.clear();
-                      if (rel == 'Other blood relatives') {
-                        _familyOtherRelController.clear();
-                      }
-                      if (_activeFamilyRelative == rel) {
+              for (int i = 0; i < statusOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: statusOptions[i],
+                  isSelected: _familyHistoryStatus == statusOptions[i],
+                  onTap: () {
+                    final st = statusOptions[i];
+                    _clearError();
+                    setState(() {
+                      _familyStatusError = null;
+                      _familyRelativesError = null;
+                      _familyHistoryStatus = st;
+                      if (st != 'Yes') {
                         _activeFamilyRelative = null;
                       }
-                    } else {
-                      _familyRelatives.add(rel);
-                      _familyRelativeConditions.putIfAbsent(rel, () => <String>{});
-                      _activeFamilyRelative = rel;
-                    }
-                  });
-                },
-                onTapTitle: () {
-                  _clearError();
-                  setState(() {
-                    if (!isSel) {
-                      _familyRelatives.add(rel);
-                      _familyRelativeConditions.putIfAbsent(rel, () => <String>{});
-                      _activeFamilyRelative = rel;
-                    } else {
-                      _activeFamilyRelative = isActive ? null : rel;
-                    }
-                  });
-                },
-              ),
+                    });
+                  },
+                ),
+                if (i < statusOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        if (_familyHistoryStatus == 'Yes') ...[
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _familyRelativesKey,
+            title: 'Select affected blood relatives and add known conditions:',
+            hasError: _familyRelativesError != null,
+            errorText: _familyRelativesError,
+            errorBadgeKey: const Key('family_relatives_error_badge'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: relativeOptions.map((rel) {
+                final isSel = _familyRelatives.contains(rel);
+                final isActive = _activeFamilyRelative == rel;
+                final isComplete = isRelativeComplete(rel);
+                final detailsCtrl =
+                    _getMapController(_familyDetailsControllers, rel);
+                final chosenConds =
+                    _familyRelativeConditions[rel] ?? <String>{};
 
-              if (isSel && isActive) ...[
-                Container(
-                  margin: const EdgeInsets.only(left: 8, right: 8, bottom: 16),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.04),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.orangeAccent.withValues(alpha: 0.5)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                return AnamnesisObsidianMatryoshkaCard(
+                  checkboxKey: ValueKey('fh_checkbox_$rel'),
+                  label: rel,
+                  isSelected: isSel,
+                  isExpanded: isActive,
+                  collapsedSummary: isComplete
+                      ? buildRelativeSummary(rel)
+                      : 'Incomplete details: tap to complete',
+                  isSummaryIncomplete: !isComplete,
+                  editLabel: 'Edit',
+                  expandedHeaderTag: 'RELATIVE HISTORY',
+                  onToggleCheckbox: () {
+                    _clearError();
+                    setState(() {
+                      _familyRelativesError = null;
+                      if (isSel) {
+                        _familyRelatives.remove(rel);
+                        _familyRelativeConditions.remove(rel);
+                        detailsCtrl.clear();
+                        if (rel == 'Other blood relatives') {
+                          _familyOtherRelController.clear();
+                        }
+                        if (_activeFamilyRelative == rel) {
+                          _activeFamilyRelative = null;
+                        }
+                      } else {
+                        _familyRelatives.add(rel);
+                        _familyRelativeConditions.putIfAbsent(
+                          rel,
+                          () => <String>{},
+                        );
+                        _activeFamilyRelative = rel;
+                      }
+                    });
+                  },
+                  onTapTitle: () {
+                    _clearError();
+                    setState(() {
+                      _familyRelativesError = null;
+                      if (!isSel) {
+                        _familyRelatives.add(rel);
+                        _familyRelativeConditions.putIfAbsent(
+                          rel,
+                          () => <String>{},
+                        );
+                        _activeFamilyRelative = rel;
+                      } else {
+                        _activeFamilyRelative = isActive ? null : rel;
+                      }
+                    });
+                  },
+                  expandedChild: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Text(
-                        "Family history for: $rel",
-                        style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 14),
+                        'Family history for: $rel',
+                        style: const TextStyle(
+                          color: AegisAnamnesisTokens.stepHeaderCyan,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13.5,
+                        ),
                       ),
                       if (rel == 'Other blood relatives') ...[
-                        const SizedBox(height: 10),
-                        _buildClearableTextField(
+                        const SizedBox(height: 12),
+                        AnamnesisObsidianInputWell(
                           controller: _familyOtherRelController,
-                          decoration: const InputDecoration(
-                            labelText: "Specify relationship",
-                            labelStyle: TextStyle(color: Colors.white70, fontSize: 13),
-                            hintText: "e.g. Aunt, uncle, cousin",
-                            hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                          ),
-                          onClear: () => _clearVaultNestedMapField(
-                            vault,
-                            'family_history_details',
-                            'Other blood relatives',
-                            'relationship_detail',
-                          ),
+                          caption: 'SPECIFY RELATIONSHIP',
+                          hintText: 'e.g. Aunt, uncle, cousin',
+                          showClearAction: true,
+                          onChanged: (_) => setState(() {
+                            _familyRelativesError = null;
+                          }),
+                          onClear: () {
+                            setState(() {
+                              _familyRelativesError = null;
+                            });
+                            _clearVaultNestedMapField(
+                              vault,
+                              'family_history_details',
+                              'Other blood relatives',
+                              'relationship_detail',
+                            );
+                          },
                         ),
                       ],
                       const SizedBox(height: 12),
                       const Text(
-                        "Known medical conditions (select all that apply):",
-                        style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
+                        'Known medical conditions (select all that apply):',
+                        style: TextStyle(
+                          color: AegisAnamnesisTokens.textSecondary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                       const SizedBox(height: 8),
                       Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
+                        spacing: 8,
+                        runSpacing: 8,
                         children: conditionOptions.map((cond) {
                           final isCSel = chosenConds.contains(cond);
-                          return FilterChip(
-                            label: Text(
-                              cond,
-                              style: TextStyle(color: isCSel ? Colors.black : Colors.white, fontSize: 12),
-                            ),
-                            selected: isCSel,
-                            selectedColor: Colors.orangeAccent,
-                            backgroundColor: Colors.white12,
-                            checkmarkColor: Colors.black,
-                            onSelected: (_) {
+                          return AnamnesisObsidianChip(
+                            label: cond,
+                            isSelected: isCSel,
+                            onTap: () {
                               _clearError();
                               setState(() {
-                                final setForRel = _familyRelativeConditions.putIfAbsent(rel, () => <String>{});
+                                _familyRelativesError = null;
+                                final setForRel = _familyRelativeConditions
+                                    .putIfAbsent(rel, () => <String>{});
                                 if (isCSel) {
                                   setForRel.remove(cond);
                                 } else {
@@ -5609,164 +7855,45 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                         }).toList(),
                       ),
                       const SizedBox(height: 12),
-                      _buildClearableTextField(
+                      AnamnesisObsidianInputWell(
                         controller: detailsCtrl,
+                        caption: 'ADDITIONAL DETAILS (OPTIONAL)',
+                        hintText:
+                            'e.g. Type 2 diabetes, hypertension, colon cancer, other details',
                         maxLines: null,
-                        decoration: const InputDecoration(
-                          labelText: "Additional details (optional)",
-                          labelStyle: TextStyle(color: Colors.white70, fontSize: 13),
-                          hintText: "e.g. Type 2 diabetes, hypertension, colon cancer, other details",
-                          hintStyle: TextStyle(color: Colors.white24, fontSize: 12),
-                          enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                        ),
-                        onClear: () => _clearVaultNestedMapField(
-                          vault,
-                          'family_history_details',
-                          rel,
-                          'details',
-                        ),
+                        showClearAction: true,
+                        onClear: () {
+                          setState(() {});
+                          _clearVaultNestedMapField(
+                            vault,
+                            'family_history_details',
+                            rel,
+                            'details',
+                          );
+                        },
                       ),
-                      const SizedBox(height: 12),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                          onPressed: () {
-                            if (rel == 'Other blood relatives' &&
-                                _familyOtherRelController.text.trim().isEmpty) {
-                              _showError("Please specify the relationship for «Other blood relatives»");
-                              return;
-                            }
-                            final conds = _familyRelativeConditions[rel];
-                            if (conds == null || conds.isEmpty) {
-                              _showError("Please select at least one condition for «$rel»");
-                              return;
-                            }
-                            _clearError();
-                            setState(() {
-                              _activeFamilyRelative = null;
-                            });
-                          },
-                          child: const Text(
-                            "Save and collapse",
-                            style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
-                          ),
-                        ),
+                      const SizedBox(height: 14),
+                      AnamnesisObsidianSaveClearRow(
+                        saveLabel: 'Save and collapse',
+                        canSave: isRelativeComplete(rel),
+                        showClear: false,
+                        onSave: () {
+                          _clearError();
+                          setState(() {
+                            _familyRelativesError = null;
+                            _activeFamilyRelative = null;
+                          });
+                        },
                       ),
                     ],
                   ),
-                ),
-              ] else if (isSel && !isActive && isComplete) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 10),
-                  child: InkWell(
-                    onTap: () => setState(() => _activeFamilyRelative = rel),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            buildRelativeSummary(rel),
-                            style: const TextStyle(color: Colors.orangeAccent, fontSize: 12.5),
-                          ),
-                        ),
-                        const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                      ],
-                    ),
-                  ),
-                ),
-              ] else if (isSel && !isActive && !isComplete) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 10),
-                  child: InkWell(
-                    onTap: () => setState(() => _activeFamilyRelative = rel),
-                    child: const Text(
-                      "⚠️ Incomplete details: tap to complete",
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          );
-        }),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
       ],
-
-      const SizedBox(height: 20),
-
-      _buildSelectableOption("Next ➡️", false, () {
-        if (_familyHistoryStatus == null) {
-          _showError("Please select one of the options above");
-          return;
-        }
-
-        if (_familyHistoryStatus == 'Yes') {
-          if (_familyRelatives.isEmpty) {
-            _showError("Please select at least one blood relative or change your answer above");
-            return;
-          }
-
-          final orderedRelatives = relativeOptions.where((r) => _familyRelatives.contains(r)).toList();
-          final detailsPayload = <String, Map<String, dynamic>>{};
-          final summaryParts = <String>[];
-
-          for (final rel in orderedRelatives) {
-            if (rel == 'Other blood relatives' &&
-                _familyOtherRelController.text.trim().isEmpty) {
-              setState(() {
-                _activeFamilyRelative = rel;
-              });
-              _showError("Please specify the relationship for «Other blood relatives»");
-              return;
-            }
-            final chosen = _familyRelativeConditions[rel] ?? <String>{};
-            final orderedConds = conditionOptions.where((c) => chosen.contains(c)).toList();
-            if (orderedConds.isEmpty) {
-              setState(() {
-                _activeFamilyRelative = rel;
-              });
-              _showError("Please select at least one condition for «$rel»");
-              return;
-            }
-
-            final relMap = <String, dynamic>{
-              'conditions': orderedConds,
-            };
-            if (rel == 'Other blood relatives') {
-              relMap['relationship_detail'] = _familyOtherRelController.text.trim();
-            }
-            final notesText = _getMapController(_familyDetailsControllers, rel).text.trim();
-            if (notesText.isNotEmpty) {
-              relMap['details'] = notesText;
-            }
-            detailsPayload[rel] = relMap;
-
-            final relLabel = (rel == 'Other blood relatives' && relMap['relationship_detail'] != null)
-                ? "$rel (${relMap['relationship_detail']})"
-                : rel;
-            summaryParts.add("$relLabel: ${orderedConds.join(', ')}");
-          }
-
-          _clearError();
-          vault.saveAnamnesis('family_history_status', 'Yes');
-          vault.saveAnamnesis('family_history_relatives', orderedRelatives);
-          vault.saveAnamnesis('family_history_details', detailsPayload);
-          vault.saveAnamnesis('heredity_risks', _clampSummary(summaryParts.join('; ')));
-          vault.removeAnamnesisKeys(['user_text_heredity_risks', 'text_heredity_risks']);
-        } else {
-          _clearError();
-          vault.saveAnamnesis('family_history_status', _familyHistoryStatus);
-          vault.saveAnamnesis('heredity_risks', _familyHistoryStatus!);
-          vault.removeAnamnesisKeys([
-            'family_history_relatives',
-            'family_history_details',
-            'user_text_heredity_risks',
-            'text_heredity_risks',
-          ]);
-        }
-
-        _nextPage();
-      }),
-    ]);
+    );
   }
 
   void _archiveMedicationDraft(String cat) {
@@ -5830,17 +7957,22 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     ];
 
     const nameHints = <String, String>{
-      'Prescription medications': 'e.g. Amoxicillin, tablets; physician-prescribed injections',
+      'Prescription medications':
+          'e.g. Amoxicillin, tablets; physician-prescribed injections',
       'Over-the-counter medications': 'e.g. Ibuprofen, tablets; nasal spray',
       'Vitamins': 'e.g. Vitamin B6, intramuscular injections; Vitamin D, tablets',
-      'Supplements and herbal products': 'e.g. Ashwagandha, herbal extract; other dietary supplements',
+      'Supplements and herbal products':
+          'e.g. Ashwagandha, herbal extract; other dietary supplements',
     };
 
     const courseHints = <String, String>{
-      'Prescription medications': 'e.g. I have been taking a prescribed antibiotic for a week, started November 10',
-      'Over-the-counter medications': 'e.g. I only take a painkiller for headaches',
+      'Prescription medications':
+          'e.g. I have been taking a prescribed antibiotic for a week, started November 10',
+      'Over-the-counter medications':
+          'e.g. I only take a painkiller for headaches',
       'Vitamins': 'e.g. I take a 1-month course followed by a 2-week break',
-      'Supplements and herbal products': 'e.g. I take a 1-month course followed by a 2-week break',
+      'Supplements and herbal products':
+          'e.g. I take a 1-month course followed by a 2-week break',
     };
 
     bool hasArchivedDraft(String cat) {
@@ -5864,342 +7996,408 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       return names;
     }
 
-    return _wrapper(children: [
-      _buildTitle("Medications and Supplements 💊"),
-      _buildSubtitle("Do you currently take any medications, vitamins, or supplements?"),
+    return AnamnesisObsidianStepContainer(
+      key: const Key('meds_step_container'),
+      title: 'Medications and Supplements',
+      subtitle:
+          'Do you currently take any medications, vitamins, or supplements?',
+      bottomBar: AnamnesisObsidianActionButton(
+        buttonKey: const Key('meds_finish_button'),
+        label: 'FINISH',
+        onPressed: () async {
+          FocusScope.of(context).unfocus();
+          if (_isSubmitting) return;
 
-      ...statusOptions.map((st) {
-        final isSel = _medicationsStatus == st;
-        return _buildSelectableOption(st, isSel, () {
-          _clearError();
-          setState(() {
-            if (_medicationsStatus == 'Yes' && st != 'Yes') {
-              for (final cat in _medicationCategories.toList()) {
-                _archiveMedicationDraft(cat);
-              }
-              _medicationCategories.clear();
-              _activeMedicationCategory = null;
-            }
-            _medicationsStatus = st;
-          });
-        });
-      }),
-
-      if (_medicationsStatus == 'Yes') ...[
-        const SizedBox(height: 16),
-        const Align(
-          alignment: Alignment.centerLeft,
-          child: Text(
-            "Select all categories you currently take and fill in details:",
-            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
-          ),
-        ),
-        const SizedBox(height: 10),
-
-        ...categoryOptions.map((cat) {
-          final isSel = _medicationCategories.contains(cat);
-          final isActive = _activeMedicationCategory == cat;
-          final nameCtrl = _getMapController(_medicationNameControllers, cat);
-          final courseCtrl = _getMapController(_medicationCourseControllers, cat);
-          final hasNames = nameCtrl.text.trim().isNotEmpty;
-
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildMatryoshkaCardHeader(
-                checkboxKey: ValueKey('med_checkbox_$cat'),
-                label: cat,
-                isSelected: isSel,
-                onToggleCheckbox: () {
-                  _clearError();
-                  setState(() {
-                    if (isSel) {
-                      _uncheckMedicationCategory(cat);
-                    } else {
-                      _checkAndOpenMedicationCategory(cat);
-                    }
-                  });
-                },
-                onTapTitle: () {
-                  _clearError();
-                  setState(() {
-                    if (!isSel) {
-                      _checkAndOpenMedicationCategory(cat);
-                    } else {
-                      _activeMedicationCategory = isActive ? null : cat;
-                    }
-                  });
-                },
-              ),
-
-              if (!isSel && hasArchivedDraft(cat)) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 10),
-                  child: Row(
-                    children: [
-                      const Expanded(
-                        child: Text(
-                          "Draft preserved — re-select category to restore",
-                          style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: () {
-                          _clearError();
-                          setState(() {
-                            _permanentlyClearMedicationCategory(cat);
-                          });
-                        },
-                        child: const Text("Discard draft", style: TextStyle(color: Colors.redAccent, fontSize: 12)),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              if (isSel && isActive) ...[
-                Container(
-                  margin: const EdgeInsets.only(left: 8, right: 8, bottom: 16),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.04),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.orangeAccent.withValues(alpha: 0.5)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        "Details for: $cat",
-                        style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 14),
-                      ),
-                      const SizedBox(height: 10),
-                      _buildClearableTextField(
-                        controller: nameCtrl,
-                        maxLines: null,
-                        keyboardType: TextInputType.multiline,
-                        onChanged: (_) => _archiveMedicationDraft(cat),
-                        decoration: InputDecoration(
-                          labelText: "Medication or supplement names & form / route",
-                          labelStyle: const TextStyle(color: Colors.white70, fontSize: 13),
-                          hintText: nameHints[cat],
-                          hintStyle: const TextStyle(color: Colors.white24, fontSize: 12),
-                          helperText: "You can list multiple items separated by commas or new lines",
-                          helperStyle: const TextStyle(color: Colors.white38, fontSize: 11),
-                          enabledBorder: const UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                        ),
-                        onClear: () {
-                          setState(() {
-                            _archiveMedicationDraft(cat);
-                          });
-                          _clearVaultNestedMapField(vault, 'medication_details', cat, 'names');
-                        },
-                      ),
-                      const SizedBox(height: 12),
-                      _buildClearableTextField(
-                        controller: courseCtrl,
-                        maxLines: null,
-                        keyboardType: TextInputType.multiline,
-                        onChanged: (_) => _archiveMedicationDraft(cat),
-                        decoration: InputDecoration(
-                          labelText: "How long and how have you been taking them? (optional)",
-                          labelStyle: const TextStyle(color: Colors.white70, fontSize: 13),
-                          hintText: courseHints[cat],
-                          hintStyle: const TextStyle(color: Colors.white24, fontSize: 12),
-                          enabledBorder: const UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                        ),
-                        onClear: () {
-                          setState(() {
-                            _archiveMedicationDraft(cat);
-                          });
-                          _clearVaultNestedMapField(vault, 'medication_details', cat, 'course');
-                        },
-                      ),
-                      const SizedBox(height: 12),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(backgroundColor: Colors.orangeAccent),
-                          onPressed: () {
-                            if (nameCtrl.text.trim().isEmpty) {
-                              _showError("Please enter at least one medication or supplement name for «$cat»");
-                              return;
-                            }
-                            _archiveMedicationDraft(cat);
-                            _clearError();
-                            setState(() {
-                              _activeMedicationCategory = null;
-                            });
-                          },
-                          child: const Text(
-                            "Save and collapse",
-                            style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ] else if (isSel && !isActive && hasNames) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 10),
-                  child: InkWell(
-                    onTap: () => setState(() => _activeMedicationCategory = cat),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            buildCategorySummary(cat),
-                            style: const TextStyle(color: Colors.orangeAccent, fontSize: 12.5),
-                          ),
-                        ),
-                        const Text("[Edit ✏️]", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                      ],
-                    ),
-                  ),
-                ),
-              ] else if (isSel && !isActive && !hasNames) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 12, bottom: 10),
-                  child: InkWell(
-                    onTap: () => setState(() => _activeMedicationCategory = cat),
-                    child: const Text(
-                      "⚠️ Incomplete details: tap to enter medication name",
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          );
-        }),
-      ],
-
-      const SizedBox(height: 20),
-
-      _buildSelectableOption("Finish 🚀", false, () async {
-        if (_isSubmitting) return;
-
-        if (_medicationsStatus == null) {
-          _showError("Please select one of the options above");
-          return;
-        }
-
-        if (_medicationsStatus == 'Yes') {
-          if (_medicationCategories.isEmpty) {
-            _showError("Please select at least one category or change your answer above");
+          if (_medicationsStatus == null) {
+            _triggerStage4InlineError(
+              targetKey: _medsStatusKey,
+              applyError: () =>
+                  _medsStatusError = 'Please select one of the options above',
+            );
             return;
           }
 
-          final orderedCats = categoryOptions.where((c) => _medicationCategories.contains(c)).toList();
-          final detailsPayload = <String, Map<String, String>>{};
-          final summaryParts = <String>[];
-
-          for (final cat in orderedCats) {
-            final names = _getMapController(_medicationNameControllers, cat).text.trim();
-            if (names.isEmpty) {
-              setState(() {
-                _activeMedicationCategory = cat;
-              });
-              _showError("Please enter at least one medication or supplement name for «$cat»");
+          if (_medicationsStatus == 'Yes') {
+            if (_medicationCategories.isEmpty) {
+              _triggerStage4InlineError(
+                targetKey: _medsCategoriesKey,
+                applyError: () => _medsCategoriesError =
+                    'Please select at least one category or change your answer above',
+              );
               return;
             }
-            final course = _getMapController(_medicationCourseControllers, cat).text.trim();
-            final catMap = <String, String>{'names': names};
-            if (course.isNotEmpty) {
-              catMap['course'] = course;
+
+            final orderedCats = categoryOptions
+                .where((c) => _medicationCategories.contains(c))
+                .toList();
+            final detailsPayload = <String, Map<String, String>>{};
+            final summaryParts = <String>[];
+
+            for (final cat in orderedCats) {
+              final names =
+                  _getMapController(_medicationNameControllers, cat).text.trim();
+              if (names.isEmpty) {
+                _triggerStage4InlineError(
+                  targetKey: _medsCategoriesKey,
+                  applyError: () {
+                    _activeMedicationCategory = cat;
+                    _medsCategoriesError =
+                        'Please enter at least one medication or supplement name for «$cat»';
+                  },
+                );
+                return;
+              }
+              final course =
+                  _getMapController(_medicationCourseControllers, cat).text.trim();
+              final catMap = <String, String>{'names': names};
+              if (course.isNotEmpty) {
+                catMap['course'] = course;
+              }
+              detailsPayload[cat] = catMap;
+              summaryParts.add('$cat ($names)');
             }
-            detailsPayload[cat] = catMap;
-            summaryParts.add("$cat ($names)");
+
+            vault.saveAnamnesis('medications_status', 'Yes');
+            vault.saveAnamnesis('medication_categories', orderedCats);
+            vault.saveAnamnesis('medication_details', detailsPayload);
+            vault.saveAnamnesis(
+              'medications',
+              _clampSummary(summaryParts.join('; ')),
+            );
+            vault.removeAnamnesisKeys([
+              'user_text_medications',
+              'text_medications',
+            ]);
+          } else {
+            vault.saveAnamnesis('medications_status', _medicationsStatus);
+            vault.saveAnamnesis('medications', _medicationsStatus!);
+            vault.removeAnamnesisKeys([
+              'medication_categories',
+              'medication_details',
+              'user_text_medications',
+              'text_medications',
+            ]);
           }
 
-          vault.saveAnamnesis('medications_status', 'Yes');
-          vault.saveAnamnesis('medication_categories', orderedCats);
-          vault.saveAnamnesis('medication_details', detailsPayload);
-          vault.saveAnamnesis('medications', _clampSummary(summaryParts.join('; ')));
-          vault.removeAnamnesisKeys(['user_text_medications', 'text_medications']);
-        } else {
-          vault.saveAnamnesis('medications_status', _medicationsStatus);
-          vault.saveAnamnesis('medications', _medicationsStatus!);
-          vault.removeAnamnesisKeys([
-            'medication_categories',
-            'medication_details',
-            'user_text_medications',
-            'text_medications',
-          ]);
-        }
+          _clearError(immediate: true);
+          setState(() {
+            _clearStage4InlineErrors();
+            _isSubmitting = true;
+          });
 
-        _clearError(immediate: true);
-        setState(() {
-          _isSubmitting = true;
-        });
+          try {
+            final auth = Provider.of<AuthSessionManager?>(context, listen: false);
+            final apiClient = Provider.of<AegisApiClient?>(context, listen: false);
 
-        try {
-          final auth = Provider.of<AuthSessionManager?>(context, listen: false);
-          final apiClient = Provider.of<AegisApiClient?>(context, listen: false);
-
-          // 3. Ensure local persistence completes
-          await vault.flushPendingWrites();
-          if (!mounted) return;
-
-          // 4. Check device authentication
-          if (auth == null || !auth.isAuthenticated) {
-            _showError("Device pairing required to synchronize anamnesis with Aegis Server.");
-            await AegisDevicePairingModal.show(context);
+            await vault.flushPendingWrites();
             if (!mounted) return;
 
             if (auth == null || !auth.isAuthenticated) {
-              _showError("Draft saved securely. Pair device to synchronize with Aegis Server.");
+              _showError(
+                'Device pairing required to synchronize anamnesis with Aegis Server.',
+              );
+              await AegisDevicePairingModal.show(context);
+              if (!mounted) return;
+
+              if (auth == null || !auth.isAuthenticated) {
+                _showError(
+                  'Draft saved securely. Pair device to synchronize with Aegis Server.',
+                );
+                return;
+              }
+
+              await vault.associateGuestDraftToActivePatient();
+              if (!mounted) return;
+
+              _showError(
+                "Device paired! Tap 'FINISH' to synchronize anamnesis with Aegis Server.",
+              );
               return;
             }
 
-            // Newly paired: associate guest draft to active patient
-            await vault.associateGuestDraftToActivePatient();
+            if (apiClient == null) {
+              _showError('API client unavailable. Draft saved securely.');
+              return;
+            }
+
+            final syncResult = await vault.syncAnamnesisToServer(
+              apiClient: apiClient,
+              authSessionManager: auth,
+            );
+
             if (!mounted) return;
 
-            _showError("Device paired! Tap 'Finish 🚀' to synchronize anamnesis with Aegis Server.");
-            return;
-          }
-
-          // 5. Server synchronization via AegisApiClient
-          if (apiClient == null) {
-            _showError("API client unavailable. Draft saved securely.");
-            return;
-          }
-
-          final syncResult = await vault.syncAnamnesisToServer(
-            apiClient: apiClient,
-            authSessionManager: auth,
-          );
-
-          if (!mounted) return;
-
-          if (syncResult.isSuccess) {
-            _clearError(immediate: true);
-            _nextPage();
-          } else {
-            if (syncResult.status == AnamnesisSyncStatus.offline) {
-              _showError("Connection timeout or network failure. Draft saved securely. Tap 'Finish 🚀' to retry.");
-            } else if (syncResult.status == AnamnesisSyncStatus.insufficientScopes) {
-              _showError("Access denied: session lacks 'cascade:intake' scope. Please re-pair device.");
-            } else if (syncResult.status == AnamnesisSyncStatus.unauthorized) {
-              _showError("Session expired or device not paired. Tap 'Finish 🚀' to re-authenticate.");
+            if (syncResult.isSuccess) {
+              _clearError(immediate: true);
+              widget.onM1Completed?.call();
+              if (!widget.managedByRootGate && mounted) {
+                Navigator.pushReplacement(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => const SmartWatchImportScreen(),
+                  ),
+                );
+              }
             } else {
-              _showError(syncResult.errorMessage ?? "Synchronization failed. Draft saved securely.");
+              if (syncResult.status == AnamnesisSyncStatus.offline) {
+                _showError(
+                  "Connection timeout or network failure. Draft saved securely. Tap 'FINISH' to retry.",
+                );
+              } else if (syncResult.status ==
+                  AnamnesisSyncStatus.insufficientScopes) {
+                _showError(
+                  "Access denied: session lacks 'cascade:intake' scope. Please re-pair device.",
+                );
+              } else if (syncResult.status == AnamnesisSyncStatus.unauthorized) {
+                _showError(
+                  "Session expired or device not paired. Tap 'FINISH' to re-authenticate.",
+                );
+              } else {
+                _showError(
+                  syncResult.errorMessage ??
+                      'Synchronization failed. Draft saved securely.',
+                );
+              }
+            }
+          } catch (e) {
+            if (!mounted) return;
+            _showError("Error: $e. Draft saved securely. Tap 'FINISH' to retry.");
+          } finally {
+            if (mounted) {
+              setState(() {
+                _isSubmitting = false;
+              });
             }
           }
-        } catch (e) {
-          if (!mounted) return;
-          _showError("Error: $e. Draft saved securely. Tap 'Finish 🚀' to retry.");
-        } finally {
-          if (mounted) {
-            setState(() {
-              _isSubmitting = false;
-            });
-          }
-        }
-      }),
-    ]);
+        },
+      ),
+      children: [
+        AnamnesisSectionCard(
+          key: _medsStatusKey,
+          hasError: _medsStatusError != null,
+          errorText: _medsStatusError,
+          errorBadgeKey: const Key('meds_status_error_badge'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < statusOptions.length; i++) ...[
+                AnamnesisObsidianOptionCard(
+                  label: statusOptions[i],
+                  isSelected: _medicationsStatus == statusOptions[i],
+                  onTap: () {
+                    final st = statusOptions[i];
+                    _clearError();
+                    setState(() {
+                      _medsStatusError = null;
+                      _medsCategoriesError = null;
+                      if (_medicationsStatus == 'Yes' && st != 'Yes') {
+                        for (final cat in _medicationCategories.toList()) {
+                          _archiveMedicationDraft(cat);
+                        }
+                        _medicationCategories.clear();
+                        _activeMedicationCategory = null;
+                      }
+                      _medicationsStatus = st;
+                    });
+                  },
+                ),
+                if (i < statusOptions.length - 1) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        if (_medicationsStatus == 'Yes') ...[
+          const SizedBox(height: 16),
+          AnamnesisSectionCard(
+            key: _medsCategoriesKey,
+            title: 'Select all categories you currently take and fill in details:',
+            hasError: _medsCategoriesError != null,
+            errorText: _medsCategoriesError,
+            errorBadgeKey: const Key('meds_categories_error_badge'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: categoryOptions.map((cat) {
+                final isSel = _medicationCategories.contains(cat);
+                final isActive = _activeMedicationCategory == cat;
+                final nameCtrl = _getMapController(_medicationNameControllers, cat);
+                final courseCtrl =
+                    _getMapController(_medicationCourseControllers, cat);
+                final hasNames = nameCtrl.text.trim().isNotEmpty;
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    AnamnesisObsidianMatryoshkaCard(
+                      checkboxKey: ValueKey('med_checkbox_$cat'),
+                      label: cat,
+                      isSelected: isSel,
+                      isExpanded: isActive,
+                      collapsedSummary: hasNames
+                          ? buildCategorySummary(cat)
+                          : 'Incomplete details: tap to enter medication name',
+                      isSummaryIncomplete: !hasNames,
+                      editLabel: 'Edit',
+                      expandedHeaderTag: 'MEDICATION DETAILS',
+                      onToggleCheckbox: () {
+                        _clearError();
+                        setState(() {
+                          _medsCategoriesError = null;
+                          if (isSel) {
+                            _uncheckMedicationCategory(cat);
+                          } else {
+                            _checkAndOpenMedicationCategory(cat);
+                          }
+                        });
+                      },
+                      onTapTitle: () {
+                        _clearError();
+                        setState(() {
+                          _medsCategoriesError = null;
+                          if (!isSel) {
+                            _checkAndOpenMedicationCategory(cat);
+                          } else {
+                            _activeMedicationCategory = isActive ? null : cat;
+                          }
+                        });
+                      },
+                      expandedChild: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Details for: $cat',
+                            style: const TextStyle(
+                              color: AegisAnamnesisTokens.stepHeaderCyan,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          AnamnesisObsidianInputWell(
+                            controller: nameCtrl,
+                            caption:
+                                'MEDICATION OR SUPPLEMENT NAMES & FORM / ROUTE',
+                            hintText: nameHints[cat] ?? '',
+                            maxLines: null,
+                            keyboardType: TextInputType.multiline,
+                            showClearAction: true,
+                            onChanged: (_) => setState(() {
+                              _medsCategoriesError = null;
+                              _archiveMedicationDraft(cat);
+                            }),
+                            onClear: () {
+                              setState(() {
+                                _medsCategoriesError = null;
+                                _archiveMedicationDraft(cat);
+                              });
+                              _clearVaultNestedMapField(
+                                vault,
+                                'medication_details',
+                                cat,
+                                'names',
+                              );
+                            },
+                          ),
+                          const Padding(
+                            padding: EdgeInsets.only(top: 4),
+                            child: Text(
+                              'You can list multiple items separated by commas or new lines',
+                              style: TextStyle(
+                                color: AegisAnamnesisTokens.textMuted,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          AnamnesisObsidianInputWell(
+                            controller: courseCtrl,
+                            caption:
+                                'HOW LONG AND HOW HAVE YOU BEEN TAKING THEM? (OPTIONAL)',
+                            hintText: courseHints[cat] ?? '',
+                            maxLines: null,
+                            keyboardType: TextInputType.multiline,
+                            showClearAction: true,
+                            onChanged: (_) => _archiveMedicationDraft(cat),
+                            onClear: () {
+                              setState(() {
+                                _archiveMedicationDraft(cat);
+                              });
+                              _clearVaultNestedMapField(
+                                vault,
+                                'medication_details',
+                                cat,
+                                'course',
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 14),
+                          AnamnesisObsidianSaveClearRow(
+                            saveLabel: 'Save and collapse',
+                            canSave: nameCtrl.text.trim().isNotEmpty,
+                            showClear: false,
+                            onSave: () {
+                              _archiveMedicationDraft(cat);
+                              _clearError();
+                              setState(() {
+                                _medsCategoriesError = null;
+                                _activeMedicationCategory = null;
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (!isSel && hasArchivedDraft(cat))
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AegisAnamnesisTokens.warningBg,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: AegisAnamnesisTokens.warningBorder,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.inventory_2_outlined,
+                              size: 15,
+                              color: AegisAnamnesisTokens.warningText,
+                            ),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text(
+                                'Draft preserved — re-select category to restore',
+                                style: TextStyle(
+                                  color: AegisAnamnesisTokens.warningText,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                            AnamnesisClearFlashButton(
+                              enabled: true,
+                              label: 'Discard draft',
+                              onClear: () {
+                                _clearError();
+                                setState(() {
+                                  _permanentlyClearMedicationCategory(cat);
+                                });
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   Widget _stepFinal() => _wrapper(children: [
@@ -6230,6 +8428,29 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       _activeMedicationCategory = null;
     });
 
+    final int confirmedCard = _currentPage.clamp(0, 16);
+    final int nextPageIndex = _currentPage + 1;
+    final VaultService vault = context.read<VaultService>();
+    if (nextPageIndex >= 1 && nextPageIndex <= 16) {
+      vault.saveAnamnesis('anamnesis_last_page', nextPageIndex);
+    }
+    if (confirmedCard >= 0 && confirmedCard <= 15) {
+      AegisApiClient? apiClient;
+      AuthSessionManager? auth;
+      try {
+        apiClient = Provider.of<AegisApiClient>(context, listen: false);
+      } catch (_) {}
+      try {
+        auth = Provider.of<AuthSessionManager>(context, listen: false);
+      } catch (_) {}
+      unawaited(
+        vault.enqueueConfirmedAnamnesisDraftSync(
+          completedCard: confirmedCard,
+          apiClient: apiClient,
+          authSessionManager: auth,
+        ),
+      );
+    }
     _controller.nextPage(
         duration: const Duration(milliseconds: 400),
         curve: Curves.easeInOut

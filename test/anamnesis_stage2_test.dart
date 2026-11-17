@@ -68,15 +68,15 @@ void main() {
       pageView.controller!.jumpToPage(6);
       await tester.pumpAndSettle();
 
-      expect(find.text("Sleep 🌙"), findsOneWidget);
+      expect(find.text("Sleep"), findsOneWidget);
       expect(find.text("Average sleep duration per night:"), findsOneWidget);
 
-      // Tap Next without filling -> shows error
-      final nextBtn = find.text("Next ➡️");
+      // Tap Next without filling -> shows inline error badge
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
-      expect(find.text("Please select your average sleep duration"), findsOneWidget);
+      expect(find.text("REQUIRED // SELECT OPTION"), findsOneWidget);
 
       // Select duration
       final durChip = find.text("7–8 hours");
@@ -113,7 +113,7 @@ void main() {
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Your Diet 🍽️"), findsOneWidget);
+      expect(find.text("Your Diet"), findsOneWidget);
 
       final global = vault.getSystemContext('global');
       expect(global['sleep_duration'], '7–8 hours');
@@ -144,7 +144,7 @@ void main() {
       pageView.controller!.jumpToPage(7);
       await tester.pumpAndSettle();
 
-      expect(find.text("Your Diet 🍽️"), findsOneWidget);
+      expect(find.text("Your Diet"), findsOneWidget);
 
       // Select Vegan
       final veganBtn = find.text("Vegan");
@@ -215,15 +215,15 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text("Frequency: 1–2 times a week"), findsOneWidget);
-      expect(find.text("[Edit ✏️]"), findsOneWidget);
+      expect(find.text("Edit"), findsOneWidget);
 
       // Tap Next -> moves to Drinks (page 8)
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Drinks & Hydration 💧"), findsOneWidget);
+      expect(find.text("Drinks & Hydration"), findsOneWidget);
 
       final global = vault.getSystemContext('global');
       expect(global['diet_types'], 'Vegan');
@@ -259,7 +259,7 @@ void main() {
       pageView.controller!.jumpToPage(8);
       await tester.pumpAndSettle();
 
-      expect(find.text("Drinks & Hydration 💧"), findsOneWidget);
+      expect(find.text("Drinks & Hydration"), findsOneWidget);
 
       // Select volume
       final volChip = find.text("1.5–2 liters");
@@ -279,7 +279,7 @@ void main() {
       await tester.tap(coffeeBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Coffee details ☕"), findsOneWidget);
+      expect(find.text("Coffee details"), findsOneWidget);
 
       // Select coffee type
       final espressoChip = find.text("Espresso / Black coffee");
@@ -309,12 +309,12 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tap Next -> moves to GI signals (page 9)
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Digestion & Gastrointestinal Health 🎈"), findsOneWidget);
+      expect(find.text("Digestion & Gastrointestinal Health"), findsOneWidget);
 
       final global = vault.getSystemContext('global');
       expect(global['drinks_total_volume'], '1.5–2 liters');

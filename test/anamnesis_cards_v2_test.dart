@@ -70,12 +70,12 @@ void main() {
 
       // Card 1: Select Male, enter 105 (unusual age)
       expect(find.text("Biological Profile"), findsOneWidget);
-      await tester.tap(find.text("🧔 Male"));
+      await tester.tap(find.text("Male"));
       await tester.enterText(find.byType(TextField).first, '105');
       await tester.pumpAndSettle();
 
       // Tap Next without confirming unusual age -> rejected with prompt
-      await tester.tap(find.text("Next ➡️"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       expect(find.textContaining("You entered age: 105"), findsWidgets);
@@ -86,7 +86,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Now tap Next -> succeeds and moves to Card 2
-      await tester.tap(find.text("Next ➡️"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       expect(find.text("Your Dimensions"), findsOneWidget);
@@ -124,7 +124,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Card 1: Female, 28 years
-      await tester.tap(find.text("👩 Female"));
+      await tester.tap(find.text("Female"));
       await tester.enterText(find.byType(TextField).first, '28');
       await tester.pumpAndSettle();
 
@@ -150,8 +150,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tap Next -> blocked due to inconsistency
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       expect(find.textContaining("do not match the 1st trimester"), findsOneWidget);
@@ -160,8 +160,8 @@ void main() {
       await tester.enterText(weeksField, '10');
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       expect(find.text("Your Dimensions"), findsOneWidget);
@@ -217,8 +217,8 @@ void main() {
       await tester.tap(find.text("Yes").last); // Intentional
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       expect(find.textContaining("cannot exceed or equal your current weight"), findsOneWidget);
@@ -227,11 +227,11 @@ void main() {
       await tester.enterText(amtField, '5');
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Nicotine 🚬"), findsOneWidget);
+      expect(find.text("Nicotine"), findsOneWidget);
       expect(vault.getSystemContext('global')['weight_change_status'], 'Lost');
       expect(vault.getSystemContext('global')['weight_change_amount'], 5);
 
@@ -259,10 +259,10 @@ void main() {
       pageView.controller!.jumpToPage(3);
       await tester.pumpAndSettle();
 
-      expect(find.text("Nicotine 🚬"), findsOneWidget);
+      expect(find.text("Nicotine"), findsOneWidget);
 
-      // User selects "1️⃣ Never used"
-      await tester.tap(find.text("1️⃣ Never used"));
+      // User selects "Never used"
+      await tester.tap(find.text("Never used"));
       await tester.pumpAndSettle();
 
       expect(vault.getSystemContext('global')['nicotine_status'], 'Non-user');
@@ -292,7 +292,7 @@ void main() {
       pageView.controller!.jumpToPage(5);
       await tester.pumpAndSettle();
 
-      expect(find.text("Additional Health Factors 🛡️"), findsOneWidget);
+      expect(find.text("Additional Health Factors"), findsOneWidget);
 
       // Select Cannabis
       await tester.ensureVisible(find.text("Cannabis / Marijuana"));
@@ -300,18 +300,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text("When was the last time?"), findsOneWidget);
 
-      // Now select "🚫 None (I do not use any)" -> clears Cannabis and hides subquestion
-      await tester.ensureVisible(find.text("🚫 None (I do not use any)"));
-      await tester.tap(find.text("🚫 None (I do not use any)"));
+      // Now select "None (I do not use any)" -> clears Cannabis and hides subquestion
+      await tester.ensureVisible(find.text("None (I do not use any)"));
+      await tester.tap(find.text("None (I do not use any)"));
       await tester.pumpAndSettle();
 
       expect(find.text("When was the last time?"), findsNothing);
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Sleep 🌙"), findsOneWidget);
+      expect(find.text("Sleep"), findsOneWidget);
       expect(vault.getSystemContext('global')['substance_types'], ['None']);
       expect(vault.getSystemContext('global')['substance_last_use'], isNull);
 

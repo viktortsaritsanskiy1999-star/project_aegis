@@ -21,12 +21,14 @@ class AegisConsiliumScreen extends StatefulWidget {
   final AegisApiClient? apiClient;
   final AuthSessionManager? authSessionManager;
   final VaultService? vaultService;
+  final bool managedByRootGate;
 
   const AegisConsiliumScreen({
     super.key,
     this.apiClient,
     this.authSessionManager,
     this.vaultService,
+    this.managedByRootGate = false,
   });
 
   @override
@@ -335,12 +337,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         _stableIdempotencyKey = null;
         _activeConsiliumCycleId = null;
 
-        if (mounted) {
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (context) => const AtlasScreen()),
-          );
-        }
+        _navigateToAtlas();
         return;
       }
 
@@ -377,12 +374,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         vault.setNeedsNeoWelcome(true);
         _stableIdempotencyKey = null;
         _activeConsiliumCycleId = null;
-        if (mounted) {
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (context) => const AtlasScreen()),
-          );
-        }
+        _navigateToAtlas();
         return;
       }
 
@@ -459,12 +451,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
       _activeConsiliumCycleId = null;
 
       // Consilium successfully executed and persisted — navigate to Atlas
-      if (mounted) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (context) => const AtlasScreen()),
-        );
-      }
+      _navigateToAtlas();
     } on AegisConflictException catch (e) {
       if (!mounted || _requestEpoch != epoch || auth.confirmedAttributionPatientId != patientId) {
         return;
@@ -531,10 +518,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
                 if (saved) {
                   _stableIdempotencyKey = null;
                   _activeConsiliumCycleId = null;
-                  Navigator.pushReplacement(
-                    context,
-                    MaterialPageRoute(builder: (context) => const AtlasScreen()),
-                  );
+                  _navigateToAtlas();
                   return;
                 }
               }
@@ -581,10 +565,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
                 if (saved) {
                   _stableIdempotencyKey = null;
                   _activeConsiliumCycleId = null;
-                  Navigator.pushReplacement(
-                    context,
-                    MaterialPageRoute(builder: (context) => const AtlasScreen()),
-                  );
+                  _navigateToAtlas();
                   return;
                 }
               }
@@ -617,6 +598,9 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
   }
 
   void _navigateToAtlas() {
+    if (!mounted || widget.managedByRootGate) {
+      return;
+    }
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(builder: (context) => const AtlasScreen()),

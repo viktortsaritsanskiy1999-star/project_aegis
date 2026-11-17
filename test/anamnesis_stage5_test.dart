@@ -6,6 +6,7 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:aegis_health/anamnesis_screen.dart';
+import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
@@ -168,7 +169,7 @@ void main() {
       pageView.controller!.jumpToPage(15);
       await tester.pumpAndSettle();
 
-      expect(find.text("Family Archive 🌳"), findsOneWidget);
+      expect(find.text("Family Archive"), findsOneWidget);
       expect(find.text("Do any of your blood relatives have medical conditions you know about?"), findsOneWidget);
 
       // Verify all 4 primary options exist
@@ -180,14 +181,14 @@ void main() {
       // Verify negative statuses remain distinct in Vault (test "I don't know my family history")
       await tester.tap(find.text("I don't know my family history"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
       expect(vault.getSystemContext('global')['family_history_status'], "I don't know my family history");
       expect(vault.getSystemContext('global')['family_history_relatives'], isNull);
 
       // Go back to Card 15
-      await tester.tap(find.byIcon(Icons.arrow_back));
+      await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
 
       // Switch to Yes
@@ -270,6 +271,10 @@ void main() {
       await tester.ensureVisible(find.text("Save and collapse"));
       await tester.tap(find.text("Save and collapse"));
       await tester.pumpAndSettle();
+      // Save is disabled/gated when relationship is omitted; tapping NEXT enforces validation
+      expect(find.text("Save and collapse"), findsOneWidget);
+      await tester.tap(find.byKey(const Key('family_next_button')));
+      await tester.pumpAndSettle();
       expect(find.text("Please specify the relationship for «Other blood relatives»"), findsOneWidget);
 
       final relField = find.byWidgetPredicate(
@@ -284,10 +289,10 @@ void main() {
       expect(find.text("Aunt: Kidney conditions"), findsOneWidget);
 
       // Save Card 15 -> proceeds to Card 16
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
-      expect(find.text("Medications and Supplements 💊"), findsOneWidget);
+      expect(find.text("Medications and Supplements"), findsOneWidget);
 
       var global = vault.getSystemContext('global');
       expect(global['family_history_status'], 'Yes');
@@ -301,12 +306,12 @@ void main() {
       expect(details['Other blood relatives']['conditions'], ['Kidney conditions']);
 
       // Go back and switch to "No, as far as I know" -> zero false positives in Vault
-      await tester.tap(find.byIcon(Icons.arrow_back));
+      await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
       await tester.tap(find.text("No, as far as I know"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       global = vault.getSystemContext('global');
@@ -342,7 +347,7 @@ void main() {
       pageView.controller!.jumpToPage(16);
       await tester.pumpAndSettle();
 
-      expect(find.text("Medications and Supplements 💊"), findsOneWidget);
+      expect(find.text("Medications and Supplements"), findsOneWidget);
       expect(find.text("Do you currently take any medications, vitamins, or supplements?"), findsOneWidget);
       expect(find.text("Yes"), findsOneWidget);
       expect(find.text("No"), findsOneWidget);
@@ -352,13 +357,16 @@ void main() {
       await tester.tap(find.text("Yes"));
       await tester.pumpAndSettle();
 
-      // 1) Open Prescription medications -> empty name check -> enter comma/newline items & free-text course
+      // 1) Open Prescription medications -> Save stays gated while empty; FINISH enforces inline validation
       await tester.ensureVisible(find.text("Prescription medications"));
       await tester.tap(find.text("Prescription medications"));
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(find.text("Save and collapse"));
       await tester.tap(find.text("Save and collapse"));
+      await tester.pumpAndSettle();
+      expect(find.text("Save and collapse"), findsOneWidget);
+      await tester.tap(find.byKey(const Key('meds_finish_button')));
       await tester.pumpAndSettle();
       expect(find.text("Please enter at least one medication or supplement name for «Prescription medications»"), findsOneWidget);
 
@@ -444,13 +452,13 @@ void main() {
       await tester.tap(find.text("No"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Finish 🚀"));
-      await tester.tap(find.text("Finish 🚀"));
+      await tester.ensureVisible(find.text("FINISH"));
+      await tester.tap(find.text("FINISH"));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       // Close device pairing modal if opened
       if (find.byType(Dialog).evaluate().isNotEmpty || find.text("Pair Device").evaluate().isNotEmpty) {
-        Navigator.of(tester.element(find.text("Finish 🚀"))).maybePop();
+        Navigator.of(tester.element(find.text("FINISH"))).maybePop();
         await tester.pumpAndSettle();
       }
 
@@ -553,8 +561,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text("Ibuprofen, tablets; nasal spray • I only take a painkiller for headaches"), findsOneWidget);
 
-      await tester.ensureVisible(find.text("Finish 🚀"));
-      await tester.tap(find.text("Finish 🚀"));
+      await tester.ensureVisible(find.text("FINISH"));
+      await tester.tap(find.text("FINISH"));
       await tester.pumpAndSettle();
 
       expect(capturedIntakePayload, isNotNull);
@@ -568,15 +576,19 @@ void main() {
         answersJson['medication_details']['Over-the-counter medications']['names'],
         'Ibuprofen, tablets; nasal spray',
       );
-      expect(find.text("Your Profile is Configured! 🚀"), findsOneWidget);
+      expect(find.text("Your Profile is Configured! 🚀"), findsNothing);
+      expect(find.byType(SmartWatchImportScreen), findsOneWidget);
 
       // Patient Isolation: switch to Patient B -> zero leakage on Cards 15 & 16
       await vault2.setActivePatientId('pat_stage5_B');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(_buildTestApp(vault: vault2, authManager: authManager, apiClient: apiClient));
       await tester.pumpAndSettle();
       expect(vault2.getSystemContext('global')['family_history_status'], isNull);
       expect(vault2.getSystemContext('global')['medications_status'], isNull);
 
-      pageView.controller!.jumpToPage(15);
+      final pageViewB = tester.widget<PageView>(find.byType(PageView));
+      pageViewB.controller!.jumpToPage(15);
       await tester.pumpAndSettle();
       expect(find.text("Diabetes mellitus • Type 2 diabetes"), findsNothing);
 
@@ -616,8 +628,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // 1) Legacy text alone does NOT bypass Card 16 status selection
-      await tester.ensureVisible(find.text("Finish 🚀"));
-      await tester.tap(find.text("Finish 🚀"));
+      await tester.ensureVisible(find.text("FINISH"));
+      await tester.tap(find.text("FINISH"));
       await tester.pumpAndSettle();
       expect(find.text("Please select one of the options above"), findsOneWidget);
       // Historical record remains untouched in Vault until user explicitly updates Card 16

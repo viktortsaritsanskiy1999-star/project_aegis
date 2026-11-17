@@ -767,7 +767,7 @@ void main() {
 
       // Card 1: Biological Profile
       expect(find.text("Biological Profile"), findsOneWidget);
-      await tester.tap(find.text("🧔 Male"));
+      await tester.tap(find.text("Male"));
       await tester.enterText(find.byType(TextField), '42');
       await tester.pumpAndSettle();
 
@@ -1210,19 +1210,19 @@ void main() {
       pageView.controller!.jumpToPage(16);
       await tester.pumpAndSettle();
 
-      expect(find.text("Medications and Supplements 💊"), findsOneWidget);
-      expect(find.text("Finish 🚀"), findsOneWidget);
+      expect(find.text("Medications and Supplements"), findsOneWidget);
+      expect(find.text("FINISH"), findsOneWidget);
 
       // Select Card 16 status per Stage 5 contract before tapping Finish
       await tester.ensureVisible(find.text("No"));
       await tester.tap(find.text("No"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Finish 🚀"));
+      await tester.ensureVisible(find.text("FINISH"));
       await tester.pumpAndSettle();
 
-      // Tap "Finish 🚀" the first time
-      await tester.tap(find.text("Finish 🚀"));
+      // Tap "FINISH" the first time
+      await tester.tap(find.text("FINISH"));
       await tester.pump(); // Start execution & modal open
       await tester.pump(const Duration(milliseconds: 300)); // Modal transition animation
 

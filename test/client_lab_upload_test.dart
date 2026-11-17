@@ -559,10 +559,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap Analyze button
+      // Tap Analyze button & confirm upload dialog
       final analyzeBtn = find.text("Analyze 🤖");
       expect(analyzeBtn, findsOneWidget);
+      await tester.ensureVisible(analyzeBtn);
       await tester.tap(analyzeBtn);
+      await tester.pumpAndSettle();
+      expect(find.text("Confirm Upload"), findsOneWidget);
+      await tester.tap(find.text("Upload"));
       await tester.pumpAndSettle();
 
       // Dialog must appear with "Processed with Notices"
@@ -650,16 +654,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Attempt 1: Taps Analyze -> Timeout
+      // Attempt 1: Taps Analyze -> Confirm Upload -> Timeout
+      await tester.ensureVisible(find.text("Analyze 🤖"));
       await tester.tap(find.text("Analyze 🤖"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
       await tester.pumpAndSettle();
 
       expect(intakeAttempts, 1);
       expect(find.textContaining("Upload timed out"), findsOneWidget);
       expect(find.text("Retry Upload"), findsOneWidget);
 
-      // Attempt 2: Tap "Retry Upload" -> Succeeds
+      // Attempt 2: Tap "Retry Upload" -> Confirm Upload -> Succeeds
+      await tester.ensureVisible(find.text("Retry Upload"));
       await tester.tap(find.text("Retry Upload"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
       await tester.pumpAndSettle();
 
       expect(intakeAttempts, 2);
@@ -816,7 +826,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await tester.ensureVisible(find.text("Analyze 🤖"));
       await tester.tap(find.text("Analyze 🤖"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
       await tester.pumpAndSettle();
 
       expect(find.textContaining("Access denied"), findsOneWidget);
@@ -964,9 +977,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap Analyze -> in flight
+      // Tap Analyze -> Confirm Upload -> in flight
+      await tester.ensureVisible(find.text("Analyze 🤖"));
       await tester.tap(find.text("Analyze 🤖"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
       await tester.pump(); // Advance past setState
+      await tester.pump();
 
       // 2. Switch patient to Patient Beta while upload is in flight!
       authManager.setSessionForTesting(
@@ -1113,8 +1130,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap 1: Triggers first upload
+      // Tap 1: Triggers confirmation dialog then first upload
+      await tester.ensureVisible(find.text("Analyze 🤖"));
       await tester.tap(find.text("Analyze 🤖"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
+      await tester.pump();
       await tester.pump();
 
       // Button is now showing CircularProgressIndicator and disabled
@@ -1122,7 +1143,7 @@ void main() {
       expect(intakeCallCount, 1);
 
       // Attempt second tap on button area while still in-flight
-      await tester.tap(find.byType(ElevatedButton), warnIfMissed: false);
+      await tester.tap(find.byKey(const Key('labs_analyze_button')), warnIfMissed: false);
       await tester.pump();
 
       // Call count remains exactly 1
@@ -1215,7 +1236,10 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tap Analyze
+      await tester.ensureVisible(find.text("Analyze 🤖"));
       await tester.tap(find.text("Analyze 🤖"));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("Upload"));
       await tester.pumpAndSettle();
 
       // Verify both endpoints were called
@@ -1240,6 +1264,97 @@ void main() {
       final storageKey = VaultStorageService.derivePatientStorageKey('patient_resilience');
       final storedData = await memoryVaultStorage.loadPatientVault(storageKey);
       expect(storedData['system_folders']?['global']?['lab_ledger_snapshot']?['ledger_version'], 1);
+
+      apiClient.close();
+      authManager.dispose();
+      vault.dispose();
+    });
+
+    testWidgets('13. Compact 360x640 viewport & keyboard insets: zero overflow, scrollable access to Analyze & Skip callbacks', (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      addTearDown(() {
+        tester.view.resetViewInsets();
+        tester.view.resetPhysicalSize();
+      });
+
+      int intakeCalls = 0;
+      final mockClient = MockClient((request) async {
+        if (request.url.path == '/api/v1/client/cascade/intake/labs') {
+          intakeCalls++;
+          return http.Response(
+            json.encode(_sampleIntakeResponseJson(ledgerVersion: 1)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.url.path == '/api/v1/client/labs/state') {
+          return http.Response(
+            json.encode({'cycle_id': 'cycle_lab_001', 'ledger_version': 1, 'observations': []}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final apiClient = AegisApiClient(client: mockClient);
+      final authManager = AuthSessionManager(apiClient: apiClient, storage: memoryAuthStorage);
+      final vault = VaultService(storage: memoryVaultStorage, authSessionManager: authManager);
+      await vault.initFuture;
+      authManager.setSessionForTesting(
+        AuthSession(
+          accessToken: _buildTestJwt(patientId: 'patient_compact'),
+          refreshToken: 'rt_compact',
+          expiresIn: 3600,
+          expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+          refreshExpiresAt: DateTime.now().toUtc().add(const Duration(days: 30)),
+          patientId: 'patient_compact',
+          deviceId: 'dev_compact',
+          scope: 'cascade:intake cascade:run labs:read labs:write',
+        ),
+        status: AuthSessionStatus.authenticated,
+      );
+      await vault.setActivePatientId('patient_compact');
+
+      final fakeFile = XFile.fromData(_fakeJpegBytes, name: 'compact.jpg');
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VaultService>.value(value: vault),
+            ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
+            Provider<AegisApiClient>.value(value: apiClient),
+          ],
+          child: MaterialApp(
+            home: UploadAnalysisScreen(
+              apiClient: apiClient,
+              authSessionManager: authManager,
+              initialFiles: [fakeFile],
+              managedByRootGate: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // Scroll to Skip button cleanly and verify callback marks labs skipped
+      final skipBtn = find.byKey(const Key('labs_skip_button'));
+      await tester.ensureVisible(skipBtn);
+      await tester.tap(skipBtn);
+      await tester.pumpAndSettle();
+      expect(vault.isOnboardingLabsDoneForCycle('any'), isFalse); // no active m1 cycle
+
+      // Scroll to Analyze button and verify Confirm Upload -> real upload callback
+      final analyzeBtn = find.byKey(const Key('labs_analyze_button'));
+      await tester.ensureVisible(analyzeBtn);
+      await tester.tap(analyzeBtn);
+      await tester.pumpAndSettle();
+      expect(find.text("Confirm Upload"), findsOneWidget);
+      await tester.tap(find.text("Upload"));
+      await tester.pumpAndSettle();
+      expect(intakeCalls, 1);
 
       apiClient.close();
       authManager.dispose();

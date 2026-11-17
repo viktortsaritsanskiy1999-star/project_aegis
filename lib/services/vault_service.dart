@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'api/aegis_api_client.dart';
@@ -155,6 +156,7 @@ class VaultService extends ChangeNotifier {
   int _hydrationRevision = 0;
   LegacyVaultStatus _legacyVaultStatus = LegacyVaultStatus.none;
   bool _isInitialized = false;
+  bool _isLoadingPatientVault = false;
   bool _isDisposed = false;
 
   /// Monotonic write sequence counter across instances.
@@ -229,6 +231,125 @@ class VaultService extends ChangeNotifier {
   LegacyVaultStatus get legacyVaultStatus => _legacyVaultStatus;
   bool get hasQuarantinedLegacyData => _legacyVaultStatus == LegacyVaultStatus.quarantined;
   bool get isInitialized => _isInitialized;
+  bool get isLoadingPatientVault => _isLoadingPatientVault;
+  bool get isPatientVaultReady => _isInitialized && !_isLoadingPatientVault;
+
+  /// Active medical cycle ID for onboarding progression (prefers server-confirmed M1 cycle).
+  String? get activeOnboardingCycleId {
+    final m1Cycle = _anamnesisCycleId?.trim();
+    if (m1Cycle != null && m1Cycle.isNotEmpty) return m1Cycle;
+    final consCycle = _consiliumCycleId?.trim();
+    if (consCycle != null && consCycle.isNotEmpty) return consCycle;
+    return null;
+  }
+
+  /// Whether Telemetry step was completed or explicitly skipped for [cycleId]
+  /// (patient-isolated inside active patient's Vault and scoped to cycleId).
+  bool isOnboardingTelemetryDoneForCycle([String? cycleId]) {
+    final targetCycle = (cycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+    final global = _systemFolders['global'];
+    if (global == null) return false;
+    if (global['onboarding_telemetry_cycle_id']?.toString().trim() != targetCycle) {
+      return false;
+    }
+    final status = global['onboarding_telemetry_status']?.toString();
+    return status == 'completed' || status == 'skipped';
+  }
+
+  /// Whether Labs step was completed or explicitly skipped for [cycleId]
+  /// (patient-isolated inside active patient's Vault and scoped to cycleId).
+  bool isOnboardingLabsDoneForCycle([String? cycleId]) {
+    final targetCycle = (cycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+    final global = _systemFolders['global'];
+    if (global != null &&
+        global['onboarding_labs_cycle_id']?.toString().trim() == targetCycle) {
+      final status = global['onboarding_labs_status']?.toString();
+      if (status == 'completed' || status == 'skipped') {
+        return true;
+      }
+    }
+    if (_cachedLabLedgerState != null &&
+        _cachedLabLedgerState!.cycleId.trim() == targetCycle &&
+        _cachedLabLedgerState!.activeMarkers.isNotEmpty) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Persists Telemetry completion or explicit skip bound to the active patient and cycle.
+  Future<void> markOnboardingTelemetryDone({
+    String? cycleId,
+    bool skipped = false,
+  }) async {
+    final targetCycle = (cycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return;
+    _systemFolders['global']?['onboarding_telemetry_cycle_id'] = targetCycle;
+    _systemFolders['global']?['onboarding_telemetry_status'] =
+        skipped ? 'skipped' : 'completed';
+    await _persist();
+    notifyListeners();
+  }
+
+  /// Persists Labs completion or explicit skip bound to the active patient and cycle.
+  Future<void> markOnboardingLabsDone({
+    String? cycleId,
+    bool skipped = false,
+  }) async {
+    final targetCycle = (cycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return;
+    _systemFolders['global']?['onboarding_labs_cycle_id'] = targetCycle;
+    _systemFolders['global']?['onboarding_labs_status'] =
+        skipped ? 'skipped' : 'completed';
+    await _persist();
+    notifyListeners();
+  }
+
+  /// Synchronizes onboarding progression flags from authoritative backend cascade status
+  /// while preserving strict patient attribution and cycle isolation.
+  Future<bool> syncOnboardingStateFromServerStatus(
+    ClientCascadeStatusResponse status, {
+    String? expectedPatientId,
+  }) async {
+    if (_isDisposed) return false;
+    if (expectedPatientId != null && _activePatientId != expectedPatientId) {
+      return false;
+    }
+    final cycleId = status.activeCycleId?.trim();
+    if (!status.hasActiveCycle || cycleId == null || cycleId.isEmpty) {
+      return false;
+    }
+
+    bool changed = false;
+    if (status.hasPreparatoryAnamnesis) {
+      if (_anamnesisSyncStatus != AnamnesisSyncStatus.synced ||
+          _anamnesisCycleId != cycleId) {
+        _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
+        _anamnesisCycleId = cycleId;
+        _anamnesisSyncError = null;
+        _systemFolders['global']?['age_confirmation'] = 'Confirmed';
+        changed = true;
+      }
+      if (status.hasPreparatoryEcg && !isOnboardingTelemetryDoneForCycle(cycleId)) {
+        _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
+        _systemFolders['global']?['onboarding_telemetry_status'] = 'completed';
+        changed = true;
+      }
+      if (status.hasPreparatoryLabs && !isOnboardingLabsDoneForCycle(cycleId)) {
+        _systemFolders['global']?['onboarding_labs_cycle_id'] = cycleId;
+        _systemFolders['global']?['onboarding_labs_status'] = 'completed';
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      _hydrationRevision++;
+      await _persist();
+      notifyListeners();
+    }
+    return changed;
+  }
 
   AnamnesisSyncStatus _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
   String? _anamnesisCycleId;
@@ -236,6 +357,40 @@ class VaultService extends ChangeNotifier {
   DateTime? _anamnesisSyncedAt;
   String? _anamnesisSyncError;
   bool _isAnamnesisSyncing = false;
+
+  // Stage 3: Server-side progressive Anamnesis Draft sync state (patient-isolated)
+  int _draftClientSequence = 0;
+  int? _draftServerVersion;
+  int _draftConfirmedCard = 0;
+  String? _draftLastSyncedHash;
+  String? _draftPendingHash;
+  int _draftPendingSequence = 0;
+  String? _draftLastSyncError;
+  bool _isDraftSyncInFlight = false;
+  Future<void>? _activeDraftSyncFuture;
+  bool _draftHasConflict = false;
+  int? _draftConflictServerVersion;
+  int _draftConflictServerSequence = 0;
+  int _draftConflictServerCard = 0;
+  Map<String, dynamic>? _draftConflictServerAnswers;
+  String? _draftConflictServerHash;
+  String? _draftConflictUpdatedAt;
+
+  int get draftClientSequence => _draftClientSequence;
+  int? get draftServerVersion => _draftServerVersion;
+  int get draftConfirmedCard => _draftConfirmedCard;
+  bool get hasPendingAnamnesisDraftSync =>
+      _draftPendingHash != null && _draftPendingHash != _draftLastSyncedHash;
+  bool get isDraftSyncInFlight => _isDraftSyncInFlight;
+  String? get draftLastSyncError => _draftLastSyncError;
+  bool get hasDraftSyncConflict => _draftHasConflict;
+  int? get draftConflictServerVersion => _draftConflictServerVersion;
+  int get draftConflictServerCard => _draftConflictServerCard;
+  Map<String, dynamic>? get draftConflictServerAnswers =>
+      _draftConflictServerAnswers != null
+          ? Map<String, dynamic>.unmodifiable(_draftConflictServerAnswers!)
+          : null;
+  String? get draftConflictUpdatedAt => _draftConflictUpdatedAt;
 
   /// Current synchronization status of anamnesis with Aegis Server M1.
   AnamnesisSyncStatus get anamnesisSyncStatus => _anamnesisSyncStatus;
@@ -390,6 +545,7 @@ class VaultService extends ChangeNotifier {
     _sessionEpoch++;
     final currentEpoch = _sessionEpoch;
     _activePatientId = trimmed;
+    _isLoadingPatientVault = true;
 
     // 1. SYNCHRONOUS PURGE: Old patient data MUST IMMEDIATELY disappear from memory
     _clearSensitiveMemoryData();
@@ -502,6 +658,22 @@ class VaultService extends ChangeNotifier {
     _anamnesisSyncedAt = null;
     _anamnesisSyncError = null;
     _isAnamnesisSyncing = false;
+    _draftClientSequence = 0;
+    _draftServerVersion = null;
+    _draftConfirmedCard = 0;
+    _draftLastSyncedHash = null;
+    _draftPendingHash = null;
+    _draftPendingSequence = 0;
+    _draftLastSyncError = null;
+    _isDraftSyncInFlight = false;
+    _activeDraftSyncFuture = null;
+    _draftHasConflict = false;
+    _draftConflictServerVersion = null;
+    _draftConflictServerSequence = 0;
+    _draftConflictServerCard = 0;
+    _draftConflictServerAnswers = null;
+    _draftConflictServerHash = null;
+    _draftConflictUpdatedAt = null;
     _cachedLabLedgerState = null;
     _clientSystemReports.clear();
     _clientOverallReport = null;
@@ -570,6 +742,7 @@ class VaultService extends ChangeNotifier {
     }
 
     if (_isDisposed) return;
+    _isLoadingPatientVault = false;
     _isInitialized = true;
     _hydrationRevision++;
     notifyListeners();
@@ -608,6 +781,7 @@ class VaultService extends ChangeNotifier {
       _applyLoadedSnapshot(loadedData);
     }
     _ensureSmartWatchStructure();
+    _isLoadingPatientVault = false;
     _hydrationRevision++;
     notifyListeners();
   }
@@ -642,6 +816,7 @@ class VaultService extends ChangeNotifier {
       _applyGuestDraft(guestDraft);
     }
     _ensureSmartWatchStructure();
+    _isLoadingPatientVault = false;
     _hydrationRevision++;
     notifyListeners();
   }
@@ -700,6 +875,26 @@ class VaultService extends ChangeNotifier {
       _anamnesisIntakeVersion = null;
       _anamnesisSyncedAt = null;
       _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
+    }
+
+    if (loadedData.containsKey('anamnesis_draft_sync') &&
+        loadedData['anamnesis_draft_sync'] is Map) {
+      final draftMap = loadedData['anamnesis_draft_sync'] as Map;
+      _draftClientSequence =
+          (draftMap['client_sequence'] as num?)?.toInt() ?? 0;
+      _draftServerVersion = (draftMap['server_version'] as num?)?.toInt();
+      _draftConfirmedCard = (draftMap['confirmed_card'] as num?)?.toInt() ?? 0;
+      _draftLastSyncedHash = draftMap['last_synced_hash'] as String?;
+      _draftPendingHash = draftMap['pending_hash'] as String?;
+      _draftPendingSequence =
+          (draftMap['pending_sequence'] as num?)?.toInt() ?? 0;
+    } else {
+      _draftClientSequence = 0;
+      _draftServerVersion = null;
+      _draftConfirmedCard = 0;
+      _draftLastSyncedHash = null;
+      _draftPendingHash = null;
+      _draftPendingSequence = 0;
     }
 
     if (_systemFolders['global']?['lab_ledger_snapshot'] is Map) {
@@ -841,6 +1036,14 @@ class VaultService extends ChangeNotifier {
         'cycle_id': _anamnesisCycleId,
         'intake_version': _anamnesisIntakeVersion,
         'synced_at': _anamnesisSyncedAt?.toIso8601String(),
+      },
+      'anamnesis_draft_sync': {
+        'client_sequence': _draftClientSequence,
+        'server_version': _draftServerVersion,
+        'confirmed_card': _draftConfirmedCard,
+        'last_synced_hash': _draftLastSyncedHash,
+        'pending_hash': _draftPendingHash,
+        'pending_sequence': _draftPendingSequence,
       },
       'client_consilium': {
         'is_completed': _isConsiliumCompleted,
@@ -1466,6 +1669,506 @@ class VaultService extends ChangeNotifier {
   /// Whether the anamnesis questionnaire is fully answered and ready for server intake.
   bool get isAnamnesisComplete => buildAnamnesisAnswers() != null;
 
+  static const Set<String> _allowedDraftAnswerKeys = {
+    'anamnesis_last_page',
+    'age_confirmation',
+    'gender',
+    'age',
+    'age_confirmed_unusual',
+    'pregnancy_status',
+    'pregnancy_trimester',
+    'pregnancy_weeks',
+    'breastfeeding_status',
+    'height',
+    'weight',
+    'height_confirmed_unusual',
+    'weight_confirmed_unusual',
+    'weight_change_status',
+    'weight_change_amount',
+    'weight_change_intentional',
+    'nicotine_status',
+    'nicotine_years',
+    'nicotine_freq',
+    'nicotine_products',
+    'nicotine_product_tenure',
+    'nicotine_current_frequency',
+    'nicotine_quantities',
+    'nicotine_quit_when',
+    'alcohol_status',
+    'alcohol_type',
+    'alcohol_types',
+    'alcohol_volumes',
+    'alcohol_comment',
+    'user_text_alcohol',
+    'text_alcohol',
+    'spec_factors',
+    'substance_types',
+    'substance_last_use',
+    'substance_notes',
+    'user_text_spec_factors',
+    'text_spec_factors',
+    'sleep_quality',
+    'sleep_duration',
+    'sleep_symptoms',
+    'sleep_schedule',
+    'sleep_schedule_notes',
+    'user_text_sleep',
+    'text_sleep',
+    'diet_types',
+    'diet_custom_details',
+    'diet_meals_per_day',
+    'diet_snacks_per_day',
+    'diet_staples',
+    'diet_occasional_foods',
+    'diet_food_frequencies',
+    'diet_excluded_foods_text',
+    'diet_day_description',
+    'diet_habits',
+    'user_text_diet_habits',
+    'text_diet_habits',
+    'text_diet_day',
+    'drinks_total_volume',
+    'drinks_types',
+    'drinks_coffee_types',
+    'drinks_coffee_frequency',
+    'drinks_caffeine_frequency',
+    'drinks_day_description',
+    'user_text_drinks',
+    'text_drinks',
+    'gi_signals',
+    'gi_symptoms',
+    'gi_symptom_details',
+    'user_text_gi_signals',
+    'text_gi_signals',
+    'work_type',
+    'work_occupation',
+    'work_schedule',
+    'work_stress',
+    'user_text_work',
+    'text_work',
+    'sport_level',
+    'activity_days_per_week',
+    'activity_duration_minutes',
+    'activity_types',
+    'activity_other_details',
+    'user_text_sport',
+    'text_sport',
+    'chronic_diseases',
+    'onco_status',
+    'chronic_categories',
+    'chronic_condition_details',
+    'user_text_chronic_diseases',
+    'text_chronic_diseases',
+    'recent_illness',
+    'recent_events',
+    'recent_event_details',
+    'user_text_recent_illness',
+    'text_recent_illness',
+    'critical_infections',
+    'infectious_history_status',
+    'infectious_diagnosed',
+    'infectious_tested_negative',
+    'infectious_last_tested',
+    'user_text_critical_infections',
+    'text_critical_infections',
+    'heredity_risks',
+    'family_history_status',
+    'family_history_relatives',
+    'family_history_details',
+    'user_text_heredity_risks',
+    'text_heredity_risks',
+    'medications',
+    'medications_status',
+    'medication_categories',
+    'medication_details',
+    'user_text_medications',
+    'text_medications',
+  };
+
+  static dynamic _canonicalizeJsonValue(dynamic value) {
+    if (value is Map) {
+      final sorted = SplayTreeMap<String, dynamic>();
+      for (final entry in value.entries) {
+        if (entry.value != null) {
+          sorted[entry.key.toString()] = _canonicalizeJsonValue(entry.value);
+        }
+      }
+      return sorted;
+    }
+    if (value is List) {
+      return value.map(_canonicalizeJsonValue).toList();
+    }
+    return value;
+  }
+
+  /// Computes a canonical SHA-256 digest matching backend `compute_canonical_draft_hash`.
+  static String computeCanonicalDraftHash(
+    Map<String, dynamic> answers,
+    int lastCompletedCard,
+  ) {
+    final canonical = SplayTreeMap<String, dynamic>()
+      ..['answers'] = _canonicalizeJsonValue(answers)
+      ..['last_completed_card'] = lastCompletedCard;
+    return sha256Hex(json.encode(canonical));
+  }
+
+  /// Extracts an allowlisted snapshot of confirmed anamnesis fields for server draft sync.
+  Map<String, dynamic> buildAnamnesisDraftPayload() {
+    final global = _systemFolders['global'];
+    if (global == null) return <String, dynamic>{};
+    final result = <String, dynamic>{};
+    for (final key in _allowedDraftAnswerKeys) {
+      if (global.containsKey(key) && global[key] != null) {
+        final rawVal = global[key];
+        if (rawVal is String && rawVal.trim().isEmpty) continue;
+        result[key] = json.decode(json.encode(rawVal));
+      }
+    }
+    return result;
+  }
+
+  /// Enqueues an asynchronous background server draft update after a card passes
+  /// client validation and user presses NEXT. Never blocks UI transitions.
+  Future<void> enqueueConfirmedAnamnesisDraftSync({
+    required int completedCard,
+    AegisApiClient? apiClient,
+    AuthSessionManager? authSessionManager,
+  }) async {
+    if (_isDisposed || isAnamnesisSynced) return;
+    final int card = completedCard.clamp(0, 16);
+    _draftClientSequence += 1;
+    if (card > _draftConfirmedCard) {
+      _draftConfirmedCard = card;
+    }
+    final payload = buildAnamnesisDraftPayload();
+    final hash = computeCanonicalDraftHash(payload, _draftConfirmedCard);
+    _draftPendingHash = hash;
+    _draftPendingSequence = _draftClientSequence;
+    _draftLastSyncError = null;
+    await _persist();
+
+    if (apiClient != null) {
+      unawaited(
+        _drainAnamnesisDraftSyncQueue(
+          apiClient: apiClient,
+          authSessionManager: authSessionManager,
+        ),
+      );
+    }
+  }
+
+  /// Attempts to flush any pending local draft updates to the server (used on
+  /// reconnect, app startup recovery, or explicit retry).
+  Future<void> flushPendingAnamnesisDraftSync({
+    required AegisApiClient apiClient,
+    AuthSessionManager? authSessionManager,
+  }) async {
+    if (_isDisposed || isAnamnesisSynced || _draftHasConflict) return;
+    if (!hasPendingAnamnesisDraftSync) return;
+    await _drainAnamnesisDraftSyncQueue(
+      apiClient: apiClient,
+      authSessionManager: authSessionManager,
+    );
+  }
+
+  Future<void> _drainAnamnesisDraftSyncQueue({
+    required AegisApiClient apiClient,
+    AuthSessionManager? authSessionManager,
+  }) {
+    if (_activeDraftSyncFuture != null) {
+      return _activeDraftSyncFuture!;
+    }
+    final future = _runDraftSyncLoop(
+      apiClient: apiClient,
+      authSessionManager: authSessionManager,
+    ).whenComplete(() {
+      _activeDraftSyncFuture = null;
+      _isDraftSyncInFlight = false;
+    });
+    _activeDraftSyncFuture = future;
+    return future;
+  }
+
+  void _setDraftConflict({
+    required int serverVersion,
+    required int serverSequence,
+    required int serverCard,
+    required String serverHash,
+    required Map<String, dynamic> serverAnswers,
+    String? updatedAtUtc,
+  }) {
+    _draftHasConflict = true;
+    _draftConflictServerVersion = serverVersion;
+    _draftConflictServerSequence = serverSequence;
+    _draftConflictServerCard = serverCard;
+    _draftConflictServerHash = serverHash;
+    _draftConflictServerAnswers = Map<String, dynamic>.from(serverAnswers);
+    _draftConflictUpdatedAt = updatedAtUtc;
+    notifyListeners();
+  }
+
+  void _applyDraftAnswersMap(Map<String, dynamic> rawAnswers) {
+    final global = _systemFolders['global'] ??= <String, dynamic>{};
+    for (final k in _allowedDraftAnswerKeys) {
+      global.remove(k);
+    }
+    if (_systemFolders['notes_export'] != null) {
+      for (final k in _allowedDraftAnswerKeys) {
+        _systemFolders['notes_export']!.remove('anamnesis_$k');
+        _systemFolders['notes_export']!.remove('anamnesis_text_$k');
+      }
+    }
+    rawAnswers.forEach((key, value) {
+      if (_allowedDraftAnswerKeys.contains(key) && value != null) {
+        global[key] = json.decode(json.encode(value));
+      }
+    });
+    _rebuildAnamnesisDerivations();
+    _hydrationRevision++;
+  }
+
+  /// Reconciles server draft fetched via `GET /api/v1/client/anamnesis/draft`.
+  /// Restores seamlessly when local device has no draft; raises an explicit
+  /// conflict state when local and server drafts have diverged.
+  Future<void> reconcileServerAnamnesisDraft(
+    AnamnesisDraftResponse serverDraft, {
+    String? expectedPatientId,
+  }) async {
+    if (_isDisposed || isAnamnesisSynced) return;
+    if (expectedPatientId != null && _activePatientId != expectedPatientId) {
+      return;
+    }
+    if (!serverDraft.exists || serverDraft.isFinalized) return;
+
+    final localPayload = buildAnamnesisDraftPayload();
+    final localHash =
+        computeCanonicalDraftHash(localPayload, _draftConfirmedCard);
+    final serverHash = serverDraft.payloadHash ??
+        computeCanonicalDraftHash(
+            serverDraft.answers, serverDraft.lastCompletedCard);
+
+    if (_draftClientSequence == 0 && localPayload.isEmpty) {
+      _applyDraftAnswersMap(serverDraft.answers);
+      _draftServerVersion = serverDraft.draftVersion;
+      _draftClientSequence = serverDraft.clientSequence;
+      _draftConfirmedCard = serverDraft.lastCompletedCard;
+      _draftLastSyncedHash = serverHash;
+      _draftPendingHash = null;
+      _draftHasConflict = false;
+      await _persist();
+      notifyListeners();
+      return;
+    }
+
+    if (localHash == serverHash) {
+      _draftServerVersion = serverDraft.draftVersion;
+      _draftClientSequence = _draftClientSequence < serverDraft.clientSequence
+          ? serverDraft.clientSequence
+          : _draftClientSequence;
+      _draftConfirmedCard = _draftConfirmedCard < serverDraft.lastCompletedCard
+          ? serverDraft.lastCompletedCard
+          : _draftConfirmedCard;
+      _draftLastSyncedHash = localHash;
+      _draftPendingHash = null;
+      _draftHasConflict = false;
+      await _persist();
+      notifyListeners();
+      return;
+    }
+
+    // Explicit non-silent divergence policy
+    _setDraftConflict(
+      serverVersion: serverDraft.draftVersion,
+      serverSequence: serverDraft.clientSequence,
+      serverCard: serverDraft.lastCompletedCard,
+      serverHash: serverHash,
+      serverAnswers: serverDraft.answers,
+      updatedAtUtc: serverDraft.updatedAtUtc,
+    );
+  }
+
+  Future<void> resolveDraftConflictUseServer() async {
+    if (!_draftHasConflict || _draftConflictServerAnswers == null) return;
+    _applyDraftAnswersMap(_draftConflictServerAnswers!);
+    _draftServerVersion = _draftConflictServerVersion;
+    _draftClientSequence = _draftClientSequence > _draftConflictServerSequence
+        ? _draftClientSequence
+        : _draftConflictServerSequence;
+    _draftConfirmedCard = _draftConflictServerCard;
+    _draftLastSyncedHash = _draftConflictServerHash;
+    _draftPendingHash = null;
+    _draftHasConflict = false;
+    _draftConflictServerAnswers = null;
+    _draftConflictServerVersion = null;
+    await _persist();
+    notifyListeners();
+  }
+
+  Future<void> resolveDraftConflictKeepLocal({
+    required AegisApiClient apiClient,
+    AuthSessionManager? authSessionManager,
+  }) async {
+    if (!_draftHasConflict) return;
+    _draftServerVersion = _draftConflictServerVersion;
+    _draftClientSequence = (_draftClientSequence > _draftConflictServerSequence
+            ? _draftClientSequence
+            : _draftConflictServerSequence) +
+        1;
+    final payload = buildAnamnesisDraftPayload();
+    _draftPendingHash = computeCanonicalDraftHash(payload, _draftConfirmedCard);
+    _draftPendingSequence = _draftClientSequence;
+    _draftHasConflict = false;
+    _draftConflictServerAnswers = null;
+    _draftConflictServerVersion = null;
+    await _persist();
+    notifyListeners();
+    await _drainAnamnesisDraftSyncQueue(
+      apiClient: apiClient,
+      authSessionManager: authSessionManager,
+    );
+  }
+
+  Future<void> _runDraftSyncLoop({
+    required AegisApiClient apiClient,
+    AuthSessionManager? authSessionManager,
+  }) async {
+    _isDraftSyncInFlight = true;
+    while (!_isDisposed) {
+      if (isAnamnesisSynced || _draftHasConflict) break;
+
+      final sessionManager = authSessionManager ?? _authSessionManager;
+      final String? confirmedPatientId =
+          sessionManager?.confirmedAttributionPatientId ?? _activePatientId;
+      final bool isAuthenticated =
+          (sessionManager?.isAuthenticated ?? false) &&
+              confirmedPatientId != null &&
+              confirmedPatientId.isNotEmpty;
+      if (!isAuthenticated) break;
+
+      final session = sessionManager?.currentSession;
+      if (session != null && !session.hasScope('cascade:intake')) {
+        break;
+      }
+
+      final int capturedEpoch = _sessionEpoch;
+      final String capturedPatientId = confirmedPatientId;
+
+      final int targetSeq = _draftClientSequence;
+      final int targetCard = _draftConfirmedCard;
+      final Map<String, dynamic> payload = buildAnamnesisDraftPayload();
+      final String targetHash = computeCanonicalDraftHash(payload, targetCard);
+
+      if (_draftPendingHash == null && _draftLastSyncedHash == targetHash) {
+        break;
+      }
+
+      await flushPendingWrites(patientId: capturedPatientId);
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != capturedPatientId ||
+          isAnamnesisSynced) {
+        break;
+      }
+
+      try {
+        final response = await apiClient.saveAnamnesisDraft(
+          AnamnesisDraftPutRequest(
+            answers: payload,
+            lastCompletedCard: targetCard,
+            clientSequence: targetSeq,
+            payloadHash: targetHash,
+            expectedVersion: _draftServerVersion,
+          ),
+        );
+
+        // Post-network patient/epoch/finalization fencing
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != capturedPatientId ||
+            isAnamnesisSynced) {
+          break;
+        }
+
+        if (response.isFinalized) {
+          _draftPendingHash = null;
+          await _persist();
+          break;
+        }
+
+        if (response.staleIgnored && !response.applied) {
+          // Server had a higher client_sequence (e.g. from another device)
+          if (_draftClientSequence == targetSeq &&
+              response.payloadHash != null &&
+              response.payloadHash != targetHash) {
+            _setDraftConflict(
+              serverVersion: response.draftVersion,
+              serverSequence: response.clientSequence,
+              serverCard: response.lastCompletedCard,
+              serverHash: response.payloadHash!,
+              serverAnswers: response.answers,
+              updatedAtUtc: response.updatedAtUtc,
+            );
+          } else {
+            _draftServerVersion = response.draftVersion;
+          }
+          break;
+        }
+
+        // Only update synced hash if no newer local edits superseded this sequence
+        _draftServerVersion = response.draftVersion;
+        _draftLastSyncedHash = targetHash;
+        _draftLastSyncError = null;
+
+        if (_draftClientSequence == targetSeq) {
+          _draftPendingHash = null;
+          await _persist();
+          notifyListeners();
+          break;
+        }
+        // Newer card edits occurred while in-flight -> coalesce & continue loop
+        await _persist();
+      } on AnamnesisDraftConflictException catch (conflict) {
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != capturedPatientId ||
+            isAnamnesisSynced) {
+          break;
+        }
+        if (conflict.reason == 'already_finalized') {
+          _draftLastSyncError = conflict.message;
+          break;
+        }
+        _setDraftConflict(
+          serverVersion: conflict.serverDraftVersion,
+          serverSequence: conflict.serverClientSequence,
+          serverCard: conflict.serverLastCompletedCard,
+          serverHash: conflict.serverPayloadHash,
+          serverAnswers: conflict.serverAnswers,
+          updatedAtUtc: conflict.updatedAtUtc,
+        );
+        break;
+      } on AegisApiException catch (e) {
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != capturedPatientId) {
+          break;
+        }
+        _draftLastSyncError = e.message;
+        notifyListeners();
+        break;
+      } catch (e) {
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != capturedPatientId) {
+          break;
+        }
+        _draftLastSyncError = e.toString();
+        notifyListeners();
+        break;
+      }
+    }
+  }
+
   /// Synchronizes complete raw anamnesis questionnaire with Aegis Server M1.
   /// Follows strict Project Aegis Stage 5.4D-3 protocol:
   /// 1. Concurrency guard prevents duplicate in-flight requests.
@@ -1577,6 +2280,61 @@ class VaultService extends ChangeNotifier {
         );
       }
 
+      // 6b. Ensure any in-flight background draft sync settles BEFORE final M1 intake
+      if (_activeDraftSyncFuture != null) {
+        try {
+          await _activeDraftSyncFuture;
+        } catch (_) {}
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != capturedPatientId) {
+          return AnamnesisSyncResult.failure(
+            AnamnesisSyncStatus.idle,
+            'Patient switched during draft alignment; aborting sync.',
+          );
+        }
+      }
+
+      // 6c. Align final anamnesis answers (including Card 16) with server draft if supported
+      final finalDraftPayload = buildAnamnesisDraftPayload();
+      final finalDraftHash = computeCanonicalDraftHash(finalDraftPayload, 16);
+      if (finalDraftHash != _draftLastSyncedHash && !_draftHasConflict) {
+        try {
+          _draftClientSequence += 1;
+          _draftConfirmedCard = 16;
+          final draftResp = await apiClient.saveAnamnesisDraft(
+            AnamnesisDraftPutRequest(
+              answers: finalDraftPayload,
+              lastCompletedCard: 16,
+              clientSequence: _draftClientSequence,
+              payloadHash: finalDraftHash,
+              expectedVersion: _draftServerVersion,
+            ),
+          );
+          if (_isDisposed ||
+              _sessionEpoch != capturedEpoch ||
+              _activePatientId != capturedPatientId) {
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.idle,
+              'Patient switched during final draft alignment; response discarded.',
+            );
+          }
+          if (draftResp.applied) {
+            _draftServerVersion = draftResp.draftVersion;
+            _draftLastSyncedHash = finalDraftHash;
+            _draftPendingHash = null;
+          }
+        } on AnamnesisDraftConflictException {
+          // Proceed carefully to M1 intake; M1 enforces authoritative cycle/version rules
+        } on AegisNetworkException {
+          rethrow;
+        } on AegisTimeoutException {
+          rethrow;
+        } catch (_) {
+          // Mock/legacy endpoints returning 404 on /draft must not block M1 intake
+        }
+      }
+
       // 7. Dispatch to server
       final request = AnamnesisIntakeRequest(answers: answers);
       final response = await apiClient.submitAnamnesisIntake(request);
@@ -1599,6 +2357,9 @@ class VaultService extends ChangeNotifier {
       _anamnesisSyncedAt = DateTime.now().toUtc();
       _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
       _anamnesisSyncError = null;
+      _draftPendingHash = null;
+      _draftHasConflict = false;
+      _draftLastSyncedHash = finalDraftHash;
 
       // Update shelf for consilium status in UI
       _systemFolders['core_cascade']?['flash_general_shelf'] =

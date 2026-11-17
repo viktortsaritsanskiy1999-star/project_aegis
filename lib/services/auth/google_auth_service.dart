@@ -2,6 +2,17 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
+/// Typed exception thrown when Google Sign-In OAuth configuration is missing
+/// or incomplete on the current build (e.g., missing `AEGIS_GOOGLE_SERVER_CLIENT_ID`).
+class GoogleOAuthConfigurationException implements Exception {
+  final String message;
+
+  const GoogleOAuthConfigurationException(this.message);
+
+  @override
+  String toString() => 'GoogleOAuthConfigurationException: $message';
+}
+
 /// Abstract contract for Google Sign-In interaction in Project Aegis.
 /// Allows clean dependency injection and mocking for unit/widget tests.
 abstract class IGoogleAuthService {
@@ -66,6 +77,11 @@ class GoogleAuthService implements IGoogleAuthService {
 
   @override
   Future<String?> signInAndGetIdToken() async {
+    if (_serverClientId == null || _serverClientId.isEmpty) {
+      throw const GoogleOAuthConfigurationException(
+        'Google Sign-In is not configured on this build (missing AEGIS_GOOGLE_SERVER_CLIENT_ID).',
+      );
+    }
     try {
       debugPrint('[GoogleAuthService] Initiating Google Sign-In...');
       await ensureInitialized();
@@ -77,8 +93,10 @@ class GoogleAuthService implements IGoogleAuthService {
       final idToken = account.authentication.idToken;
 
       if (idToken == null || idToken.trim().isEmpty) {
-        debugPrint('[GoogleAuthService] Warning: GoogleSignIn did not return an idToken.');
-        return null;
+        debugPrint('[GoogleAuthService] Error: GoogleSignIn did not return an idToken.');
+        throw const GoogleOAuthConfigurationException(
+          'Google Sign-In did not issue an ID token. Verify OAuth client configuration.',
+        );
       }
 
       debugPrint('[GoogleAuthService] Successfully acquired Google ID Token.');

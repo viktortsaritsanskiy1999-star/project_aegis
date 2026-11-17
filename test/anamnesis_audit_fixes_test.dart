@@ -70,32 +70,33 @@ void main() {
       await tester.pumpAndSettle();
 
       // Card 1: Male, 34
-      await tester.tap(find.text("🧔 Male"));
+      await tester.tap(find.text("Male"));
       await tester.enterText(find.byType(TextField).first, '34');
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       // Card 2: Height 182, Weight 79
       expect(find.text("Your Dimensions"), findsOneWidget);
       await tester.enterText(find.byType(TextField).at(0), '182');
       await tester.enterText(find.byType(TextField).at(1), '79');
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       // Card 3 (Nicotine): enter sub-step 1
-      expect(find.text("Nicotine 🚬"), findsOneWidget);
-      await tester.tap(find.text("3️⃣ Regularly"));
+      expect(find.text("Nicotine"), findsOneWidget);
+      await tester.tap(find.text("Regularly"));
       await tester.pumpAndSettle();
       expect(find.text("Select products:"), findsOneWidget);
 
       // Back from Nicotine sub-step 1 -> stays on Nicotine sub-step 0!
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
-      expect(find.text("Nicotine 🚬"), findsOneWidget);
-      expect(find.text("3️⃣ Regularly"), findsOneWidget);
+      expect(find.text("Nicotine"), findsOneWidget);
+      expect(find.text("Regularly"), findsOneWidget);
       expect(find.text("Select products:"), findsNothing);
 
       // Back from Nicotine sub-step 0 -> returns to Card 2 with height 182 & weight 79 intact!
@@ -112,24 +113,24 @@ void main() {
       expect(find.widgetWithText(TextField, '34'), findsOneWidget);
 
       // Navigate forward again to Card 4 (Alcohol) and test sub-step Back
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
-      await tester.tap(find.text("1️⃣ Never used"));
+      await tester.tap(find.text("Never used"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Alcohol 🍷"), findsOneWidget);
-      await tester.tap(find.text("4️⃣ 1–2 times a week"));
+      expect(find.text("Alcohol"), findsOneWidget);
+      await tester.tap(find.text("1–2 times a week"));
       await tester.pumpAndSettle();
       expect(find.text("What do you usually drink?"), findsOneWidget);
 
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
-      expect(find.text("Alcohol 🍷"), findsOneWidget);
-      expect(find.text("4️⃣ 1–2 times a week"), findsOneWidget);
+      expect(find.text("Alcohol"), findsOneWidget);
+      expect(find.text("1–2 times a week"), findsOneWidget);
       expect(find.text("What do you usually drink?"), findsNothing);
 
       vault.dispose();
@@ -156,7 +157,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Choose Regularly -> select Cigarettes & Vape, quantities, frequency
-      await tester.tap(find.text("3️⃣ Regularly"));
+      await tester.tap(find.text("Regularly"));
       await tester.pumpAndSettle();
       await tester.tap(find.text("Conventional cigarettes"));
       await tester.tap(find.text("E-cigarettes / vape"));
@@ -183,11 +184,11 @@ void main() {
       await tester.tap(find.text("Conventional cigarettes"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      expect(find.text("Alcohol 🍷"), findsOneWidget);
+      expect(find.text("Alcohol"), findsOneWidget);
       var global = vault.getSystemContext('global');
       expect(global['nicotine_status'], 'Regular');
       expect(global['nicotine_products'], ['E-cigarettes / vape']);
@@ -196,16 +197,16 @@ void main() {
       // Go Back to Card 3 -> switch to Former smoker -> clears frequency & quantities cleanly!
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
-      expect(find.text("3️⃣ Regularly"), findsOneWidget);
+      expect(find.text("Regularly"), findsOneWidget);
 
-      await tester.tap(find.text("4️⃣ Former smoker / user"));
+      await tester.tap(find.text("Former smoker / user"));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text("6–12 months ago"));
       await tester.tap(find.text("6–12 months ago"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       global = vault.getSystemContext('global');
@@ -216,15 +217,15 @@ void main() {
       expect(global['nicotine_freq'], isNull);
 
       // Now on Card 4 (Alcohol): select '1-2/week', Wine, Next -> exact frequency saved!
-      await tester.tap(find.text("4️⃣ 1–2 times a week"));
+      await tester.tap(find.text("1–2 times a week"));
       await tester.pumpAndSettle();
       await tester.tap(find.text("Wine"));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text("150 ml (glass)"));
       await tester.tap(find.text("150 ml (glass)"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
       global = vault.getSystemContext('global');
@@ -258,23 +259,30 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text("Cannabis / Marijuana"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
-      expect(find.text("Please specify when the last use occurred"), findsOneWidget);
+      expect(find.text("REQUIRED // SELECT OPTION"), findsOneWidget);
 
       await tester.ensureVisible(find.text("More than 1 month ago"));
       await tester.tap(find.text("More than 1 month ago"));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.ensureVisible(find.text("NEXT"));
+      await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
-      expect(find.text("Sleep 🌙"), findsOneWidget);
+      expect(find.text("Sleep"), findsOneWidget);
       expect(vault.getSystemContext('global')['substance_last_use'], 'More than 1 month ago');
 
-      // Card 7: Excluded foods empty validation
+      // Card 7: Excluded foods empty validation + gated Save and collapse
       pageView.controller!.jumpToPage(7);
       await tester.pumpAndSettle();
+      await tester.tap(find.text("Mixed / Balanced diet"));
+      await tester.ensureVisible(find.text("3 meals"));
+      await tester.tap(find.text("3 meals"));
+      await tester.ensureVisible(find.text("No snacks"));
+      await tester.tap(find.text("No snacks"));
+      await tester.ensureVisible(find.text("Vegetables and greens"));
+      await tester.tap(find.text("Vegetables and greens"));
       final excludedTile = find.text("I avoid specific foods or ingredients (allergies, intolerances)");
       await tester.ensureVisible(excludedTile);
       await tester.tap(excludedTile);
@@ -282,7 +290,12 @@ void main() {
       await tester.ensureVisible(find.text("Save and collapse"));
       await tester.tap(find.text("Save and collapse"));
       await tester.pumpAndSettle();
-      expect(find.text("Please list the foods you avoid or uncheck the option"), findsOneWidget);
+      // Save stays gated (does not collapse while empty)
+      expect(find.text("Save and collapse"), findsOneWidget);
+      // Tapping NEXT blocks and shows inline error on excluded foods
+      await tester.tap(find.byKey(const Key('diet_next_button')));
+      await tester.pumpAndSettle();
+      expect(find.text("Please specify the foods you avoid or uncheck the excluded foods option"), findsOneWidget);
 
       // Card 8: Select Black / Green tea + caffeine freq, then uncheck -> clears drinks_caffeine_frequency!
       pageView.controller!.jumpToPage(8);
@@ -300,8 +313,7 @@ void main() {
       await tester.tap(find.text("Black / Green tea"));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Next ➡️"));
-      await tester.tap(find.text("Next ➡️"));
+      await tester.tap(find.byKey(const Key('drinks_next_button')));
       await tester.pumpAndSettle();
 
       expect(vault.getSystemContext('global')['drinks_caffeine_frequency'], isNull);
@@ -355,6 +367,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text("1–3 times a week"));
       await tester.tap(find.text("For several months"));
+      await tester.pump();
       await tester.tap(find.text("Save and collapse"));
       await tester.pumpAndSettle();
       expect(find.text("Details: 1–3 times a week, For several months"), findsOneWidget);
@@ -383,6 +396,7 @@ void main() {
       await tester.tap(find.text("Controlled or stable"));
       await tester.ensureVisible(find.text("No, it doesn't currently bother me"));
       await tester.tap(find.text("No, it doesn't currently bother me"));
+      await tester.pump();
       await tester.ensureVisible(find.text("Save and collapse"));
       await tester.tap(find.text("Save and collapse"));
       await tester.pumpAndSettle();

@@ -142,10 +142,10 @@ void main() {
       pageView.controller!.jumpToPage(9);
       await tester.pumpAndSettle();
 
-      expect(find.text("Digestion & Gastrointestinal Health 🎈"), findsOneWidget);
+      expect(find.text("Digestion & Gastrointestinal Health"), findsOneWidget);
 
       // Tap Next without selecting any symptom -> error
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
       await tester.ensureVisible(nextBtn);
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
@@ -186,7 +186,7 @@ void main() {
 
       // Refinement collapsed, badge shown with edit link
       expect(find.text("Details: 1–3 times a week, For several months"), findsOneWidget);
-      final editBtn = find.text("[Edit ✏️]");
+      final editBtn = find.text("Edit");
       expect(editBtn, findsOneWidget);
 
       // Tap Edit -> expands again
@@ -232,7 +232,7 @@ void main() {
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Work & Daily Routine 💼"), findsOneWidget);
+      expect(find.text("Work & Daily Routine"), findsOneWidget);
 
       final global = vault.getSystemContext('global');
       expect(global['gi_symptoms'], ['Nausea / Vomiting']);
@@ -263,9 +263,9 @@ void main() {
       pageView.controller!.jumpToPage(10);
       await tester.pumpAndSettle();
 
-      expect(find.text("Work & Daily Routine 💼"), findsOneWidget);
+      expect(find.text("Work & Daily Routine"), findsOneWidget);
 
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
 
       // Tap Next with no selection -> requires daily work activity
       await tester.ensureVisible(nextBtn);
@@ -314,7 +314,7 @@ void main() {
       await tester.tap(nextBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text("Physical Activity 🏃"), findsOneWidget);
+      expect(find.text("Physical Activity"), findsOneWidget);
 
       final global = vault.getSystemContext('global');
       expect(global['work_occupation'], 'Neurologist');
@@ -345,9 +345,9 @@ void main() {
       pageView.controller!.jumpToPage(11);
       await tester.pumpAndSettle();
 
-      expect(find.text("Physical Activity 🏃"), findsOneWidget);
+      expect(find.text("Physical Activity"), findsOneWidget);
 
-      final nextBtn = find.text("Next ➡️");
+      final nextBtn = find.text("NEXT");
 
       // Tap Next with no selection -> requires sport level
       await tester.ensureVisible(nextBtn);

@@ -1,4 +1,8 @@
+import 'dart:async';
 import 'package:aegis_health/screens/curator_chat_screen.dart';
+import 'package:aegis_health/screens/smart_watch_import_screen.dart';
+import 'package:aegis_health/screens/upload_analysis_screen.dart';
+import 'package:aegis_health/screens/aegis_consilium_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -197,6 +201,21 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
               return SyncResult(status: SyncStatus.retryableError, message: '$error');
             });
           }
+          try {
+            final vault = context.read<VaultService>();
+            final apiClient = context.read<AegisApiClient>();
+            final auth = context.read<AuthSessionManager>();
+            if (vault.isPatientVaultReady &&
+                !vault.isAnamnesisSynced &&
+                vault.hasPendingAnamnesisDraftSync) {
+              unawaited(
+                vault.flushPendingAnamnesisDraftSync(
+                  apiClient: apiClient,
+                  authSessionManager: auth,
+                ),
+              );
+            }
+          } catch (_) {}
           break;
         case AppLifecycleState.inactive:
         case AppLifecycleState.paused:
@@ -239,32 +258,403 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
   }
 }
 
-/// 🚦 ROUTE GATEWAY: Checks for data in the Vault before starting
-class RootGateScreen extends StatelessWidget {
+/// Authoritative gate check confirming Primary Consilium completion for the
+/// currently attributed patient. Prevents M1 intake shelves or initial
+/// placeholders from falsely unlocking [AtlasScreen] or normal Athena welcome.
+bool isPrimaryConsiliumConfirmed({
+  required VaultService vault,
+  AuthSessionManager? auth,
+}) {
+  if (!vault.isConsiliumCompleted) {
+    return false;
+  }
+  if (vault.cachedOverallReport == null) {
+    return false;
+  }
+  final String? cycleId = vault.consiliumCycleId?.trim();
+  if (cycleId == null || cycleId.isEmpty) {
+    return false;
+  }
+  final String? proOutput = vault.lastProGeneralOutput?.trim();
+  if (proOutput == null ||
+      proOutput.isEmpty ||
+      proOutput == 'Waiting for Gemini Pro output...' ||
+      proOutput == 'Маршрут не сформирован') {
+    return false;
+  }
+  if (auth != null) {
+    final String? confirmedPatientId =
+        auth.confirmedAttributionPatientId?.trim();
+    if (confirmedPatientId == null || confirmedPatientId.isEmpty) {
+      return false;
+    }
+    if (vault.activePatientId != confirmedPatientId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Authoritative stages of the unified Stage 2 AEGIS onboarding state machine.
+enum AegisOnboardingStage {
+  loading,
+  authentication,
+  ageGateAndAnamnesis,
+  anamnesisCards,
+  telemetry,
+  labs,
+  primaryConsilium,
+  atlas,
+}
+
+/// Resolves the exact onboarding stage from confirmed [AuthSessionManager] and
+/// [VaultService] state. Never infers clinical completion from Gemini text or
+/// `flash_general_shelf`.
+AegisOnboardingStage resolveOnboardingStage({
+  required VaultService vault,
+  AuthSessionManager? auth,
+}) {
+  if ((auth != null && !auth.isInitialized && auth.currentSession == null) ||
+      !vault.isPatientVaultReady) {
+    return AegisOnboardingStage.loading;
+  }
+
+  if (auth != null) {
+    final String? confirmedId = auth.confirmedAttributionPatientId?.trim();
+    if (confirmedId != null &&
+        confirmedId.isNotEmpty &&
+        vault.activePatientId != confirmedId) {
+      return AegisOnboardingStage.loading;
+    }
+  }
+
+  // Confirmed completed Primary Consilium (preserves cached offline view on expired token)
+  if (isPrimaryConsiliumConfirmed(vault: vault, auth: auth)) {
+    return AegisOnboardingStage.atlas;
+  }
+
+  // Stage 2 Authentication-first gate: require active authenticated session
+  // before entering Age Gate 18+ or any intermediate onboarding step.
+  if (auth != null && !auth.isAuthenticated) {
+    return AegisOnboardingStage.authentication;
+  }
+
+  final String? m1CycleId = vault.anamnesisCycleId?.trim();
+  final bool isM1Confirmed =
+      vault.isAnamnesisSynced && m1CycleId != null && m1CycleId.isNotEmpty;
+
+  if (!isM1Confirmed) {
+    final global = vault.getSystemContext('global');
+    final bool ageConfirmed = global['age_confirmation'] == 'Confirmed';
+    if (!ageConfirmed) {
+      return AegisOnboardingStage.ageGateAndAnamnesis;
+    }
+    return AegisOnboardingStage.anamnesisCards;
+  }
+
+  if (!vault.isOnboardingTelemetryDoneForCycle(m1CycleId)) {
+    return AegisOnboardingStage.telemetry;
+  }
+
+  if (!vault.isOnboardingLabsDoneForCycle(m1CycleId)) {
+    return AegisOnboardingStage.labs;
+  }
+
+  return AegisOnboardingStage.primaryConsilium;
+}
+
+/// 🚦 ROUTE GATEWAY: Unified patient-isolated Stage 2 onboarding state machine
+class RootGateScreen extends StatefulWidget {
   const RootGateScreen({super.key});
+
+  @override
+  State<RootGateScreen> createState() => _RootGateScreenState();
+}
+
+class _RootGateScreenState extends State<RootGateScreen> {
+  bool _didTriggerAuthInit = false;
+  bool _isCheckingServerStatus = false;
+  String? _checkedPatientId;
+  String? _pendingVaultSyncPatientId;
+  bool _hasMountedInteractiveStage = false;
+
+  AuthSessionManager? _maybeAuth(BuildContext context, {bool listen = true}) {
+    try {
+      return Provider.of<AuthSessionManager>(context, listen: listen);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  AegisApiClient? _maybeApiClient(BuildContext context) {
+    try {
+      return Provider.of<AegisApiClient>(context, listen: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _maybeTriggerAuthInitialization(AuthSessionManager? auth) {
+    if (auth == null ||
+        auth.isInitialized ||
+        auth.currentSession != null ||
+        _didTriggerAuthInit) {
+      return;
+    }
+    _didTriggerAuthInit = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      auth.initialize().catchError((error) {
+        debugPrint('[RootGateScreen] Auth initialization notice: $error');
+        return null;
+      });
+    });
+  }
+
+  void _maybeAlignVaultPatient({
+    required VaultService vault,
+    required AuthSessionManager? auth,
+  }) {
+    if (auth == null || !vault.isInitialized || vault.isLoadingPatientVault) {
+      return;
+    }
+    final String? confirmedId = auth.confirmedAttributionPatientId?.trim();
+    final String? targetId =
+        (confirmedId != null && confirmedId.isNotEmpty) ? confirmedId : null;
+    if (vault.activePatientId == targetId) {
+      _pendingVaultSyncPatientId = null;
+      return;
+    }
+    if (_pendingVaultSyncPatientId == targetId) {
+      return;
+    }
+    _pendingVaultSyncPatientId = targetId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      vault.setActivePatientId(targetId).whenComplete(() {
+        _pendingVaultSyncPatientId = null;
+      });
+    });
+  }
+
+  void _maybeScheduleServerVerification({
+    required VaultService vault,
+    required AuthSessionManager? auth,
+    required AegisApiClient? apiClient,
+  }) {
+    if (auth == null ||
+        !auth.isAuthenticated ||
+        apiClient == null ||
+        !vault.isPatientVaultReady ||
+        _hasMountedInteractiveStage ||
+        _isCheckingServerStatus) {
+      return;
+    }
+    final String? patientId = auth.confirmedAttributionPatientId?.trim();
+    if (patientId == null ||
+        patientId.isEmpty ||
+        vault.activePatientId != patientId ||
+        _checkedPatientId == patientId) {
+      return;
+    }
+
+    _isCheckingServerStatus = true;
+    _checkedPatientId = patientId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _verifyServerOnboardingStatus(
+        vault: vault,
+        auth: auth,
+        apiClient: apiClient,
+        expectedPatientId: patientId,
+      );
+    });
+  }
+
+  Future<void> _verifyServerOnboardingStatus({
+    required VaultService vault,
+    required AuthSessionManager auth,
+    required AegisApiClient apiClient,
+    required String expectedPatientId,
+  }) async {
+    try {
+      final status = await apiClient.getCascadeStatus();
+      if (!mounted ||
+          auth.confirmedAttributionPatientId?.trim() != expectedPatientId ||
+          vault.activePatientId != expectedPatientId) {
+        return;
+      }
+
+      if (status.hasActiveCycle &&
+          status.activeCycleId != null &&
+          status.activeCycleId!.trim().isNotEmpty) {
+        await vault.syncOnboardingStateFromServerStatus(
+          status,
+          expectedPatientId: expectedPatientId,
+        );
+        if (!mounted ||
+            auth.confirmedAttributionPatientId?.trim() != expectedPatientId ||
+            vault.activePatientId != expectedPatientId) {
+          return;
+        }
+
+        if (status.isPrimaryConsiliumCompleted) {
+          final reportsResponse =
+              await apiClient.getClientReports(cycleId: status.activeCycleId!);
+          if (!mounted ||
+              auth.confirmedAttributionPatientId?.trim() != expectedPatientId ||
+              vault.activePatientId != expectedPatientId) {
+            return;
+          }
+          await vault.recordClientReports(
+            cycleId: status.activeCycleId!,
+            reports: reportsResponse,
+            expectedPatientId: expectedPatientId,
+          );
+        }
+      }
+
+      if (!status.hasPreparatoryAnamnesis && !vault.isAnamnesisSynced) {
+        if (vault.hasPendingAnamnesisDraftSync) {
+          try {
+            await vault.flushPendingAnamnesisDraftSync(
+              apiClient: apiClient,
+              authSessionManager: auth,
+            );
+          } catch (_) {}
+        }
+        try {
+          final serverDraft = await apiClient.getAnamnesisDraft();
+          if (!mounted ||
+              auth.confirmedAttributionPatientId?.trim() != expectedPatientId ||
+              vault.activePatientId != expectedPatientId) {
+            return;
+          }
+          await vault.reconcileServerAnamnesisDraft(
+            serverDraft,
+            expectedPatientId: expectedPatientId,
+          );
+        } catch (_) {
+          // Safe fallback on offline or legacy mock servers returning 404 for /draft
+        }
+      }
+    } catch (_) {
+      // Fail closed on network/server failure: preserve local patient Vault state
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isCheckingServerStatus = false;
+        });
+      }
+    }
+  }
+
+  Widget _buildLoadingScaffold() {
+    return const Scaffold(
+      key: Key('root_gate_loading_screen'),
+      backgroundColor: Color(0xFF0A0E17),
+      body: Center(
+        child: CircularProgressIndicator(color: Color(0xFF00F0FF)),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final vault = Provider.of<VaultService>(context);
+    final auth = _maybeAuth(context);
+    final apiClient = _maybeApiClient(context);
 
-    // 1. Берем данные главного Каскада (Консилиума)
-    final cascadeData = vault.getSystemContext('core_cascade');
+    _maybeTriggerAuthInitialization(auth);
+    _maybeAlignVaultPatient(vault: vault, auth: auth);
 
-    // 2. Проверяем: ЗАПУЩЕН / ПРОЙДЕН ЛИ КОНСИЛИУМ?
-    final String? flashOutput = cascadeData['flash_general_shelf']?.toString();
-    final String? proOutput = cascadeData['pro_general_shelf']?.toString();
+    final String? activeConfirmedId =
+        auth?.confirmedAttributionPatientId?.trim();
+    if (auth == null || !auth.isAuthenticated || activeConfirmedId == null) {
+      _checkedPatientId = null;
+      _hasMountedInteractiveStage = false;
+    } else if (_checkedPatientId != null &&
+        _checkedPatientId != activeConfirmedId) {
+      _checkedPatientId = null;
+      _hasMountedInteractiveStage = false;
+    }
 
-    final bool isConsiliumDone = (flashOutput != null &&
-        flashOutput.isNotEmpty &&
-        !flashOutput.contains('Waiting')) ||
-        (proOutput != null &&
-            proOutput.isNotEmpty &&
-            !proOutput.contains('Waiting'));
+    final AegisOnboardingStage stage = resolveOnboardingStage(
+      vault: vault,
+      auth: auth,
+    );
 
-    if (isConsiliumDone) {
-      return const AtlasScreen();
-    } else {
-      return AnamnesisScreen();
+    if (stage == AegisOnboardingStage.loading) {
+      return _buildLoadingScaffold();
+    }
+
+    if (stage == AegisOnboardingStage.authentication) {
+      _hasMountedInteractiveStage = false;
+      return const AegisDevicePairingModal(
+        key: ValueKey('onboarding_auth_screen'),
+        isOnboardingMode: true,
+      );
+    }
+
+    if (stage == AegisOnboardingStage.atlas) {
+      _hasMountedInteractiveStage = false;
+      return const AtlasScreen(key: ValueKey('onboarding_atlas'));
+    }
+
+    _maybeScheduleServerVerification(
+      vault: vault,
+      auth: auth,
+      apiClient: apiClient,
+    );
+
+    if (_isCheckingServerStatus && !_hasMountedInteractiveStage) {
+      return _buildLoadingScaffold();
+    }
+
+    _hasMountedInteractiveStage = true;
+    final String patientKey = vault.activePatientId ?? 'guest';
+    final String cycleKey = vault.anamnesisCycleId ?? 'none';
+
+    switch (stage) {
+      case AegisOnboardingStage.loading:
+        return _buildLoadingScaffold();
+      case AegisOnboardingStage.authentication:
+        return const AegisDevicePairingModal(
+          key: ValueKey('onboarding_auth_screen'),
+          isOnboardingMode: true,
+        );
+      case AegisOnboardingStage.ageGateAndAnamnesis:
+        return AnamnesisScreen(
+          key: ValueKey('onboarding_anamnesis_$patientKey'),
+          initialPage: 0,
+          managedByRootGate: true,
+        );
+      case AegisOnboardingStage.anamnesisCards:
+        final int savedPage =
+            (vault.getSystemContext('global')['anamnesis_last_page'] as num?)
+                    ?.toInt() ??
+                1;
+        return AnamnesisScreen(
+          key: ValueKey('onboarding_anamnesis_$patientKey'),
+          initialPage: savedPage.clamp(1, 16),
+          managedByRootGate: true,
+        );
+      case AegisOnboardingStage.telemetry:
+        return SmartWatchImportScreen(
+          key: ValueKey('onboarding_telemetry_${patientKey}_$cycleKey'),
+          managedByRootGate: true,
+        );
+      case AegisOnboardingStage.labs:
+        return UploadAnalysisScreen(
+          key: ValueKey('onboarding_labs_${patientKey}_$cycleKey'),
+          managedByRootGate: true,
+        );
+      case AegisOnboardingStage.primaryConsilium:
+        return AegisConsiliumScreen(
+          key: ValueKey('onboarding_consilium_${patientKey}_$cycleKey'),
+          managedByRootGate: true,
+        );
+      case AegisOnboardingStage.atlas:
+        return const AtlasScreen(key: ValueKey('onboarding_atlas'));
     }
   }
 }
@@ -1469,12 +1859,21 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       return;
     }
 
+    AuthSessionManager? auth;
+    try {
+      auth = Provider.of<AuthSessionManager>(context, listen: false);
+    } catch (_) {
+      auth = null;
+    }
+
     final Map<String, dynamic> globalFolder = vault.getSystemContext('global');
     final bool alreadyShown = globalFolder['athena_welcomed'] == true;
 
-    // Check that the Chief Doctor (Pro) has actually formed the primary route
-    final bool isCascadeFinished = vault.lastProGeneralOutput != null &&
-        vault.lastProGeneralOutput != 'Маршрут не сформирован';
+    // Show normal Meet Athena ONLY after confirmed Primary Consilium completion
+    final bool isCascadeFinished = isPrimaryConsiliumConfirmed(
+      vault: vault,
+      auth: auth,
+    );
 
     // The sheet is shown ONLY if the cascade is completed AND the sheet hasn't been shown yet
     if (isCascadeFinished && !alreadyShown) {
