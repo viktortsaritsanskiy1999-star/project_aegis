@@ -208,6 +208,22 @@ class Settings(BaseSettings):
         le=300,
         alias="AEGIS_GOOGLE_TOKEN_CLOCK_SKEW_SECONDS",
     )
+    # Stage 3.2A Server Medical Data Encryption Foundation
+    # Format: JSON object {"k1": "<base64-32B>", "k2": "<base64-32B>"}
+    # or comma-separated pairs "k1:<base64-32B>,k2:<base64-32B>".
+    data_encryption_keys: str = Field(
+        default="",
+        repr=False,
+        alias="AEGIS_DATA_ENCRYPTION_KEYS",
+    )
+    active_encryption_kid: str = Field(
+        default="",
+        alias="AEGIS_ACTIVE_ENCRYPTION_KID",
+    )
+    require_data_encryption: bool = Field(
+        default=False,
+        alias="AEGIS_REQUIRE_DATA_ENCRYPTION",
+    )
 
     @property
     def parsed_google_client_ids(self) -> list[str]:
