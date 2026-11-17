@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.medical_cycle import MedicalCycle
+from app.repositories.anamnesis_draft_repository import AnamnesisDraftRepository
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.report_repository import ModelReportRepository, ReportVersionConflictError
 from app.schemas.lab_scheduling import (
@@ -284,10 +285,17 @@ async def submit_client_anamnesis_intake(
     # 2. Invoke PrimaryConsiliumService with content-hash idempotency
     service = PrimaryConsiliumService(db=db, gateway=gateway)
     try:
-        return await service.process_anamnesis_intake(
+        intake_result = await service.process_anamnesis_intake(
             cycle_id=cycle.cycle_id,
             answers=payload.answers,
         )
+        AnamnesisDraftRepository(db).mark_finalized_for_cycle(
+            patient_id=session.patient_id,
+            cycle_id=cycle.cycle_id,
+            finalized_answers=payload.answers.model_dump(),
+            now_utc=now_provider(),
+        )
+        return intake_result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -376,7 +376,101 @@ class ComprehensiveLifecycleMockGateway(GeminiGateway):
                 )
             )
 
-        # 15. Vision OCR Model Output
+        # 15a. Vision OCR V2 Stage 1 (Flash-Lite per-page extraction)
+        if schema_name == "VisionOcrPageExtraction":
+            return response_schema.model_validate({
+                "page_number": 1,
+                "source_filename": "blood_panel_scan.jpg",
+                "laboratory_name": "Diagnostic Biospecimen Center",
+                "page_sample_date": "2026-10-18",
+                "markers": [
+                    {
+                        "row_id": "p1_r1",
+                        "page_number": 1,
+                        "source_filename": "blood_panel_scan.jpg",
+                        "original_name": "Ferritin",
+                        "marker_key": "ferritin",
+                        "raw_value": "18.5",
+                        "numeric_value": 18.5,
+                        "unit": "ng/mL",
+                        "reference_range": {"low": 30.0, "high": 300.0, "text": "30 - 300 ng/mL"},
+                        "sample_date": "2026-10-18",
+                        "category": "biochemistry",
+                        "is_uncertain": False,
+                        "uncertainty_note": None,
+                        "is_critical_flag": True,
+                    },
+                    {
+                        "row_id": "p1_r2",
+                        "page_number": 1,
+                        "source_filename": "blood_panel_scan.jpg",
+                        "original_name": "Fasting Glucose",
+                        "marker_key": "glucose",
+                        "raw_value": "4.8",
+                        "numeric_value": 4.8,
+                        "unit": "mmol/L",
+                        "reference_range": {"low": 3.9, "high": 5.6, "text": "3.9 - 5.6 mmol/L"},
+                        "sample_date": "2026-10-18",
+                        "category": "biochemistry",
+                        "is_uncertain": False,
+                        "uncertainty_note": None,
+                        "is_critical_flag": False,
+                    },
+                ],
+            })
+
+        # 15b. Vision OCR V2 Stage 2 (Flash batch/document reconciliation)
+        if schema_name == "VisionOcrReconciliationOutput":
+            return response_schema.model_validate({
+                "total_pages_reconciled": 1,
+                "document_metadata": {
+                    "sample_date": "2026-10-18",
+                    "issue_date": "2026-10-18",
+                    "laboratory_name": "Diagnostic Biospecimen Center",
+                    "page_count": 1,
+                    "notes": "Verified clinical chemistry report",
+                },
+                "reconciled_markers": [
+                    {
+                        "row_id": "rec_r1",
+                        "source_row_ids": ["p1_r1"],
+                        "page_number": 1,
+                        "source_filename": "blood_panel_scan.jpg",
+                        "original_name": "Ferritin",
+                        "marker_key": "ferritin",
+                        "raw_value": "18.5",
+                        "numeric_value": 18.5,
+                        "unit": "ng/mL",
+                        "reference_range": {"low": 30.0, "high": 300.0, "text": "30 - 300 ng/mL"},
+                        "sample_date": "2026-10-18",
+                        "category": "biochemistry",
+                        "is_uncertain": False,
+                        "uncertainty_note": None,
+                        "is_critical_flag": True,
+                    },
+                    {
+                        "row_id": "rec_r2",
+                        "source_row_ids": ["p1_r2"],
+                        "page_number": 1,
+                        "source_filename": "blood_panel_scan.jpg",
+                        "original_name": "Fasting Glucose",
+                        "marker_key": "glucose",
+                        "raw_value": "4.8",
+                        "numeric_value": 4.8,
+                        "unit": "mmol/L",
+                        "reference_range": {"low": 3.9, "high": 5.6, "text": "3.9 - 5.6 mmol/L"},
+                        "sample_date": "2026-10-18",
+                        "category": "biochemistry",
+                        "is_uncertain": False,
+                        "uncertainty_note": None,
+                        "is_critical_flag": False,
+                    },
+                ],
+                "study_linkages": [],
+                "reconciliation_notes": "Reconciled 2 markers from page 1.",
+            })
+
+        # 15c. Vision OCR Model Output (legacy V1 fallback)
         if schema_name == "VisionOcrModelOutput":
             return response_schema.model_validate({
                 "document_metadata": {
@@ -715,6 +809,7 @@ def simulation_db() -> Generator[Session, None, None]:
     try:
         yield session
     finally:
+        app.dependency_overrides.clear()
         session.close()
         Base.metadata.drop_all(bind=engine)
         engine.dispose()
@@ -788,7 +883,7 @@ async def test_full_system_continuous_lifecycle_journey(
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[require_device_session] = lambda: dev_session
     app.dependency_overrides[verify_client_token] = lambda: dev_session
-    app.dependency_overrides[require_service_admin_session] = lambda: ServiceAdminSession(admin_id="adm_test", role="admin")
+    app.dependency_overrides[require_service_admin_session] = lambda: ServiceAdminSession()
     app.dependency_overrides[cascade_get_gemini_gateway] = lambda: gateway
     app.dependency_overrides[client_cascade_get_gemini_gateway] = lambda: gateway
     app.dependency_overrides[client_chat_get_gemini_gateway] = lambda: gateway

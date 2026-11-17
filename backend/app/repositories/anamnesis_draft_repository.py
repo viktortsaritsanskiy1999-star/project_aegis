@@ -1,0 +1,174 @@
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.models.anamnesis_draft import AnamnesisDraft
+from app.schemas.anamnesis_draft import compute_canonical_draft_hash
+
+
+class AnamnesisDraftConflictError(Exception):
+    """Raised on optimistic draft_version conflict or already-finalized M1 cycle."""
+
+    def __init__(self, reason: str, existing: AnamnesisDraft) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.existing = existing
+
+
+@dataclass(frozen=True)
+class AnamnesisDraftUpsertResult:
+    draft: AnamnesisDraft
+    applied: bool
+    stale_ignored: bool
+
+
+class AnamnesisDraftRepository:
+    """Patient-isolated persistence for progressive Anamnesis questionnaire drafts."""
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def get_by_patient_id(self, patient_id: str) -> Optional[AnamnesisDraft]:
+        return (
+            self.db.query(AnamnesisDraft)
+            .filter(AnamnesisDraft.patient_id == patient_id)
+            .first()
+        )
+
+    def upsert_draft(
+        self,
+        *,
+        patient_id: str,
+        answers_dict: Dict[str, Any],
+        last_completed_card: int,
+        client_sequence: int,
+        payload_hash: Optional[str],
+        expected_version: Optional[int],
+        now_utc: Optional[datetime] = None,
+    ) -> AnamnesisDraftUpsertResult:
+        now = now_utc or datetime.now(timezone.utc)
+        canonical_hash = payload_hash or compute_canonical_draft_hash(
+            answers_dict, last_completed_card
+        )
+
+        existing = self.get_by_patient_id(patient_id)
+        if existing is None:
+            if expected_version is not None and expected_version != 0:
+                # Server has no draft while caller expected an existing version
+                # Create at version 1 only when caller started fresh or passed 0.
+                pass
+            draft = AnamnesisDraft(
+                patient_id=patient_id,
+                draft_version=1,
+                client_sequence=client_sequence,
+                last_completed_card=last_completed_card,
+                payload_hash=canonical_hash,
+                draft_data=answers_dict,
+                is_finalized=False,
+                created_at=now,
+                updated_at=now,
+            )
+            self.db.add(draft)
+            try:
+                self.db.commit()
+                self.db.refresh(draft)
+                return AnamnesisDraftUpsertResult(
+                    draft=draft, applied=True, stale_ignored=False
+                )
+            except IntegrityError:
+                self.db.rollback()
+                existing = self.get_by_patient_id(patient_id)
+                if existing is None:
+                    raise
+
+        # 1. Finalization latch guard: stale background draft updates never overwrite finalized intake
+        if existing.is_finalized and client_sequence <= existing.client_sequence:
+            raise AnamnesisDraftConflictError("already_finalized", existing)
+
+        # 2. Out-of-order / delayed retry protection within active sequence stream
+        if client_sequence < existing.client_sequence:
+            return AnamnesisDraftUpsertResult(
+                draft=existing,
+                applied=False,
+                stale_ignored=True,
+            )
+
+        # 3. Identical retry idempotency: no duplicate record or version inflation
+        if (
+            canonical_hash == existing.payload_hash
+            and last_completed_card == existing.last_completed_card
+        ):
+            if client_sequence > existing.client_sequence:
+                existing.client_sequence = client_sequence
+                existing.updated_at = now
+                self.db.commit()
+                self.db.refresh(existing)
+            return AnamnesisDraftUpsertResult(
+                draft=existing,
+                applied=True,
+                stale_ignored=False,
+            )
+
+        # 4. Explicit cross-device optimistic version conflict guard
+        if expected_version is not None and expected_version != existing.draft_version:
+            raise AnamnesisDraftConflictError("version_conflict", existing)
+
+        existing.draft_version = existing.draft_version + 1
+        existing.client_sequence = client_sequence
+        existing.last_completed_card = last_completed_card
+        existing.payload_hash = canonical_hash
+        existing.draft_data = answers_dict
+        existing.is_finalized = False
+        existing.finalized_cycle_id = None
+        existing.updated_at = now
+
+        self.db.commit()
+        self.db.refresh(existing)
+        return AnamnesisDraftUpsertResult(
+            draft=existing, applied=True, stale_ignored=False
+        )
+
+    def mark_finalized_for_cycle(
+        self,
+        *,
+        patient_id: str,
+        cycle_id: str,
+        finalized_answers: Dict[str, Any],
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        """
+        Records that patient's anamnesis was finalized into M1 for `cycle_id`,
+        preventing any delayed background draft request from mutating finalized state.
+        """
+        now = now_utc or datetime.now(timezone.utc)
+        compact = {k: v for k, v in finalized_answers.items() if v is not None}
+        canonical_hash = compute_canonical_draft_hash(compact, 16)
+        existing = self.get_by_patient_id(patient_id)
+        if existing is None:
+            draft = AnamnesisDraft(
+                patient_id=patient_id,
+                draft_version=1,
+                client_sequence=1,
+                last_completed_card=16,
+                payload_hash=canonical_hash,
+                draft_data=compact,
+                is_finalized=True,
+                finalized_cycle_id=cycle_id,
+                created_at=now,
+                updated_at=now,
+            )
+            self.db.add(draft)
+            self.db.commit()
+            return
+
+        existing.is_finalized = True
+        existing.finalized_cycle_id = cycle_id
+        existing.last_completed_card = 16
+        existing.payload_hash = canonical_hash
+        existing.draft_data = compact
+        existing.draft_version = existing.draft_version + 1
+        existing.client_sequence = max(existing.client_sequence, 1)
+        existing.updated_at = now
+        self.db.commit()

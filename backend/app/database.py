@@ -1,5 +1,7 @@
 import logging
+import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
 from sqlalchemy import create_engine, event, inspect, text
@@ -10,6 +12,55 @@ from app.models.base import Base
 from app.services.backup_service import create_sqlite_backup, get_sqlite_path
 
 logger = logging.getLogger("aegis.database")
+
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+_PROTECTED_PRIMARY_VAULT_PATHS = frozenset({
+    (_BACKEND_ROOT / "aegis_private_vault.db").resolve(),
+    (_BACKEND_ROOT / "data" / "local_pairing_test.db").resolve(),
+})
+
+
+def is_test_execution_context() -> bool:
+    """
+    Detects whether execution is occurring inside a test suite or testing environment.
+    """
+    return (
+        settings.env == "testing"
+        or "pytest" in sys.modules
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+
+
+def is_protected_primary_vault_engine(target_engine: Optional[Engine]) -> bool:
+    """
+    Returns True when the SQLAlchemy engine points to one of the protected primary
+    local SQLite database files (rather than :memory: or an isolated temp DB).
+    """
+    if target_engine is None:
+        return False
+    url_str = str(target_engine.url)
+    if ":memory:" in url_str or target_engine.url.database in (None, ":memory:"):
+        return False
+    db_path = (
+        Path(target_engine.url.database).resolve()
+        if target_engine.url.database
+        else get_sqlite_path(url_str)
+    )
+    return db_path is not None and db_path.resolve() in _PROTECTED_PRIMARY_VAULT_PATHS
+
+
+def assert_safe_migration_target(db_path: Optional[Path]) -> None:
+    """
+    Fail-closed guard preventing test runners or test clients from migrating or
+    modifying the primary local SQLite database(s).
+    """
+    if db_path is None:
+        return
+    if is_test_execution_context() and db_path.resolve() in _PROTECTED_PRIMARY_VAULT_PATHS:
+        raise RuntimeError(
+            f"Refusing to run init_db/Alembic migrations against protected primary database "
+            f"'{db_path.name}' inside a test context. Use an isolated temporary or :memory: database."
+        )
 
 
 @event.listens_for(Engine, "connect")
@@ -72,6 +123,8 @@ def init_db(
         db_path: Optional[Path] = Path(target_engine.url.database).resolve()
     else:
         db_path = get_sqlite_path(url_str)
+
+    assert_safe_migration_target(db_path)
 
     backup_file: Optional[Path] = None
     if db_path is not None and db_path.exists() and db_path.stat().st_size > 0:

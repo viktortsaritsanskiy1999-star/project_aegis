@@ -248,3 +248,52 @@ def test_settings_restoration_guarantee():
     assert settings.env == "testing"
     assert settings.database_url == "sqlite:///:memory:"
     assert app.state.engine is not None
+
+
+def test_init_db_refuses_protected_primary_vault_in_test_context():
+    """
+    Ensures init_db rejects targeting backend/aegis_private_vault.db when executing
+    under pytest or AEGIS_ENV=testing, preventing accidental test migrations.
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    protected_db_path = (project_root / "aegis_private_vault.db").resolve()
+    protected_engine = create_engine(
+        f"sqlite:///{protected_db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    try:
+        with pytest.raises(RuntimeError, match="protected primary database"):
+            init_db(protected_engine)
+    finally:
+        protected_engine.dispose()
+
+
+def test_lifespan_uses_isolated_memory_db_under_pytest_even_without_app_state_engine():
+    """
+    Ensures TestClient(app) under pytest never falls back to the primary local SQLite DB
+    even if app.state.engine is None and settings.env was not overridden to 'testing'.
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    vault_db_path = project_root / "aegis_private_vault.db"
+    backups_dir = project_root / "backups"
+
+    existed_before = vault_db_path.exists()
+    hash_before = _compute_sha256(vault_db_path) if existed_before else None
+    backups_before = set(backups_dir.iterdir()) if backups_dir.exists() else set()
+
+    orig_engine = getattr(app.state, "engine", None)
+    orig_env = settings.env
+    app.state.engine = None
+    settings.env = "development"
+    try:
+        with TestClient(app) as tc:
+            resp = tc.get("/health")
+            assert resp.status_code == 200
+    finally:
+        app.state.engine = orig_engine
+        settings.env = orig_env
+
+    if existed_before:
+        assert _compute_sha256(vault_db_path) == hash_before
+    backups_after = set(backups_dir.iterdir()) if backups_dir.exists() else set()
+    assert backups_after == backups_before

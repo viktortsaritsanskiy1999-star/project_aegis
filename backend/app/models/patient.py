@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from app.models.device import Device
     from app.models.pairing_code import PairingCode
     from app.models.patient_google_identity import PatientGoogleIdentity
+    from app.models.anamnesis_draft import AnamnesisDraft
 
 
 class Patient(Base):
@@ -61,6 +62,12 @@ class Patient(Base):
     )
     google_identity: Mapped[Optional["PatientGoogleIdentity"]] = relationship(
         "PatientGoogleIdentity",
+        back_populates="patient",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    anamnesis_draft: Mapped[Optional["AnamnesisDraft"]] = relationship(
+        "AnamnesisDraft",
         back_populates="patient",
         uselist=False,
         cascade="all, delete-orphan",

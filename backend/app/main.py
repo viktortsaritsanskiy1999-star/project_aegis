@@ -4,7 +4,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from app.config import settings
-from app.database import engine, init_db
+from app.database import (
+    engine,
+    init_db,
+    is_protected_primary_vault_engine,
+    is_test_execution_context,
+)
 from app.routers import (
     auth_router,
     health_router,
@@ -17,6 +22,7 @@ from app.routers import (
     client_chat_router,
     client_referral_router,
     admin_audit_router,
+    client_anamnesis_draft_router,
 )
 from app.services.clinical_automation_service import ClinicalAutomationWorker
 
@@ -26,7 +32,9 @@ async def lifespan(app: FastAPI):
     # In test mode or when app.state.engine is provided, use the isolated test engine
     db_engine = getattr(app.state, "engine", None)
     if db_engine is None:
-        if settings.env == "testing":
+        if settings.env == "testing" or (
+            is_test_execution_context() and is_protected_primary_vault_engine(engine)
+        ):
             db_engine = create_engine(
                 "sqlite:///:memory:",
                 connect_args={"check_same_thread": False},
@@ -42,7 +50,7 @@ async def lifespan(app: FastAPI):
     enable_worker = getattr(
         app.state,
         "enable_automation_worker",
-        settings.env != "testing" and getattr(app.state, "engine", None) is None,
+        not is_test_execution_context() and getattr(app.state, "engine", None) is None,
     )
     if enable_worker:
         worker_session_factory = sessionmaker(
@@ -100,3 +108,4 @@ app.include_router(client_cascade_router)
 app.include_router(client_chat_router)
 app.include_router(client_referral_router)
 app.include_router(admin_audit_router)
+app.include_router(client_anamnesis_draft_router)
