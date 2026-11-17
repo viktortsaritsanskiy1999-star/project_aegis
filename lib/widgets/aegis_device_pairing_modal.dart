@@ -296,6 +296,13 @@ class _AegisDevicePairingModalState extends State<AegisDevicePairingModal> {
         _isGoogleSubmitting = false;
       });
       _startCooldown(e.retryAfter ?? const Duration(seconds: 60));
+    } on AegisTimeoutException catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isGoogleSubmitting = false;
+        _errorMessage =
+            'Connection to Aegis server timed out. Please check your network and try again.';
+      });
     } on AegisNetworkException catch (_) {
       if (!mounted) return;
       setState(() {
@@ -311,8 +318,13 @@ class _AegisDevicePairingModalState extends State<AegisDevicePairingModal> {
             'Please request access from an administrator.';
       } else if (e.statusCode == 401) {
         msg = 'Google authentication rejected by server. Please try signing in again.';
-      } else {
+      } else if (e.statusCode == 503 &&
+          e.message.toLowerCase().contains('google')) {
+        msg = e.message;
+      } else if (e.statusCode != null) {
         msg = 'Connection to Aegis server failed (${e.statusCode}). Please try again.';
+      } else {
+        msg = 'Connection to Aegis server failed. Please try again.';
       }
       setState(() {
         _isGoogleSubmitting = false;

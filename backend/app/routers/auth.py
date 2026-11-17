@@ -311,6 +311,18 @@ def google_auth_endpoint(
             detail="Server authentication configuration is unavailable (fail-closed).",
             headers=NO_STORE_HEADERS,
         ) from exc
+    except ValueError as exc:
+        if "already registered to a different patient" in str(exc).lower():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+                headers=NO_STORE_HEADERS,
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or unacceptable authentication parameters.",
+            headers={"WWW-Authenticate": "Bearer", **NO_STORE_HEADERS},
+        ) from exc
 
     if not ok or bundle is None:
         raise HTTPException(

@@ -1949,6 +1949,13 @@ class VaultService extends ChangeNotifier {
 
     if (_draftClientSequence == 0 && localPayload.isEmpty) {
       _applyDraftAnswersMap(serverDraft.answers);
+      final global = _systemFolders['global'] ??= <String, dynamic>{};
+      if (global['anamnesis_last_page'] == null &&
+          (global['age_confirmation'] == 'Confirmed' ||
+              serverDraft.lastCompletedCard >= 0)) {
+        global['anamnesis_last_page'] =
+            (serverDraft.lastCompletedCard + 1).clamp(1, 16);
+      }
       _draftServerVersion = serverDraft.draftVersion;
       _draftClientSequence = serverDraft.clientSequence;
       _draftConfirmedCard = serverDraft.lastCompletedCard;

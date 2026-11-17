@@ -1,4 +1,8 @@
+import base64
+import json
 import logging
+import os
+import sqlite3
 from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 import pytest
@@ -7,10 +11,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import settings
-from app.database import get_db
+from app.database import get_db, init_db
 from app.main import app
 from app.models.anamnesis_draft import AnamnesisDraft
 from app.models.base import Base
+from app.models.beta_whitelist import BetaAccessWhitelist
 from app.models.device import Device
 from app.models.medical_cycle import MedicalCycle
 from app.models.model_report import ModelReport
@@ -25,10 +30,21 @@ from app.schemas.consilium import (
     AnamnesisTrainingSandbox,
     AnamnesisUserView,
 )
+from app.security.encryption import (
+    ENVELOPE_ALGORITHM,
+    ENVELOPE_MARKER_KEY,
+    ENVELOPE_VERSION,
+)
+from app.security.orm_encryption import reset_encryption_service_cache
 from app.security.tokens import (
     SCOPE_CYCLE_READ,
     create_access_token,
     verify_access_token,
+)
+from app.services.gemini_gateway import GeminiGatewayError
+from app.services.google_auth_service import (
+    GoogleAuthService,
+    override_google_auth_service,
 )
 
 
@@ -421,3 +437,308 @@ def test_late_background_draft_blocked_after_m1_finalized(draft_env) -> None:
     )
     assert len(raw_reports) == 1
     assert raw_reports[0].content["answers"]["age"] == 34
+
+
+def test_encrypted_google_signin_to_anamnesis_draft_and_m1_idempotency_and_user_isolation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    End-to-end technical readiness verification under active Stage 3.2B-3.2C encryption:
+    - Closed beta Google Sign-In via encrypted BetaAccessWhitelist + HMAC blind index;
+    - Progressive draft save & restore (Cards 0..16) with zero AI/cycle side-effects;
+    - M1 failure (503) preserves unfinalized draft and creates zero partial reports;
+    - M1 success finalizes draft & encrypts raw_user_anamnesis + preparatory_anamnesis_m1;
+    - Repeated identical M1 FINISH is idempotent (0 extra AI calls, draft_version unchanged);
+    - Second Google User B sees zero drafts / zero cycles from User A;
+    - Raw SQLite bytes contain zero plaintext canaries (AEAD envelopes verified).
+    """
+
+    class _FailFirstThenSuccessGateway:
+        flash_model = "gemini-3.8-flash"
+
+        def __init__(self) -> None:
+            self.fail_next = True
+            self.calls = 0
+
+        async def generate_structured(self, **_kwargs):
+            if self.fail_next:
+                self.fail_next = False
+                raise GeminiGatewayError("Simulated transient M1 upstream error")
+            self.calls += 1
+            fact = AnamnesisOrganFact(
+                data="CANARY_M1_ORGAN_SYNTHESIS",
+                internal_comment="CANARY_M1_INTERNAL_NOTE",
+            )
+            return AnamnesisModelOutput(
+                user_view=AnamnesisUserView(summary="CANARY_M1_SUMMARY_TEXT"),
+                system_logic=AnamnesisSystemLogicMap(
+                    cvs=fact,
+                    gi_tract=fact,
+                    kidneys=fact,
+                    endocrine=fact,
+                    immune=fact,
+                    nervous=fact,
+                    respiratory=fact,
+                    musculoskeletal=fact,
+                ),
+                training_sandbox=AnamnesisTrainingSandbox(
+                    raw_diagnostic_hypothesis="CANARY_M1_HYPOTHESIS",
+                    data_gap_analysis="CANARY_M1_DATA_GAP",
+                    error_probability="Low",
+                ),
+            )
+
+    k1 = base64.b64encode(os.urandom(32)).decode("ascii")
+    h1 = base64.b64encode(os.urandom(32)).decode("ascii")
+    monkeypatch.setattr(
+        settings, "jwt_secret", "test_jwt_signing_secret_readiness_e2e_123456!"
+    )
+    monkeypatch.setattr(
+        settings, "pairing_secret", "test_pairing_secret_readiness_e2e_123456!"
+    )
+    monkeypatch.setattr(settings, "google_client_ids", "readiness-google-client-id")
+    monkeypatch.setattr(settings, "beta_registration_open", False)
+    monkeypatch.setattr(settings, "data_encryption_keys", json.dumps({"k1": k1}))
+    monkeypatch.setattr(settings, "active_encryption_kid", "k1")
+    monkeypatch.setattr(settings, "require_data_encryption", True)
+    monkeypatch.setattr(settings, "allow_plaintext_legacy_read", False)
+    monkeypatch.setattr(settings, "blind_index_keys", json.dumps({"h1": h1}))
+    monkeypatch.setattr(settings, "active_blind_index_kid", "h1")
+    reset_encryption_service_cache()
+
+    db_file = tmp_path / "encrypted_readiness_e2e.db"
+    eng = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(eng, backup_dir=tmp_path / "backups")
+    LocalSession = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+    def _override_get_db():
+        with LocalSession() as s:
+            yield s
+
+    canary_email_a = "canary.patient.a@example.com"
+    canary_email_b = "canary.patient.b@example.com"
+    canary_med_note = "CANARY_SECRET_MED_NOTE_USER_A_12345"
+
+    with LocalSession() as s:
+        s.add_all([
+            BetaAccessWhitelist(
+                id="bw_readiness_a",
+                identifier_type="email",
+                identifier_value=canary_email_a,
+                is_active=True,
+                granted_by="admin",
+            ),
+            BetaAccessWhitelist(
+                id="bw_readiness_b",
+                identifier_type="google_sub",
+                identifier_value="sub_readiness_user_b",
+                is_active=True,
+                granted_by="admin",
+            ),
+        ])
+        s.commit()
+
+    def _verifier(token: str, _req, _aud):
+        if token == "hdr.id_tok_user_a.sig":
+            return {
+                "iss": "https://accounts.google.com",
+                "sub": "sub_readiness_user_a",
+                "aud": "readiness-google-client-id",
+                "email": canary_email_a,
+                "email_verified": True,
+                "exp": 9999999999,
+                "iat": 1700000000,
+            }
+        return {
+            "iss": "https://accounts.google.com",
+            "sub": "sub_readiness_user_b",
+            "aud": "readiness-google-client-id",
+            "email": canary_email_b,
+            "email_verified": True,
+            "exp": 9999999999,
+            "iat": 1700000000,
+        }
+
+    gw = _FailFirstThenSuccessGateway()
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_gemini_gateway] = lambda: gw
+    override_google_auth_service(
+        GoogleAuthService(
+            allowed_client_ids=["readiness-google-client-id"],
+            custom_verifier=_verifier,
+        )
+    )
+    original_engine = getattr(app.state, "engine", None)
+    original_backup = getattr(app.state, "backup_dir", None)
+    app.state.engine = eng
+    app.state.backup_dir = tmp_path / "backups"
+
+    try:
+        with TestClient(app) as client:
+            # 1. Google User A signs in under closed beta (encrypted whitelist + blind index)
+            auth_a = client.post(
+                "/api/v1/auth/google",
+                json={
+                    "id_token": "hdr.id_tok_user_a.sig",
+                    "device_name": "Pixel 9 Readiness",
+                    "device_id": "dev_readiness_a",
+                    "platform": "android",
+                },
+            )
+            assert auth_a.status_code == 200, auth_a.text
+            pat_a = auth_a.json()["patient_id"]
+            headers_a = {"Authorization": f"Bearer {auth_a.json()['access_token']}"}
+
+            # 2. Progressive draft saves (Card 0 -> Card 1 -> Card 16)
+            put_0 = client.put(
+                "/api/v1/client/anamnesis/draft",
+                headers=headers_a,
+                json={
+                    "answers": {
+                        "age_confirmation": "Confirmed",
+                        "anamnesis_last_page": 1,
+                    },
+                    "last_completed_card": 0,
+                    "client_sequence": 1,
+                },
+            )
+            assert put_0.status_code == 200, put_0.text
+
+            put_15 = client.put(
+                "/api/v1/client/anamnesis/draft",
+                headers=headers_a,
+                json={
+                    "answers": {
+                        "age_confirmation": "Confirmed",
+                        "anamnesis_last_page": 16,
+                        "gender": "Male",
+                        "age": 34,
+                        "user_text_medications": canary_med_note,
+                    },
+                    "last_completed_card": 15,
+                    "client_sequence": 2,
+                    "expected_version": 1,
+                },
+            )
+            assert put_15.status_code == 200, put_15.text
+            assert put_15.json()["draft_version"] == 2
+            assert gw.calls == 0
+
+            # GET /draft restores exact card & answers without AI calls
+            restored = client.get("/api/v1/client/anamnesis/draft", headers=headers_a)
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["exists"] is True
+            assert restored.json()["last_completed_card"] == 15
+            assert restored.json()["answers"]["anamnesis_last_page"] == 16
+            assert restored.json()["answers"]["user_text_medications"] == canary_med_note
+
+            # 3. M1 failure (503) leaves draft unfinalized and creates no M1 report
+            full_answers = _full_valid_m1_answers()
+            full_answers["user_text_medications"] = canary_med_note
+            m1_fail = client.post(
+                "/api/v1/client/cascade/intake/anamnesis",
+                headers=headers_a,
+                json={"answers": full_answers},
+            )
+            assert m1_fail.status_code == 503
+            draft_after_fail = client.get("/api/v1/client/anamnesis/draft", headers=headers_a)
+            assert draft_after_fail.json()["is_finalized"] is False
+
+            # 4. Retry FINISH -> M1 succeeds, cycle provisioned, draft finalized
+            m1_ok = client.post(
+                "/api/v1/client/cascade/intake/anamnesis",
+                headers=headers_a,
+                json={"answers": full_answers},
+            )
+            assert m1_ok.status_code == 200, m1_ok.text
+            cycle_a = m1_ok.json()["cycle_id"]
+            assert m1_ok.json()["intake_version"] == 1
+            assert gw.calls == 1
+
+            status_a = client.get("/api/v1/client/cascade/status", headers=headers_a)
+            assert status_a.status_code == 200
+            assert status_a.json()["has_active_cycle"] is True
+            assert status_a.json()["has_preparatory_anamnesis"] is True
+            assert status_a.json()["has_preparatory_ecg"] is False
+
+            draft_after_ok = client.get("/api/v1/client/anamnesis/draft", headers=headers_a)
+            assert draft_after_ok.json()["is_finalized"] is True
+            finalized_draft_ver = draft_after_ok.json()["draft_version"]
+
+            # 5. Repeated identical FINISH is idempotent (0 extra AI calls, draft_version stable)
+            m1_repeat = client.post(
+                "/api/v1/client/cascade/intake/anamnesis",
+                headers=headers_a,
+                json={"answers": full_answers},
+            )
+            assert m1_repeat.status_code == 200, m1_repeat.text
+            assert m1_repeat.json()["cycle_id"] == cycle_a
+            assert m1_repeat.json()["intake_version"] == 1
+            assert gw.calls == 1
+            draft_after_repeat = client.get("/api/v1/client/anamnesis/draft", headers=headers_a)
+            assert draft_after_repeat.json()["draft_version"] == finalized_draft_ver
+
+            # 6. Google User B signs in -> strict isolation (no drafts, no active cycle)
+            auth_b = client.post(
+                "/api/v1/auth/google",
+                json={
+                    "id_token": "hdr.id_tok_user_b.sig",
+                    "device_name": "Pixel 8 Readiness",
+                    "device_id": "dev_readiness_b",
+                    "platform": "android",
+                },
+            )
+            assert auth_b.status_code == 200, auth_b.text
+            assert auth_b.json()["patient_id"] != pat_a
+            headers_b = {"Authorization": f"Bearer {auth_b.json()['access_token']}"}
+
+            draft_b = client.get("/api/v1/client/anamnesis/draft", headers=headers_b)
+            assert draft_b.status_code == 200
+            assert draft_b.json()["exists"] is False
+
+            status_b = client.get("/api/v1/client/cascade/status", headers=headers_b)
+            assert status_b.status_code == 200
+            assert status_b.json()["has_active_cycle"] is False
+            assert status_b.json()["has_preparatory_anamnesis"] is False
+
+        # 7. Raw SQLite verification: zero plaintext leak & AEAD envelopes present
+        raw_bytes = db_file.read_bytes()
+        for canary in [
+            canary_email_a,
+            canary_email_b,
+            canary_med_note,
+            "CANARY_M1_SUMMARY_TEXT",
+            "CANARY_M1_HYPOTHESIS",
+        ]:
+            assert canary.encode("utf-8") not in raw_bytes
+
+        conn = sqlite3.connect(str(db_file))
+        try:
+            draft_raw = conn.execute("SELECT draft_data FROM anamnesis_drafts").fetchall()
+            assert len(draft_raw) == 1
+            parsed_draft = json.loads(draft_raw[0][0])
+            assert parsed_draft[ENVELOPE_MARKER_KEY] == ENVELOPE_VERSION
+            assert parsed_draft["alg"] == ENVELOPE_ALGORITHM
+
+            rep_raw = conn.execute("SELECT report_type, content FROM model_reports").fetchall()
+            assert len(rep_raw) == 2
+            for _rt, raw_content in rep_raw:
+                parsed_rep = json.loads(raw_content)
+                assert parsed_rep[ENVELOPE_MARKER_KEY] == ENVELOPE_VERSION
+                assert parsed_rep["alg"] == ENVELOPE_ALGORITHM
+        finally:
+            conn.close()
+    finally:
+        override_google_auth_service(None)
+        app.dependency_overrides.clear()
+        app.state.engine = original_engine
+        if original_backup is not None:
+            app.state.backup_dir = original_backup
+        elif hasattr(app.state, "backup_dir"):
+            delattr(app.state, "backup_dir")
+        eng.dispose()
+        reset_encryption_service_cache()

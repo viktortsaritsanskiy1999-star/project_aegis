@@ -5,6 +5,7 @@ import '../api/aegis_api_client.dart';
 import '../api/vitals_api_models.dart';
 import 'auth_models.dart';
 import 'auth_token_storage.dart';
+import 'google_auth_service.dart';
 
 /// High-level lifecycle state of the mobile device authentication session.
 enum AuthSessionStatus {
@@ -714,6 +715,8 @@ class AuthSessionManager extends ChangeNotifier {
       _lastError = e;
       notifyListeners();
       rethrow;
+    } on GoogleOAuthConfigurationException {
+      rethrow;
     } catch (e) {
       final wrapped = AegisAuthException('Unexpected error during Google authentication: $e');
       _lastError = wrapped;
@@ -1382,6 +1385,10 @@ class AuthSessionManager extends ChangeNotifier {
         notifyListeners();
         throw safeErr;
       }
+
+      try {
+        await GoogleAuthService.instance.signOut();
+      } catch (_) {}
 
       _log('Device session revoked and local storage cleared (deviceId: ${response.deviceId})');
       notifyListeners();

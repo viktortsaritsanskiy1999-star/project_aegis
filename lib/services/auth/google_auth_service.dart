@@ -69,9 +69,21 @@ class GoogleAuthService implements IGoogleAuthService {
         serverClientId: _serverClientId,
       );
       _isInitialized = true;
+    } on GoogleSignInException catch (e) {
+      debugPrint(
+        '[GoogleAuthService] Initialize error: ${e.code} - ${e.description}',
+      );
+      if (e.code == GoogleSignInExceptionCode.clientConfigurationError ||
+          e.code == GoogleSignInExceptionCode.providerConfigurationError) {
+        throw GoogleOAuthConfigurationException(
+          'Google Sign-In OAuth configuration error (${e.code.name}): '
+          '${e.description ?? "Verify Android SHA-1 fingerprint, package name com.hai.aegis, and AEGIS_GOOGLE_SERVER_CLIENT_ID."}',
+        );
+      }
+      rethrow;
     } catch (e) {
-      debugPrint('[GoogleAuthService] Initialize notice: $e');
-      _isInitialized = true; // Avoid repeated failing calls
+      debugPrint('[GoogleAuthService] Initialize error: $e');
+      rethrow;
     }
   }
 
@@ -106,6 +118,16 @@ class GoogleAuthService implements IGoogleAuthService {
           e.code == GoogleSignInExceptionCode.interrupted) {
         debugPrint('[GoogleAuthService] User cancelled Google Sign-In (${e.code}).');
         return null;
+      }
+      if (e.code == GoogleSignInExceptionCode.clientConfigurationError ||
+          e.code == GoogleSignInExceptionCode.providerConfigurationError) {
+        debugPrint(
+          '[GoogleAuthService] Google OAuth configuration error: ${e.code} - ${e.description}',
+        );
+        throw GoogleOAuthConfigurationException(
+          'Google Sign-In OAuth configuration error (${e.code.name}): '
+          '${e.description ?? "Verify Android SHA-1 fingerprint, package name com.hai.aegis, and AEGIS_GOOGLE_SERVER_CLIENT_ID."}',
+        );
       }
       debugPrint('[GoogleAuthService] Google Sign-In exception: ${e.code} - ${e.description}');
       rethrow;

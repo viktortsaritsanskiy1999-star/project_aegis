@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,7 +8,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:aegis_health/services/api/aegis_api_client.dart';
-import 'package:aegis_health/services/auth/auth_models.dart' show AuthSessionStatus;
+import 'package:aegis_health/services/auth/auth_models.dart'
+    show AegisScopes, AuthSession, AuthSessionStatus;
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
 import 'package:aegis_health/services/auth/google_auth_service.dart';
@@ -390,5 +392,107 @@ void main() {
     expect(authManager.status, AuthSessionStatus.unauthenticated);
 
     authManager.dispose();
+  });
+
+  testWidgets('7. Disconnecting active session signs out of GoogleAuthService and 503/timeout show clean errors without (null)', (tester) async {
+    AuthSessionManager.resetActiveInstancesForTesting();
+    SharedPreferences.resetStatic();
+    SharedPreferences.setMockInitialValues({});
+
+    mockGoogleAuth.onSignIn = () => 'header.config_token.sig';
+
+    bool return503Config = true;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/auth/google') {
+        if (return503Config) {
+          return http.Response(
+            json.encode({
+              'detail': 'Google Sign-In configuration is unavailable on this server.',
+            }),
+            503,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        throw TimeoutException('Request timed out');
+      }
+      if (request.url.path == '/api/v1/auth/revoke') {
+        return http.Response(
+          json.encode({
+            'status': 'revoked',
+            'device_id': 'dev_disconnect_01',
+            'revoked': true,
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final storage = InMemoryAuthTokenStorage();
+    final apiClient = AegisApiClient(baseUrl: 'http://127.0.0.1:8000', client: mockClient);
+    final authManager = AuthSessionManager(apiClient: apiClient, storage: storage);
+    await authManager.initialize();
+
+    final timeService = TimeService();
+    final vaultService = VaultService();
+    await vaultService.initFuture;
+    final vitalsMonitor = VitalsMonitorService(timeService, vaultService);
+    final syncQueue = VitalsSyncQueue(apiClient: apiClient, authSessionManager: authManager);
+    final healthProvider = HealthDataProvider(
+      vaultService: vaultService,
+      vitalsMonitorService: vitalsMonitor,
+      syncQueue: syncQueue,
+    );
+
+    await tester.pumpWidget(buildTestApp(authManager: authManager, healthProvider: healthProvider));
+    await tester.tap(find.byKey(const Key('open_modal_button')));
+    await tester.pumpAndSettle();
+
+    // 503 server Google config error shows descriptive message
+    await tester.tap(find.byKey(const Key('continue_with_google_button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pairing_error_banner')), findsOneWidget);
+    expect(find.textContaining('Google Sign-In configuration is unavailable on this server'), findsOneWidget);
+    expect(find.textContaining('(null)'), findsNothing);
+
+    // Timeout shows clean message without (null)
+    return503Config = false;
+    await tester.tap(find.byKey(const Key('continue_with_google_button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pairing_error_banner')), findsOneWidget);
+    expect(find.textContaining('timed out'), findsOneWidget);
+    expect(find.textContaining('(null)'), findsNothing);
+
+    // Simulate active authenticated session and disconnect via modal
+    final nowUtc = DateTime.now().toUtc();
+    final session = AuthSession(
+      accessToken: _buildTestJwt(patientId: 'pat_disc_01', deviceId: 'dev_disconnect_01'),
+      refreshToken: 'aegis_rt_disconnect_01',
+      expiresIn: 3600,
+      expiresAt: nowUtc.add(const Duration(hours: 1)),
+      refreshExpiresAt: nowUtc.add(const Duration(days: 7)),
+      patientId: 'pat_disc_01',
+      deviceId: 'dev_disconnect_01',
+      scope: AegisScopes.standardDeviceScopes.join(' '),
+    );
+    await storage.saveSession(session);
+    await authManager.initialize();
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('disconnect_device_button')));
+    await tester.tap(find.byKey(const Key('disconnect_device_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm_disconnect_button')));
+    await tester.pumpAndSettle();
+
+    expect(mockGoogleAuth.wasSignedOut, isTrue);
+    expect(authManager.status, AuthSessionStatus.unauthenticated);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    syncQueue.dispose();
+    vaultService.dispose();
+    authManager.dispose();
+    apiClient.close();
   });
 }

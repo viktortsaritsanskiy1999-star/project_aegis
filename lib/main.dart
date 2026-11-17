@@ -632,7 +632,9 @@ class _RootGateScreenState extends State<RootGateScreen> {
         final int savedPage =
             (vault.getSystemContext('global')['anamnesis_last_page'] as num?)
                     ?.toInt() ??
-                1;
+                (vault.draftConfirmedCard > 0
+                    ? vault.draftConfirmedCard + 1
+                    : 1);
         return AnamnesisScreen(
           key: ValueKey('onboarding_anamnesis_$patientKey'),
           initialPage: savedPage.clamp(1, 16),

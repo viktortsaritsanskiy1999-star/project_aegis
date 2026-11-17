@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -1106,6 +1107,272 @@ void main() {
         vault.dispose();
         authManager.dispose();
         apiClient.close();
+      },
+    );
+
+    testWidgets(
+      '7. Double-tapping Card 16 FINISH dispatches strictly 1 M1 request; Google User A draft restores to exact card and disconnects cleanly for Google User B',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() => tester.view.resetPhysicalSize());
+
+        // Part A: Double-tap FINISH in-flight guard sends strictly 1 POST /intake/anamnesis
+        int m1Calls = 0;
+        final m1Completer = Completer<void>();
+        final mockFinishClient = MockClient((request) async {
+          if (request.url.path == '/api/v1/client/cascade/intake/anamnesis') {
+            m1Calls++;
+            await m1Completer.future;
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_double_tap_01',
+                'status': 'processed',
+                'intake_version': 1,
+                'created_at_utc': '2026-11-17T08:00:00Z',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/anamnesis/draft' &&
+              request.method == 'PUT') {
+            return http.Response(
+              json.encode({
+                'exists': true,
+                'draft_version': 1,
+                'client_sequence': 1,
+                'last_completed_card': 16,
+                'is_finalized': false,
+                'applied': true,
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('{}', 200);
+        });
+
+        final apiFinish = AegisApiClient(client: mockFinishClient);
+        final authFinish = AuthSessionManager(
+          apiClient: apiFinish,
+          storage: memoryAuthStorage,
+        );
+        final nowUtc = DateTime.now().toUtc();
+        await memoryAuthStorage.saveSession(
+          AuthSession(
+            accessToken: _jwt(patientId: 'pat_dt_01', deviceId: 'dev_dt_01'),
+            refreshToken: 'ref_dt_01',
+            expiresIn: 7200,
+            expiresAt: nowUtc.add(const Duration(hours: 2)),
+            refreshExpiresAt: nowUtc.add(const Duration(days: 7)),
+            patientId: 'pat_dt_01',
+            deviceId: 'dev_dt_01',
+            scope: AegisScopes.standardDeviceScopes.join(' '),
+          ),
+        );
+        await authFinish.initialize();
+
+        final vaultFinish = VaultService(
+          storage: memoryVaultStorage,
+          authSessionManager: authFinish,
+        );
+        await vaultFinish.initFuture;
+        _populateCards1To15(vaultFinish);
+        vaultFinish.saveAnamnesis('medications_status', 'No');
+        vaultFinish.saveAnamnesis('medications', 'No');
+        vaultFinish.saveAnamnesis('anamnesis_last_page', 16);
+
+        final queueFinish = VitalsSyncQueue(
+          apiClient: apiFinish,
+          authSessionManager: authFinish,
+          enforcePatientIsolation: true,
+        );
+        await queueFinish.init();
+
+        await tester.pumpWidget(
+          _buildStage2Graph(
+            vault: vaultFinish,
+            authManager: authFinish,
+            apiClient: apiFinish,
+            syncQueue: queueFinish,
+            child: const MaterialApp(
+              home: AnamnesisScreen(initialPage: 16),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final finishBtn = find.byKey(const Key('meds_finish_button'));
+        expect(finishBtn, findsOneWidget);
+        await tester.tap(finishBtn);
+        await tester.pump();
+        await tester.tap(finishBtn);
+        await tester.pump();
+
+        expect(m1Calls, 1);
+        m1Completer.complete();
+        await tester.pumpAndSettle();
+
+        expect(m1Calls, 1);
+        expect(find.byType(SmartWatchImportScreen), findsOneWidget);
+        expect(find.byType(AtlasScreen), findsNothing);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        queueFinish.dispose();
+        vaultFinish.dispose();
+        authFinish.dispose();
+        apiFinish.close();
+
+        // Part B: Google User A server draft card restoration -> Disconnect -> Google User B fresh Age Gate
+        VaultService.resetWriteQueueForTesting();
+        AuthSessionManager.resetActiveInstancesForTesting();
+        final freshVaultStorage = InMemoryVaultStorage();
+        final freshAuthStorage = InMemoryAuthTokenStorage();
+        VaultStorageService.setStorageForTesting(freshVaultStorage);
+
+        bool useUserB = false;
+        mockGoogleAuth.onSignIn = () async =>
+            useUserB ? 'google_id_token_user_b' : 'google_id_token_user_a';
+
+        final mockSwitchClient = MockClient((request) async {
+          if (request.url.path == '/api/v1/auth/google') {
+            final pid = useUserB ? 'pat_g_user_b' : 'pat_g_user_a';
+            final did = useUserB ? 'dev_g_user_b' : 'dev_g_user_a';
+            return http.Response(
+              json.encode({
+                'access_token': _jwt(patientId: pid, deviceId: did),
+                'refresh_token': 'ref_$pid',
+                'token_type': 'Bearer',
+                'expires_in': 3600,
+                'expires_at': DateTime.now()
+                    .toUtc()
+                    .add(const Duration(hours: 1))
+                    .toIso8601String(),
+                'refresh_expires_at': DateTime.now()
+                    .toUtc()
+                    .add(const Duration(days: 7))
+                    .toIso8601String(),
+                'patient_id': pid,
+                'device_id': did,
+                'scope': AegisScopes.standardDeviceScopes.join(' '),
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/auth/revoke') {
+            return http.Response(
+              json.encode({
+                'status': 'revoked',
+                'device_id': 'dev_g_user_a',
+                'revoked': true,
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/cascade/status') {
+            final pid = useUserB ? 'pat_g_user_b' : 'pat_g_user_a';
+            final did = useUserB ? 'dev_g_user_b' : 'dev_g_user_a';
+            return http.Response(
+              json.encode({
+                'patient_id': pid,
+                'device_id': did,
+                'has_active_cycle': false,
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/anamnesis/draft' &&
+              request.method == 'GET') {
+            if (!useUserB) {
+              return http.Response(
+                json.encode({
+                  'exists': true,
+                  'draft_version': 2,
+                  'client_sequence': 3,
+                  'last_completed_card': 2,
+                  'payload_hash': 'hash_user_a_c2',
+                  'answers': {
+                    'age_confirmation': 'Confirmed',
+                    'gender': 'Female',
+                    'age': '29',
+                    'height': '168',
+                    'weight': '60',
+                  },
+                  'is_finalized': false,
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            return http.Response(
+              json.encode({'exists': false}),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('{}', 200);
+        });
+
+        final apiSwitch = AegisApiClient(client: mockSwitchClient);
+        final authSwitch = AuthSessionManager(
+          apiClient: apiSwitch,
+          storage: freshAuthStorage,
+        );
+        await authSwitch.initialize();
+        final vaultSwitch = VaultService(
+          storage: freshVaultStorage,
+          authSessionManager: authSwitch,
+        );
+        await vaultSwitch.initFuture;
+        final queueSwitch = VitalsSyncQueue(
+          apiClient: apiSwitch,
+          authSessionManager: authSwitch,
+          enforcePatientIsolation: true,
+        );
+        await queueSwitch.init();
+
+        await tester.pumpWidget(
+          _buildStage2Graph(
+            vault: vaultSwitch,
+            authManager: authSwitch,
+            apiClient: apiSwitch,
+            syncQueue: queueSwitch,
+            child: const AegisApp(enableStartupSplash: false),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // User A signs in -> server draft (last_completed_card=2) restores directly to Card 3 (Nicotine), skipping Age Gate
+        await tester.tap(find.byKey(const Key('continue_with_google_button')));
+        await tester.pumpAndSettle();
+
+        expect(vaultSwitch.activePatientId, 'pat_g_user_a');
+        expect(find.text('STEP 03 / 16 :: NICOTINE'), findsOneWidget);
+        expect(find.text('Clinical & Age Clearance'), findsNothing);
+        expect(vaultSwitch.getSystemContext('global')['gender'], 'Female');
+
+        // User A disconnects -> returns to Sign In and User B signs in -> lands on Age Gate 18+ with zero User A data
+        useUserB = true;
+        await authSwitch.revokeSession();
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AegisDevicePairingModal), findsOneWidget);
+        await tester.tap(find.byKey(const Key('continue_with_google_button')));
+        await tester.pumpAndSettle();
+
+        expect(vaultSwitch.activePatientId, 'pat_g_user_b');
+        expect(find.text('Clinical & Age Clearance'), findsOneWidget);
+        expect(vaultSwitch.getSystemContext('global')['gender'], isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        queueSwitch.dispose();
+        vaultSwitch.dispose();
+        authSwitch.dispose();
+        apiSwitch.close();
       },
     );
   });

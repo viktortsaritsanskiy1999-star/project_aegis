@@ -872,3 +872,120 @@ class TestGoogleAuthHTTPAPI:
 
         # Both match exactly
         assert bundle_code.access_token_expires_in == bundle_g.access_token_expires_in == 1800
+
+    def test_unverified_email_rejected_in_closed_beta_even_if_email_whitelisted(
+        self, isolated_db_session, mock_google_claims_factory
+    ):
+        """An unverified email claim must never satisfy an email-based closed beta invite."""
+        app.dependency_overrides[get_db] = lambda: isolated_db_session
+
+        target_email = "invited.unverified@example.com"
+        isolated_db_session.add(
+            BetaAccessWhitelist(
+                id=f"bw_{uuid.uuid4().hex[:12]}",
+                identifier_type="email",
+                identifier_value=target_email,
+                is_active=True,
+                granted_by="admin",
+            )
+        )
+        isolated_db_session.commit()
+
+        mock_claims = {
+            "iss": "https://accounts.google.com",
+            "sub": "sub_unverified_email_01",
+            "aud": "test-client-id",
+            "email": target_email,
+            "email_verified": False,
+        }
+        service = GoogleAuthService(
+            allowed_client_ids=["test-client-id"],
+            custom_verifier=mock_google_claims_factory(mock_claims),
+        )
+        override_google_auth_service(service)
+
+        client = TestClient(app)
+        res = client.post(
+            "/api/v1/auth/google",
+            json={
+                "id_token": "valid.unverified.token",
+                "device_name": "Pixel 9",
+                "platform": "android",
+                "device_id": "dev_unverified_01",
+            },
+        )
+        assert res.status_code == 403
+        assert res.headers.get("cache-control") == "no-store"
+        assert isolated_db_session.scalar(select(Patient)) is None
+
+    def test_google_auth_conflicting_device_id_returns_409(
+        self, isolated_db_session, mock_google_claims_factory
+    ):
+        """Submitting a device_id bound to another patient returns 409 Conflict with no-store."""
+        app.dependency_overrides[get_db] = lambda: isolated_db_session
+
+        isolated_db_session.add_all([
+            BetaAccessWhitelist(
+                id="bw_conf_a",
+                identifier_type="google_sub",
+                identifier_value="sub_conflict_a",
+                is_active=True,
+                granted_by="admin",
+            ),
+            BetaAccessWhitelist(
+                id="bw_conf_b",
+                identifier_type="google_sub",
+                identifier_value="sub_conflict_b",
+                is_active=True,
+                granted_by="admin",
+            ),
+        ])
+        isolated_db_session.commit()
+
+        def _verifier(token: str, _req: Any, _aud: Any) -> Dict[str, Any]:
+            if token == "hdr.token_a.sig":
+                return {
+                    "iss": "https://accounts.google.com",
+                    "sub": "sub_conflict_a",
+                    "aud": "test-client-id",
+                    "email": "a@example.com",
+                    "email_verified": True,
+                }
+            return {
+                "iss": "https://accounts.google.com",
+                "sub": "sub_conflict_b",
+                "aud": "test-client-id",
+                "email": "b@example.com",
+                "email_verified": True,
+            }
+
+        service = GoogleAuthService(
+            allowed_client_ids=["test-client-id"],
+            custom_verifier=_verifier,
+        )
+        override_google_auth_service(service)
+
+        client = TestClient(app)
+        res_a = client.post(
+            "/api/v1/auth/google",
+            json={
+                "id_token": "hdr.token_a.sig",
+                "device_name": "Phone A",
+                "device_id": "shared_conflict_dev_01",
+                "platform": "android",
+            },
+        )
+        assert res_a.status_code == 200
+
+        res_b = client.post(
+            "/api/v1/auth/google",
+            json={
+                "id_token": "hdr.token_b.sig",
+                "device_name": "Phone B",
+                "device_id": "shared_conflict_dev_01",
+                "platform": "android",
+            },
+        )
+        assert res_b.status_code == 409
+        assert res_b.headers.get("cache-control") == "no-store"
+        assert "already registered to a different patient" in res_b.json()["detail"].lower()

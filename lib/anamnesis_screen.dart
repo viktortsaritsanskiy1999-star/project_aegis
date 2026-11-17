@@ -308,18 +308,68 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     final patientOrEpochChanged =
         _lastSeenPatientId != vault.activePatientId ||
         (_lastSeenEpoch != null && _lastSeenEpoch != vault.sessionEpoch);
+    bool shouldCheckRestoredPage = false;
     if (patientOrEpochChanged) {
       final int resetPage =
           isInitialDependencies ? (widget.initialPage ?? 0).clamp(0, _totalPages - 1) : 0;
       _resetLocalState(targetPage: resetPage);
       _restoreLocalStateFromVault(vault);
+      shouldCheckRestoredPage = !isInitialDependencies || widget.initialPage == null;
     } else if (_lastSeenHydrationRevision == null ||
         _lastSeenHydrationRevision != vault.hydrationRevision) {
       _restoreLocalStateFromVault(vault);
+      shouldCheckRestoredPage = true;
+    }
+    if (shouldCheckRestoredPage &&
+        widget.managedByRootGate &&
+        _currentPage == 0) {
+      final global = vault.getSystemContext('global');
+      if (global['age_confirmation'] == 'Confirmed') {
+        final int? explicitLastPage =
+            (global['anamnesis_last_page'] as num?)?.toInt();
+        final int candidatePage = explicitLastPage ??
+            (vault.draftConfirmedCard > 0 ? vault.draftConfirmedCard + 1 : 1);
+        final int targetPage = candidatePage.clamp(1, _totalPages - 1);
+        _currentPage = targetPage;
+        if (_controller.hasClients) {
+          _controller.jumpToPage(targetPage);
+        } else {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _controller.hasClients && _currentPage == targetPage) {
+              _controller.jumpToPage(targetPage);
+            }
+          });
+        }
+      }
     }
     _lastSeenPatientId = vault.activePatientId;
     _lastSeenEpoch = vault.sessionEpoch;
     _lastSeenHydrationRevision = vault.hydrationRevision;
+  }
+
+  @override
+  void didUpdateWidget(covariant AnamnesisScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.managedByRootGate &&
+        _currentPage == 0 &&
+        widget.initialPage != null &&
+        widget.initialPage! > 0) {
+      final vault = context.read<VaultService>();
+      final global = vault.getSystemContext('global');
+      if (global['age_confirmation'] == 'Confirmed') {
+        final int targetPage = widget.initialPage!.clamp(1, _totalPages - 1);
+        _currentPage = targetPage;
+        if (_controller.hasClients) {
+          _controller.jumpToPage(targetPage);
+        } else {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _controller.hasClients && _currentPage == targetPage) {
+              _controller.jumpToPage(targetPage);
+            }
+          });
+        }
+      }
+    }
   }
 
   static const Map<String, String> _legacyNicotineProductMap = {
