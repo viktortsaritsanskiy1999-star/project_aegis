@@ -790,22 +790,36 @@ async def test_12_client_lab_intake_concurrent_duplicate_upload(client_with_mock
 
         resp1, resp2, resp_other = await asyncio.gather(req1, req2, req_other)
 
-    assert resp1.status_code == 200, resp1.text
-    assert resp2.status_code == 200, resp2.text
-    assert resp_other.status_code == 200, resp_other.text
+        # Replay after completion returns 200 with idempotent_replay=True and 0 extra Gemini calls
+        resp_replay = await ac.post(
+            "/api/v1/client/cascade/intake/labs",
+            headers={"Authorization": f"Bearer {token_conc}"},
+            files=[("files", ("lab_2.jpg", io.BytesIO(jpeg_bytes), "image/jpeg"))],
+        )
 
-    d1 = resp1.json()
-    d2 = resp2.json()
+    assert {resp1.status_code, resp2.status_code} == {200, 409}
+    assert resp_other.status_code == 200, resp_other.text
+    assert resp_replay.status_code == 200, resp_replay.text
+
+    winner_resp = resp1 if resp1.status_code == 200 else resp2
+    conflict_resp = resp2 if resp1.status_code == 200 else resp1
+    d1 = winner_resp.json()
+    d_conflict = conflict_resp.json()
+    d_replay = resp_replay.json()
     d_other = resp_other.json()
 
+    assert d_conflict["detail"]["code"] == "lab_ocr_in_flight"
+    assert d_conflict["detail"]["same_document"] is True
+
     # Patient conc invariants:
-    # 1. Both concurrent requests resolve to the same cycle
-    assert d1["cycle_id"] == d2["cycle_id"]
+    # 1. Both winner and replay resolve to the same cycle
+    assert d1["cycle_id"] == d_replay["cycle_id"]
     # 2. Both report the same ledger version (v1, no double bump)
     assert d1["ledger_version"] == 1
-    assert d2["ledger_version"] == 1
+    assert d_replay["ledger_version"] == 1
+    assert d_replay["idempotent_replay"] is True
     assert d1["status"] == "processed"
-    assert d2["status"] == "processed"
+    assert d_replay["status"] == "processed"
 
     # Patient other invariants:
     # 3. Patient other cycle is completely isolated from patient conc

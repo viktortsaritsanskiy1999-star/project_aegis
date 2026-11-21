@@ -11,7 +11,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:aegis_health/anamnesis_screen.dart';
 import 'package:aegis_health/main.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
@@ -93,12 +92,6 @@ Widget _buildTestGraph({
       ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       ChangeNotifierProvider<TimeService>.value(value: TimeService()),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
-      ChangeNotifierProxyProvider<VaultService, AegisCascadeController>(
-        create: (ctx) =>
-            AegisCascadeController(vaultService: ctx.read<VaultService>()),
-        update: (ctx, v, prev) =>
-            prev ?? AegisCascadeController(vaultService: v),
-      ),
       ChangeNotifierProxyProvider2<TimeService, VaultService,
           VitalsMonitorService>(
         create: (ctx) => VitalsMonitorService(

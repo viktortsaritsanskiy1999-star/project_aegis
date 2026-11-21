@@ -474,15 +474,154 @@ class AthenaWeeklyPlanService:
 
         return window_start, window_end, sprint_number, sprint_day
 
-    def get_daily_planned_questions_count(
-        self, cycle_id: str, as_of: Optional[datetime] = None
-    ) -> int:
+    @staticmethod
+    def _parse_iso_utc(raw_str: Optional[str], fallback_dt: Optional[datetime] = None) -> Optional[datetime]:
+        if raw_str:
+            try:
+                dt = datetime.fromisoformat(str(raw_str).replace("Z", "+00:00"))
+                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            except Exception:
+                pass
+        if fallback_dt is not None:
+            return (
+                fallback_dt.replace(tzinfo=timezone.utc)
+                if fallback_dt.tzinfo is None
+                else fallback_dt.astimezone(timezone.utc)
+            )
+        return None
+
+    def get_latest_session_first_question_timestamp(
+        self, cycle_id: str, before_or_at: Optional[datetime] = None
+    ) -> Optional[datetime]:
         """
-        Authoritatively counts the number of distinct planned questions/clarifications
-        asked within the active 24-hour window [T0 + k*24h, T0 + (k+1)*24h).
+        Authoritatively resolves the server UTC creation timestamp (`asked_at_utc`)
+        of the FIRST question of the most recent daily session for `cycle_id`.
+        Invariants:
+        - NEVER uses `answered_at_utc` (patient reply time does not restart the 24h clock).
+        - NEVER treats reactive Stage 2 questions (`clarify` / `ask_next_goal` created during
+          `routine_answer` / `user_message`) as session-opening first questions.
+        - Survives server restarts because it reads durable `model_reports` records.
         """
         clean_cycle = cycle_id.strip()
-        window_start, window_end, _, _ = self.resolve_daily_window(clean_cycle, as_of=as_of)
+        cutoff_dt: Optional[datetime] = None
+        if before_or_at is not None:
+            cutoff_dt = (
+                before_or_at.replace(tzinfo=timezone.utc)
+                if before_or_at.tzinfo is None
+                else before_or_at.astimezone(timezone.utc)
+            )
+
+        # 1. Map question_id -> turn event_type from athena_chat_turn records
+        turn_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type="athena_chat_turn",
+        )
+        turn_event_by_qid: Dict[str, str] = {}
+        session_turn_timestamps: List[datetime] = []
+        for tr in turn_reports:
+            tc = tr.content or {}
+            ev = str(tc.get("event_type") or "").strip()
+            qid = tc.get("question_id")
+            if qid and ev:
+                turn_event_by_qid[str(qid)] = ev
+            if ev in ("first_planned_question", "daily_pulse"):
+                t_dt = self._parse_iso_utc(tc.get("created_at"), tr.created_at)
+                if t_dt is not None and (cutoff_dt is None or t_dt <= cutoff_dt):
+                    session_turn_timestamps.append(t_dt)
+
+        # 2. Collect distinct routine questions with their earliest asked_at_utc
+        rq_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
+        )
+        distinct_questions: Dict[str, Dict[str, Any]] = {}
+        for r in reversed(rq_reports):
+            c = r.content or {}
+            qid = c.get("question_id")
+            if not qid:
+                continue
+            q_dt = self._parse_iso_utc(c.get("asked_at_utc"), r.created_at)
+            if q_dt is None:
+                continue
+            if cutoff_dt is not None and q_dt > cutoff_dt:
+                continue
+            qid_str = str(qid)
+            if qid_str not in distinct_questions:
+                distinct_questions[qid_str] = {
+                    "question_id": qid_str,
+                    "asked_dt": q_dt,
+                    "is_session_first_question": c.get("is_session_first_question"),
+                    "source_event_type": c.get("source_event_type"),
+                }
+            else:
+                if q_dt < distinct_questions[qid_str]["asked_dt"]:
+                    distinct_questions[qid_str]["asked_dt"] = q_dt
+                if distinct_questions[qid_str]["is_session_first_question"] is None and c.get("is_session_first_question") is not None:
+                    distinct_questions[qid_str]["is_session_first_question"] = c.get("is_session_first_question")
+                if not distinct_questions[qid_str]["source_event_type"] and c.get("source_event_type"):
+                    distinct_questions[qid_str]["source_event_type"] = c.get("source_event_type")
+
+        if not distinct_questions:
+            if session_turn_timestamps:
+                return max(session_turn_timestamps)
+            return None
+
+        # Resolve schedule anchor T0 for window grouping fallback on raw test-seeded rows
+        anchor_dt: Optional[datetime] = None
+        anchor_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=ATHENA_SCHEDULE_ANCHOR_REPORT_TYPE,
+        )
+        if anchor_reports:
+            ac = anchor_reports[0].content or {}
+            anchor_dt = self._parse_iso_utc(
+                ac.get("anchor_timestamp_utc") or ac.get("anchor_dt"),
+                anchor_reports[0].created_at,
+            )
+
+        sorted_qs = sorted(distinct_questions.values(), key=lambda item: item["asked_dt"])
+        session_first_dts: List[datetime] = []
+        seen_untagged_windows: set[int] = set()
+
+        for q in sorted_qs:
+            qid_str = q["question_id"]
+            q_dt: datetime = q["asked_dt"]
+            explicit_flag = q.get("is_session_first_question")
+            src_ev = str(q.get("source_event_type") or turn_event_by_qid.get(qid_str) or "").strip()
+
+            if explicit_flag is True or src_ev in ("first_planned_question", "daily_pulse"):
+                session_first_dts.append(q_dt)
+                if anchor_dt is not None:
+                    win_idx = int((q_dt - anchor_dt).total_seconds() // 86400)
+                    seen_untagged_windows.add(win_idx)
+            elif explicit_flag is False or src_ev in ("routine_answer", "user_message"):
+                # Reactive Stage 2 clarification or next-goal question — never a session start
+                continue
+            else:
+                # Fallback for raw test-seeded questions without event metadata:
+                # only the earliest question in a 24h calendar window is the session start.
+                if anchor_dt is not None:
+                    win_idx = int((q_dt - anchor_dt).total_seconds() // 86400)
+                    if win_idx not in seen_untagged_windows:
+                        seen_untagged_windows.add(win_idx)
+                        session_first_dts.append(q_dt)
+                else:
+                    if not session_first_dts or (q_dt - session_first_dts[-1]).total_seconds() >= 86400:
+                        session_first_dts.append(q_dt)
+
+        if session_first_dts:
+            return max(session_first_dts)
+        return sorted_qs[0]["asked_dt"]
+
+    def get_planned_questions_count_in_range(
+        self, cycle_id: str, start_dt: datetime, end_dt: datetime
+    ) -> int:
+        """
+        Counts distinct planned questions asked within [start_dt, end_dt).
+        """
+        clean_cycle = cycle_id.strip()
+        eff_start = start_dt.replace(tzinfo=timezone.utc) if start_dt.tzinfo is None else start_dt.astimezone(timezone.utc)
+        eff_end = end_dt.replace(tzinfo=timezone.utc) if end_dt.tzinfo is None else end_dt.astimezone(timezone.utc)
 
         reports = self.report_repo.list_server_only(
             cycle_id=clean_cycle,
@@ -497,22 +636,37 @@ class AthenaWeeklyPlanService:
             qid = c.get("question_id")
             if not qid:
                 continue
-            asked_at_str = c.get("asked_at_utc")
-            dt: Optional[datetime] = None
-            if asked_at_str:
-                try:
-                    dt = datetime.fromisoformat(str(asked_at_str).replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                except Exception:
-                    dt = None
-            if dt is None and r.created_at:
-                dt = r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=timezone.utc)
-
-            if dt is not None and (window_start <= dt < window_end):
-                seen_qids.add(qid)
-
+            dt = self._parse_iso_utc(c.get("asked_at_utc"), r.created_at)
+            if dt is not None and (eff_start <= dt < eff_end):
+                seen_qids.add(str(qid))
         return len(seen_qids)
+
+    def get_daily_planned_questions_count(
+        self, cycle_id: str, as_of: Optional[datetime] = None
+    ) -> int:
+        """
+        Authoritatively counts the number of distinct planned questions/clarifications
+        asked within the active daily session / 24-hour window [T0 + k*24h, T0 + (k+1)*24h).
+        If a new daily session started inside [window_start, window_end) at `session_start_dt`,
+        counts questions in [session_start_dt, window_end) so spillover clarifications from
+        a prior day's session before `session_start_dt` do not reduce the new session's budget.
+        """
+        clean_cycle = cycle_id.strip()
+        ref_dt = as_of or self._now_utc()
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        else:
+            ref_dt = ref_dt.astimezone(timezone.utc)
+
+        window_start, window_end, _, _ = self.resolve_daily_window(clean_cycle, as_of=ref_dt)
+        latest_session_start = self.get_latest_session_first_question_timestamp(
+            clean_cycle, before_or_at=ref_dt
+        )
+        effective_start = window_start
+        if latest_session_start is not None and window_start <= latest_session_start < window_end:
+            effective_start = latest_session_start
+
+        return self.get_planned_questions_count_in_range(clean_cycle, effective_start, window_end)
 
     def get_remaining_daily_budget(
         self, cycle_id: str, as_of: Optional[datetime] = None, max_daily: int = 3

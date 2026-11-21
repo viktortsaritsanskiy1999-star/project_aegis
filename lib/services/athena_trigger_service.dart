@@ -6,10 +6,23 @@ import 'auth/auth_session_manager.dart';
 import 'api/aegis_api_client.dart';
 import 'api/vitals_api_models.dart';
 import 'api/medical_ai_api_models.dart';
-import 'aegis_cascade_controller.dart';
-import 'vitals_alert_context.dart';
 
 class AthenaTriggerService {
+  /// Temporary build-time cutover switch (C3-C3.C):
+  /// `--dart-define=AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=true`
+  ///
+  /// - `false` (default): Legacy mode — preserves client `daily_pulse` scheduling
+  ///   while backend `AEGIS_ENABLE_SERVER_DAILY_QUESTIONS` remains disabled.
+  /// - `true`: Server-owned mode — retires all automatic client `daily_pulse`
+  ///   triggers; Flutter passively syncs server state via
+  ///   `GET /api/v1/client/cascade/status` (unread & `onWeeklyConsiliumAvailable`).
+  static const bool defaultServerOwnedDailyQuestions = bool.fromEnvironment(
+    'AEGIS_SERVER_ATHENA_DAILY_QUESTIONS',
+    defaultValue: false,
+  );
+
+  final bool serverOwnedDailyQuestions;
+
   Timer? _checkTimer;
   VoidCallback? _timeListener;
   TimeService? _timeServiceRef;
@@ -19,14 +32,24 @@ class AthenaTriggerService {
   VoidCallback? _onWeeklyConsiliumAvailable;
   bool _isProcessing = false;
 
+  AthenaTriggerService({
+    bool? serverOwnedDailyQuestions,
+  }) : serverOwnedDailyQuestions =
+           serverOwnedDailyQuestions ?? defaultServerOwnedDailyQuestions;
+
   bool get isProcessing => _isProcessing;
+
+  /// True when legacy client-driven `daily_pulse` triggering is active.
+  bool get isLegacyDailyTriggerActive => !serverOwnedDailyQuestions;
+
+  /// True when the legacy 10-second periodic timer is currently running.
+  bool get hasActivePeriodicTimer => _checkTimer != null;
 
   void startMonitoring({
     required VaultService vaultService,
     required TimeService timeService,
     required AegisApiClient apiClient,
     required AuthSessionManager authSessionManager,
-    AegisCascadeController? cascadeController,
     VoidCallback? onWeeklyConsiliumAvailable,
   }) {
     // 1. Remove old timer and listener
@@ -38,6 +61,23 @@ class AthenaTriggerService {
     _authSessionManagerRef = authSessionManager;
     _onWeeklyConsiliumAvailable = onWeeklyConsiliumAvailable;
 
+    if (serverOwnedDailyQuestions) {
+      // C3-C3.C Server-owned mode:
+      // Do NOT start periodic AI trigger timer and do NOT emit automatic daily_pulse.
+      // AtlasScreen handles passive GET /cascade/status refresh on open, chat return,
+      // and app resume. Retain read-only TimeService listener solely for passive
+      // status/onWeekly reconciliation without any AI POST calls.
+      _timeListener = () {
+        debugPrint(
+          "⏰ [AthenaTriggerService]: Time change caught in server-owned mode (passive status sync only).",
+        );
+        checkPassiveServerStatus();
+      };
+      _timeServiceRef?.addListener(_timeListener!);
+      return;
+    }
+
+    // Legacy mode (AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=false):
     // Background check every 10 seconds
     _checkTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       checkAndTrigger();
@@ -55,8 +95,137 @@ class AthenaTriggerService {
     checkAndTrigger();
   }
 
+  /// Evaluates whether Weekly Consilium availability should be signaled from
+  /// authoritative server cascade status and current sprint day.
+  static bool isWeeklyConsiliumEligible({
+    required ClientCascadeStatusResponse status,
+    required int currentSprintDay,
+  }) {
+    return currentSprintDay >= 7 ||
+        status.canStartNextSprint ||
+        (status.currentCalendarDay != null &&
+            status.currentCalendarDay! >= 7 &&
+            !status.isWeeklyConsiliumCompleted) ||
+        (status.currentCalendarWeek != null &&
+            status.currentCalendarWeek! > 1 &&
+            !status.isWeeklyConsiliumCompleted);
+  }
+
+  /// Passive server-owned status synchronization (C3-C3.C).
+  /// Strictly read-only (`GET /api/v1/client/cascade/status`):
+  /// - Never sends `POST /api/v1/client/chat/athena` (`daily_pulse`).
+  /// - Never falls back to `CuratorAgent` or any local AI generation.
+  /// - Never reads or mutates `athena_last_prompt_time` or `last_daily_pulse_key`.
+  /// - Reconciles C3-C2.2 unread state and triggers `onWeeklyConsiliumAvailable`.
+  Future<void> checkPassiveServerStatus({
+    VaultService? vaultService,
+    AegisApiClient? apiClient,
+    AuthSessionManager? authSessionManager,
+    VoidCallback? onWeeklyConsiliumAvailable,
+  }) async {
+    final vault = vaultService ?? _vaultServiceRef;
+    final api = apiClient ?? _apiClientRef;
+    final auth = authSessionManager ?? _authSessionManagerRef;
+    final onWeekly = onWeeklyConsiliumAvailable ?? _onWeeklyConsiliumAvailable;
+
+    if (vault == null || api == null || auth == null) {
+      return;
+    }
+
+    if (_isProcessing) {
+      return;
+    }
+
+    if (!auth.isAuthenticated) {
+      return;
+    }
+
+    final String? startingPatientId = auth.confirmedAttributionPatientId?.trim();
+    if (startingPatientId == null || startingPatientId.isEmpty) {
+      return;
+    }
+
+    final int startingEpoch = vault.sessionEpoch;
+    final String? startingCycleId = vault.consiliumCycleId?.trim();
+    if (!vault.isConsiliumCompleted ||
+        startingCycleId == null ||
+        startingCycleId.isEmpty) {
+      return;
+    }
+
+    _isProcessing = true;
+    try {
+      final status = await api.getCascadeStatus();
+
+      // Post-async fencing: abort if auth, patient, vault epoch, or cycle changed
+      if (!auth.isAuthenticated ||
+          auth.confirmedAttributionPatientId?.trim() != startingPatientId ||
+          vault.sessionEpoch != startingEpoch ||
+          vault.consiliumCycleId?.trim() != startingCycleId) {
+        return;
+      }
+
+      final statusPatient = status.patientId.trim();
+      if (statusPatient.isNotEmpty && statusPatient != startingPatientId) {
+        return;
+      }
+
+      final statusCycle = status.activeCycleId?.trim();
+      if (!status.hasActiveCycle ||
+          !status.isPrimaryConsiliumCompleted ||
+          statusCycle != startingCycleId) {
+        return;
+      }
+
+      // Preserve C3-C2.2 unread reconciliation from authoritative server status
+      vault.reconcileServerRoutineQuestionUnread(
+        cycleId: startingCycleId,
+        hasUnansweredRoutineQuestion: status.hasUnansweredRoutineQuestion,
+        activeRoutineQuestionId: status.activeRoutineQuestionId,
+        expectedPatientId: startingPatientId,
+        expectedSessionEpoch: startingEpoch,
+      );
+      vault.reconcileServerCuratorMessageUnread(
+        cycleId: startingCycleId,
+        latestCuratorMessageId: status.latestCuratorMessageId,
+        expectedPatientId: startingPatientId,
+        expectedSessionEpoch: startingEpoch,
+      );
+
+      final int currentSprintDay = vault.getAthenaSprintDay();
+      if (isWeeklyConsiliumEligible(
+        status: status,
+        currentSprintDay: currentSprintDay,
+      )) {
+        debugPrint(
+          "🏁 [AthenaTriggerService]: Weekly Consilium eligible (passive server-owned check). Notifying availability.",
+        );
+        onWeekly?.call();
+      }
+    } on AegisNetworkException catch (e) {
+      debugPrint(
+        "📡 [AthenaTriggerService Passive Network Error]: ${e.message}",
+      );
+    } on AegisTimeoutException catch (e) {
+      debugPrint(
+        "⏱️ [AthenaTriggerService Passive Timeout Error]: ${e.message}",
+      );
+    } on AegisApiException catch (e) {
+      debugPrint(
+        "❌ [AthenaTriggerService Passive API Error]: ${e.statusCode} ${e.message}",
+      );
+    } catch (e) {
+      debugPrint("❌ [AthenaTriggerService Passive Error]: $e");
+    } finally {
+      _isProcessing = false;
+    }
+  }
+
   /// Evaluates schedule eligibility and executes authenticated server turn for daily pulse.
-  /// Returns true if a daily pulse turn was successfully executed and persisted.
+  /// In server-owned mode (`AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=true`), strictly performs
+  /// passive read-only status sync and ALWAYS returns `false` (0 client `daily_pulse` POSTs).
+  /// In legacy mode (`false`), preserves existing client `daily_pulse` execution and returns
+  /// `true` if a daily pulse turn was successfully executed and persisted.
   Future<bool> checkAndTrigger({
     VaultService? vaultService,
     TimeService? timeService,
@@ -64,6 +233,16 @@ class AthenaTriggerService {
     AuthSessionManager? authSessionManager,
     VoidCallback? onWeeklyConsiliumAvailable,
   }) async {
+    if (serverOwnedDailyQuestions) {
+      await checkPassiveServerStatus(
+        vaultService: vaultService,
+        apiClient: apiClient,
+        authSessionManager: authSessionManager,
+        onWeeklyConsiliumAvailable: onWeeklyConsiliumAvailable,
+      );
+      return false;
+    }
+
     final vault = vaultService ?? _vaultServiceRef;
     final time = timeService ?? _timeServiceRef;
     final api = apiClient ?? _apiClientRef;
@@ -176,11 +355,10 @@ class AthenaTriggerService {
       // When current sprint day has reached 7, or next sprint can be started,
       // or calendar week > 1 with weekly consilium unfinished,
       // notify UI/Atlas that Weekly Consilium is eligible, but do NOT block daily pulse.
-      final bool weeklyEligible = currentSprintDay >= 7 ||
-          status.canStartNextSprint ||
-          (status.currentCalendarWeek != null &&
-              status.currentCalendarWeek! > 1 &&
-              !status.isWeeklyConsiliumCompleted);
+      final bool weeklyEligible = isWeeklyConsiliumEligible(
+        status: status,
+        currentSprintDay: currentSprintDay,
+      );
       if (weeklyEligible) {
         debugPrint("🏁 [AthenaTriggerService]: Weekly Consilium eligible. Notifying availability.");
         onWeekly?.call();
@@ -265,51 +443,18 @@ class AthenaTriggerService {
     } on AegisTimeoutException catch (e) {
       debugPrint("⏱️ [AthenaTriggerService Timeout Error]: ${e.message}");
       return false;
+    } on AegisConflictException catch (e) {
+      // C3-C3.B.1 / C3-C3.C: Server 409 (24h daily session cooldown, unanswered question,
+      // or in-flight conflict) must NEVER persist a false message, update athena_last_prompt_time,
+      // or consume/change last_daily_pulse_key.
+      debugPrint("⏳ [AthenaTriggerService Conflict 409]: ${e.message}");
+      return false;
     } on AegisApiException catch (e) {
       debugPrint("❌ [AthenaTriggerService API Error]: ${e.statusCode} ${e.message}");
       return false;
     } catch (e) {
       debugPrint("❌ [AthenaTriggerService Error]: $e");
       return false;
-    } finally {
-      _isProcessing = false;
-    }
-  }
-
-  /// 🚨 URGENT CALL: Emergency trigger on heart rate spike (bypassing the daily timer)
-  Future<void> triggerVitalsSpike({
-    required VaultService vaultService,
-    required TimeService timeService,
-    required AegisCascadeController cascadeController,
-    required VitalsAlertContext alertContext,
-  }) async {
-    if (_isProcessing) return;
-    _isProcessing = true;
-
-    try {
-      debugPrint("🩺 [AthenaTriggerService]: Activating Athena emergency call (Heart rate spike)...");
-
-      final reply = await cascadeController.handleVitalsSpikeAlert(alertContext);
-
-      if (reply != null && reply.isNotEmpty) {
-        final DateTime now = timeService.now;
-
-        // Record new contact time
-        vaultService.updateAthenaLastPromptTime(now.millisecondsSinceEpoch);
-
-        // Save Athena's response to the chat history
-        vaultService.saveCuratorChatMessage({
-          'sender': 'curator',
-          'text': reply,
-        });
-
-        // Set unread message flag
-        vaultService.setUnreadAthenaMessage(true);
-
-        debugPrint("✅ [AthenaTriggerService]: Athena successfully took over control during the heart rate spike!");
-      }
-    } catch (e) {
-      debugPrint("❌ [AthenaTriggerService Vitals Error]: $e");
     } finally {
       _isProcessing = false;
     }

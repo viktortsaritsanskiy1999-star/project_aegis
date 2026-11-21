@@ -64,6 +64,11 @@ async def lifespan(app: FastAPI):
             enable_weekly_plan=getattr(
                 app.state, "enable_weekly_plan", settings.enable_weekly_plan
             ),
+            enable_server_daily_questions=getattr(
+                app.state,
+                "enable_server_daily_questions",
+                settings.enable_server_daily_questions,
+            ),
             enable_daily_journal=getattr(
                 app.state, "enable_daily_journal", settings.enable_daily_journal
             ),

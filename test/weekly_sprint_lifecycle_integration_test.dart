@@ -8,7 +8,6 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:aegis_health/main.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
@@ -221,10 +220,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
-      ChangeNotifierProxyProvider<VaultService, AegisCascadeController>(
-        create: (context) => AegisCascadeController(vaultService: vaultService),
-        update: (context, vault, prev) => prev ?? AegisCascadeController(vaultService: vault),
-      ),
       ChangeNotifierProvider<VitalsSyncQueue>(
         create: (context) => VitalsSyncQueue(
           apiClient: apiClient,

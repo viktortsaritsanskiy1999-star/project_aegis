@@ -10,16 +10,24 @@ from alembic import context
 # Append app directory to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from app.config import settings
+from app.config import (
+    resolve_alembic_database_url,
+    resolve_sqlite_path,
+    settings,
+)
+from app.database import assert_safe_migration_target
 from app.models import Base
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-# Override sqlalchemy.url with runtime settings if not explicitly provided
-if not config.get_main_option("sqlalchemy.url") or config.get_main_option("sqlalchemy.url") == "sqlite:///./aegis_private_vault.db":
-    config.set_main_option("sqlalchemy.url", settings.database_url)
+# Canonicalize sqlalchemy.url so relative SQLite paths resolve relative to BACKEND_ROOT
+_resolved_alembic_url = resolve_alembic_database_url(
+    config.get_main_option("sqlalchemy.url"),
+    settings.database_url,
+)
+config.set_main_option("sqlalchemy.url", _resolved_alembic_url.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 if config.config_file_name is not None:
@@ -30,7 +38,10 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
+    url = resolve_alembic_database_url(
+        config.get_main_option("sqlalchemy.url"),
+        settings.database_url,
+    )
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -44,7 +55,11 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
-    target_url = config.get_main_option("sqlalchemy.url") or settings.database_url
+    target_url = resolve_alembic_database_url(
+        config.get_main_option("sqlalchemy.url"),
+        settings.database_url,
+    )
+    assert_safe_migration_target(resolve_sqlite_path(target_url))
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = target_url
 

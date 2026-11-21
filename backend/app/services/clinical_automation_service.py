@@ -68,6 +68,7 @@ class AutomationJobType(str, Enum):
     """
     POST_PRIMARY_INIT = "post_primary_init"
     FIRST_PLANNED_QUESTION = "first_planned_question"
+    DAILY_PLANNED_QUESTION = "daily_planned_question"
     DAILY_JOURNAL_CLOSURE = "daily_journal_closure"
     WELLNESS_DAILY = "wellness_daily"
     WEEKLY_CONSILIUM_A = "weekly_consilium_step_a"
@@ -136,6 +137,7 @@ class ClinicalAutomationService:
         max_backoff_seconds: int = DEFAULT_MAX_BACKOFF_SECONDS,
         enable_daily_journal: bool = False,
         enable_weekly_plan: bool = False,
+        enable_server_daily_questions: bool = False,
         enable_wellness_daily: bool = False,
         enable_automatic_weekly: bool = False,
         enable_lab_revision: bool = False,
@@ -149,6 +151,7 @@ class ClinicalAutomationService:
         self.max_backoff_seconds = max(self.base_backoff_seconds, int(max_backoff_seconds))
         self.enable_daily_journal = enable_daily_journal
         self.enable_weekly_plan = enable_weekly_plan
+        self.enable_server_daily_questions = enable_server_daily_questions
         self.enable_wellness_daily = enable_wellness_daily
         self.enable_automatic_weekly = enable_automatic_weekly
         self.enable_lab_revision = enable_lab_revision
@@ -162,7 +165,11 @@ class ClinicalAutomationService:
             db=db, gateway=self.gateway, now_provider=self.now_provider
         )
         self.athena_service = AthenaChatService(
-            db=db, gateway=self.gateway, now_provider=self.now_provider
+            db=db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+            enable_weekly_plan=self.enable_weekly_plan,
+            enable_server_daily_questions=self.enable_server_daily_questions,
         )
         self.journal_service = AthenaDailyJournalService(
             db=db, now_provider=self.now_provider, gateway=self.gateway
@@ -228,6 +235,10 @@ class ClinicalAutomationService:
         )
         if resolved_type == AutomationJobType.POST_PRIMARY_INIT:
             return f"{POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX}{clean_cycle}"
+        if resolved_type == AutomationJobType.FIRST_PLANNED_QUESTION:
+            return f"first_planned_q_{clean_cycle}"
+        if resolved_type == AutomationJobType.DAILY_PLANNED_QUESTION:
+            return f"athena_daily_pulse_{clean_cycle}_w1_d2"
         if resolved_type == AutomationJobType.DAILY_JOURNAL_CLOSURE:
             return f"athena_daily_journal_{clean_cycle}_w1_d1"
         if resolved_type == AutomationJobType.WELLNESS_DAILY:
@@ -319,6 +330,20 @@ class ClinicalAutomationService:
             if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
                 raise ConsiliumContextMissingError(
                     f"Cannot enqueue first planned question for cycle '{clean_cycle}': "
+                    "schedule anchor T0 has not been established yet."
+                )
+        elif resolved_type == AutomationJobType.DAILY_PLANNED_QUESTION:
+            if not (
+                self.primary_service.is_primary_consilium_completed(clean_cycle)
+                or self.primary_service.is_neo_consilium_activated(clean_cycle)
+            ):
+                raise ConsiliumContextMissingError(
+                    f"Cannot enqueue daily planned question for cycle '{clean_cycle}': "
+                    "manual Primary Consilium has not been completed yet."
+                )
+            if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
+                raise ConsiliumContextMissingError(
+                    f"Cannot enqueue daily planned question for cycle '{clean_cycle}': "
                     "schedule anchor T0 has not been established yet."
                 )
         elif resolved_type == AutomationJobType.DAILY_JOURNAL_CLOSURE:
@@ -514,6 +539,291 @@ class ClinicalAutomationService:
             commit=commit,
         )
 
+    def evaluate_daily_session_schedule(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Deterministically evaluates whether a new server-scheduled Athena daily session
+        can start for `cycle_id` at `as_of` (UTC).
+        Rules (C3-C3.B):
+        1. Cycle is active and associated with a valid patient_id.
+        2. Primary Consilium (or Neo activation) is completed and post-Primary initial
+           greeting / schedule anchor T0 is established.
+        3. Day 1 of Week 1 (`(1, 1)`) is handled exclusively by `first_planned_question`.
+        4. Current authoritative 24-hour window `[T0 + k*24h, T0 + (k+1)*24h)` has arrived (`k >= 1`).
+           Missed historical windows are NEVER backfilled.
+        5. An active `athena_weekly_plan` exists for `week_number = current_calendar_week`
+           (never auto-generates a new weekly plan here).
+        6. No outstanding `unanswered` routine question exists (`One Outstanding Routine Question`).
+        7. At least 24 hours (`>= 86400s`) have elapsed since the FIRST question of the
+           previous daily session (`prev_first_question_at_utc + 24h`). Patient reply times
+           and reactive clarifications (#2, #3) NEVER reset this 24-hour clock.
+        8. No daily session has already started in the current 24-hour window.
+        """
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return {"eligible": False, "reason": "empty_cycle_id"}
+
+        cycle = self.cycle_repo.get(clean_cycle)
+        if cycle is None or cycle.status != "active" or not cycle.patient_id or not cycle.patient_id.strip():
+            return {"eligible": False, "reason": "cycle_not_active"}
+
+        if not (
+            self.primary_service.is_primary_consilium_completed(clean_cycle)
+            or self.primary_service.is_neo_consilium_activated(clean_cycle)
+        ):
+            return {"eligible": False, "reason": "primary_consilium_not_completed"}
+
+        now_dt = as_of or self._now_utc()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+
+        anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(clean_cycle)
+        if anchor_dt is None or now_dt < anchor_dt:
+            return {"eligible": False, "reason": "schedule_anchor_not_established"}
+
+        if self.athena_service.find_existing_post_primary_initial_greeting(clean_cycle) is None:
+            return {"eligible": False, "reason": "initial_greeting_not_completed"}
+
+        elapsed_seconds = (now_dt - anchor_dt).total_seconds()
+        k = int(elapsed_seconds // 86400)
+        cal_week = (k // 7) + 1
+        cal_day = (k % 7) + 1
+        window_start_utc = anchor_dt + timedelta(days=k)
+        window_end_utc = anchor_dt + timedelta(days=k + 1)
+
+        if k < 1:
+            return {
+                "eligible": False,
+                "reason": "day_1_handled_by_first_planned_question",
+                "calendar_week": 1,
+                "calendar_day": 1,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+            }
+
+        from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
+
+        plan_svc = AthenaWeeklyPlanService(
+            db=self.db, gateway=self.gateway, now_provider=self.now_provider
+        )
+        active_plan = plan_svc.get_active_weekly_plan(clean_cycle, week_number=cal_week)
+        if active_plan is None:
+            return {
+                "eligible": False,
+                "reason": "missing_weekly_plan",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+            }
+
+        if self.athena_service.has_unanswered_routine_question(clean_cycle):
+            return {
+                "eligible": False,
+                "reason": "unanswered_routine_question",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+            }
+
+        idempotency_key = f"athena_daily_pulse_{clean_cycle}_w{cal_week}_d{cal_day}"
+        existing_turn = self.athena_service._find_existing_daily_session_turn(
+            cycle_id=clean_cycle,
+            sprint_number=cal_week,
+            sprint_day=cal_day,
+            auth_week=cal_week,
+            auth_day=cal_day,
+            as_of=now_dt,
+        )
+        if existing_turn is not None:
+            return {
+                "eligible": False,
+                "reason": "session_already_started_in_window",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+                "idempotency_key": idempotency_key,
+            }
+
+        prev_first_q_dt = plan_svc.get_latest_session_first_question_timestamp(
+            clean_cycle, before_or_at=now_dt
+        )
+        if prev_first_q_dt is not None and window_start_utc <= prev_first_q_dt < window_end_utc:
+            return {
+                "eligible": False,
+                "reason": "session_already_started_in_window",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+                "previous_first_question_at_utc": prev_first_q_dt.isoformat(),
+                "idempotency_key": idempotency_key,
+            }
+
+        min_next_session_dt = (
+            prev_first_q_dt + timedelta(hours=24)
+            if prev_first_q_dt is not None
+            else anchor_dt + timedelta(hours=24)
+        )
+        eligible_start_dt = max(window_start_utc, min_next_session_dt)
+
+        if eligible_start_dt >= window_end_utc:
+            return {
+                "eligible": False,
+                "reason": "cooldown_extends_past_current_window",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+                "previous_first_question_at_utc": prev_first_q_dt.isoformat() if prev_first_q_dt else None,
+                "eligible_start_utc": eligible_start_dt.isoformat(),
+                "idempotency_key": idempotency_key,
+            }
+
+        if now_dt < eligible_start_dt:
+            return {
+                "eligible": False,
+                "reason": "cooldown_24h_from_previous_first_question_not_elapsed",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+                "previous_first_question_at_utc": prev_first_q_dt.isoformat() if prev_first_q_dt else None,
+                "eligible_start_utc": eligible_start_dt.isoformat(),
+                "idempotency_key": idempotency_key,
+            }
+
+        if plan_svc.get_planned_questions_count_in_range(
+            clean_cycle, eligible_start_dt, window_end_utc
+        ) > 0:
+            return {
+                "eligible": False,
+                "reason": "session_already_started_in_window",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "window_start_utc": window_start_utc.isoformat(),
+                "window_end_utc": window_end_utc.isoformat(),
+                "previous_first_question_at_utc": prev_first_q_dt.isoformat() if prev_first_q_dt else None,
+                "eligible_start_utc": eligible_start_dt.isoformat(),
+                "idempotency_key": idempotency_key,
+            }
+
+        return {
+            "eligible": True,
+            "reason": "ready",
+            "calendar_week": cal_week,
+            "calendar_day": cal_day,
+            "window_start_utc": window_start_utc.isoformat(),
+            "window_end_utc": window_end_utc.isoformat(),
+            "previous_first_question_at_utc": prev_first_q_dt.isoformat() if prev_first_q_dt else None,
+            "eligible_start_utc": eligible_start_dt.isoformat(),
+            "idempotency_key": idempotency_key,
+        }
+
+    def enqueue_daily_planned_question(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        calendar_week: int,
+        calendar_day: int,
+        available_at_utc: Optional[datetime] = None,
+        max_attempts: int = DEFAULT_JOB_MAX_ATTEMPTS,
+        commit: bool = True,
+    ) -> Optional[AutomationJobRecord]:
+        """
+        Enqueues the server-scheduled daily question job (`daily_planned_question`)
+        for `(calendar_week, calendar_day)` using the shared deterministic daily key
+        `athena_daily_pulse_{cycle_id}_w{calendar_week}_d{calendar_day}`.
+        """
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return None
+        cycle = self.cycle_repo.get(clean_cycle)
+        if cycle is None or cycle.status != "active":
+            return None
+        effective_patient_id = (patient_id or cycle.patient_id or "").strip()
+        if not effective_patient_id:
+            return None
+        if not (
+            self.primary_service.is_primary_consilium_completed(clean_cycle)
+            or self.primary_service.is_neo_consilium_activated(clean_cycle)
+        ):
+            return None
+        if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
+            return None
+
+        eff_available = (available_at_utc or self._now_utc()).isoformat()
+        idempotency_key = f"athena_daily_pulse_{clean_cycle}_w{calendar_week}_d{calendar_day}"
+        job = self.enqueue_or_get_job(
+            patient_id=effective_patient_id,
+            cycle_id=clean_cycle,
+            job_type=AutomationJobType.DAILY_PLANNED_QUESTION,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+            next_attempt_at_utc=eff_available,
+            commit=commit,
+        )
+        # If an earlier manual enqueue in the same window was skipped temporarily
+        # (e.g. while awaiting answer or 24h cooldown) without creating a turn,
+        # and the window is now eligible, reopen it to PENDING.
+        if (
+            job is not None
+            and job.status == AutomationJobStatus.COMPLETED
+            and isinstance(job.result_metadata, dict)
+            and job.result_metadata.get("skipped") is True
+            and not job.result_metadata.get("reused_existing")
+        ):
+            sched = self.evaluate_daily_session_schedule(clean_cycle)
+            if (
+                sched.get("eligible") is True
+                and sched.get("calendar_week") == calendar_week
+                and sched.get("calendar_day") == calendar_day
+            ):
+                row = (
+                    self.db.query(ModelReport)
+                    .filter(ModelReport.report_id == job.job_id)
+                    .populate_existing()
+                    .first()
+                )
+                if row is not None:
+                    now_iso = self._now_utc().isoformat()
+                    content = dict(row.content or {})
+                    content["status"] = AutomationJobStatus.PENDING.value
+                    content["lease_owner_id"] = None
+                    content["lease_expires_at_utc"] = None
+                    content["next_attempt_at_utc"] = eff_available
+                    content["updated_at_utc"] = now_iso
+                    content["result_metadata"] = None
+                    stmt = (
+                        update(ModelReport)
+                        .where(ModelReport.report_id == row.report_id)
+                        .where(ModelReport.version == row.version)
+                        .values(content=content, version=int(row.version or 1) + 1)
+                    )
+                    res = self.db.execute(stmt)
+                    if commit:
+                        if res.rowcount == 1:
+                            self.db.commit()
+                        else:
+                            self.db.rollback()
+                    fresh = (
+                        self.db.query(ModelReport)
+                        .filter(ModelReport.report_id == row.report_id)
+                        .populate_existing()
+                        .first()
+                    )
+                    if fresh is not None:
+                        return self._row_to_job_record(fresh)
+        return job
+
     def enqueue_daily_journal_closure(
         self,
         *,
@@ -703,6 +1013,157 @@ class ClinicalAutomationService:
             max_attempts=max_attempts,
             next_attempt_at_utc=eff_available,
         )
+
+    def _mark_step_a_job_completed_via_manual_run(
+        self,
+        *,
+        cycle_id: str,
+        sprint_number: int,
+    ) -> Optional[AutomationJobRecord]:
+        """
+        If a `weekly_consilium_step_a` job for `(cycle_id, sprint_number)` exists in
+        `pending` or `retryable_failure` status and Step A has already been completed
+        (e.g. via manual `POST /api/v1/client/cascade/run-weekly`), marks the job
+        as `completed` so the background worker does not redundantly claim it.
+        """
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return None
+        step_a_key = f"weekly_consilium_step_a_{clean_cycle}_w{sprint_number}"
+        step_a_job = self.get_job(clean_cycle, AutomationJobType.WEEKLY_CONSILIUM_A, step_a_key)
+        if step_a_job is None:
+            return None
+        if step_a_job.status == AutomationJobStatus.COMPLETED:
+            return step_a_job
+        if step_a_job.status not in (
+            AutomationJobStatus.PENDING,
+            AutomationJobStatus.RETRYABLE_FAILURE,
+        ):
+            return step_a_job
+
+        row = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == step_a_job.job_id)
+            .populate_existing()
+            .first()
+        )
+        if row is None:
+            return step_a_job
+        content = dict(row.content or {})
+        if content.get("status") not in (
+            AutomationJobStatus.PENDING.value,
+            AutomationJobStatus.RETRYABLE_FAILURE.value,
+        ):
+            return self._row_to_job_record(row)
+
+        now_iso = self._now_utc().isoformat()
+        content["status"] = AutomationJobStatus.COMPLETED.value
+        content["lease_owner_id"] = None
+        content["lease_expires_at_utc"] = None
+        content["next_attempt_at_utc"] = None
+        content["updated_at_utc"] = now_iso
+        content["result_metadata"] = {
+            "reused_existing": True,
+            "sprint_id": f"sprint_{clean_cycle}_w{sprint_number}",
+            "sprint_number": sprint_number,
+            "completed_via": "manual_run_weekly",
+            "completed_at_utc": now_iso,
+        }
+        stmt = (
+            update(ModelReport)
+            .where(ModelReport.report_id == row.report_id)
+            .where(ModelReport.version == row.version)
+            .values(content=content, version=int(row.version or 1) + 1)
+        )
+        res = self.db.execute(stmt)
+        if res.rowcount == 1:
+            self.db.commit()
+        else:
+            self.db.rollback()
+        fresh = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == row.report_id)
+            .populate_existing()
+            .first()
+        )
+        return self._row_to_job_record(fresh) if fresh is not None else step_a_job
+
+    def enqueue_post_weekly_followups(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        sprint_number: int = 1,
+    ) -> Dict[str, Optional[AutomationJobRecord]]:
+        """
+        Coordinates post-Weekly Consilium follow-up automation (Step B -> Step C, plus
+        Stage 8A.2 Referral Document Generation when needed) after a manual or recovered
+        Weekly Consilium (Step A) run.
+        Fully idempotent across repeated manual calls, retries, and concurrent worker runs.
+        """
+        result: Dict[str, Optional[AutomationJobRecord]] = {
+            "step_a_job": None,
+            "step_b_job": None,
+            "step_c_job": None,
+            "referral_document_job": None,
+        }
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return result
+        cycle = self.cycle_repo.get(clean_cycle)
+        if cycle is None or cycle.status != "active":
+            return result
+        effective_patient_id = (patient_id or cycle.patient_id or "").strip()
+        if not effective_patient_id:
+            return result
+        if not self.primary_service.is_primary_consilium_completed(clean_cycle):
+            return result
+        if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
+            return result
+
+        sprint_id = f"sprint_{clean_cycle}_w{sprint_number}"
+        if self.weekly_service.recover_completed_response(clean_cycle, sprint_id=sprint_id) is None:
+            return result
+
+        result["step_a_job"] = self._mark_step_a_job_completed_via_manual_run(
+            cycle_id=clean_cycle,
+            sprint_number=sprint_number,
+        )
+
+        step_b_job = self.enqueue_weekly_consilium_b(
+            cycle_id=clean_cycle,
+            patient_id=effective_patient_id,
+            sprint_number=sprint_number,
+        )
+        result["step_b_job"] = step_b_job
+
+        from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
+
+        plan_svc = AthenaWeeklyPlanService(
+            db=self.db, gateway=self.gateway, now_provider=self.now_provider
+        )
+        has_next_plan = (
+            plan_svc.get_active_weekly_plan(clean_cycle, week_number=sprint_number + 1)
+            is not None
+        )
+        is_step_b_done = (
+            (step_b_job is not None and step_b_job.status == AutomationJobStatus.COMPLETED)
+            or has_next_plan
+        )
+        if is_step_b_done:
+            result["step_c_job"] = self.enqueue_weekly_consilium_c(
+                cycle_id=clean_cycle,
+                patient_id=effective_patient_id,
+                sprint_number=sprint_number,
+            )
+
+        if self.weekly_service.needs_referral_document_generation(clean_cycle):
+            result["referral_document_job"] = self.enqueue_referral_document_generation(
+                cycle_id=clean_cycle,
+                patient_id=effective_patient_id,
+            )
+
+        return result
 
     def enqueue_lab_revision(
         self,
@@ -1110,6 +1571,23 @@ class ClinicalAutomationService:
                         if q1_job is not None:
                             discovered.append(q1_job)
 
+            # Discover server-scheduled daily question session for Days 2-7 and Week 2+ (C3-C3.B)
+            if self.enable_server_daily_questions and self.enable_weekly_plan:
+                sched = self.evaluate_daily_session_schedule(
+                    cycle.cycle_id, as_of=self._now_utc()
+                )
+                if sched.get("eligible") is True:
+                    avail_dt = self._parse_iso_utc(sched.get("eligible_start_utc")) or self._now_utc()
+                    dq_job = self.enqueue_daily_planned_question(
+                        cycle_id=cycle.cycle_id,
+                        patient_id=cycle.patient_id,
+                        calendar_week=int(sched["calendar_week"]),
+                        calendar_day=int(sched["calendar_day"]),
+                        available_at_utc=avail_dt,
+                    )
+                    if dq_job is not None:
+                        discovered.append(dq_job)
+
             # Discover completed observation days requiring daily journal closure
             if should_discover_dj:
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
@@ -1180,9 +1658,15 @@ class ClinicalAutomationService:
                         step_a_key = f"weekly_consilium_step_a_{cycle.cycle_id}_w{n}"
                         step_a_job = self.get_job(cycle.cycle_id, AutomationJobType.WEEKLY_CONSILIUM_A, step_a_key)
 
+                        has_completed_step_a_reports = (
+                            self.weekly_service.recover_completed_response(
+                                cycle.cycle_id, sprint_id=f"sprint_{cycle.cycle_id}_w{n}"
+                            )
+                            is not None
+                        )
                         is_step_a_done = (
                             (step_a_job is not None and step_a_job.status == AutomationJobStatus.COMPLETED)
-                            or self.weekly_service.recover_completed_response(cycle.cycle_id, sprint_id=f"sprint_{cycle.cycle_id}_w{n}") is not None
+                            or has_completed_step_a_reports
                         )
 
                         if not is_step_a_done:
@@ -1197,6 +1681,19 @@ class ClinicalAutomationService:
                                     discovered.append(job)
                             break
                         else:
+                            if (
+                                has_completed_step_a_reports
+                                and step_a_job is not None
+                                and step_a_job.status in (
+                                    AutomationJobStatus.PENDING,
+                                    AutomationJobStatus.RETRYABLE_FAILURE,
+                                )
+                            ):
+                                self._mark_step_a_job_completed_via_manual_run(
+                                    cycle_id=cycle.cycle_id,
+                                    sprint_number=n,
+                                )
+
                             step_b_key = f"weekly_consilium_step_b_{cycle.cycle_id}_w{n}"
                             step_b_job = self.get_job(cycle.cycle_id, AutomationJobType.WEEKLY_CONSILIUM_B, step_b_key)
                             from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
@@ -1872,6 +2369,164 @@ class ClinicalAutomationService:
             "routine_question_status": response.routine_question_status,
         }
 
+    async def _execute_daily_planned_question(
+        self, job: AutomationJobRecord
+    ) -> Dict[str, Any]:
+        """
+        Executes C3-C3.B server-scheduled daily session start (`daily_planned_question`):
+        1. Validates patient/cycle ownership, active status, Primary/Neo completion, and anchor T0.
+        2. Yields if a cycle consilium coordination lock is active.
+        3. Parses `(calendar_week, calendar_day)` and verifies it matches the current
+           authoritative 24h window (never backfills expired past windows).
+        4. Verifies an active `athena_weekly_plan` exists for `calendar_week` (never auto-creates one).
+        5. Enforces One Outstanding Routine Question (`0` Gemini calls if an unanswered question exists).
+        6. Reuses existing daily session turn if legacy Flutter `AthenaTriggerService` or another
+           worker already started today's session (`0` Gemini calls).
+        7. Enforces `now_utc >= max(window_start_utc, prev_first_question_at_utc + 24h)`.
+        8. Invokes `AthenaChatService.handle_turn(event_type="daily_pulse")` with the shared
+           deterministic daily key `athena_daily_pulse_{cycle_id}_w{w}_d{d}`.
+        """
+        cycle = self.cycle_repo.get(job.cycle_id)
+        if cycle is None or cycle.patient_id != job.patient_id:
+            raise ConsiliumCycleNotFoundError(
+                f"Active cycle '{job.cycle_id}' not found for patient '{job.patient_id}'."
+            )
+        if cycle.status != "active":
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+                "cycle_status": cycle.status,
+            }
+
+        if not (
+            self.primary_service.is_primary_consilium_completed(job.cycle_id)
+            or self.primary_service.is_neo_consilium_activated(job.cycle_id)
+        ):
+            raise ConsiliumContextMissingError(
+                f"Cannot execute daily planned question for cycle '{job.cycle_id}': "
+                "manual Primary Consilium is not completed."
+            )
+
+        anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(job.cycle_id)
+        if anchor_dt is None:
+            raise ConsiliumContextMissingError(
+                f"Cannot execute daily planned question for cycle '{job.cycle_id}': "
+                "schedule anchor T0 has not been established yet."
+            )
+
+        active_consilium_lock = self.weekly_service._get_active_in_flight_lock(job.cycle_id)
+        if active_consilium_lock is not None:
+            lock_content = active_consilium_lock.content or {}
+            raise ConsiliumConcurrencyConflictError(
+                f"Consilium lease active for cycle '{job.cycle_id}' "
+                f"(until {lock_content.get('expires_at_utc')}); deferring daily planned question."
+            )
+
+        m = re.search(r"_w(\d+)_d(\d+)$", job.idempotency_key)
+        if not m:
+            raise ValueError(
+                f"Invalid daily planned question idempotency key format '{job.idempotency_key}'."
+            )
+        cal_week = int(m.group(1))
+        cal_day = int(m.group(2))
+
+        now_dt = self._now_utc()
+        auth_week, auth_day, _ = self.weekly_service.get_authoritative_calendar_schedule(
+            job.cycle_id, as_of=now_dt
+        )
+        if auth_week is None or auth_day is None:
+            return {
+                "skipped": True,
+                "reason": "schedule_anchor_not_established",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+            }
+
+        # Never backfill past expired calendar windows or execute future windows early
+        if (cal_week, cal_day) < (auth_week, auth_day):
+            return {
+                "skipped": True,
+                "reason": "stale_calendar_window_expired",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "current_calendar_week": auth_week,
+                "current_calendar_day": auth_day,
+            }
+        if (cal_week, cal_day) > (auth_week, auth_day):
+            return {
+                "skipped": True,
+                "reason": "future_calendar_window_not_reached",
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+                "current_calendar_week": auth_week,
+                "current_calendar_day": auth_day,
+            }
+
+        # Reuse if already executed by Flutter AthenaTriggerService or concurrent worker
+        existing_turn = self.athena_service._find_existing_daily_session_turn(
+            cycle_id=job.cycle_id,
+            sprint_number=cal_week,
+            sprint_day=cal_day,
+            auth_week=auth_week,
+            auth_day=auth_day,
+            as_of=now_dt,
+        )
+        if existing_turn is not None:
+            return {
+                "reused_existing": True,
+                "message_id": existing_turn.message_id,
+                "question_id": existing_turn.question_id,
+                "routine_question_status": existing_turn.routine_question_status,
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+            }
+
+        # Verify all C3-C3.B scheduling invariants (weekly plan, unanswered question, 24h from prev first question)
+        sched = self.evaluate_daily_session_schedule(job.cycle_id, as_of=now_dt)
+        if not sched.get("eligible"):
+            reason = str(sched.get("reason") or "not_eligible")
+            if reason == "session_already_started_in_window":
+                return {
+                    "reused_existing": True,
+                    "skipped": True,
+                    "reason": reason,
+                    "calendar_week": cal_week,
+                    "calendar_day": cal_day,
+                }
+            return {
+                "skipped": True,
+                "reason": reason,
+                "calendar_week": cal_week,
+                "calendar_day": cal_day,
+            }
+
+        try:
+            response = await self.athena_service.handle_turn(
+                patient_id=job.patient_id,
+                cycle_id=job.cycle_id,
+                request=AthenaChatRequest(
+                    message="",
+                    event_type="daily_pulse",
+                    sprint_number=cal_week,
+                    sprint_day=cal_day,
+                    idempotency_key=job.idempotency_key,
+                ),
+            )
+        except ConsiliumCycleInactiveError:
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+            }
+
+        return {
+            "reused_existing": False,
+            "message_id": response.message_id,
+            "question_id": response.question_id,
+            "routine_question_status": response.routine_question_status,
+            "calendar_week": cal_week,
+            "calendar_day": cal_day,
+        }
+
     async def _execute_daily_journal_closure(
         self, job: AutomationJobRecord
     ) -> Dict[str, Any]:
@@ -2449,6 +3104,12 @@ class ClinicalAutomationService:
                     lease_owner_id,
                     lambda: self._execute_first_planned_question(claimed),
                 )
+            elif claimed.job_type == AutomationJobType.DAILY_PLANNED_QUESTION:
+                result_meta = await self._execute_with_job_lease_renewal(
+                    claimed.job_id,
+                    lease_owner_id,
+                    lambda: self._execute_daily_planned_question(claimed),
+                )
             elif claimed.job_type == AutomationJobType.DAILY_JOURNAL_CLOSURE:
                 result_meta = await self._execute_with_job_lease_renewal(
                     claimed.job_id,
@@ -2581,6 +3242,7 @@ class ClinicalAutomationWorker:
         max_backoff_seconds: int = DEFAULT_MAX_BACKOFF_SECONDS,
         enable_daily_journal: bool = False,
         enable_weekly_plan: bool = False,
+        enable_server_daily_questions: bool = False,
         enable_wellness_daily: bool = False,
         enable_automatic_weekly: bool = False,
         enable_lab_revision: bool = False,
@@ -2595,6 +3257,7 @@ class ClinicalAutomationWorker:
         self.max_backoff_seconds = max_backoff_seconds
         self.enable_daily_journal = enable_daily_journal
         self.enable_weekly_plan = enable_weekly_plan
+        self.enable_server_daily_questions = enable_server_daily_questions
         self.enable_wellness_daily = enable_wellness_daily
         self.enable_automatic_weekly = enable_automatic_weekly
         self.enable_lab_revision = enable_lab_revision
@@ -2602,6 +3265,15 @@ class ClinicalAutomationWorker:
         self._wake_event: Optional[asyncio.Event] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task[None]] = None
+        self._tick_lock: Optional[asyncio.Lock] = None
+        self._tick_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_tick_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._tick_lock is None or self._tick_lock_loop is not loop:
+            self._tick_lock = asyncio.Lock()
+            self._tick_lock_loop = loop
+        return self._tick_lock
 
     @property
     def is_running(self) -> bool:
@@ -2620,26 +3292,28 @@ class ClinicalAutomationWorker:
         limit: int = 20,
     ) -> List[AutomationJobRecord]:
         """Executes a single deterministic polling and execution tick."""
-        with self.session_factory() as db:
-            service = ClinicalAutomationService(
-                db=db,
-                gateway=self.gateway_factory(),
-                now_provider=self.now_provider,
-                lease_ttl_seconds=self.lease_ttl_seconds,
-                lease_heartbeat_interval_seconds=self.lease_heartbeat_interval_seconds,
-                base_backoff_seconds=self.base_backoff_seconds,
-                max_backoff_seconds=self.max_backoff_seconds,
-                enable_daily_journal=self.enable_daily_journal,
-                enable_weekly_plan=self.enable_weekly_plan,
-                enable_wellness_daily=self.enable_wellness_daily,
-                enable_automatic_weekly=self.enable_automatic_weekly,
-                enable_lab_revision=self.enable_lab_revision,
-            )
-            return await service.process_due_jobs(
-                discover=discover,
-                discover_daily_journals=discover_daily_journals,
-                limit=limit,
-            )
+        async with self._get_tick_lock():
+            with self.session_factory() as db:
+                service = ClinicalAutomationService(
+                    db=db,
+                    gateway=self.gateway_factory(),
+                    now_provider=self.now_provider,
+                    lease_ttl_seconds=self.lease_ttl_seconds,
+                    lease_heartbeat_interval_seconds=self.lease_heartbeat_interval_seconds,
+                    base_backoff_seconds=self.base_backoff_seconds,
+                    max_backoff_seconds=self.max_backoff_seconds,
+                    enable_daily_journal=self.enable_daily_journal,
+                    enable_weekly_plan=self.enable_weekly_plan,
+                    enable_server_daily_questions=self.enable_server_daily_questions,
+                    enable_wellness_daily=self.enable_wellness_daily,
+                    enable_automatic_weekly=self.enable_automatic_weekly,
+                    enable_lab_revision=self.enable_lab_revision,
+                )
+                return await service.process_due_jobs(
+                    discover=discover,
+                    discover_daily_journals=discover_daily_journals,
+                    limit=limit,
+                )
 
     async def _run_loop(self) -> None:
         assert self._wake_event is not None

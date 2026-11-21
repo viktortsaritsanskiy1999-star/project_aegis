@@ -9,6 +9,7 @@ import '../services/auth/auth_session_manager.dart';
 import '../services/health_data_provider.dart';
 import '../services/sync/vitals_sync_queue.dart';
 import '../services/vault_service.dart';
+import '../services/vault_storage_service.dart';
 import 'upload_analysis_screen.dart';
 
 class SmartWatchImportScreen extends StatefulWidget {
@@ -60,6 +61,10 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
   bool _isEcgUploaded = false;
   bool _isEcgAnalyzing = false;
   bool _isLocalPersistenceFailed = false;
+  bool _isEcgStatusUncertain = false;
+  bool _serverEcgInProgress = false;
+  bool _isEcgMismatchBlocked = false;
+  PendingEcgOperation? _pendingEcgOp;
   String? _errorMessage;
   bool _isRetryable = false;
   XFile? _selectedImageFile;
@@ -71,7 +76,39 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
     if (widget.initialEcgFile != null) {
       _selectedImageFile = widget.initialEcgFile;
       _processSelectedEcgFile(widget.initialEcgFile!);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _restorePendingEcgStateIfAny();
+      });
     }
+  }
+
+  void _restorePendingEcgStateIfAny() {
+    try {
+      final vault = Provider.of<VaultService>(context, listen: false);
+      final pending = vault.getPendingEcgOperationForCycle(vault.consiliumCycleId);
+      if (pending != null && !_isEcgUploaded && !_isEcgAnalyzing) {
+        final bool isMismatch = pending.status == 'mismatch_blocked';
+        final bool isInFlight = pending.status == 'in_flight';
+        setState(() {
+          _pendingEcgOp = pending;
+          _isEcgStatusUncertain = !isMismatch;
+          _serverEcgInProgress = isInFlight;
+          _isEcgMismatchBlocked = isMismatch;
+          _isRetryable = false;
+          _ecgStatusText = isMismatch
+              ? "ECG key conflict — select file again"
+              : (isInFlight
+                  ? "ECG analysis in progress on server..."
+                  : "ECG status unconfirmed — check server");
+          _errorMessage = isMismatch
+              ? (pending.lastError ??
+                  'Previous ECG operation had an Idempotency-Key payload mismatch. Select an ECG image to start a new upload.')
+              : 'Previous ECG upload ("${pending.filename}") did not receive server confirmation before interruption. Tap "Check Server Status" to verify without re-uploading.';
+        });
+      }
+    } catch (_) {}
   }
 
   @override
@@ -258,15 +295,23 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
 
     setState(() {
       _isEcgAnalyzing = true;
+      _isEcgStatusUncertain = false;
+      _serverEcgInProgress = false;
       _ecgStatusText = "Analyzing ECG with server Vision...";
       _errorMessage = null;
       _isRetryable = false;
     });
 
+    VaultService? capturedVault;
+    String? capturedPatientId;
+    int capturedEpoch = 0;
+    PendingEcgOperation? activePendingOp;
+
     try {
       final client = widget.apiClient ?? context.read<AegisApiClient>();
       final authMgr = widget.authSessionManager ?? (mounted ? _tryReadAuthManager() : null);
       final vault = context.read<VaultService>();
+      capturedVault = vault;
 
       // 1. Client-side pre-validation
       final imageBytes = await image.readAsBytes();
@@ -307,24 +352,133 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
         }
       }
 
-      // 3. Capture patient session epoch before network call
-      final String? capturedPatientId = vault.activePatientId;
-      final int capturedEpoch = vault.sessionEpoch;
+      // 3. Capture patient session epoch & pre-upload ECG baseline before network call
+      capturedPatientId = vault.activePatientId;
+      capturedEpoch = vault.sessionEpoch;
+      final String? baselineCycleId = vault.consiliumCycleId;
+      final Map<String, dynamic>? latestRec = vault.latestEcgRecord;
+      final bool latestMatchesCycle = latestRec != null &&
+          (baselineCycleId == null ||
+              latestRec['cycle_id'] == null ||
+              latestRec['cycle_id'] == baselineCycleId);
+      final int baselineVersion = latestMatchesCycle
+          ? ((latestRec['intake_version'] as num?)?.toInt() ?? 0)
+          : 0;
+      final String? baselineCreatedAtUtc =
+          latestMatchesCycle ? latestRec['created_at_utc']?.toString() : null;
 
-      // 4. Dispatch upload to server
+      // Build EcgUploadFileItem first and compute SHA-256 of the EXACT bytes sent in the multipart request
       final ecgItem = EcgUploadFileItem(
         filename: filename,
         bytes: imageBytes,
       );
-      final response = await client.uploadEcgDocument(file: ecgItem);
+      final String fileSha256 = sha256BytesHex(ecgItem.bytes);
+      String? resolvedIdempotencyKey;
+
+      if (capturedPatientId != null && capturedPatientId.isNotEmpty) {
+        final existingPending = vault.getPendingEcgOperationForCycle(baselineCycleId);
+        // Block automatic reuse of a key that was rejected with idempotency_key_payload_mismatch
+        if (existingPending != null &&
+            existingPending.fileSha256 == fileSha256 &&
+            existingPending.status == 'mismatch_blocked') {
+          if (!mounted) return;
+          setState(() {
+            _isEcgAnalyzing = false;
+            _isEcgMismatchBlocked = true;
+            _isEcgStatusUncertain = false;
+            _isRetryable = false;
+            _ecgStatusText = "Idempotency-Key conflict blocked";
+            _errorMessage = existingPending.lastError ??
+                'Idempotency-Key payload mismatch detected. Automatic retry with the rejected key is blocked.';
+          });
+          return;
+        }
+
+        final bool canReuseExistingOperation = existingPending != null &&
+            existingPending.fileSha256 == fileSha256 &&
+            existingPending.status != 'mismatch_blocked';
+        final String nowIso = DateTime.now().toUtc().toIso8601String();
+        resolvedIdempotencyKey = (canReuseExistingOperation &&
+                existingPending.idempotencyKey != null &&
+                existingPending.idempotencyKey!.trim().isNotEmpty)
+            ? existingPending.idempotencyKey!.trim()
+            : 'ecg_idem_${AthenaChatRequest.generateUuidV4()}';
+
+        activePendingOp = PendingEcgOperation(
+          patientId: capturedPatientId,
+          cycleId: baselineCycleId,
+          operationId: canReuseExistingOperation
+              ? existingPending.operationId
+              : 'ecg_${fileSha256.substring(0, 16)}_${DateTime.now().toUtc().millisecondsSinceEpoch}',
+          idempotencyKey: resolvedIdempotencyKey,
+          fileSha256: fileSha256,
+          filename: filename,
+          baselineIntakeVersion: canReuseExistingOperation
+              ? existingPending.baselineIntakeVersion
+              : baselineVersion,
+          baselineCreatedAtUtc: canReuseExistingOperation
+              ? existingPending.baselineCreatedAtUtc
+              : baselineCreatedAtUtc,
+          status: 'in_flight',
+          startedAtUtc: canReuseExistingOperation
+              ? existingPending.startedAtUtc
+              : nowIso,
+          updatedAtUtc: nowIso,
+        );
+        _pendingEcgOp = activePendingOp;
+        _isEcgMismatchBlocked = false;
+        await vault.savePendingEcgOperation(
+          activePendingOp,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      } else {
+        resolvedIdempotencyKey = 'ecg_idem_${AthenaChatRequest.generateUuidV4()}';
+      }
 
       if (!mounted) return;
-
-      // 5. Patient session epoch fencing check
       if (vault.activePatientId != capturedPatientId || vault.sessionEpoch != capturedEpoch) {
         setState(() {
           _isEcgAnalyzing = false;
+          _errorMessage = "Patient session changed before upload. Upload aborted.";
+          _isRetryable = false;
+        });
+        return;
+      }
+
+      // 4. Dispatch upload to server with stable Idempotency-Key
+      final response = await client.uploadEcgDocument(
+        file: ecgItem,
+        idempotencyKey: resolvedIdempotencyKey,
+      );
+
+      if (!mounted) return;
+
+      // 5. Patient session epoch & response patientId fencing check
+      if (vault.activePatientId != capturedPatientId ||
+          vault.sessionEpoch != capturedEpoch ||
+          (capturedPatientId != null &&
+              response.patientId != null &&
+              response.patientId!.trim().isNotEmpty &&
+              response.patientId!.trim() != capturedPatientId)) {
+        setState(() {
+          _isEcgAnalyzing = false;
           _errorMessage = "Patient session changed during upload. Upload discarded.";
+          _isRetryable = false;
+        });
+        return;
+      }
+
+      // Reject cross-cycle ECG response if expected cycle was explicitly known
+      if (baselineCycleId != null &&
+          baselineCycleId.isNotEmpty &&
+          response.cycleId.isNotEmpty &&
+          response.cycleId != baselineCycleId) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _errorMessage =
+              "Received ECG response for a different medical cycle (${response.cycleId} vs $baselineCycleId). Discarded.";
           _isRetryable = false;
         });
         return;
@@ -334,6 +488,8 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
       final bool savedLocally = await vault.recordEcgIntake(
         response: response,
         localFilename: filename,
+        expectedPatientId: capturedPatientId,
+        expectedSessionEpoch: capturedEpoch,
       );
 
       if (!mounted) return;
@@ -354,6 +510,10 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
           _isEcgUploaded = true;
           _isEcgAnalyzing = false;
           _isLocalPersistenceFailed = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _isEcgMismatchBlocked = false;
+          _pendingEcgOp = null;
           _latestEcgResponse = response;
           _errorMessage = null;
           _isRetryable = false;
@@ -368,62 +528,211 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
           _isEcgUploaded = false;
           _isEcgAnalyzing = false;
           _isLocalPersistenceFailed = true;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
           _latestEcgResponse = response;
           _errorMessage = "ECG processed on server (v${response.intakeVersion}), but local secure vault save failed.";
           _isRetryable = false;
           _ecgStatusText = "Server OK, local save failed ⚠️";
         });
       }
+    } on AegisConflictException catch (conflict) {
+      if (capturedVault != null &&
+          activePendingOp != null &&
+          capturedVault.activePatientId == capturedPatientId &&
+          capturedVault.sessionEpoch == capturedEpoch) {
+        if (conflict.isEcgInFlight) {
+          final updated = activePendingOp.copyWith(
+            status: 'in_flight',
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            lastError: conflict.message,
+            errorCode: conflict.errorCode ?? 'ecg_in_flight',
+          );
+          _pendingEcgOp = updated;
+          await capturedVault.savePendingEcgOperation(
+            updated,
+            expectedPatientId: capturedPatientId,
+            expectedSessionEpoch: capturedEpoch,
+          );
+        } else if (conflict.isIdempotencyKeyPayloadMismatch) {
+          final updated = activePendingOp.copyWith(
+            status: 'mismatch_blocked',
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            lastError: conflict.message,
+            errorCode: conflict.errorCode ?? 'idempotency_key_payload_mismatch',
+          );
+          _pendingEcgOp = updated;
+          await capturedVault.savePendingEcgOperation(
+            updated,
+            expectedPatientId: capturedPatientId,
+            expectedSessionEpoch: capturedEpoch,
+          );
+        }
+      }
+      if (!mounted) return;
+      if (capturedVault != null &&
+          (capturedVault.activePatientId != capturedPatientId ||
+              capturedVault.sessionEpoch != capturedEpoch)) {
+        setState(() {
+          _isEcgAnalyzing = false;
+        });
+        return;
+      }
+      if (conflict.isEcgInFlight) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = true;
+          _isEcgMismatchBlocked = false;
+          _isRetryable = false;
+          _isLocalPersistenceFailed = false;
+          _ecgStatusText = "ECG analysis in progress on server...";
+          _errorMessage =
+              "ECG analysis is currently in progress on the server (${conflict.message}). Tap \"Check Server Status\" to verify completion without sending a duplicate request.";
+        });
+      } else if (conflict.isIdempotencyKeyPayloadMismatch) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _isEcgMismatchBlocked = true;
+          _isRetryable = false;
+          _isLocalPersistenceFailed = false;
+          _ecgStatusText = "Idempotency-Key conflict blocked";
+          _errorMessage =
+              "Idempotency-Key conflict (409): ${conflict.message}. Automatic retry with this key is blocked. Select the ECG file again to start a new operation.";
+        });
+      } else {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _isRetryable = false;
+          _isLocalPersistenceFailed = false;
+          _ecgStatusText = "Conflict (409)";
+          _errorMessage = "ECG conflict (409): ${conflict.message}";
+        });
+      }
     } on AegisValidationException catch (e) {
       if (!mounted) return;
       setState(() {
         _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = false;
         _errorMessage = e.message;
         _isRetryable = false;
         _isLocalPersistenceFailed = false;
         _ecgStatusText = "Invalid file. Select another image.";
       });
     } on AegisForbiddenException catch (e) {
+      if (capturedVault != null && capturedPatientId != null) {
+        await capturedVault.clearPendingEcgOperation(
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
       if (!mounted) return;
       setState(() {
         _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = false;
+        _pendingEcgOp = null;
         _errorMessage = "Access denied (403): ${e.message}";
         _isRetryable = false;
         _isLocalPersistenceFailed = false;
         _ecgStatusText = "Access denied (403)";
       });
     } on AegisAuthException {
+      if (capturedVault != null && capturedPatientId != null) {
+        await capturedVault.clearPendingEcgOperation(
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
       if (!mounted) return;
       setState(() {
         _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = false;
+        _pendingEcgOp = null;
         _errorMessage = "Authentication failed (401). Please pair your device.";
         _isRetryable = false;
         _isLocalPersistenceFailed = false;
         _ecgStatusText = "Unauthorized (401)";
       });
     } on AegisTimeoutException catch (e) {
+      if (capturedVault != null &&
+          activePendingOp != null &&
+          capturedVault.activePatientId == capturedPatientId &&
+          capturedVault.sessionEpoch == capturedEpoch) {
+        final updated = activePendingOp.copyWith(
+          status: 'uncertain_timeout',
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          lastError: e.message,
+        );
+        _pendingEcgOp = updated;
+        await capturedVault.savePendingEcgOperation(
+          updated,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
       if (!mounted) return;
+      if (capturedVault != null &&
+          (capturedVault.activePatientId != capturedPatientId ||
+              capturedVault.sessionEpoch != capturedEpoch)) {
+        setState(() {
+          _isEcgAnalyzing = false;
+        });
+        return;
+      }
       setState(() {
         _isEcgAnalyzing = false;
-        _errorMessage = "Upload timed out: ${e.message}. Selected image is preserved.";
+        _isEcgStatusUncertain = true;
+        _errorMessage =
+            "Upload timed out: ${e.message}. Server processing status is unconfirmed — tap \"Check Server Status\" first to avoid duplicate processing. Selected image is preserved.";
         _isRetryable = true;
         _isLocalPersistenceFailed = false;
-        _ecgStatusText = "Timeout. Tap Retry Upload.";
+        _ecgStatusText = "Timeout — status unconfirmed.";
       });
     } on AegisNetworkException catch (e) {
+      if (capturedVault != null &&
+          activePendingOp != null &&
+          capturedVault.activePatientId == capturedPatientId &&
+          capturedVault.sessionEpoch == capturedEpoch) {
+        final updated = activePendingOp.copyWith(
+          status: 'uncertain_timeout',
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          lastError: e.message,
+        );
+        _pendingEcgOp = updated;
+        await capturedVault.savePendingEcgOperation(
+          updated,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
       if (!mounted) return;
+      if (capturedVault != null &&
+          (capturedVault.activePatientId != capturedPatientId ||
+              capturedVault.sessionEpoch != capturedEpoch)) {
+        setState(() {
+          _isEcgAnalyzing = false;
+        });
+        return;
+      }
       setState(() {
         _isEcgAnalyzing = false;
-        _errorMessage = "Network connection failed: ${e.message}. Selected image is preserved.";
+        _isEcgStatusUncertain = true;
+        _errorMessage =
+            "Network connection failed: ${e.message}. Server status is unconfirmed — tap \"Check Server Status\" before retrying. Selected image is preserved.";
         _isRetryable = true;
         _isLocalPersistenceFailed = false;
-        _ecgStatusText = "Offline / Connection error.";
+        _ecgStatusText = "Offline — status unconfirmed.";
       });
     } on AegisServerException catch (e) {
       if (!mounted) return;
       final retryable = e.statusCode == 502 || e.statusCode == 503 || e.statusCode == 504;
       setState(() {
         _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = retryable;
         _errorMessage = "Server error (${e.statusCode}): ${e.message}";
         _isRetryable = retryable;
         _isLocalPersistenceFailed = false;
@@ -433,6 +742,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
       if (!mounted) return;
       setState(() {
         _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = true;
         _errorMessage = "ECG upload error: $e";
         _isRetryable = true;
         _isLocalPersistenceFailed = false;
@@ -440,6 +750,370 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
       });
     }
   }
+
+  /// Read-only status check via GET /cascade/ecg/latest (0 POST calls).
+  /// Strictly validates patientId, sessionEpoch, cycleId, imageHash / idempotencyKey, and baselineVersion
+  /// so a previous ECG or another patient's/cycle's ECG is NEVER mistaken for the new upload.
+  Future<void> _checkEcgStatusFromServer() async {
+    if (_isEcgAnalyzing) return;
+
+    final client = widget.apiClient ?? context.read<AegisApiClient>();
+    final vault = context.read<VaultService>();
+    final authMgr = widget.authSessionManager ?? (mounted ? _tryReadAuthManager() : null);
+
+    final String? capturedPatientId = vault.activePatientId;
+    final int capturedEpoch = vault.sessionEpoch;
+    final PendingEcgOperation? pendingOp =
+        _pendingEcgOp ?? vault.getPendingEcgOperationForCycle(vault.consiliumCycleId);
+    final String? expectedCycleId = pendingOp?.cycleId ?? vault.consiliumCycleId;
+    final int baselineVersion = pendingOp?.baselineIntakeVersion ?? 0;
+    final String? expectedFileSha256 = pendingOp?.fileSha256;
+    final String? expectedIdemKey = pendingOp?.idempotencyKey;
+
+    setState(() {
+      _isEcgAnalyzing = true;
+      _ecgStatusText = "Checking ECG status on server...";
+      _errorMessage = null;
+    });
+
+    try {
+      // Soft pre-check on /cascade/status if supported by server to verify patient & active cycle
+      try {
+        final cascadeStatus = await client.getCascadeStatus();
+        if (!mounted) return;
+        if (vault.activePatientId != capturedPatientId ||
+            vault.sessionEpoch != capturedEpoch ||
+            (authMgr != null &&
+                capturedPatientId != null &&
+                authMgr.confirmedAttributionPatientId != capturedPatientId)) {
+          setState(() {
+            _isEcgAnalyzing = false;
+            _errorMessage = "Patient session changed during ECG status check. Aborted.";
+          });
+          return;
+        }
+        final statusPid = cascadeStatus.patientId.trim();
+        if (capturedPatientId != null &&
+            statusPid.isNotEmpty &&
+            statusPid != capturedPatientId) {
+          setState(() {
+            _isEcgAnalyzing = false;
+            _isEcgStatusUncertain = true;
+            _errorMessage = "Server status belongs to a different patient. Discarded.";
+          });
+          return;
+        }
+        if (expectedCycleId != null &&
+            expectedCycleId.isNotEmpty &&
+            cascadeStatus.hasActiveCycle &&
+            cascadeStatus.activeCycleId != null &&
+            cascadeStatus.activeCycleId != expectedCycleId) {
+          setState(() {
+            _isEcgAnalyzing = false;
+            _isEcgStatusUncertain = true;
+            _serverEcgInProgress = false;
+            _isRetryable = false;
+            _ecgStatusText = "Active cycle changed";
+            _errorMessage =
+                "Active medical cycle changed (${cascadeStatus.activeCycleId} vs $expectedCycleId). Previous cycle ECG cannot be applied.";
+          });
+          return;
+        }
+        if (cascadeStatus.isEcgInFlight) {
+          final String? inFlightHash = cascadeStatus.inFlightEcgImageHash?.trim();
+          final String? inFlightIdem = cascadeStatus.inFlightEcgIdempotencyKey?.trim();
+          final bool matchesInFlight = (expectedFileSha256 == null ||
+                  inFlightHash == null ||
+                  inFlightHash.isEmpty ||
+                  inFlightHash == expectedFileSha256) ||
+              (expectedIdemKey != null &&
+                  inFlightIdem != null &&
+                  inFlightIdem.isNotEmpty &&
+                  inFlightIdem == expectedIdemKey);
+          if (matchesInFlight) {
+            if (pendingOp != null && capturedPatientId != null) {
+              final updated = pendingOp.copyWith(
+                status: 'in_flight',
+                updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+              );
+              _pendingEcgOp = updated;
+              await vault.savePendingEcgOperation(
+                updated,
+                expectedPatientId: capturedPatientId,
+                expectedSessionEpoch: capturedEpoch,
+              );
+            }
+            if (!mounted) return;
+            setState(() {
+              _isEcgAnalyzing = false;
+              _isEcgStatusUncertain = true;
+              _serverEcgInProgress = true;
+              _isRetryable = false;
+              _ecgStatusText = "ECG analysis in progress on server...";
+              _errorMessage =
+                  "Server Vision ECG analysis is still in progress. Do not re-upload yet.";
+            });
+            return;
+          }
+        }
+      } on AegisApiException {
+        // Optional soft check: proceed directly to GET /cascade/ecg/latest
+      }
+
+      final latestResponse = await client.getLatestEcg(
+        imageHash: expectedFileSha256,
+        idempotencyKey: expectedIdemKey,
+      );
+
+      if (!mounted) return;
+      if (vault.activePatientId != capturedPatientId ||
+          vault.sessionEpoch != capturedEpoch ||
+          (authMgr != null &&
+              capturedPatientId != null &&
+              authMgr.confirmedAttributionPatientId != capturedPatientId)) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _errorMessage = "Patient session changed during ECG status check. Discarded.";
+        });
+        return;
+      }
+
+      // Strict patient attribution check when server returns patient_id
+      if (capturedPatientId != null &&
+          latestResponse.patientId != null &&
+          latestResponse.patientId!.trim().isNotEmpty &&
+          latestResponse.patientId!.trim() != capturedPatientId) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _isRetryable = false;
+          _ecgStatusText = "Patient mismatch — discarded";
+          _errorMessage = "Server ECG belongs to a different patient session. Discarded.";
+        });
+        return;
+      }
+
+      // Strict cycle isolation: never accept an ECG from another cycle
+      if (expectedCycleId != null &&
+          expectedCycleId.isNotEmpty &&
+          latestResponse.cycleId.isNotEmpty &&
+          latestResponse.cycleId != expectedCycleId) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _isRetryable = false;
+          _ecgStatusText = "Cycle mismatch — status unconfirmed";
+          _errorMessage =
+              "Server ECG belongs to cycle ${latestResponse.cycleId}, not expected cycle $expectedCycleId. Discarded.";
+        });
+        return;
+      }
+
+      // Strict operation-level identity check (C2-D3.1 / C2-D3.3):
+      // Never accept an ECG with a higher intakeVersion if its image_hash or idempotency_key
+      // explicitly conflicts with the pending operation!
+      final String? respImageHash = latestResponse.imageHash?.trim();
+      final String? respIdemKey = latestResponse.idempotencyKey?.trim();
+      final bool hasServerImageHash = respImageHash != null && respImageHash.isNotEmpty;
+      final bool hasServerIdemKey = respIdemKey != null && respIdemKey.isNotEmpty;
+
+      if (expectedFileSha256 != null &&
+          expectedFileSha256.isNotEmpty &&
+          hasServerImageHash &&
+          respImageHash != expectedFileSha256) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _ecgStatusText = "ECG hash mismatch — not this ECG";
+          _errorMessage =
+              "Latest ECG on server (v${latestResponse.intakeVersion}) has a different image hash than the pending ECG upload. Refusing to mark this ECG as completed.";
+        });
+        return;
+      }
+
+      if (expectedIdemKey != null &&
+          expectedIdemKey.isNotEmpty &&
+          hasServerIdemKey &&
+          respIdemKey != expectedIdemKey &&
+          (!hasServerImageHash || respImageHash != expectedFileSha256)) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _ecgStatusText = "ECG operation mismatch — not confirmed";
+          _errorMessage =
+              "Latest ECG on server belongs to a different operation key. Refusing to mark this ECG as completed.";
+        });
+        return;
+      }
+
+      final bool verifiedByHashOrKey = (expectedFileSha256 != null &&
+              expectedFileSha256.isNotEmpty &&
+              hasServerImageHash &&
+              respImageHash == expectedFileSha256) ||
+          (expectedIdemKey != null &&
+              expectedIdemKey.isNotEmpty &&
+              hasServerIdemKey &&
+              respIdemKey == expectedIdemKey);
+
+      // Strict non-falsification guard when server response lacks explicit image_hash/idempotency_key:
+      // An existing ECG with intakeVersion <= pre-upload baselineVersion does NOT prove the new upload succeeded.
+      if (!verifiedByHashOrKey && latestResponse.intakeVersion <= baselineVersion) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _ecgStatusText = "ECG status unknown — not confirmed yet";
+          _errorMessage =
+              "No newer ECG version found on server (latest v${latestResponse.intakeVersion}, pre-upload v$baselineVersion). Processing may still be in progress or failed; no automatic retry performed.";
+        });
+        return;
+      }
+
+      final bool saved = await vault.recordEcgIntake(
+        response: latestResponse,
+        localFilename: _selectedImageFile?.name ?? pendingOp?.filename,
+        expectedPatientId: capturedPatientId,
+        expectedSessionEpoch: capturedEpoch,
+      );
+
+      if (!mounted) return;
+      if (vault.activePatientId != capturedPatientId || vault.sessionEpoch != capturedEpoch) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _errorMessage = "Patient session changed during ECG persistence. Discarded.";
+        });
+        return;
+      }
+
+      if (saved) {
+        setState(() {
+          _isEcgUploaded = true;
+          _isEcgAnalyzing = false;
+          _isLocalPersistenceFailed = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _isEcgMismatchBlocked = false;
+          _pendingEcgOp = null;
+          _latestEcgResponse = latestResponse;
+          _errorMessage = null;
+          _isRetryable = false;
+          if (latestResponse.isUnreadable || latestResponse.isPoorQuality) {
+            _ecgStatusText = "ECG recorded (${latestResponse.qualityDisplay}) ⚠️";
+          } else {
+            _ecgStatusText = "ECG recorded on server (v${latestResponse.intakeVersion}) ✓";
+          }
+        });
+      } else {
+        setState(() {
+          _isEcgUploaded = false;
+          _isEcgAnalyzing = false;
+          _isLocalPersistenceFailed = true;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _latestEcgResponse = latestResponse;
+          _errorMessage =
+              "ECG confirmed on server (v${latestResponse.intakeVersion}), but local secure vault save failed.";
+          _ecgStatusText = "Server OK, local save failed ⚠️";
+        });
+      }
+    } on AegisConflictException catch (conflict) {
+      if (conflict.isEcgInFlight && pendingOp != null && capturedPatientId != null) {
+        final updated = pendingOp.copyWith(
+          status: 'in_flight',
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          lastError: conflict.message,
+          errorCode: 'ecg_in_flight',
+        );
+        _pendingEcgOp = updated;
+        await vault.savePendingEcgOperation(
+          updated,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = true;
+        _serverEcgInProgress = conflict.isEcgInFlight;
+        _isRetryable = false;
+        _ecgStatusText = conflict.isEcgInFlight
+            ? "ECG analysis in progress on server..."
+            : "Conflict (409)";
+        _errorMessage = conflict.isEcgInFlight
+            ? "Server Vision ECG analysis is still in progress (${conflict.message}). Do not re-upload yet."
+            : "ECG status conflict (409): ${conflict.message}";
+      });
+    } on AegisForbiddenException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = false;
+        _errorMessage = "Access denied (403): ${e.message}";
+      });
+    } on AegisAuthException {
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = false;
+        _errorMessage = "Authentication failed (401). Please pair your device.";
+      });
+    } on AegisNetworkException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = true;
+        _ecgStatusText = "Offline — ECG status unknown";
+        _errorMessage =
+            "Network error while checking ECG status: ${e.message}. No automatic retry performed.";
+      });
+    } on AegisTimeoutException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = true;
+        _ecgStatusText = "Timeout — ECG status unknown";
+        _errorMessage =
+            "Timed out checking ECG status: ${e.message}. No automatic retry performed.";
+      });
+    } on AegisApiException catch (e) {
+      if (!mounted) return;
+      if (e.statusCode == 404) {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _isRetryable = _selectedImageFile != null && !_isEcgMismatchBlocked;
+          _ecgStatusText = "ECG status unknown on server";
+          _errorMessage =
+              "No completed ECG found on server yet (404). Analysis may still be running or the upload did not reach the server; no automatic retry performed.";
+        });
+      } else {
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = true;
+          _serverEcgInProgress = false;
+          _errorMessage = "Could not verify ECG status on server: ${e.message}.";
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isEcgAnalyzing = false;
+        _isEcgStatusUncertain = true;
+        _serverEcgInProgress = false;
+        _errorMessage = "ECG status check error: $e";
+      });
+    }
+  }
+
+  @visibleForTesting
+  Future<void> checkEcgStatusFromServerForTesting() => _checkEcgStatusFromServer();
+
+  @visibleForTesting
+  Future<void> processSelectedEcgFileForTesting(XFile image) => _processSelectedEcgFile(image);
 
   Future<void> _recoverLatestEcg() async {
     if (_isEcgAnalyzing) return;
@@ -723,12 +1397,33 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen> {
                 ),
               ],
 
-              // RETRY BUTTON (ONLY FOR NETWORK/TIMEOUT/SERVER ERRORS - NEVER FOR LOCAL PERSISTENCE ERROR)
-              if (_errorMessage != null && _isRetryable && !_isEcgAnalyzing && _selectedImageFile != null) ...[
+              // STATUS CHECK BUTTON (SAFE READ-ONLY VERIFICATION AFTER TIMEOUT/INTERRUPTION - 0 POST CALLS)
+              if (_isEcgStatusUncertain && !_isEcgAnalyzing && !_isLocalPersistenceFailed) ...[
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerLeft,
                   child: TextButton.icon(
+                    key: const Key('ecg_check_status_btn'),
+                    style: TextButton.styleFrom(foregroundColor: Colors.cyanAccent),
+                    onPressed: _checkEcgStatusFromServer,
+                    icon: const Icon(Icons.fact_check_outlined, size: 16),
+                    label: const Text("Check Server Status", style: TextStyle(fontSize: 13)),
+                  ),
+                ),
+              ],
+
+              // RETRY BUTTON (ONLY FOR NETWORK/TIMEOUT/SERVER ERRORS - NEVER FOR LOCAL PERSISTENCE, IN-FLIGHT OR MISMATCH)
+              if (_errorMessage != null &&
+                  _isRetryable &&
+                  !_serverEcgInProgress &&
+                  !_isEcgMismatchBlocked &&
+                  !_isEcgAnalyzing &&
+                  _selectedImageFile != null) ...[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('ecg_retry_upload_btn'),
                     style: TextButton.styleFrom(foregroundColor: Colors.blueAccent),
                     onPressed: () => _processSelectedEcgFile(_selectedImageFile!),
                     icon: const Icon(Icons.refresh, size: 16),

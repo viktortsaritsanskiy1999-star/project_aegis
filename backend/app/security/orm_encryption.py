@@ -29,6 +29,11 @@ NON_MEDICAL_LOCK_REPORT_TYPES: FrozenSet[str] = frozenset({
     "primary_consilium_in_flight_lock",
     "weekly_consilium_in_flight_lock",
     "lab_revision_in_flight_lock",
+    "mode2_vitals_in_flight_lock",
+    "anamnesis_m1_in_flight_lock",
+    "athena_chat_in_flight_lock",
+    "ecg_vision_in_flight_lock",
+    "lab_ocr_in_flight_lock",
 })
 AUTOMATION_JOB_REPORT_PREFIX: str = "auto_job_"
 

@@ -3,24 +3,24 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-from app.config import settings
+from app.config import BACKEND_ROOT, resolve_sqlite_path, settings
 
 logger = logging.getLogger("aegis.backup")
 
 
-from urllib.parse import unquote
-
-
 def get_sqlite_path(database_url: str) -> Optional[Path]:
-    """Extracts the local file path from a SQLAlchemy SQLite connection URL."""
-    if not database_url.startswith("sqlite:"):
-        return None
-    # Strip sqlite:/// prefix and unquote URL-encoded Windows separators (%3A, %5C)
-    clean_url = unquote(database_url.replace("sqlite:///", "", 1))
-    if not clean_url or clean_url == ":memory:" or ":memory:" in clean_url:
-        return None
-    return Path(clean_url).resolve()
+    """
+    Extracts and resolves the local file path from a SQLAlchemy SQLite connection URL.
+    Relative paths are resolved deterministically against `BACKEND_ROOT`, never `os.getcwd()`.
+    """
+    return resolve_sqlite_path(database_url)
 
+
+def _resolve_explicit_db_path(db_path: Path | str) -> Path:
+    candidate = Path(db_path)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (BACKEND_ROOT / candidate).resolve()
 
 
 def create_sqlite_backup(
@@ -37,7 +37,7 @@ def create_sqlite_backup(
             raise ValueError(f"Cannot perform SQLite backup on non-file database URL: {settings.database_url}")
         src_path = extracted
     else:
-        src_path = Path(source_db_path).resolve()
+        src_path = _resolve_explicit_db_path(source_db_path)
 
     if not src_path.exists():
         raise FileNotFoundError(f"Source database file not found: {src_path}")
@@ -89,7 +89,7 @@ def restore_sqlite_backup(
             raise ValueError("Target database path must be specified for non-file database URL.")
         dst_path = extracted
     else:
-        dst_path = Path(target_db_path).resolve()
+        dst_path = _resolve_explicit_db_path(target_db_path)
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
 

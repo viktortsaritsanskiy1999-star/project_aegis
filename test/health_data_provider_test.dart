@@ -5,8 +5,6 @@ import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/services/time_service.dart';
-import 'package:aegis_health/services/athena_trigger_service.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -125,8 +123,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     // Dispatch pulse via HealthDataProvider

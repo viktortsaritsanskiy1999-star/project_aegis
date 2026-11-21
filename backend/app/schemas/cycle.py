@@ -40,6 +40,7 @@ class StartNeoReassessmentResponse(BaseModel):
     status: str = Field(default="pending_reassessment", description="Current status of the new cycle")
     reassessment_status: str = Field(default="pending_reassessment", description="Sub-status for reassessment intake")
     is_pending_reassessment: bool = Field(default=True, description="Flag indicating cycle is in pending reassessment")
+    draft_version: int = Field(default=0, description="Current server anamnesis draft version for the reassessment cycle")
     created_at_utc: str = Field(..., description="Authoritative ISO UTC timestamp of transition")
     message: str = Field(default="Neo reassessment cycle successfully provisioned and linked to previous cycle.")
 

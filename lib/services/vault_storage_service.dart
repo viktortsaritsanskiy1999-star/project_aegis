@@ -15,10 +15,13 @@ enum LegacyVaultStatus {
   quarantined,
 }
 
-/// Computes the standard NIST FIPS 180-4 SHA-256 hash in pure Dart.
+/// Computes the standard NIST FIPS 180-4 SHA-256 hash of UTF-8 text in pure Dart.
 /// Zero external runtime dependencies.
-String sha256Hex(String input) {
-  final bytes = utf8.encode(input);
+String sha256Hex(String input) => sha256BytesHex(utf8.encode(input));
+
+/// Computes the standard NIST FIPS 180-4 SHA-256 hash of arbitrary bytes in pure Dart.
+/// Zero external runtime dependencies.
+String sha256BytesHex(List<int> bytes) {
   final bitLength = bytes.length * 8;
 
   // Pre-processing (padding):

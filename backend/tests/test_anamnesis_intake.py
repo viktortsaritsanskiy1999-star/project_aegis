@@ -772,11 +772,32 @@ async def test_concurrent_identical_intake_across_independent_sessions(db_sessio
         worker_session_1.close()
         worker_session_2.close()
 
-    # Both workers must succeed with intake_version=1
+    # Under C2-B.1 cross-process SQLite lease:
+    # - Worker 1 acquires the lease, invokes Gemini Flash strictly once, and commits intake_version=1.
+    # - Worker 2 observes the active in-flight lease and fails fast with ConsiliumConcurrencyConflictError
+    #   (ConsiliumM1InFlightError, code='m1_in_flight') without invoking Gemini a second time.
+    # - Subsequent replay after Worker 1 commits returns intake_version=1 with 0 extra Gemini calls.
     successes = [r for r in results if not isinstance(r, Exception)]
-    assert len(successes) == 2, f"Expected 2 successful responses, got: {results!r}"
+    in_flight_conflicts = [r for r in results if isinstance(r, ConsiliumConcurrencyConflictError)]
+    assert len(successes) == 1, f"Expected 1 winning response, got: {results!r}"
+    assert len(in_flight_conflicts) == 1, f"Expected 1 in-flight conflict, got: {results!r}"
     assert successes[0].intake_version == 1
-    assert successes[1].intake_version == 1
+    assert len(recorded_calls) == 1
+
+    # Verify post-completion idempotent replay from independent worker session makes 0 extra Gemini calls
+    replay_session = Session(bind=engine_bind, autocommit=False, autoflush=False)
+    try:
+        replay_worker = PrimaryConsiliumService(
+            db=replay_session,
+            gateway=shared_gateway,
+            lock_registry={},
+        )
+        replay_resp = await replay_worker.process_anamnesis_intake(cycle_id=active_cycle, answers=answers)
+        assert replay_resp.intake_version == 1
+        assert replay_resp.idempotent_replay is True
+        assert len(recorded_calls) == 1
+    finally:
+        replay_session.close()
 
     # Check DB via main session: strictly 1 raw report and 1 preparatory report
     db_session.expire_all()

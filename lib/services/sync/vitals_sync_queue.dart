@@ -126,6 +126,95 @@ class VitalsQueueItem {
   }
 }
 
+/// An immutable pending workout completion operation in the persistent sync queue.
+@immutable
+class PendingWorkoutFinishItem {
+  final String finishId;
+  final String? idempotencyKey;
+  final String? cycleId;
+  final String? patientId;
+  final String? sessionId;
+  final DateTime enqueuedAt;
+  final int retryCount;
+  final String? lastError;
+  final bool isQuarantined;
+
+  const PendingWorkoutFinishItem({
+    required this.finishId,
+    this.idempotencyKey,
+    this.cycleId,
+    this.patientId,
+    this.sessionId,
+    required this.enqueuedAt,
+    this.retryCount = 0,
+    this.lastError,
+    this.isQuarantined = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'finish_id': finishId,
+    'idempotency_key': idempotencyKey,
+    'cycle_id': cycleId,
+    'patient_id': patientId,
+    'session_id': sessionId,
+    'enqueued_at': enqueuedAt.toIso8601String(),
+    'retry_count': retryCount,
+    'last_error': lastError,
+    'is_quarantined': isQuarantined,
+  };
+
+  factory PendingWorkoutFinishItem.fromJson(Map<String, dynamic> json) {
+    final rawCycle = json['cycle_id']?.toString();
+    final cleanCycle = (rawCycle != null && rawCycle.trim().isNotEmpty) ? rawCycle.trim() : null;
+    final rawPatient = json['patient_id']?.toString();
+    final cleanPatient = (rawPatient != null && rawPatient.trim().isNotEmpty) ? rawPatient.trim() : null;
+    final rawSession = json['session_id']?.toString();
+    final cleanSession = (rawSession != null && rawSession.trim().isNotEmpty) ? rawSession.trim() : null;
+    final rawFinishId = json['finish_id']?.toString();
+    final resolvedFinishId = (rawFinishId != null && rawFinishId.trim().isNotEmpty)
+        ? rawFinishId.trim()
+        : 'wf_legacy_${cleanSession ?? cleanCycle ?? DateTime.now().microsecondsSinceEpoch}';
+    final rawIdem = json['idempotency_key']?.toString();
+    final resolvedIdem = (rawIdem != null && rawIdem.trim().isNotEmpty)
+        ? rawIdem.trim()
+        : (cleanCycle != null ? 'idem_wf_${cleanCycle}_${cleanSession ?? resolvedFinishId}' : null);
+    final parsedEnqueued = DateTime.tryParse(json['enqueued_at']?.toString() ?? '') ?? DateTime.now().toUtc();
+    return PendingWorkoutFinishItem(
+      finishId: resolvedFinishId,
+      idempotencyKey: resolvedIdem,
+      cycleId: cleanCycle,
+      patientId: cleanPatient,
+      sessionId: cleanSession,
+      enqueuedAt: parsedEnqueued,
+      retryCount: (json['retry_count'] as num?)?.toInt() ?? 0,
+      lastError: json['last_error']?.toString(),
+      isQuarantined: json['is_quarantined'] == true,
+    );
+  }
+
+  PendingWorkoutFinishItem copyWith({
+    String? idempotencyKey,
+    String? cycleId,
+    String? patientId,
+    String? sessionId,
+    int? retryCount,
+    String? lastError,
+    bool? isQuarantined,
+  }) {
+    return PendingWorkoutFinishItem(
+      finishId: finishId,
+      idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      cycleId: cycleId ?? this.cycleId,
+      patientId: patientId ?? this.patientId,
+      sessionId: sessionId ?? this.sessionId,
+      enqueuedAt: enqueuedAt,
+      retryCount: retryCount ?? this.retryCount,
+      lastError: lastError ?? this.lastError,
+      isQuarantined: isQuarantined ?? this.isQuarantined,
+    );
+  }
+}
+
 /// Persistent, resilient offline-first telemetry synchronization queue
 /// Backed by a single unified storage snapshot in SharedPreferences.
 class VitalsSyncQueue extends ChangeNotifier {
@@ -133,19 +222,26 @@ class VitalsSyncQueue extends ChangeNotifier {
   static const String _legacyPendingKey = 'aegis_vitals_sync_pending_v1';
   static const String _legacyQuarantineKey = 'aegis_vitals_sync_quarantine_v1';
 
+  /// Server cycle statuses that allow biometric measurement ingestion.
+  static bool isWritableVitalsCycleStatus(String? status) =>
+      status == 'active' || status == 'pending_reassessment';
+
   AegisApiClient _apiClient;
   AuthSessionManager? _authSessionManager;
   String? _activePatientId;
   bool _patientIsolationEnabled = false;
 
   String? _activeCycleId;
+  String? _activeCycleServerStatus;
   bool _isCycleConfirmedByServer = false;
   CycleResolutionStatus _cycleStatus = CycleResolutionStatus.idle;
   int _sessionGeneration = 0;
 
   final List<VitalsQueueItem> _pendingItems = [];
   final List<VitalsQueueItem> _quarantinedItems = [];
-  final List<Map<String, String>> _pendingWorkoutFinishes = [];
+  final List<PendingWorkoutFinishItem> _pendingWorkoutFinishes = [];
+  final List<PendingWorkoutFinishItem> _quarantinedWorkoutFinishes = [];
+  final Set<String> _completedWorkoutFinishKeys = <String>{};
 
   bool _isFlushing = false;
   bool _isPaused = false;
@@ -190,6 +286,19 @@ class VitalsSyncQueue extends ChangeNotifier {
   List<VitalsQueueItem> pendingItemsForPatient(String patientId) =>
       List.unmodifiable(_pendingItems.where((i) => i.patientId == patientId));
 
+  List<PendingWorkoutFinishItem> get pendingWorkoutFinishes =>
+      List.unmodifiable(_pendingWorkoutFinishes);
+  List<PendingWorkoutFinishItem> get quarantinedWorkoutFinishes =>
+      List.unmodifiable(_quarantinedWorkoutFinishes);
+  List<PendingWorkoutFinishItem> get activePatientPendingWorkoutFinishes =>
+      List.unmodifiable(
+        _pendingWorkoutFinishes.where(
+          (w) => !_patientIsolationEnabled || (_activePatientId != null && w.patientId == _activePatientId),
+        ),
+      );
+  List<PendingWorkoutFinishItem> pendingWorkoutFinishesForPatient(String patientId) =>
+      List.unmodifiable(_pendingWorkoutFinishes.where((w) => w.patientId == patientId));
+
   String? get activePatientId => _activePatientId;
   bool get isPatientIsolationEnabled => _patientIsolationEnabled;
   AuthSessionManager? get authSessionManager => _authSessionManager;
@@ -198,6 +307,7 @@ class VitalsSyncQueue extends ChangeNotifier {
   bool get paused => _isPaused;
   String? get pauseReason => _pauseReason;
   String? get activeCycleId => _activeCycleId;
+  String? get activeCycleServerStatus => _activeCycleServerStatus;
   CycleResolutionStatus get cycleStatus => _cycleStatus;
   bool get isAwaitingAuthorization => _cycleStatus == CycleResolutionStatus.awaitingAuthorization;
   bool get awaitingAuthorization => isAwaitingAuthorization;
@@ -221,6 +331,9 @@ class VitalsSyncQueue extends ChangeNotifier {
   Object? get initError => _initError;
   int get pendingCount => _pendingItems.length;
   int get quarantinedCount => _quarantinedItems.length;
+  int get pendingWorkoutFinishCount => _pendingWorkoutFinishes.length;
+  int get quarantinedWorkoutFinishCount => _quarantinedWorkoutFinishes.length;
+  bool get hasPendingWork => _pendingItems.isNotEmpty || _pendingWorkoutFinishes.isNotEmpty;
   bool get isSyncing => _isFlushing;
   bool get syncing => _isFlushing;
   bool get isPeriodicSyncRunning => _periodicSyncTimer != null && _periodicSyncTimer!.isActive;
@@ -508,7 +621,7 @@ class VitalsSyncQueue extends ChangeNotifier {
     });
   }
 
-  /// Moves any legacy pending items without `patient_id` into isolated quarantine.
+  /// Moves any legacy pending items or workout finishes without `patient_id` into isolated quarantine.
   /// Never deletes or automatically assigns legacy unassigned items to a patient.
   bool _quarantineLegacyUnassignedItemsLocked() {
     if (!_patientIsolationEnabled) return false;
@@ -533,7 +646,41 @@ class VitalsSyncQueue extends ChangeNotifier {
         ..clear()
         ..addAll(remaining);
     }
-    return moved;
+
+    bool movedFinishes = false;
+    final remainingFinishes = <PendingWorkoutFinishItem>[];
+    for (final finishItem in _pendingWorkoutFinishes) {
+      if (finishItem.patientId == null || finishItem.patientId!.trim().isEmpty) {
+        _quarantinedWorkoutFinishes.add(
+          finishItem.copyWith(
+            isQuarantined: true,
+            lastError: finishItem.lastError ??
+                'Quarantined: legacy workout finish without patient_id isolation binding',
+          ),
+        );
+        movedFinishes = true;
+      } else {
+        remainingFinishes.add(finishItem);
+      }
+    }
+    if (movedFinishes) {
+      _pendingWorkoutFinishes
+        ..clear()
+        ..addAll(remainingFinishes);
+    }
+
+    return moved || movedFinishes;
+  }
+
+  static String _workoutFinishDedupKey({
+    String? patientId,
+    String? cycleId,
+    String? sessionId,
+  }) {
+    final p = (patientId != null && patientId.trim().isNotEmpty) ? patientId.trim() : 'unassigned';
+    final s = (sessionId != null && sessionId.trim().isNotEmpty) ? sessionId.trim() : null;
+    final c = (cycleId != null && cycleId.trim().isNotEmpty) ? cycleId.trim() : 'unassigned';
+    return s != null ? 'wf_p:${p}_s:$s' : 'wf_p:${p}_c:$c';
   }
 
   /// Updates the underlying AegisApiClient (e.g. when auth token becomes available, refreshed, or switched).
@@ -752,7 +899,8 @@ class VitalsSyncQueue extends ChangeNotifier {
         return false;
       }
 
-      if (cycle.status == 'active') {
+      if (isWritableVitalsCycleStatus(cycle.status)) {
+        _activeCycleServerStatus = cycle.status;
         if (alreadyLocked) {
           if (_sessionGeneration != requestEpoch || !identical(_apiClient, client)) return false;
           await _resolveActiveCycleLocked(
@@ -786,10 +934,11 @@ class VitalsSyncQueue extends ChangeNotifier {
         _pauseReason = null;
         _lastSyncError = null;
         notifyListeners();
-        debugPrint('[VitalsSyncQueue] Active medical cycle resolved: ${cycle.cycleId}');
+        debugPrint('[VitalsSyncQueue] Writable medical cycle resolved: ${cycle.cycleId} (status: ${cycle.status})');
         return true;
       } else {
         if (_sessionGeneration != requestEpoch || !identical(_apiClient, client)) return false;
+        _activeCycleServerStatus = cycle.status;
         _isCycleConfirmedByServer = false;
         _cycleStatus = CycleResolutionStatus.noActiveCycle;
         _isPaused = true;
@@ -942,6 +1091,8 @@ class VitalsSyncQueue extends ChangeNotifier {
     final prevActiveCycleId = _activeCycleId;
     final prevPendingItems = List<VitalsQueueItem>.from(_pendingItems);
     final prevQuarantinedItems = List<VitalsQueueItem>.from(_quarantinedItems);
+    final prevPendingFinishes = List<PendingWorkoutFinishItem>.from(_pendingWorkoutFinishes);
+    final prevQuarantinedFinishes = List<PendingWorkoutFinishItem>.from(_quarantinedWorkoutFinishes);
     final prevIsPaused = _isPaused;
     final prevPauseReason = _pauseReason;
     final prevCycleStatus = _cycleStatus;
@@ -949,6 +1100,8 @@ class VitalsSyncQueue extends ChangeNotifier {
 
     final newlyBoundEventIds = <String>{};
     Map<String, VitalsQueueItem> prevItemsById = const {};
+    final newlyBoundFinishIds = <String>{};
+    Map<String, PendingWorkoutFinishItem> prevFinishesById = const {};
 
     bool modified = cleanId != _activeCycleId;
 
@@ -960,6 +1113,7 @@ class VitalsSyncQueue extends ChangeNotifier {
       }
 
       prevItemsById = {for (final item in _pendingItems) item.eventId: item};
+      prevFinishesById = {for (final w in _pendingWorkoutFinishes) w.finishId: w};
 
       _activeCycleId = cleanId;
 
@@ -990,6 +1144,21 @@ class VitalsSyncQueue extends ChangeNotifier {
           }
         }
 
+        for (int i = 0; i < _pendingWorkoutFinishes.length; i++) {
+          final finishItem = _pendingWorkoutFinishes[i];
+          final matchesPatient = !_patientIsolationEnabled ||
+              (_activePatientId != null && finishItem.patientId == _activePatientId);
+          if (finishItem.cycleId == null && matchesPatient) {
+            newlyBoundFinishIds.add(finishItem.finishId);
+            final newKey = 'idem_wf_${cleanId}_${finishItem.sessionId ?? finishItem.finishId}';
+            _pendingWorkoutFinishes[i] = finishItem.copyWith(
+              cycleId: cleanId,
+              idempotencyKey: newKey,
+            );
+            modified = true;
+          }
+        }
+
         if (_isPaused && (_pauseReason == null ||
             _pauseReason!.toLowerCase().contains('cycle') ||
             _pauseReason!.toLowerCase().contains('authoriz') ||
@@ -1010,7 +1179,12 @@ class VitalsSyncQueue extends ChangeNotifier {
           _isCycleConfirmedByServer = false;
           _cycleStatus = CycleResolutionStatus.idle;
         }
-        _rollbackTentativeCycleBindingsLocked(newlyBoundEventIds, prevItemsById);
+        _rollbackTentativeCycleBindingsLocked(
+          newlyBoundEventIds,
+          prevItemsById,
+          newlyBoundFinishIds: newlyBoundFinishIds,
+          prevFinishesById: prevFinishesById,
+        );
         notifyListeners();
         return;
       }
@@ -1026,7 +1200,12 @@ class VitalsSyncQueue extends ChangeNotifier {
           _isCycleConfirmedByServer = false;
           _cycleStatus = CycleResolutionStatus.idle;
         }
-        _rollbackTentativeCycleBindingsLocked(newlyBoundEventIds, prevItemsById);
+        _rollbackTentativeCycleBindingsLocked(
+          newlyBoundEventIds,
+          prevItemsById,
+          newlyBoundFinishIds: newlyBoundFinishIds,
+          prevFinishesById: prevFinishesById,
+        );
         try {
           await _persist();
         } catch (persistErr) {
@@ -1059,7 +1238,12 @@ class VitalsSyncQueue extends ChangeNotifier {
           _isCycleConfirmedByServer = false;
           _cycleStatus = CycleResolutionStatus.idle;
         }
-        _rollbackTentativeCycleBindingsLocked(newlyBoundEventIds, prevItemsById);
+        _rollbackTentativeCycleBindingsLocked(
+          newlyBoundEventIds,
+          prevItemsById,
+          newlyBoundFinishIds: newlyBoundFinishIds,
+          prevFinishesById: prevFinishesById,
+        );
         _lastSyncError ??= 'Cycle resolution failed during session transition: $e';
         _isPaused = true;
         _pauseReason ??= _lastSyncError;
@@ -1073,6 +1257,12 @@ class VitalsSyncQueue extends ChangeNotifier {
       _quarantinedItems
         ..clear()
         ..addAll(prevQuarantinedItems);
+      _pendingWorkoutFinishes
+        ..clear()
+        ..addAll(prevPendingFinishes);
+      _quarantinedWorkoutFinishes
+        ..clear()
+        ..addAll(prevQuarantinedFinishes);
       _isPaused = prevIsPaused;
       _pauseReason = prevPauseReason;
       _cycleStatus = prevCycleStatus;
@@ -1084,26 +1274,52 @@ class VitalsSyncQueue extends ChangeNotifier {
 
   void _rollbackTentativeCycleBindingsLocked(
     Set<String> newlyBoundEventIds,
-    Map<String, VitalsQueueItem> prevItemsById,
-  ) {
-    if (newlyBoundEventIds.isEmpty) return;
-    for (int i = 0; i < _pendingItems.length; i++) {
-      final currentItem = _pendingItems[i];
-      if (newlyBoundEventIds.contains(currentItem.eventId)) {
-        final original = prevItemsById[currentItem.eventId];
-        if (original != null) {
-          _pendingItems[i] = original;
-        } else {
-          final rawMeta = Map<String, dynamic>.from(currentItem.dto.rawMetadata ?? {});
-          rawMeta.remove('idempotency_key');
-          _pendingItems[i] = currentItem.copyWith(
-            cycleId: null,
-            idempotencyKey: null,
-            dto: currentItem.dto.copyWith(
+    Map<String, VitalsQueueItem> prevItemsById, {
+    Set<String>? newlyBoundFinishIds,
+    Map<String, PendingWorkoutFinishItem>? prevFinishesById,
+  }) {
+    if (newlyBoundEventIds.isNotEmpty) {
+      for (int i = 0; i < _pendingItems.length; i++) {
+        final currentItem = _pendingItems[i];
+        if (newlyBoundEventIds.contains(currentItem.eventId)) {
+          final original = prevItemsById[currentItem.eventId];
+          if (original != null) {
+            _pendingItems[i] = original;
+          } else {
+            final rawMeta = Map<String, dynamic>.from(currentItem.dto.rawMetadata ?? {});
+            rawMeta.remove('idempotency_key');
+            _pendingItems[i] = currentItem.copyWith(
               cycleId: null,
-              rawMetadata: rawMeta.isNotEmpty ? rawMeta : null,
-            ),
-          );
+              idempotencyKey: null,
+              dto: currentItem.dto.copyWith(
+                cycleId: null,
+                rawMetadata: rawMeta.isNotEmpty ? rawMeta : null,
+              ),
+            );
+          }
+        }
+      }
+    }
+    if (newlyBoundFinishIds != null && newlyBoundFinishIds.isNotEmpty) {
+      for (int i = 0; i < _pendingWorkoutFinishes.length; i++) {
+        final currentFinish = _pendingWorkoutFinishes[i];
+        if (newlyBoundFinishIds.contains(currentFinish.finishId)) {
+          final original = prevFinishesById?[currentFinish.finishId];
+          if (original != null) {
+            _pendingWorkoutFinishes[i] = original;
+          } else {
+            _pendingWorkoutFinishes[i] = PendingWorkoutFinishItem(
+              finishId: currentFinish.finishId,
+              idempotencyKey: null,
+              cycleId: null,
+              patientId: currentFinish.patientId,
+              sessionId: currentFinish.sessionId,
+              enqueuedAt: currentFinish.enqueuedAt,
+              retryCount: currentFinish.retryCount,
+              lastError: currentFinish.lastError,
+              isQuarantined: currentFinish.isQuarantined,
+            );
+          }
         }
       }
     }
@@ -1153,6 +1369,8 @@ class VitalsSyncQueue extends ChangeNotifier {
           final decoded = json.decode(snapshotRaw) as Map<String, dynamic>;
           final pendingList = (decoded['pending'] as List<dynamic>?) ?? [];
           final quarantineList = (decoded['quarantine'] as List<dynamic>?) ?? [];
+          final pendingFinishesList = (decoded['pending_workout_finishes'] as List<dynamic>?) ?? [];
+          final quarantineFinishesList = (decoded['quarantined_workout_finishes'] as List<dynamic>?) ?? [];
 
           _pendingItems.clear();
           for (final item in pendingList) {
@@ -1170,6 +1388,24 @@ class VitalsSyncQueue extends ChangeNotifier {
               _patientIsolationEnabled = true;
             }
             _quarantinedItems.add(parsed);
+          }
+
+          _pendingWorkoutFinishes.clear();
+          for (final item in pendingFinishesList) {
+            final parsed = PendingWorkoutFinishItem.fromJson(item as Map<String, dynamic>);
+            if (parsed.patientId != null && parsed.patientId!.isNotEmpty) {
+              _patientIsolationEnabled = true;
+            }
+            _pendingWorkoutFinishes.add(parsed);
+          }
+
+          _quarantinedWorkoutFinishes.clear();
+          for (final item in quarantineFinishesList) {
+            final parsed = PendingWorkoutFinishItem.fromJson(item as Map<String, dynamic>);
+            if (parsed.patientId != null && parsed.patientId!.isNotEmpty) {
+              _patientIsolationEnabled = true;
+            }
+            _quarantinedWorkoutFinishes.add(parsed);
           }
 
           if (decoded.containsKey('active_patient_id') && decoded['active_patient_id'] != null) {
@@ -1300,7 +1536,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         } else {
           notifyListeners();
         }
-        debugPrint('[VitalsSyncQueue] Initialized snapshot: ${_pendingItems.length} pending, ${_quarantinedItems.length} quarantined (patient: $_activePatientId)');
+        debugPrint('[VitalsSyncQueue] Initialized snapshot: ${_pendingItems.length} pending, ${_quarantinedItems.length} quarantined, ${_pendingWorkoutFinishes.length} pending workout finishes (patient: $_activePatientId)');
       } catch (e) {
         _isInitialized = false;
         _initError = e;
@@ -1315,7 +1551,7 @@ class VitalsSyncQueue extends ChangeNotifier {
   }
 
   /// Atomic sequential persistence of single snapshot to local SharedPreferences.
-  /// Stores pending, quarantine, activeCycleId, activePatientId, and technical metadata in a single key.
+  /// Stores pending, quarantine, workout finishes, activeCycleId, activePatientId, and technical metadata in a single key.
   Future<void> _persist({int? sessionEpoch}) async {
     if (sessionEpoch != null && _sessionGeneration != sessionEpoch) {
       debugPrint('[VitalsSyncQueue] Stale snapshot write aborted: session generation changed');
@@ -1332,6 +1568,10 @@ class VitalsSyncQueue extends ChangeNotifier {
         'event_counter': _eventCounter,
         'pending': _pendingItems.map((i) => i.toJson()).toList(),
         'quarantine': _quarantinedItems.map((i) => i.toJson()).toList(),
+        if (_pendingWorkoutFinishes.isNotEmpty)
+          'pending_workout_finishes': _pendingWorkoutFinishes.map((w) => w.toJson()).toList(),
+        if (_quarantinedWorkoutFinishes.isNotEmpty)
+          'quarantined_workout_finishes': _quarantinedWorkoutFinishes.map((w) => w.toJson()).toList(),
       };
       final encoded = json.encode(snapshot);
       final ok = await prefs.setString(_snapshotStorageKey, encoded);
@@ -1345,39 +1585,155 @@ class VitalsSyncQueue extends ChangeNotifier {
     }
   }
 
-  /// Queues and dispatches a workout completion event to the server.
-  /// If online and authenticated, sends immediately via AegisApiClient.
-  /// If offline or on transient network error, buffers and delivers upon flush().
-  Future<void> notifyWorkoutFinished({
+  /// Enqueues a workout completion operation with strict patient & cycle attribution,
+  /// deduplication, atomic snapshot persistence, and triggers flush() if online and eligible.
+  Future<PendingWorkoutFinishItem?> notifyWorkoutFinished({
     String? cycleId,
     String? sessionId,
+    String? patientId,
     AegisApiClient? apiClient,
   }) async {
-    final effectiveCycleId = (cycleId != null && cycleId.isNotEmpty) ? cycleId : _activeCycleId;
-    final entry = <String, String>{
-      if (effectiveCycleId != null) 'cycle_id': effectiveCycleId,
-      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
-    };
-
-    final client = apiClient ?? _apiClient;
-    if (effectiveCycleId != null && effectiveCycleId.isNotEmpty) {
+    if (_initFuture != null) {
       try {
-        await client.postWorkoutFinish(
-          cycleId: effectiveCycleId,
-          sessionId: sessionId,
+        await _initFuture;
+      } catch (_) {}
+    } else if (!_isInitialized) {
+      try {
+        await init();
+      } catch (_) {}
+    }
+
+    final cleanSessionId = (sessionId != null && sessionId.trim().isNotEmpty) ? sessionId.trim() : null;
+    final cleanExplicitCycle = (cycleId != null && cycleId.trim().isNotEmpty) ? cycleId.trim() : null;
+    final cleanExplicitPatient = (patientId != null && patientId.trim().isNotEmpty) ? patientId.trim() : null;
+
+    PendingWorkoutFinishItem? enqueuedItem;
+    bool shouldAttemptFlush = false;
+
+    await _synchronized(() async {
+      if (!_isInitialized) {
+        throw VitalsQueuePersistenceException(
+          'Cannot enqueue workout finish: VitalsSyncQueue is not initialized or storage snapshot restoration failed',
+          _initError,
         );
-        debugPrint('[VitalsSyncQueue] Workout finish dispatched immediately to server (session: $sessionId, cycle: $effectiveCycleId)');
+      }
+
+      if (_authSessionManager != null) {
+        _patientIsolationEnabled = true;
+        _activePatientId = _authSessionManager!.confirmedAttributionPatientId;
+      }
+
+      final resolvedPatientId = cleanExplicitPatient ?? _activePatientId;
+      final bool hasPatientMismatch = _patientIsolationEnabled &&
+          cleanExplicitPatient != null &&
+          _activePatientId != null &&
+          cleanExplicitPatient != _activePatientId;
+      final bool shouldQuarantine = _patientIsolationEnabled &&
+          (resolvedPatientId == null || resolvedPatientId.isEmpty || hasPatientMismatch);
+
+      final isCurrentlyAuthenticated = _authSessionManager == null ||
+          _authSessionManager!.status == AuthSessionStatus.authenticated;
+
+      final effectiveCycleId = shouldQuarantine
+          ? null
+          : (cleanExplicitCycle ??
+              ((_isCycleConfirmedByServer && isCurrentlyAuthenticated) ? _activeCycleId : null));
+
+      if (cleanSessionId == null && effectiveCycleId == null && !shouldQuarantine) {
+        // Still record for the active patient if patientId is known so it binds once cycle resolves
+        if (resolvedPatientId == null || resolvedPatientId.isEmpty) {
+          return;
+        }
+      }
+
+      final dedupKey = _workoutFinishDedupKey(
+        patientId: resolvedPatientId,
+        cycleId: effectiveCycleId,
+        sessionId: cleanSessionId,
+      );
+      if (!shouldQuarantine && _completedWorkoutFinishKeys.contains(dedupKey)) {
+        debugPrint('[VitalsSyncQueue] Duplicate workout finish suppressed (already delivered: $dedupKey)');
         return;
+      }
+
+      // Check if an equivalent workout finish is already queued for this patient
+      if (!shouldQuarantine) {
+        for (final existing in _pendingWorkoutFinishes) {
+          final samePatient = existing.patientId == resolvedPatientId;
+          final sameTarget = cleanSessionId != null
+              ? existing.sessionId == cleanSessionId
+              : (effectiveCycleId != null && existing.cycleId == effectiveCycleId);
+          if (samePatient && sameTarget) {
+            enqueuedItem = existing;
+            shouldAttemptFlush = !_isPaused && !_isFlushing;
+            return;
+          }
+        }
+      }
+
+      final nowMicro = DateTime.now().microsecondsSinceEpoch;
+      _eventCounter++;
+      final finishId = 'wf_${nowMicro}_$_eventCounter';
+      final idempotencyKey = effectiveCycleId != null
+          ? 'idem_wf_${effectiveCycleId}_${cleanSessionId ?? finishId}'
+          : null;
+
+      String? quarantineReason;
+      if (shouldQuarantine) {
+        if (hasPatientMismatch) {
+          quarantineReason =
+              'Quarantined: workout finish patient_id ($cleanExplicitPatient) does not match active session ($_activePatientId)';
+        } else {
+          quarantineReason = 'Quarantined: workout finish recorded without confirmed patient_id attribution';
+        }
+      }
+
+      final item = PendingWorkoutFinishItem(
+        finishId: finishId,
+        idempotencyKey: idempotencyKey,
+        cycleId: effectiveCycleId,
+        patientId: shouldQuarantine ? cleanExplicitPatient : resolvedPatientId,
+        sessionId: cleanSessionId,
+        enqueuedAt: DateTime.now().toUtc(),
+        isQuarantined: shouldQuarantine,
+        lastError: quarantineReason,
+      );
+
+      final prevFinishes = List<PendingWorkoutFinishItem>.from(_pendingWorkoutFinishes);
+      final prevQuarantinedFinishes = List<PendingWorkoutFinishItem>.from(_quarantinedWorkoutFinishes);
+
+      if (shouldQuarantine) {
+        _quarantinedWorkoutFinishes.add(item);
+      } else {
+        _pendingWorkoutFinishes.add(item);
+      }
+
+      try {
+        await _persist();
       } catch (e) {
-        debugPrint('⚠️ [VitalsSyncQueue] Direct workout finish delivery deferred (offline/error: $e). Storing in pending queue.');
+        _pendingWorkoutFinishes
+          ..clear()
+          ..addAll(prevFinishes);
+        _quarantinedWorkoutFinishes
+          ..clear()
+          ..addAll(prevQuarantinedFinishes);
+        rethrow;
+      }
+
+      enqueuedItem = item;
+      shouldAttemptFlush = !shouldQuarantine && !_isPaused && !_isFlushing;
+      notifyListeners();
+    });
+
+    if (shouldAttemptFlush) {
+      try {
+        await flush();
+      } catch (e) {
+        debugPrint('⚠️ [VitalsSyncQueue] Deferred workout finish flush on error: $e');
       }
     }
 
-    final alreadyQueued = _pendingWorkoutFinishes.any((p) =>
-        p['cycle_id'] == effectiveCycleId && p['session_id'] == sessionId);
-    if (!alreadyQueued && entry.isNotEmpty) {
-      _pendingWorkoutFinishes.add(entry);
-    }
+    return enqueuedItem;
   }
 
   /// Enqueue an incoming HealthMeasurement with atomic single-snapshot persistence.
@@ -1567,7 +1923,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         debugPrint('[VitalsSyncQueue] Flush skipped: Queue is paused ($_pauseReason)');
         return SyncResult(status: SyncStatus.paused, message: _pauseReason);
       }
-      if (_pendingItems.isEmpty) return SyncResult.idle;
+      if (_pendingItems.isEmpty && _pendingWorkoutFinishes.isEmpty) return SyncResult.idle;
 
       if (_nextRetryAllowedAfter != null && DateTime.now().isBefore(_nextRetryAllowedAfter!)) {
         debugPrint('[VitalsSyncQueue] Flush delayed due to backoff until $_nextRetryAllowedAfter');
@@ -1582,6 +1938,8 @@ class VitalsSyncQueue extends ChangeNotifier {
       final flushClient = _apiClient;
       final expectedPatientId = _activePatientId;
       List<VitalsQueueItem> batchItems = const [];
+      final List<PendingWorkoutFinishItem> attemptedFinishes = <PendingWorkoutFinishItem>[];
+      int flushedWorkoutFinishesCount = 0;
 
       try {
         // Verify active auth token before any cycle resolution or batch transmission
@@ -1698,14 +2056,20 @@ class VitalsSyncQueue extends ChangeNotifier {
 
         // expectedPatientId captured at flush start
 
-        // Bind any pending items for the active patient that were recorded while offline (cycleId == null)
+        // Bind any pending items or workout finishes for the active patient that were recorded while offline (cycleId == null)
         if (_activeCycleId != null && _isCycleConfirmedByServer) {
           final hasUnboundForActivePatient = _pendingItems.any(
-            (item) =>
-                item.cycleId == null &&
-                (!_patientIsolationEnabled ||
-                    (expectedPatientId != null && item.patientId == expectedPatientId)),
-          );
+                (item) =>
+                    item.cycleId == null &&
+                    (!_patientIsolationEnabled ||
+                        (expectedPatientId != null && item.patientId == expectedPatientId)),
+              ) ||
+              _pendingWorkoutFinishes.any(
+                (w) =>
+                    w.cycleId == null &&
+                    (!_patientIsolationEnabled ||
+                        (expectedPatientId != null && w.patientId == expectedPatientId)),
+              );
           if (hasUnboundForActivePatient) {
             await _resolveActiveCycleLocked(
               _activeCycleId,
@@ -1745,25 +2109,133 @@ class VitalsSyncQueue extends ChangeNotifier {
           return SyncResult(status: SyncStatus.paused, message: _pauseReason);
         }
 
-        // Deliver any pending workout finishes
-        if (_pendingWorkoutFinishes.isNotEmpty) {
-          final finishesCopy = List<Map<String, String>>.from(_pendingWorkoutFinishes);
-          for (final finishEntry in finishesCopy) {
-            try {
-              final cId = finishEntry['cycle_id'] ?? _activeCycleId;
-              if (cId != null && cId.isNotEmpty) {
-                await flushClient.postWorkoutFinish(
-                  cycleId: cId,
-                  sessionId: finishEntry['session_id'],
-                  accessToken: verifiedToken,
-                );
-                _pendingWorkoutFinishes.remove(finishEntry);
-                debugPrint('[VitalsSyncQueue] Flushed pending workout finish for session: ${finishEntry['session_id']}');
-              }
-            } catch (finishErr) {
-              debugPrint('⚠️ [VitalsSyncQueue] Retry of pending workout finish failed: $finishErr');
+        // Deliver any pending workout finishes strictly belonging to the active cycle and patient
+        final readyFinishes = _pendingWorkoutFinishes.where((w) {
+          if (w.cycleId == null || w.cycleId != _activeCycleId) return false;
+          if (_patientIsolationEnabled) {
+            if (expectedPatientId == null || expectedPatientId.isEmpty) return false;
+            if (w.patientId == null || w.patientId != expectedPatientId) return false;
+          }
+          return true;
+        }).toList();
+
+        for (final finishItem in readyFinishes) {
+          if (_sessionGeneration != flushEpoch ||
+              !identical(_apiClient, flushClient) ||
+              _activePatientId != expectedPatientId) {
+            return SyncResult(
+              status: SyncStatus.paused,
+              processedCount: flushedWorkoutFinishesCount,
+              message: 'Workout finish dispatch aborted due to session/patient switch',
+            );
+          }
+
+          if (_patientIsolationEnabled) {
+            final tokenSub = AuthSessionManager.extractPatientIdFromJwt(verifiedToken);
+            if (tokenSub == null ||
+                expectedPatientId == null ||
+                tokenSub != expectedPatientId ||
+                finishItem.patientId != expectedPatientId) {
+              return SyncResult(
+                status: SyncStatus.paused,
+                processedCount: flushedWorkoutFinishesCount,
+                message: 'Workout finish dispatch aborted: token/item patient_id mismatch',
+              );
             }
           }
+
+          final dedupKey = _workoutFinishDedupKey(
+            patientId: finishItem.patientId,
+            cycleId: finishItem.cycleId,
+            sessionId: finishItem.sessionId,
+          );
+          if (_completedWorkoutFinishKeys.contains(dedupKey)) {
+            _pendingWorkoutFinishes.removeWhere((w) => w.finishId == finishItem.finishId);
+            await _persist(sessionEpoch: flushEpoch);
+            continue;
+          }
+
+          attemptedFinishes.add(finishItem);
+          try {
+            await flushClient.postWorkoutFinish(
+              cycleId: finishItem.cycleId!,
+              sessionId: finishItem.sessionId,
+              accessToken: verifiedToken,
+            );
+          } on AegisAuthException catch (e) {
+            if (_authSessionManager != null &&
+                _sessionGeneration == flushEpoch &&
+                identical(_apiClient, flushClient) &&
+                _activePatientId == expectedPatientId) {
+              final recovered = await _authSessionManager!.handleProtectedEndpointError(e);
+              final updatedToken = await _resolveCurrentAuthToken(flushClient);
+              final updatedPatient = _authSessionManager!.currentSession?.patientId;
+              final updatedSub = AuthSessionManager.extractPatientIdFromJwt(updatedToken);
+              if (recovered &&
+                  updatedToken != null &&
+                  updatedToken.isNotEmpty &&
+                  _sessionGeneration == flushEpoch &&
+                  identical(_apiClient, flushClient) &&
+                  _activePatientId == expectedPatientId &&
+                  (expectedPatientId == null ||
+                      (updatedPatient == expectedPatientId &&
+                          (!_patientIsolationEnabled || updatedSub == expectedPatientId)))) {
+                verifiedToken = updatedToken;
+                try {
+                  await flushClient.postWorkoutFinish(
+                    cycleId: finishItem.cycleId!,
+                    sessionId: finishItem.sessionId,
+                    accessToken: verifiedToken,
+                  );
+                } on AegisAuthException catch (retryError) {
+                  await _authSessionManager!.handleProtectedEndpointError(
+                    retryError,
+                    alreadyRetried: true,
+                  );
+                  rethrow;
+                }
+              } else {
+                rethrow;
+              }
+            } else {
+              rethrow;
+            }
+          }
+
+          final isStaleAfterFinish = _sessionGeneration != flushEpoch ||
+              !identical(_apiClient, flushClient) ||
+              _activePatientId != expectedPatientId;
+
+          _completedWorkoutFinishKeys.add(dedupKey);
+          final prevFinishes = List<PendingWorkoutFinishItem>.from(_pendingWorkoutFinishes);
+          _pendingWorkoutFinishes.removeWhere((w) => w.finishId == finishItem.finishId);
+          attemptedFinishes.removeWhere((w) => w.finishId == finishItem.finishId);
+          flushedWorkoutFinishesCount++;
+
+          try {
+            await _persist(sessionEpoch: isStaleAfterFinish ? null : flushEpoch);
+          } catch (persistErr) {
+            _pendingWorkoutFinishes
+              ..clear()
+              ..addAll(prevFinishes);
+            notifyListeners();
+            return SyncResult(
+              status: SyncStatus.persistenceError,
+              persistenceFailed: true,
+              processedCount: flushedWorkoutFinishesCount,
+              message: 'Workout finish acknowledged by server, but snapshot persist failed: $persistErr',
+            );
+          }
+
+          if (isStaleAfterFinish) {
+            notifyListeners();
+            return SyncResult(
+              status: SyncStatus.paused,
+              processedCount: flushedWorkoutFinishesCount,
+              message: 'Successfully flushed workout finish for prior session',
+            );
+          }
+          debugPrint('[VitalsSyncQueue] Flushed pending workout finish for session: ${finishItem.sessionId}');
         }
 
         // Filter only items matching both the confirmed activeCycleId AND the active patientId
@@ -1777,6 +2249,18 @@ class VitalsSyncQueue extends ChangeNotifier {
         }).toList();
 
         if (readyItems.isEmpty) {
+          if (flushedWorkoutFinishesCount > 0) {
+            _consecutiveFailures = 0;
+            _nextRetryAllowedAfter = null;
+            _lastSyncError = null;
+            _lastSyncSuccessAt = DateTime.now();
+            notifyListeners();
+            return SyncResult(
+              status: SyncStatus.success,
+              processedCount: flushedWorkoutFinishesCount,
+              message: 'Successfully synchronized $flushedWorkoutFinishesCount workout finish(es)',
+            );
+          }
           debugPrint('[VitalsSyncQueue] No items matching confirmed activeCycleId ($_activeCycleId) and patient ($expectedPatientId) available for flush');
           return const SyncResult(status: SyncStatus.idle, message: 'No items matching active medical cycle and patient');
         }
@@ -1799,6 +2283,14 @@ class VitalsSyncQueue extends ChangeNotifier {
         );
         if (result.status == SyncStatus.persistenceError || result.persistenceFailed) {
           _lastSyncError = result.message;
+        }
+        if (flushedWorkoutFinishesCount > 0 && result.status == SyncStatus.success) {
+          return SyncResult(
+            status: result.status,
+            processedCount: result.processedCount + flushedWorkoutFinishesCount,
+            message: result.message,
+            persistenceFailed: result.persistenceFailed,
+          );
         }
         return result;
       } on AegisAuthException catch (e) {
@@ -1913,6 +2405,14 @@ class VitalsSyncQueue extends ChangeNotifier {
             );
           }
         }
+        for (int i = 0; i < _pendingWorkoutFinishes.length; i++) {
+          if (attemptedFinishes.any((f) => f.finishId == _pendingWorkoutFinishes[i].finishId)) {
+            _pendingWorkoutFinishes[i] = _pendingWorkoutFinishes[i].copyWith(
+              retryCount: _pendingWorkoutFinishes[i].retryCount + 1,
+              lastError: _lastSyncError,
+            );
+          }
+        }
         try {
           await _persist(sessionEpoch: flushEpoch);
         } catch (_) {}
@@ -1923,6 +2423,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         return await _handleRetryableError(
           batchItems,
           e.message,
+          attemptedFinishes: attemptedFinishes,
           sessionEpoch: flushEpoch,
           client: flushClient,
           expectedPatientId: expectedPatientId,
@@ -1931,6 +2432,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         return await _handleRetryableError(
           batchItems,
           e.message,
+          attemptedFinishes: attemptedFinishes,
           sessionEpoch: flushEpoch,
           client: flushClient,
           expectedPatientId: expectedPatientId,
@@ -1939,6 +2441,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         return await _handleRetryableError(
           batchItems,
           e.message,
+          attemptedFinishes: attemptedFinishes,
           sessionEpoch: flushEpoch,
           client: flushClient,
           expectedPatientId: expectedPatientId,
@@ -2262,6 +2765,7 @@ class VitalsSyncQueue extends ChangeNotifier {
   Future<SyncResult> _handleRetryableError(
     List<VitalsQueueItem> batchItems,
     String errorMsg, {
+    List<PendingWorkoutFinishItem> attemptedFinishes = const [],
     int? sessionEpoch,
     AegisApiClient? client,
     String? expectedPatientId,
@@ -2280,12 +2784,21 @@ class VitalsSyncQueue extends ChangeNotifier {
           );
         }
       }
+      for (int i = 0; i < _pendingWorkoutFinishes.length; i++) {
+        if (attemptedFinishes.any((f) => f.finishId == _pendingWorkoutFinishes[i].finishId)) {
+          _pendingWorkoutFinishes[i] = _pendingWorkoutFinishes[i].copyWith(
+            retryCount: _pendingWorkoutFinishes[i].retryCount + 1,
+            lastError: errorMsg,
+          );
+        }
+      }
       return const SyncResult(
         status: SyncStatus.paused,
         message: 'Stale HTTP response discarded',
       );
     }
     final prevPending = List<VitalsQueueItem>.from(_pendingItems);
+    final prevPendingFinishes = List<PendingWorkoutFinishItem>.from(_pendingWorkoutFinishes);
     final prevConsecutiveFailures = _consecutiveFailures;
     final prevNextRetryAllowedAfter = _nextRetryAllowedAfter;
 
@@ -2302,6 +2815,14 @@ class VitalsSyncQueue extends ChangeNotifier {
         );
       }
     }
+    for (int i = 0; i < _pendingWorkoutFinishes.length; i++) {
+      if (attemptedFinishes.any((f) => f.finishId == _pendingWorkoutFinishes[i].finishId)) {
+        _pendingWorkoutFinishes[i] = _pendingWorkoutFinishes[i].copyWith(
+          retryCount: _pendingWorkoutFinishes[i].retryCount + 1,
+          lastError: errorMsg,
+        );
+      }
+    }
 
     try {
       await _persist();
@@ -2310,6 +2831,9 @@ class VitalsSyncQueue extends ChangeNotifier {
       _pendingItems
         ..clear()
         ..addAll(prevPending);
+      _pendingWorkoutFinishes
+        ..clear()
+        ..addAll(prevPendingFinishes);
       _consecutiveFailures = prevConsecutiveFailures;
       _nextRetryAllowedAfter = prevNextRetryAllowedAfter;
       notifyListeners();
@@ -2329,7 +2853,10 @@ class VitalsSyncQueue extends ChangeNotifier {
   /// Safely executes flush with comprehensive error handling to prevent unhandled asynchronous exceptions in timers.
   Future<SyncResult> _safeFlush() async {
     try {
-      if (!_isInitialized || _isPaused || _isFlushing || _pendingItems.isEmpty) {
+      if (!_isInitialized ||
+          _isPaused ||
+          _isFlushing ||
+          (_pendingItems.isEmpty && _pendingWorkoutFinishes.isEmpty)) {
         return SyncResult.idle;
       }
       final result = await flush();
@@ -2394,12 +2921,16 @@ class VitalsSyncQueue extends ChangeNotifier {
     cancelScheduledFlush();
     _pendingItems.clear();
     _quarantinedItems.clear();
+    _pendingWorkoutFinishes.clear();
+    _quarantinedWorkoutFinishes.clear();
+    _completedWorkoutFinishKeys.clear();
     _isPaused = false;
     _pauseReason = null;
     _lastSyncError = null;
     _consecutiveFailures = 0;
     _nextRetryAllowedAfter = null;
     _activeCycleId = null;
+    _activeCycleServerStatus = null;
     _isCycleConfirmedByServer = false;
     _cycleStatus = CycleResolutionStatus.idle;
     _isInitialized = true;

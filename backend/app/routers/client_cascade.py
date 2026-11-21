@@ -7,6 +7,7 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -65,6 +66,8 @@ from app.services.primary_consilium_service import (
     ConsiliumQualityRejectionError,
     ConsiliumAnamnesisLockedError,
     ConsiliumConcurrencyConflictError,
+    ConsiliumM1InFlightError,
+    ConsiliumIdempotencyKeyConflictError,
     PREPARATORY_ANAMNESIS_REPORT_TYPE,
     PREPARATORY_ECG_REPORT_TYPE,
 )
@@ -79,10 +82,15 @@ from app.services.weekly_consilium_service import (
 from app.services.lab_vision_ocr_service import (
     LabVisionOcrService,
     LabVisionValidationError,
+    LabOcrInFlightError,
+    LabOcrIdempotencyKeyConflictError,
+    PREPARATORY_OCR_REPORT_TYPE,
 )
 from app.services.ecg_vision_service import (
     EcgVisionService,
     EcgVisionValidationError,
+    EcgVisionInFlightError,
+    EcgIdempotencyKeyConflictError,
 )
 from app.services.clinical_automation_service import ClinicalAutomationService
 from app.services.athena_chat_service import AthenaChatService
@@ -184,10 +192,35 @@ class ClientCascadeStatusResponse(BaseModel):
     active_routine_question_text: Optional[str] = None
     routine_question_reminders_count: int = 0
     can_send_routine_reminder: bool = False
+    latest_curator_message_id: Optional[str] = None
     has_active_referral: bool = False
     referral_status: ClientReferralStatus = Field(default_factory=ClientReferralStatus)
     is_neo_reassessment: bool = False
     reassessment_status: Optional[str] = None
+    active_cycle_status: Optional[str] = None
+    is_m1_in_flight: bool = False
+    preparatory_anamnesis_version: Optional[int] = None
+    preparatory_anamnesis_payload_hash: Optional[str] = None
+    in_flight_m1_payload_hash: Optional[str] = None
+    m1_lease_expires_at_utc: Optional[str] = None
+    is_ecg_in_flight: bool = False
+    preparatory_ecg_version: Optional[int] = None
+    preparatory_ecg_report_id: Optional[str] = None
+    preparatory_ecg_image_hash: Optional[str] = None
+    preparatory_ecg_idempotency_key: Optional[str] = None
+    in_flight_ecg_image_hash: Optional[str] = None
+    in_flight_ecg_idempotency_key: Optional[str] = None
+    ecg_lease_expires_at_utc: Optional[str] = None
+    is_lab_ocr_in_flight: bool = False
+    preparatory_labs_version: Optional[int] = None
+    preparatory_labs_report_id: Optional[str] = None
+    preparatory_labs_operation_id: Optional[str] = None
+    preparatory_labs_document_fingerprint: Optional[str] = None
+    preparatory_labs_idempotency_key: Optional[str] = None
+    in_flight_lab_ocr_operation_id: Optional[str] = None
+    in_flight_lab_ocr_document_fingerprint: Optional[str] = None
+    in_flight_lab_ocr_idempotency_key: Optional[str] = None
+    lab_ocr_lease_expires_at_utc: Optional[str] = None
 
 
 class ClientWeeklyConsiliumRunRequest(BaseModel):
@@ -271,23 +304,26 @@ def _recover_primary_consilium_client_response(
 )
 async def submit_client_anamnesis_intake(
     payload: ClientAnamnesisIntakeRequest,
+    response: Response,
     db: Session = Depends(get_db),
     session: DeviceSession = Depends(require_device_session),
     _scope: DeviceSession = Depends(require_scopes(SCOPE_CASCADE_INTAKE)),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> AnamnesisIntakeClientResponse:
     cycle_repo = MedicalCycleRepository(db)
 
     # 1. Atomically resolve or provision active cycle for authenticated patient
     cycle, _created = cycle_repo.get_or_create_active_for_patient(session.patient_id)
 
-    # 2. Invoke PrimaryConsiliumService with content-hash idempotency
-    service = PrimaryConsiliumService(db=db, gateway=gateway)
+    # 2. Invoke PrimaryConsiliumService with cross-process SQLite lease & content-hash idempotency
+    service = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
     try:
         intake_result = await service.process_anamnesis_intake(
             cycle_id=cycle.cycle_id,
             answers=payload.answers,
+            idempotency_key=idempotency_key,
         )
         AnamnesisDraftRepository(db).mark_finalized_for_cycle(
             patient_id=session.patient_id,
@@ -295,11 +331,30 @@ async def submit_client_anamnesis_intake(
             finalized_answers=payload.answers.model_dump(),
             now_utc=now_provider(),
         )
+        if intake_result.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
         return intake_result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+        ) from exc
+    except ConsiliumM1InFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except ConsiliumIdempotencyKeyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
         ) from exc
     except (
         ConsiliumAnamnesisLockedError,
@@ -362,9 +417,48 @@ def get_client_cascade_status(
     lab_service = LabRevisionConsiliumService(db=db, gateway=gateway)
     weekly_service = WeeklyConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
 
-    has_m1 = len(report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE)) > 0
-    has_ecg = len(report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_ECG_REPORT_TYPE)) > 0
-    has_labs = len(report_repo.list_server_only(cycle_id=cycle_id, report_type=LABORATORY_LEDGER_REPORT_TYPE)) > 0
+    m1_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE)
+    has_m1 = len(m1_reports) > 0
+    m1_version = m1_reports[0].version if has_m1 else None
+    m1_payload_hash = primary_service.get_latest_m1_payload_hash(cycle_id) if has_m1 else None
+    active_m1_lock = primary_service.get_active_m1_in_flight_lock(cycle_id)
+    is_m1_in_flight = active_m1_lock is not None
+    m1_lock_content = (active_m1_lock.content or {}) if active_m1_lock is not None else {}
+    in_flight_m1_hash = m1_lock_content.get("payload_hash") if is_m1_in_flight else None
+    m1_lease_expires = m1_lock_content.get("expires_at_utc") if is_m1_in_flight else None
+    ecg_service = EcgVisionService(db=db, gateway=gateway, now_provider=now_provider)
+    ecg_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_ECG_REPORT_TYPE)
+    has_ecg = len(ecg_reports) > 0
+    latest_ecg_rep = ecg_reports[0] if has_ecg else None
+    latest_ecg_content = (latest_ecg_rep.content or {}) if latest_ecg_rep is not None else {}
+    ecg_version = latest_ecg_rep.version if latest_ecg_rep is not None else None
+    ecg_report_id = latest_ecg_rep.report_id if latest_ecg_rep is not None else None
+    ecg_image_hash = latest_ecg_content.get("image_hash") if latest_ecg_rep is not None else None
+    ecg_idem_key = latest_ecg_content.get("idempotency_key") if latest_ecg_rep is not None else None
+    active_ecg_lock = ecg_service.get_active_ecg_in_flight_lock(cycle_id)
+    is_ecg_in_flight = active_ecg_lock is not None
+    ecg_lock_content = (active_ecg_lock.content or {}) if active_ecg_lock is not None else {}
+    in_flight_ecg_hash = ecg_lock_content.get("image_hash") if is_ecg_in_flight else None
+    in_flight_ecg_idem = ecg_lock_content.get("idempotency_key") if is_ecg_in_flight else None
+    ecg_lease_expires = ecg_lock_content.get("expires_at_utc") if is_ecg_in_flight else None
+    lab_ocr_service = LabVisionOcrService(db=db, gateway=gateway, now_provider=now_provider)
+    ocr_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_OCR_REPORT_TYPE)
+    ledger_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=LABORATORY_LEDGER_REPORT_TYPE)
+    has_labs = len(ledger_reports) > 0 or len(ocr_reports) > 0
+    latest_ocr_rep = ocr_reports[0] if ocr_reports else None
+    latest_ocr_content = (latest_ocr_rep.content or {}) if latest_ocr_rep is not None else {}
+    labs_ocr_version = latest_ocr_rep.version if latest_ocr_rep is not None else None
+    labs_ocr_report_id = latest_ocr_rep.report_id if latest_ocr_rep is not None else None
+    labs_ocr_op_id = latest_ocr_content.get("operation_id") if latest_ocr_rep is not None else None
+    labs_ocr_doc_fp = latest_ocr_content.get("document_fingerprint") if latest_ocr_rep is not None else None
+    labs_ocr_idem_key = latest_ocr_content.get("idempotency_key") if latest_ocr_rep is not None else None
+    active_lab_locks = lab_ocr_service.list_active_lab_ocr_in_flight_locks(cycle_id)
+    is_lab_ocr_in_flight = len(active_lab_locks) > 0
+    lab_lock_content = (active_lab_locks[0].content or {}) if is_lab_ocr_in_flight else {}
+    in_flight_lab_op_id = lab_lock_content.get("operation_id") if is_lab_ocr_in_flight else None
+    in_flight_lab_doc_fp = lab_lock_content.get("document_fingerprint") if is_lab_ocr_in_flight else None
+    in_flight_lab_idem = lab_lock_content.get("idempotency_key") if is_lab_ocr_in_flight else None
+    lab_ocr_lease_expires = lab_lock_content.get("expires_at_utc") if is_lab_ocr_in_flight else None
     is_completed = primary_service.is_primary_consilium_completed(cycle_id)
 
     ledger_state = lab_service.get_lab_ledger_state(cycle_id)
@@ -401,6 +495,7 @@ def get_client_cascade_status(
     reminders_cnt = int(active_q.get("reminders_count", 0)) if has_unanswered_q else 0
     max_reminders = int(active_q.get("max_reminders", 2)) if has_unanswered_q else 2
     can_remind = has_unanswered_q and (reminders_cnt < max_reminders)
+    latest_curator_msg_id = athena_service.get_latest_curator_message_id(cycle_id)
 
     is_neo = active_cycle.status == "pending_reassessment"
     if not is_neo:
@@ -439,10 +534,35 @@ def get_client_cascade_status(
         active_routine_question_text=active_q_text,
         routine_question_reminders_count=reminders_cnt,
         can_send_routine_reminder=can_remind,
+        latest_curator_message_id=latest_curator_msg_id,
         has_active_referral=has_active_ref,
         referral_status=client_referral,
         is_neo_reassessment=is_neo,
         reassessment_status=reassess_status,
+        active_cycle_status=active_cycle.status,
+        is_m1_in_flight=is_m1_in_flight,
+        preparatory_anamnesis_version=m1_version,
+        preparatory_anamnesis_payload_hash=m1_payload_hash,
+        in_flight_m1_payload_hash=in_flight_m1_hash,
+        m1_lease_expires_at_utc=m1_lease_expires,
+        is_ecg_in_flight=is_ecg_in_flight,
+        preparatory_ecg_version=ecg_version,
+        preparatory_ecg_report_id=ecg_report_id,
+        preparatory_ecg_image_hash=ecg_image_hash,
+        preparatory_ecg_idempotency_key=ecg_idem_key,
+        in_flight_ecg_image_hash=in_flight_ecg_hash,
+        in_flight_ecg_idempotency_key=in_flight_ecg_idem,
+        ecg_lease_expires_at_utc=ecg_lease_expires,
+        is_lab_ocr_in_flight=is_lab_ocr_in_flight,
+        preparatory_labs_version=labs_ocr_version,
+        preparatory_labs_report_id=labs_ocr_report_id,
+        preparatory_labs_operation_id=labs_ocr_op_id,
+        preparatory_labs_document_fingerprint=labs_ocr_doc_fp,
+        preparatory_labs_idempotency_key=labs_ocr_idem_key,
+        in_flight_lab_ocr_operation_id=in_flight_lab_op_id,
+        in_flight_lab_ocr_document_fingerprint=in_flight_lab_doc_fp,
+        in_flight_lab_ocr_idempotency_key=in_flight_lab_idem,
+        lab_ocr_lease_expires_at_utc=lab_ocr_lease_expires,
     )
 
 
@@ -451,12 +571,12 @@ def get_client_cascade_status(
     response_model=LabVisionIntakeClientResponse,
     summary="Upload laboratory document images and run Vision OCR for authenticated patient (Patient-Isolated, Auto-Cycle)",
     description=(
-        "Patient-scoped endpoint receiving 1 to 15 laboratory document images (JPEG, PNG, WEBP, HEIC/HEIF). "
+        "Patient-scoped endpoint receiving 1 to 15 laboratory document images (JPEG, PNG, WEBP, HEIC/HEIF) or PDFs. "
         "Strictly requires authenticated `DeviceSession` with `cascade:intake` scope. "
         "Atomically resolves or provisions the active clinical cycle for the authenticated patient without "
-        "allowing arbitrary client-supplied cycle IDs. Validates real image magic bytes and resource limits, "
-        "extracts laboratory markers via server-side Gemini Vision OCR, and atomically synchronizes observations "
-        "into the versioned laboratory ledger."
+        "allowing arbitrary client-supplied cycle IDs. Validates real document magic bytes and resource limits, "
+        "extracts laboratory markers via server-side Gemini Vision OCR under a cross-process SQLite lease, "
+        "and atomically synchronizes observations into the versioned laboratory ledger."
     ),
 )
 @router.post(
@@ -465,6 +585,7 @@ def get_client_cascade_status(
     include_in_schema=False,
 )
 async def submit_client_lab_document_intake(
+    response: Response,
     files: Optional[List[UploadFile]] = File(None),
     file: Optional[UploadFile] = File(None),
     is_correction: bool = Form(default=False),
@@ -474,6 +595,7 @@ async def submit_client_lab_document_intake(
     _scope: DeviceSession = Depends(require_scopes(SCOPE_CASCADE_INTAKE)),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> LabVisionIntakeClientResponse:
     upload_files: List[UploadFile] = []
     if files:
@@ -491,82 +613,70 @@ async def submit_client_lab_document_intake(
     cycle_repo = MedicalCycleRepository(db)
     cycle, _created = cycle_repo.get_or_create_active_for_patient(session.patient_id)
 
-    # 2. Save original documents and check file duplicates via LabSchedulingService
-    scheduling_service = LabSchedulingService(db=db, gateway=gateway, now_provider=now_provider)
-    saved_records: List[LabDocumentRecord] = []
-    for f in upload_files:
-        content = await f.read()
-        await f.seek(0)
-        rec = scheduling_service.save_uploaded_document(
-            cycle_id=cycle.cycle_id,
-            patient_id=session.patient_id,
-            filename=f.filename or "uploaded_report",
-            content_bytes=content,
-        )
-        saved_records.append(rec)
-
-    prev_state = scheduling_service.lab_revision_service.get_lab_ledger_state(cycle.cycle_id)
-    prev_version = prev_state.ledger_version
-
-    # 3. Process lab images via LabVisionOcrService with atomic ledger integration
+    # 2. Process lab documents via LabVisionOcrService with cross-process SQLite lease,
+    # operation-level idempotency, atomic document recording, and ledger integration
     service = LabVisionOcrService(
         db=db,
         gateway=gateway,
         now_provider=now_provider,
     )
     try:
-        response = await service.process_lab_images(
+        lab_result = await service.process_lab_images(
             cycle_id=cycle.cycle_id,
             files=upload_files,
             is_correction=is_correction,
             sample_date_override=sample_date,
-        )
-        # Check if meaningful changes occurred
-        new_state = scheduling_service.lab_revision_service.get_lab_ledger_state(cycle.cycle_id)
-        is_meaningful = new_state.ledger_version > prev_version
-        scheduling_service.update_or_create_pending_task(
-            cycle_id=cycle.cycle_id,
             patient_id=session.patient_id,
-            is_meaningful_change=is_meaningful,
+            idempotency_key=idempotency_key,
+            record_documents=True,
         )
-        for rec in saved_records:
-            if not rec.is_duplicate:
-                rec.status = LabDocumentStatus.PROCESSED
-                rec.processed_at_utc = now_provider().isoformat()
-                scheduling_service.update_document_record(rec)
-        return response
-    except Exception as exc:
-        for rec in saved_records:
-            if not rec.is_duplicate:
-                rec.status = LabDocumentStatus.ERROR
-                rec.error_message = str(exc)
-                scheduling_service.update_document_record(rec)
-        if isinstance(exc, ConsiliumCycleNotFoundError):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        if isinstance(exc, (ConsiliumConcurrencyConflictError, ReportVersionConflictError)):
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-        if isinstance(exc, LabVisionValidationError):
-            if isinstance(exc.__cause__, GeminiGatewayError):
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Gemini Vision OCR extraction failed. Please retry later: {exc.__cause__}",
-                ) from exc
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        if isinstance(exc, GeminiGatewayError):
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Gemini Vision OCR extraction failed. Please retry later.") from exc
-        if isinstance(exc, ConsiliumError):
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-        raise
+        if lab_result.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
+        return lab_result
+    except ConsiliumCycleNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except LabOcrInFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except LabOcrIdempotencyKeyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
+        ) from exc
+    except (ConsiliumConcurrencyConflictError, ReportVersionConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except LabVisionValidationError as exc:
+        if isinstance(exc.__cause__, GeminiGatewayError):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Gemini Vision OCR extraction failed. Please retry later: {exc.__cause__}",
+            ) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except GeminiGatewayError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini Vision OCR extraction failed. Please retry later.",
+        ) from exc
+    except ConsiliumError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.get(
     "/labs/state",
     response_model=LabLedgerStateResponse,
-    summary="Get laboratory ledger history and state for authenticated patient (Patient-Isolated)",
+    summary="Get laboratory ledger history, operation recovery state, and documents for authenticated patient (Patient-Isolated)",
     description=(
         "Returns full laboratory ledger for patient's active cycle: "
         "all markers with dates, units, reference intervals, version history, "
-        "and unreviewed laboratory changes flag."
+        "unreviewed laboratory changes flag, and operation-level OCR recovery metadata "
+        "(including unconfirmed markers and per-document technical status)."
     ),
 )
 @router.get(
@@ -575,6 +685,9 @@ async def submit_client_lab_document_intake(
     include_in_schema=False,
 )
 def get_client_lab_ledger_state(
+    operation_id: Optional[str] = Query(default=None, max_length=128),
+    idempotency_key: Optional[str] = Query(default=None, max_length=128),
+    document_fingerprint: Optional[str] = Query(default=None, max_length=128),
     cycle: MedicalCycle = Depends(resolve_active_cycle_for_patient),
     db: Session = Depends(get_db),
     _scope: DeviceSession = Depends(require_scopes("cycle:read")),
@@ -582,7 +695,14 @@ def get_client_lab_ledger_state(
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> LabLedgerStateResponse:
     lab_service = LabRevisionConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
-    return lab_service.get_lab_ledger_state(cycle.cycle_id)
+    ledger_state = lab_service.get_lab_ledger_state(cycle.cycle_id)
+    ocr_service = LabVisionOcrService(db=db, gateway=gateway, now_provider=now_provider)
+    return ocr_service.enrich_ledger_state_with_ocr_recovery(
+        ledger_state,
+        operation_id=operation_id,
+        idempotency_key=idempotency_key,
+        document_fingerprint=document_fingerprint,
+    )
 
 @router.post(
     "/cascade/labs/manual-edit",
@@ -626,9 +746,12 @@ async def submit_client_lab_manual_edit(
 @router.get(
     "/cascade/labs/scheduling-status",
     response_model=LabSchedulingStatusResponse,
-    summary="Get background Lab Revision scheduling status (debounce, cooldown, readiness)",
+    summary="Get background Lab Revision scheduling status (debounce, cooldown, readiness, and OCR operation recovery)",
 )
 def get_client_lab_scheduling_status(
+    operation_id: Optional[str] = Query(default=None, max_length=128),
+    idempotency_key: Optional[str] = Query(default=None, max_length=128),
+    document_fingerprint: Optional[str] = Query(default=None, max_length=128),
     cycle: MedicalCycle = Depends(resolve_active_cycle_for_patient),
     db: Session = Depends(get_db),
     _scope: DeviceSession = Depends(require_scopes("cycle:read")),
@@ -636,7 +759,12 @@ def get_client_lab_scheduling_status(
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> LabSchedulingStatusResponse:
     scheduling_service = LabSchedulingService(db=db, gateway=gateway, now_provider=now_provider)
-    return scheduling_service.get_scheduling_status(cycle.cycle_id)
+    return scheduling_service.get_scheduling_status(
+        cycle.cycle_id,
+        operation_id=operation_id,
+        idempotency_key=idempotency_key,
+        document_fingerprint=document_fingerprint,
+    )
 
 
 
@@ -659,6 +787,7 @@ def get_client_lab_scheduling_status(
     include_in_schema=False,
 )
 async def submit_client_ecg_document_intake(
+    response: Response,
     file: Optional[UploadFile] = File(None),
     files: Optional[List[UploadFile]] = File(None),
     record_date: Optional[str] = Form(default=None),
@@ -667,6 +796,7 @@ async def submit_client_ecg_document_intake(
     _scope: DeviceSession = Depends(require_scopes(SCOPE_CASCADE_INTAKE)),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> EcgVisionIntakeClientResponse:
     target_file = file
     if target_file is None and files:
@@ -682,22 +812,43 @@ async def submit_client_ecg_document_intake(
     cycle_repo = MedicalCycleRepository(db)
     cycle, _created = cycle_repo.get_or_create_active_for_patient(session.patient_id)
 
-    # 2. Process ECG image via EcgVisionService with content-hash deduplication and versioning
+    # 2. Process ECG image via EcgVisionService with cross-process SQLite lease & content-hash idempotency
     service = EcgVisionService(
         db=db,
         gateway=gateway,
         now_provider=now_provider,
     )
     try:
-        return await service.process_ecg_image(
+        ecg_result = await service.process_ecg_image(
             cycle_id=cycle.cycle_id,
             file=target_file,
             record_date_override=record_date,
+            idempotency_key=idempotency_key,
         )
+        if ecg_result.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
+        return ecg_result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+        ) from exc
+    except EcgVisionInFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except (EcgIdempotencyKeyConflictError, ConsiliumIdempotencyKeyConflictError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
         ) from exc
     except (ConsiliumConcurrencyConflictError, ReportVersionConflictError) as exc:
         raise HTTPException(
@@ -724,9 +875,10 @@ async def submit_client_ecg_document_intake(
 @router.get(
     "/cascade/ecg/latest",
     response_model=EcgVisionIntakeClientResponse,
-    summary="Get latest electrocardiogram intake confirmation for authenticated patient (Patient-Isolated)",
+    summary="Get latest or specific electrocardiogram intake confirmation for authenticated patient (Patient-Isolated)",
     description=(
-        "Returns the latest confirmed electrocardiogram intake metadata for the patient's active cycle. "
+        "Returns the latest confirmed electrocardiogram intake metadata for the patient's active cycle, "
+        "or verifies a specific uploaded ECG document when `image_hash` or `idempotency_key` is provided. "
         "Strictly requires `cycle:read` scope and patient device session."
     ),
 )
@@ -736,41 +888,76 @@ async def submit_client_ecg_document_intake(
     include_in_schema=False,
 )
 def get_client_latest_ecg(
+    image_hash: Optional[str] = Query(default=None, description="Optional SHA-256 hash of a specific uploaded ECG document"),
+    idempotency_key: Optional[str] = Query(default=None, description="Optional Idempotency-Key of a specific ECG upload operation"),
     cycle: MedicalCycle = Depends(resolve_active_cycle_for_patient),
     db: Session = Depends(get_db),
     _scope: DeviceSession = Depends(require_scopes("cycle:read")),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
+    now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> EcgVisionIntakeClientResponse:
-    report_repo = ModelReportRepository(db)
-    ecg_reports = report_repo.list_server_only(
-        cycle_id=cycle.cycle_id,
-        report_type=PREPARATORY_ECG_REPORT_TYPE,
+    ecg_service = EcgVisionService(db=db, gateway=gateway, now_provider=now_provider)
+    active_lock = ecg_service.get_active_ecg_in_flight_lock(cycle.cycle_id)
+    is_in_flight = active_lock is not None
+
+    clean_hash = image_hash.strip().lower() if image_hash and image_hash.strip() else None
+    clean_idem = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
+
+    matched_report = ecg_service.find_ecg_report_for_cycle(
+        cycle.cycle_id,
+        image_hash=clean_hash,
+        idempotency_key=clean_idem,
     )
-    if not ecg_reports:
+
+    if matched_report is None:
+        # If the client queried a specific document/operation and it is currently in-flight, return 409 ecg_in_flight
+        if active_lock is not None and (clean_hash is not None or clean_idem is not None):
+            lock_content = active_lock.content or {}
+            in_flight_hash = str(lock_content.get("image_hash") or "").strip().lower() or None
+            in_flight_idem = str(lock_content.get("idempotency_key") or "").strip() or None
+            matches_in_flight = (
+                (clean_hash is not None and in_flight_hash == clean_hash)
+                or (clean_idem is not None and in_flight_idem == clean_idem)
+            )
+            if matches_in_flight:
+                exc = EcgVisionInFlightError(
+                    f"Vision ECG intake for cycle '{cycle.cycle_id}' is currently in progress "
+                    f"(ecg_in_flight, lease active until {lock_content.get('expires_at_utc')}).",
+                    cycle_id=cycle.cycle_id,
+                    patient_id=cycle.patient_id,
+                    image_hash=clean_hash,
+                    in_flight_image_hash=in_flight_hash,
+                    idempotency_key=clean_idem,
+                    in_flight_idempotency_key=in_flight_idem,
+                    target_version=lock_content.get("target_version"),
+                    expires_at_utc=lock_content.get("expires_at_utc"),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=exc.to_conflict_detail(),
+                    headers={
+                        "Retry-After": str(exc.retry_after_seconds),
+                        "X-Aegis-Error-Code": exc.code,
+                    },
+                )
+        if clean_hash is not None or clean_idem is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"No electrocardiogram report matching requested document identity "
+                    f"found for active cycle '{cycle.cycle_id}'."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No electrocardiogram report found for active cycle '{cycle.cycle_id}'.",
         )
 
-    latest = ecg_reports[0]
-    content = latest.content or {}
-    primary_service = PrimaryConsiliumService(db=db, gateway=gateway)
-    primary_concluded = primary_service.is_primary_consilium_completed(cycle.cycle_id)
-
-    created_at_iso = (
-        latest.created_at.replace(tzinfo=timezone.utc).isoformat()
-        if latest.created_at and latest.created_at.tzinfo is None
-        else (latest.created_at.astimezone(timezone.utc).isoformat() if latest.created_at else datetime.now(timezone.utc).isoformat())
-    )
-
-    return EcgVisionIntakeClientResponse(
-        cycle_id=cycle.cycle_id,
-        status="processed",
-        intake_version=latest.version,
-        recording_type=str(content.get("recording_type", "unknown")),
-        recording_quality=str(content.get("recording_quality", "moderate")),
-        created_at_utc=created_at_iso,
-        primary_consilium_concluded=primary_concluded,
+    return ecg_service.build_client_response_from_report(
+        matched_report,
+        patient_id=cycle.patient_id,
+        idempotent_replay=False,
+        is_in_flight=is_in_flight,
     )
 
 
@@ -914,6 +1101,24 @@ async def run_client_weekly_consilium(
     sprint_id = payload.sprint_id if payload else None
     report_date = payload.report_date if payload else None
 
+    def _enqueue_and_notify_post_weekly(sprint_number: int) -> None:
+        try:
+            automation_service = ClinicalAutomationService(
+                db=db,
+                gateway=gateway,
+                now_provider=now_provider,
+            )
+            automation_service.enqueue_post_weekly_followups(
+                cycle_id=cycle.cycle_id,
+                patient_id=cycle.patient_id,
+                sprint_number=sprint_number,
+            )
+            worker = getattr(request.app.state, "automation_worker", None)
+            if worker is not None and hasattr(worker, "notify"):
+                worker.notify()
+        except Exception:
+            pass
+
     # Idempotent replay check before running
     if idempotency_key and idempotency_key.strip():
         existing_logs = service.report_repo.list_server_only(
@@ -926,6 +1131,7 @@ async def run_client_weekly_consilium(
                     cycle.cycle_id, sprint_id=log.sprint_id
                 )
                 if recovered is not None:
+                    _enqueue_and_notify_post_weekly(recovered.sprint_number)
                     response.headers["X-Aegis-Idempotent-Replay"] = "true"
                     return recovered
 
@@ -946,6 +1152,7 @@ async def run_client_weekly_consilium(
                     cycle.cycle_id, sprint_id=clean_sprint_id
                 )
                 if recovered is not None:
+                    _enqueue_and_notify_post_weekly(recovered.sprint_number)
                     response.headers["X-Aegis-Idempotent-Replay"] = "true"
                     return recovered
                 raise HTTPException(
@@ -983,6 +1190,7 @@ async def run_client_weekly_consilium(
                 cycle.cycle_id, sprint_id=lifecycle.current_weekly_sprint_id
             )
             if recovered is not None:
+                _enqueue_and_notify_post_weekly(recovered.sprint_number)
                 response.headers["X-Aegis-Idempotent-Replay"] = "true"
                 return recovered
             raise HTTPException(
@@ -1007,22 +1215,7 @@ async def run_client_weekly_consilium(
             report_date=report_date,
             idempotency_key=idempotency_key,
         )
-        if service.needs_referral_document_generation(cycle.cycle_id):
-            try:
-                automation_service = ClinicalAutomationService(
-                    db=db,
-                    gateway=gateway,
-                    now_provider=now_provider,
-                )
-                automation_service.enqueue_referral_document_generation(
-                    cycle_id=cycle.cycle_id,
-                    patient_id=cycle.patient_id,
-                )
-                worker = getattr(request.app.state, "automation_worker", None)
-                if worker is not None and hasattr(worker, "notify"):
-                    worker.notify()
-            except Exception:
-                pass
+        _enqueue_and_notify_post_weekly(weekly_result.sprint_number)
         return weekly_result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(

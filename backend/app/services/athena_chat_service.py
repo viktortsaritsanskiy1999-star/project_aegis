@@ -1,15 +1,16 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import asyncio
+import hashlib
 import threading
 import time
 import json
 import logging
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import uuid
 import weakref
 from fastapi import HTTPException, status
-from sqlalchemy import text as sql_text
+from sqlalchemy import delete, text as sql_text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -62,10 +63,75 @@ from app.services.weekly_consilium_service import (
 logger = logging.getLogger("aegis.athena_chat")
 
 ATHENA_CHAT_TURN_REPORT_TYPE = "athena_chat_turn"
+ATHENA_CHAT_IN_FLIGHT_LOCK_REPORT_TYPE = "athena_chat_in_flight_lock"
 ATHENA_ROUTINE_QUESTION_REPORT_TYPE = "athena_routine_question"
 POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX = "athena_init_greeting_"
 DEFAULT_MAX_ROUTINE_REMINDERS = 2
 DEFAULT_REMINDER_COOLDOWN_SECONDS = 0
+DEFAULT_ATHENA_CHAT_LEASE_TTL_SECONDS: float = 45.0
+DEFAULT_ATHENA_CHAT_LEASE_HEARTBEAT_SECONDS: float = 5.0
+DEFAULT_ATHENA_CHAT_LEASE_WAIT_TIMEOUT_SECONDS: float = 15.0
+
+
+class AthenaChatInFlightError(Exception):
+    """
+    Raised when an Athena Chat turn for the cycle is actively in flight in another
+    worker/process and the configured wait budget expired before completion.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        in_flight_idempotency_key: Optional[str] = None,
+        same_key: bool = False,
+        expires_at_utc: Optional[str] = None,
+        retry_after_seconds: int = 2,
+    ) -> None:
+        super().__init__(message)
+        self.cycle_id = cycle_id
+        self.patient_id = patient_id
+        self.idempotency_key = idempotency_key
+        self.in_flight_idempotency_key = in_flight_idempotency_key
+        self.same_key = same_key
+        self.expires_at_utc = expires_at_utc
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
+class AthenaChatIdempotencyConflictError(Exception):
+    """Raised when an idempotency_key conflict cannot be resolved safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        idempotency_key: str,
+    ) -> None:
+        super().__init__(message)
+        self.cycle_id = cycle_id
+        self.idempotency_key = idempotency_key
+
+
+class AthenaChatLeaseLostError(Exception):
+    """
+    Raised when a worker's cross-process execution lease expired and was lost or
+    superseded by a newer owner before final turn persistence.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        lease_owner_id: str,
+    ) -> None:
+        super().__init__(message)
+        self.cycle_id = cycle_id
+        self.lease_owner_id = lease_owner_id
 
 # Regex for stripping [CLINICAL_REPORT] JSON block
 CLINICAL_REPORT_REGEX = re.compile(r"\[CLINICAL_REPORT\]([\s\S]*?)\[/CLINICAL_REPORT\]", re.IGNORECASE)
@@ -139,17 +205,408 @@ class AthenaChatService:
         now_provider: Optional[Callable[[], datetime]] = None,
         lock_registry: Optional[Dict[str, asyncio.Lock]] = None,
         reminder_cooldown_seconds: int = DEFAULT_REMINDER_COOLDOWN_SECONDS,
+        lease_ttl_seconds: float = DEFAULT_ATHENA_CHAT_LEASE_TTL_SECONDS,
+        lease_heartbeat_interval_seconds: float = DEFAULT_ATHENA_CHAT_LEASE_HEARTBEAT_SECONDS,
+        lease_wait_timeout_seconds: float = DEFAULT_ATHENA_CHAT_LEASE_WAIT_TIMEOUT_SECONDS,
+        enable_weekly_plan: Optional[bool] = None,
+        enable_server_daily_questions: Optional[bool] = None,
     ):
         self.db = db
         self.gateway = gateway or GeminiGateway()
         self.now_provider = now_provider
         self._lock_registry = lock_registry
         self.reminder_cooldown_seconds = reminder_cooldown_seconds
+        self.lease_ttl_seconds = max(0.02, float(lease_ttl_seconds))
+        self.lease_heartbeat_interval_seconds = max(0.01, float(lease_heartbeat_interval_seconds))
+        self.lease_wait_timeout_seconds = max(0.0, float(lease_wait_timeout_seconds))
+        self.enable_weekly_plan = enable_weekly_plan
+        self.enable_server_daily_questions = enable_server_daily_questions
         self.cycle_repo = MedicalCycleRepository(db)
         self.report_repo = ModelReportRepository(db)
         self.weekly_service = WeeklyConsiliumService(
             db, gateway=self.gateway, now_provider=now_provider
         )
+
+    @staticmethod
+    def _lock_report_id(cycle_id: str) -> str:
+        return f"lock_athena_chat_{cycle_id}"[:64]
+
+    @staticmethod
+    def _parse_iso_utc(iso_str: Optional[str]) -> Optional[datetime]:
+        if not iso_str or not isinstance(iso_str, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _compute_turn_payload_hash(request: AthenaChatRequest) -> str:
+        """
+        Computes a deterministic SHA-256 digest of the canonical turn payload.
+        Used strictly as non-medical operational metadata in the SQLite lease row
+        so that zero plaintext patient message content is stored in lock records.
+        """
+        canonical = {
+            "event_type": str(request.event_type or "").strip(),
+            "message": (request.message or "").strip(),
+            "sprint_day": request.sprint_day,
+            "sprint_number": request.sprint_number,
+            "vitals_alert": (
+                request.vitals_alert.model_dump(mode="json")
+                if request.vitals_alert is not None
+                else None
+            ),
+        }
+        encoded = json.dumps(
+            canonical,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _try_acquire_cross_process_lease_once(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        operation: str,
+        idempotency_key: Optional[str],
+        payload_hash: str,
+        event_type: Optional[str],
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Attempts to atomically acquire a short-lived cross-process SQLite execution lease
+        (`report_id = lock_athena_chat_{cycle_id}`).
+        Returns `(lease_owner_id, None)` if acquired, or `(None, active_lock_content)`
+        if currently held by another active worker.
+        Never holds an open SQLite transaction across async awaits and never stores
+        plaintext medical message content in the lock row.
+        """
+        lock_id = self._lock_report_id(cycle_id)
+        now_dt = self._now_utc()
+        now_wall = time.time()
+        expires_dt = now_dt + timedelta(seconds=self.lease_ttl_seconds)
+        expires_wall = now_wall + self.lease_ttl_seconds
+        lease_owner_id = f"lease_athena_{uuid.uuid4().hex}"
+
+        try:
+            if not self.db.new and not self.db.dirty and not self.db.deleted:
+                self.db.rollback()
+
+            with Session(bind=self.db.get_bind(), autocommit=False, autoflush=False) as lock_db:
+                existing = (
+                    lock_db.query(ModelReport)
+                    .filter(ModelReport.report_id == lock_id)
+                    .populate_existing()
+                    .first()
+                )
+                if existing is not None:
+                    content = dict(existing.content or {})
+                    stale_owner = content.get("lease_owner_id")
+                    exp_wall = content.get("expires_at_wall_ts")
+                    exp_utc = self._parse_iso_utc(content.get("expires_at_utc"))
+                    is_expired = False
+                    if isinstance(exp_wall, (int, float)) and now_wall >= float(exp_wall):
+                        is_expired = True
+                    elif exp_utc is not None and now_dt >= exp_utc and exp_wall is None:
+                        is_expired = True
+
+                    if not is_expired:
+                        lock_db.rollback()
+                        return None, content
+
+                    if stale_owner:
+                        del_stmt = (
+                            delete(ModelReport)
+                            .where(ModelReport.report_id == lock_id)
+                            .where(ModelReport.content["lease_owner_id"].as_string() == str(stale_owner))
+                        )
+                        del_res = lock_db.execute(del_stmt)
+                        lock_db.commit()
+                        if del_res.rowcount != 1:
+                            return None, content
+                    else:
+                        lock_db.rollback()
+                        return None, content
+
+                lock_content: Dict[str, Any] = {
+                    "lease_owner_id": lease_owner_id,
+                    "operation": operation,
+                    "patient_id": patient_id,
+                    "cycle_id": cycle_id,
+                    "idempotency_key": idempotency_key,
+                    "payload_hash": payload_hash,
+                    "event_type": event_type,
+                    "acquired_at_utc": now_dt.isoformat(),
+                    "renewed_at_utc": now_dt.isoformat(),
+                    "expires_at_utc": expires_dt.isoformat(),
+                    "expires_at_wall_ts": expires_wall,
+                    "renewal_count": 0,
+                }
+                lock_report = ModelReport(
+                    report_id=lock_id,
+                    cycle_id=cycle_id,
+                    sprint_id=None,
+                    session_id=None,
+                    model="system_lock",
+                    report_type=ATHENA_CHAT_IN_FLIGHT_LOCK_REPORT_TYPE,
+                    privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                    version=1,
+                    content=lock_content,
+                    created_at=now_dt,
+                )
+                lock_db.add(lock_report)
+                lock_db.commit()
+                return lease_owner_id, None
+        except (IntegrityError, OperationalError):
+            try:
+                if not self.db.new and not self.db.dirty and not self.db.deleted:
+                    self.db.rollback()
+            except Exception:
+                pass
+            return None, None
+
+    def _check_existing_completed_turn_fresh(
+        self,
+        *,
+        cycle_id: str,
+        idempotency_key: Optional[str],
+        event_type: Optional[str],
+    ) -> Optional[AthenaChatResponse]:
+        if not self.db.new and not self.db.dirty and not self.db.deleted:
+            self.db.rollback()
+            self.db.expire_all()
+        if idempotency_key:
+            existing_turn = self._find_idempotent_turn(cycle_id, idempotency_key)
+            if existing_turn is not None:
+                return existing_turn
+        if event_type == "initial_greeting":
+            existing_greeting = self.find_existing_post_primary_initial_greeting(cycle_id)
+            if existing_greeting is not None:
+                return existing_greeting
+        return None
+
+    async def _acquire_cross_process_lease_with_wait(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        operation: str,
+        idempotency_key: Optional[str],
+        payload_hash: str,
+        event_type: Optional[str],
+    ) -> Tuple[Optional[str], Optional[AthenaChatResponse]]:
+        """
+        Acquires the cross-process SQLite execution lease for `cycle_id`, waiting
+        asynchronously without holding any SQLite transaction if another worker is
+        currently processing an Athena turn for this cycle.
+        If the target idempotent turn completes while waiting, returns `(None, completed_response)`
+        immediately without launching a duplicate Gemini call.
+        If the wait timeout expires while another worker is still in flight, raises
+        `AthenaChatInFlightError` (mapped to HTTP 409 `athena_chat_in_flight`).
+        """
+        deadline = time.monotonic() + self.lease_wait_timeout_seconds
+        attempt = 0
+        last_lock_content: Optional[Dict[str, Any]] = None
+
+        while True:
+            existing_turn = self._check_existing_completed_turn_fresh(
+                cycle_id=cycle_id,
+                idempotency_key=idempotency_key,
+                event_type=event_type,
+            )
+            if existing_turn is not None:
+                return None, existing_turn
+
+            owner_id, active_content = self._try_acquire_cross_process_lease_once(
+                cycle_id=cycle_id,
+                patient_id=patient_id,
+                operation=operation,
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+                event_type=event_type,
+            )
+            if owner_id is not None:
+                return owner_id, None
+
+            if active_content is not None:
+                last_lock_content = active_content
+
+            if time.monotonic() >= deadline:
+                existing_turn = self._check_existing_completed_turn_fresh(
+                    cycle_id=cycle_id,
+                    idempotency_key=idempotency_key,
+                    event_type=event_type,
+                )
+                if existing_turn is not None:
+                    return None, existing_turn
+
+                in_flight_idem = (
+                    str(last_lock_content.get("idempotency_key"))
+                    if (last_lock_content and last_lock_content.get("idempotency_key"))
+                    else None
+                )
+                expires_iso = (
+                    str(last_lock_content.get("expires_at_utc"))
+                    if (last_lock_content and last_lock_content.get("expires_at_utc"))
+                    else None
+                )
+                same_key = bool(idempotency_key and in_flight_idem == idempotency_key)
+                retry_after = 2
+                if last_lock_content and isinstance(last_lock_content.get("expires_at_wall_ts"), (int, float)):
+                    rem = float(last_lock_content["expires_at_wall_ts"]) - time.time()
+                    if rem > 0:
+                        retry_after = max(1, min(int(rem) + 1, 5))
+
+                logger.info(
+                    "Athena chat turn in flight for cycle_id=%s same_key=%s",
+                    cycle_id,
+                    same_key,
+                )
+                raise AthenaChatInFlightError(
+                    f"Athena chat turn for cycle '{cycle_id}' is currently in progress (athena_chat_in_flight).",
+                    cycle_id=cycle_id,
+                    patient_id=patient_id,
+                    idempotency_key=idempotency_key,
+                    in_flight_idempotency_key=in_flight_idem,
+                    same_key=same_key,
+                    expires_at_utc=expires_iso,
+                    retry_after_seconds=retry_after,
+                )
+
+            attempt += 1
+            await asyncio.sleep(min(0.015 * max(1, min(attempt, 4)), 0.05))
+
+    def _renew_cross_process_lease(self, cycle_id: str, lease_owner_id: str) -> None:
+        lock_id = self._lock_report_id(cycle_id)
+        now_dt = self._now_utc()
+        now_wall = time.time()
+        new_expires_dt = now_dt + timedelta(seconds=self.lease_ttl_seconds)
+        new_expires_wall = now_wall + self.lease_ttl_seconds
+
+        for attempt in range(4):
+            try:
+                if not self.db.new and not self.db.dirty and not self.db.deleted:
+                    self.db.rollback()
+                with Session(bind=self.db.get_bind(), autocommit=False, autoflush=False) as hb_db:
+                    row = (
+                        hb_db.query(ModelReport)
+                        .filter(ModelReport.report_id == lock_id)
+                        .populate_existing()
+                        .first()
+                    )
+                    if row is None or (row.content or {}).get("lease_owner_id") != lease_owner_id:
+                        return
+                    updated_content = dict(row.content or {})
+                    updated_content["renewed_at_utc"] = now_dt.isoformat()
+                    updated_content["expires_at_utc"] = new_expires_dt.isoformat()
+                    updated_content["expires_at_wall_ts"] = new_expires_wall
+                    updated_content["renewal_count"] = int(updated_content.get("renewal_count", 0)) + 1
+
+                    stmt = (
+                        update(ModelReport)
+                        .where(ModelReport.report_id == lock_id)
+                        .where(ModelReport.content["lease_owner_id"].as_string() == lease_owner_id)
+                        .values(content=updated_content, version=ModelReport.version + 1)
+                    )
+                    hb_db.execute(stmt)
+                    hb_db.commit()
+                    return
+            except OperationalError:
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                return
+
+    async def _execute_with_lease_renewal(
+        self,
+        cycle_id: str,
+        lease_owner_id: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(self.lease_heartbeat_interval_seconds)
+                self._renew_cross_process_lease(cycle_id, lease_owner_id)
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            return await coro_factory()
+        finally:
+            hb_task.cancel()
+
+    def _verify_cross_process_lease_owned(self, cycle_id: str, lease_owner_id: str) -> None:
+        """
+        Verifies that `lock_athena_chat_{cycle_id}` is still owned by `lease_owner_id`.
+        Raises `AthenaChatLeaseLostError` if the lease expired and was lost or stolen.
+        """
+        lock_id = self._lock_report_id(cycle_id)
+        row = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == lock_id)
+            .populate_existing()
+            .first()
+        )
+        if row is None or (row.content or {}).get("lease_owner_id") != lease_owner_id:
+            raise AthenaChatLeaseLostError(
+                f"Cannot persist Athena turn for cycle '{cycle_id}': "
+                f"execution lease '{lease_owner_id}' was lost or superseded by another owner.",
+                cycle_id=cycle_id,
+                lease_owner_id=lease_owner_id,
+            )
+
+    def _verify_and_delete_cross_process_lease_uncommitted(
+        self, cycle_id: str, lease_owner_id: str
+    ) -> None:
+        """
+        Atomic fencing check before `self.db.commit()`:
+        Deletes `lock_athena_chat_{cycle_id}` matching `lease_owner_id` inside the
+        active persistence transaction. If `rowcount != 1`, the lease was lost or
+        superseded; raises `AthenaChatLeaseLostError` to prevent a stale worker from
+        overwriting a newer owner's committed result.
+        """
+        lock_id = self._lock_report_id(cycle_id)
+        stmt = (
+            delete(ModelReport)
+            .where(ModelReport.report_id == lock_id)
+            .where(ModelReport.content["lease_owner_id"].as_string() == lease_owner_id)
+        )
+        res = self.db.execute(stmt)
+        if res.rowcount != 1:
+            raise AthenaChatLeaseLostError(
+                f"Cannot commit Athena turn for cycle '{cycle_id}': "
+                f"execution lease '{lease_owner_id}' was lost or superseded by another owner.",
+                cycle_id=cycle_id,
+                lease_owner_id=lease_owner_id,
+            )
+
+    def _release_cross_process_lease_safe(
+        self, cycle_id: str, Optional_lease_owner_id: Optional[str]
+    ) -> None:
+        if not Optional_lease_owner_id:
+            return
+        lock_id = self._lock_report_id(cycle_id)
+        stmt = (
+            delete(ModelReport)
+            .where(ModelReport.report_id == lock_id)
+            .where(ModelReport.content["lease_owner_id"].as_string() == Optional_lease_owner_id)
+        )
+        for attempt in range(5):
+            try:
+                if not self.db.new and not self.db.dirty and not self.db.deleted:
+                    self.db.rollback()
+                with Session(bind=self.db.get_bind(), autocommit=False, autoflush=False) as safe_db:
+                    safe_db.execute(stmt)
+                    safe_db.commit()
+                return
+            except OperationalError:
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                return
 
     def _is_mode2_active_for_cycle(self, cycle_id: str) -> bool:
         """Checks if a Mode 2 pulse episode is currently active for this cycle."""
@@ -210,36 +667,85 @@ class AthenaChatService:
         cycle_id: Optional[str] = None,
     ) -> AthenaChatResponse:
         clean_patient_id = patient_id.strip()
+        initial_lock_key = (
+            cycle_id.strip()
+            if (cycle_id is not None and cycle_id.strip())
+            else f"patient_turn_{clean_patient_id}"
+        )
 
-        # 1. Resolve patient's active medical cycle atomically
-        if cycle_id is not None and cycle_id.strip():
-            clean_cycle_id = cycle_id.strip()
-            cycle = self.cycle_repo.get(clean_cycle_id)
-            if cycle is None or cycle.patient_id != clean_patient_id:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Medical cycle '{clean_cycle_id}' not found for active patient.",
+        async def _execute_shielded_turn() -> AthenaChatResponse:
+            async with self._get_cycle_lock(initial_lock_key):
+                # 1. Resolve patient's active medical cycle atomically
+                if cycle_id is not None and cycle_id.strip():
+                    clean_cycle_id = cycle_id.strip()
+                    cycle = self.cycle_repo.get(clean_cycle_id)
+                    if cycle is None or cycle.patient_id != clean_patient_id:
+                        raise HTTPException(
+                            status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Medical cycle '{clean_cycle_id}' not found for active patient.",
+                        )
+                else:
+                    cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
+                resolved_cycle_id = cycle.cycle_id
+
+                if resolved_cycle_id != initial_lock_key:
+                    async with self._get_cycle_lock(resolved_cycle_id):
+                        return await self._handle_turn_for_resolved_cycle(
+                            clean_patient_id=clean_patient_id,
+                            resolved_cycle_id=resolved_cycle_id,
+                            request=request,
+                        )
+                return await self._handle_turn_for_resolved_cycle(
+                    clean_patient_id=clean_patient_id,
+                    resolved_cycle_id=resolved_cycle_id,
+                    request=request,
                 )
-        else:
-            cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
-        resolved_cycle_id = cycle.cycle_id
 
-        async with self._get_cycle_lock(resolved_cycle_id):
-            # 2. Idempotency Check: if client submitted an idempotency_key, check for existing turn
-            clean_idem: Optional[str] = (
-                request.idempotency_key.strip()
-                if (request.idempotency_key and request.idempotency_key.strip())
-                else None
+        task = asyncio.create_task(_execute_shielded_turn())
+        return await asyncio.shield(task)
+
+    async def _handle_turn_for_resolved_cycle(
+        self,
+        *,
+        clean_patient_id: str,
+        resolved_cycle_id: str,
+        request: AthenaChatRequest,
+    ) -> AthenaChatResponse:
+        # 2. Fast-path Idempotency Check before acquiring cross-process SQLite lease
+        clean_idem: Optional[str] = (
+            request.idempotency_key.strip()
+            if (request.idempotency_key and request.idempotency_key.strip())
+            else None
+        )
+        fast_replay = self._check_existing_completed_turn_fresh(
+            cycle_id=resolved_cycle_id,
+            idempotency_key=clean_idem,
+            event_type=request.event_type,
+        )
+        if fast_replay is not None:
+            return fast_replay
+
+        payload_hash = self._compute_turn_payload_hash(request)
+        lease_owner_id, waited_replay = await self._acquire_cross_process_lease_with_wait(
+            cycle_id=resolved_cycle_id,
+            patient_id=clean_patient_id,
+            operation="handle_turn",
+            idempotency_key=clean_idem,
+            payload_hash=payload_hash,
+            event_type=request.event_type,
+        )
+        if waited_replay is not None:
+            return waited_replay
+        assert lease_owner_id is not None
+
+        try:
+            post_lease_replay = self._check_existing_completed_turn_fresh(
+                cycle_id=resolved_cycle_id,
+                idempotency_key=clean_idem,
+                event_type=request.event_type,
             )
-            if clean_idem:
-                existing_turn = self._find_idempotent_turn(resolved_cycle_id, clean_idem)
-                if existing_turn is not None:
-                    return existing_turn
-
-            if request.event_type == "initial_greeting":
-                existing_greeting = self.find_existing_post_primary_initial_greeting(resolved_cycle_id)
-                if existing_greeting is not None:
-                    return existing_greeting
+            if post_lease_replay is not None:
+                return post_lease_replay
 
             turn_dt = self.weekly_service._now_utc()
             turn_now_iso = turn_dt.isoformat()
@@ -296,6 +802,8 @@ class AthenaChatService:
                         self.db.expire_all()
 
                     try:
+                        self._verify_cross_process_lease_owned(resolved_cycle_id, lease_owner_id)
+
                         if clean_idem:
                             existing_turn = self._find_idempotent_turn(resolved_cycle_id, clean_idem)
                             if existing_turn is not None:
@@ -345,6 +853,7 @@ class AthenaChatService:
                             text=reminder_reply,
                             sprint_id=active_sprint_id,
                             timestamp=turn_now_iso,
+                            message_id=message_id,
                             commit=False,
                         )
 
@@ -374,6 +883,9 @@ class AthenaChatService:
                                 commit=False,
                             )
 
+                        self._verify_and_delete_cross_process_lease_uncommitted(
+                            resolved_cycle_id, lease_owner_id
+                        )
                         self.db.commit()
                         break
                     except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
@@ -457,6 +969,23 @@ class AthenaChatService:
                         effective_sprint_number = 1
                     if effective_sprint_day is None:
                         effective_sprint_day = 1
+
+                if not has_patient_reply:
+                    existing_daily_session = self._find_existing_daily_session_turn(
+                        cycle_id=resolved_cycle_id,
+                        sprint_number=effective_sprint_number,
+                        sprint_day=effective_sprint_day,
+                        auth_week=auth_week,
+                        auth_day=auth_day,
+                        as_of=turn_dt,
+                    )
+                    if existing_daily_session is not None:
+                        return existing_daily_session
+
+                    self._enforce_server_daily_session_cooldown_if_active(
+                        cycle_id=resolved_cycle_id,
+                        as_of=turn_dt,
+                    )
             else:
                 if effective_sprint_number is None and auth_week is not None:
                     effective_sprint_number = auth_week
@@ -466,7 +995,8 @@ class AthenaChatService:
             # 3. Rule-based pre-emergency evaluation (vital signs thresholds & acute keywords)
             pre_emergency, pre_emergency_notice = self._evaluate_pre_emergency(request)
 
-            # 4. Strategy & System Instruction Resolution
+            # 4. Strategy & System Instruction Resolution (strictly inside cycle lease so
+            #    sequential dialogue turns observe the latest committed chat_history)
             system_prompt, chat_history, _ = self._resolve_strategy_context(
                 resolved_cycle_id, as_of=turn_dt
             )
@@ -482,19 +1012,24 @@ class AthenaChatService:
             # 6. Build Multi-Turn Conversation Contents for Gemini
             contents = self._build_gemini_contents(chat_history, prompt_text)
 
-            # 7. Execute AI Generation with Emergency Fail-Safe Fallback
+            # 7. Execute AI Generation with Emergency Fail-Safe Fallback & Lease Heartbeat
             with audit_scope(
                 patient_id=clean_patient_id,
                 cycle_id=resolved_cycle_id,
                 stage="athena_chat",
             ):
-                raw_response, used_emergency_fallback = await self._execute_generation_with_fallback(
-                    contents=contents,
-                    system_instruction=system_prompt,
-                    pre_emergency=pre_emergency,
+                raw_response, used_emergency_fallback = await self._execute_with_lease_renewal(
+                    resolved_cycle_id,
+                    lease_owner_id,
+                    lambda: self._execute_generation_with_fallback(
+                        contents=contents,
+                        system_instruction=system_prompt,
+                        pre_emergency=pre_emergency,
+                    ),
                 )
 
-            # 8-10. Atomic Turn Persistence with Cross-Process Optimistic Retry
+            # 8-10. Atomic Turn Persistence with Cross-Process Optimistic Retry & Lease Fencing
+            user_message_id = f"msg_u_{uuid.uuid4().hex[:16]}"
             message_id = f"msg_{uuid.uuid4().hex[:16]}"
             max_persist_retries = 8
             clean_reply: str = ""
@@ -516,6 +1051,8 @@ class AthenaChatService:
                     self.db.expire_all()
 
                 try:
+                    self._verify_cross_process_lease_owned(resolved_cycle_id, lease_owner_id)
+
                     fresh_cycle = self.cycle_repo.get_fresh(resolved_cycle_id)
                     if fresh_cycle is None or fresh_cycle.status != "active":
                         self.db.rollback()
@@ -543,6 +1080,19 @@ class AthenaChatService:
                         if existing_greeting is not None:
                             self.db.rollback()
                             return existing_greeting
+
+                    if request.event_type == "daily_pulse" and not bool(request.message and request.message.strip()):
+                        existing_daily_session = self._find_existing_daily_session_turn(
+                            cycle_id=resolved_cycle_id,
+                            sprint_number=effective_sprint_number,
+                            sprint_day=effective_sprint_day,
+                            auth_week=auth_week,
+                            auth_day=auth_day,
+                            as_of=turn_dt,
+                        )
+                        if existing_daily_session is not None:
+                            self.db.rollback()
+                            return existing_daily_session
 
                     active_sprint_id = self.weekly_service.resolve_active_sprint_id(
                         resolved_cycle_id,
@@ -577,6 +1127,7 @@ class AthenaChatService:
                         text=user_record_text,
                         sprint_id=active_sprint_id,
                         timestamp=turn_now_iso,
+                        message_id=user_message_id,
                         commit=False,
                     )
                     self.weekly_service.save_athena_chat_message(
@@ -585,6 +1136,7 @@ class AthenaChatService:
                         text=clean_reply,
                         sprint_id=active_sprint_id,
                         timestamp=turn_now_iso,
+                        message_id=message_id,
                         commit=False,
                     )
 
@@ -715,6 +1267,8 @@ class AthenaChatService:
                                             "question_text": clean_reply,
                                             "message_id": message_id,
                                             "asked_at_utc": turn_now_iso,
+                                            "is_session_first_question": False,
+                                            "source_event_type": request.event_type,
                                             "reminders_count": 0,
                                             "max_reminders": DEFAULT_MAX_ROUTINE_REMINDERS,
                                             "last_reminded_at_utc": None,
@@ -794,6 +1348,8 @@ class AthenaChatService:
                                         "question_text": clean_reply,
                                         "message_id": message_id,
                                         "asked_at_utc": turn_now_iso,
+                                        "is_session_first_question": False,
+                                        "source_event_type": request.event_type,
                                         "reminders_count": 0,
                                         "max_reminders": DEFAULT_MAX_ROUTINE_REMINDERS,
                                         "last_reminded_at_utc": None,
@@ -930,6 +1486,8 @@ class AthenaChatService:
                                 "question_text": clean_reply,
                                 "message_id": message_id,
                                 "asked_at_utc": turn_now_iso,
+                                "is_session_first_question": True,
+                                "source_event_type": request.event_type,
                                 "reminders_count": 0,
                                 "max_reminders": DEFAULT_MAX_ROUTINE_REMINDERS,
                                 "last_reminded_at_utc": None,
@@ -985,6 +1543,15 @@ class AthenaChatService:
                         and primary_service.is_primary_consilium_completed(resolved_cycle_id)
                     ):
                         effective_idem = f"{POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX}{resolved_cycle_id}"
+                    elif (
+                        effective_idem is None
+                        and request.event_type == "daily_pulse"
+                        and not has_patient_reply
+                    ):
+                        effective_idem = (
+                            f"athena_daily_pulse_{resolved_cycle_id}"
+                            f"_w{effective_sprint_number or 1}_d{effective_sprint_day or 1}"
+                        )
 
                     if effective_idem:
                         self._save_idempotency_turn(
@@ -1018,6 +1585,9 @@ class AthenaChatService:
                             f"Cannot commit Athena turn for inactive cycle '{resolved_cycle_id}' (status='{getattr(fresh_cycle, 'status', None)}')."
                         )
 
+                    self._verify_and_delete_cross_process_lease_uncommitted(
+                        resolved_cycle_id, lease_owner_id
+                    )
                     self.db.commit()
                     break
                 except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
@@ -1046,6 +1616,8 @@ class AthenaChatService:
                 routine_question_status=final_routine_status,
                 reminders_count=final_reminders_count,
             )
+        finally:
+            self._release_cross_process_lease_safe(resolved_cycle_id, lease_owner_id)
 
 
     def _now_utc(self) -> datetime:
@@ -1090,171 +1662,254 @@ class AthenaChatService:
             if (idempotency_key and idempotency_key.strip())
             else f"athena_weekly_wrapup_{clean_cycle_id}_w{sprint_number}"
         )
+        patient_id = cycle.patient_id
+        payload_hash = hashlib.sha256(
+            f"weekly_wrapup:{clean_cycle_id}:w{sprint_number}:{clean_idem}".encode("utf-8")
+        ).hexdigest()
 
-        async with self._get_cycle_lock(clean_cycle_id):
-            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
-            if fresh_cycle is None or fresh_cycle.status != "active":
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Cannot send weekly wrapup for inactive cycle '{clean_cycle_id}'.",
-                )
+        async def _execute_shielded_wrapup() -> AthenaChatResponse:
+            async with self._get_cycle_lock(clean_cycle_id):
+                fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
+                if fresh_cycle is None or fresh_cycle.status != "active":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Cannot send weekly wrapup for inactive cycle '{clean_cycle_id}'.",
+                    )
 
-            # Check idempotency
-            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
-            if existing_turn is not None:
-                return existing_turn
-
-            turn_dt = self._now_utc()
-            turn_now_iso = turn_dt.isoformat()
-
-            # 1. Fetch published client-facing weekly overall report
-            overall_reports = self.report_repo.list_client_facing(
-                cycle_id=clean_cycle_id,
-                report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE,
-            )
-            target_report = None
-            for r in overall_reports:
-                c = r.content or {}
-                metrics = c.get("metrics") or {}
-                if metrics.get("sprint_number") == sprint_number:
-                    target_report = r
-                    break
-            if target_report is None and overall_reports:
-                target_report = overall_reports[-1]
-
-            if target_report is not None and target_report.content:
-                user_summary = (
-                    target_report.content.get("summary")
-                    or target_report.content.get("title")
-                    or "Weekly health summary completed."
-                )
-                highlights = target_report.content.get("highlights") or []
-            else:
-                user_summary = (
-                    f"Week {sprint_number} of health accompaniment has concluded. "
-                    "Available objective indicators have been processed and recorded in the medical vault (Safe)."
-                )
-                highlights = []
-
-            # 1b. Stage 8A.4: Determine whether an active referral should be announced/followed up in this Weekly Summary
-            wrapup_ref_plan = self.weekly_service.should_include_referral_in_weekly_wrapup(
-                clean_cycle_id,
-                sprint_number=sprint_number,
-                as_of=turn_dt,
-            )
-            include_referral = bool(wrapup_ref_plan.get("include_referral"))
-            ref_state_for_wrapup = wrapup_ref_plan.get("referral_state")
-
-            # 2. Build prompt for Gemini Flash
-            prompt = build_athena_weekly_wrapup_prompt(
-                user_overall_summary=user_summary,
-                highlights=highlights,
-                week_number=sprint_number,
-                referral_state=ref_state_for_wrapup,
-                include_referral_followup=include_referral,
-            )
-
-            # 3. Call Gemini Flash
-            wrapup_output: AthenaWeeklyWrapupOutput = await self.gateway.generate_structured(
-                prompt=prompt,
-                response_schema=AthenaWeeklyWrapupOutput,
-                model=GeminiModelRole.FLASH,
-            )
-            clean_reply = wrapup_output.message.strip()
-
-            # Fencing check after Gemini Flash generation against concurrent Neo cycle closure
-            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
-            if fresh_cycle is None or fresh_cycle.status != "active":
-                self.db.rollback()
-                raise ConsiliumCycleInactiveError(
-                    f"Cannot send weekly wrapup for inactive cycle '{clean_cycle_id}' (status='{getattr(fresh_cycle, 'status', None)}')."
-                )
-
-            message_id = f"msg_{uuid.uuid4().hex[:16]}"
-            target_sprint_id = f"sprint_{clean_cycle_id}_w{sprint_number}"
-            eff_sprint_id = target_sprint_id if self.weekly_service.sprint_repo.get(target_sprint_id) is not None else None
-
-            # 4. Save dialogue turn to Server Chat History
-            self.weekly_service.save_athena_chat_message(
-                cycle_id=clean_cycle_id,
-                sender="curator",
-                text=clean_reply,
-                sprint_id=eff_sprint_id,
-                timestamp=turn_now_iso,
-                commit=False,
-            )
-
-            # 5. Flush Idempotency Turn Record
-            self._save_idempotency_turn(
-                cycle_id=clean_cycle_id,
-                sprint_id=eff_sprint_id,
-                idempotency_key=clean_idem,
-                message_id=message_id,
-                reply=clean_reply,
-                emergency_trigger=False,
-                emergency_notice=None,
-                created_at=turn_now_iso,
-                sprint_day=7,
-                sprint_number=sprint_number,
-                event_type="weekly_wrapup",
-                question_id=None,
-                routine_question_status=None,
-                reminders_count=0,
-                expected_version=None,
-                commit=False,
-            )
-
-            # 5b. Stage 8A.4: Record Weekly Summary referral delivery & cancel any newly-covered pending standalone reminder
-            if include_referral and isinstance(ref_state_for_wrapup, dict) and ref_state_for_wrapup.get("referral_id"):
-                ref_id_str = str(ref_state_for_wrapup["referral_id"])
-                covers_int = wrapup_ref_plan.get("covers_interval")
-                self.weekly_service.record_weekly_wrapup_referral_delivery(
+                fast_replay = self._check_existing_completed_turn_fresh(
                     cycle_id=clean_cycle_id,
-                    referral_id=ref_id_str,
-                    sprint_number=sprint_number,
-                    message_id=message_id,
-                    covers_interval=covers_int,
-                    sent_at_utc=turn_now_iso,
-                    commit=False,
+                    idempotency_key=clean_idem,
+                    event_type="weekly_wrapup",
                 )
-                if covers_int is not None and int(covers_int) >= 1:
-                    from app.services.clinical_automation_service import ClinicalAutomationService
+                if fast_replay is not None:
+                    return fast_replay
 
-                    auto_svc = ClinicalAutomationService(
-                        db=self.db,
-                        gateway=self.gateway,
-                        now_provider=self.now_provider,
+                lease_owner_id, waited_replay = await self._acquire_cross_process_lease_with_wait(
+                    cycle_id=clean_cycle_id,
+                    patient_id=patient_id,
+                    operation="send_weekly_wrapup_message",
+                    idempotency_key=clean_idem,
+                    payload_hash=payload_hash,
+                    event_type="weekly_wrapup",
+                )
+                if waited_replay is not None:
+                    return waited_replay
+                assert lease_owner_id is not None
+
+                try:
+                    post_lease_replay = self._check_existing_completed_turn_fresh(
+                        cycle_id=clean_cycle_id,
+                        idempotency_key=clean_idem,
+                        event_type="weekly_wrapup",
                     )
-                    auto_svc.cancel_pending_referral_reminders(
+                    if post_lease_replay is not None:
+                        return post_lease_replay
+
+                    turn_dt = self._now_utc()
+                    turn_now_iso = turn_dt.isoformat()
+
+                    # 1. Fetch published client-facing weekly overall report
+                    overall_reports = self.report_repo.list_client_facing(
+                        cycle_id=clean_cycle_id,
+                        report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE,
+                    )
+                    target_report = None
+                    for r in overall_reports:
+                        c = r.content or {}
+                        metrics = c.get("metrics") or {}
+                        if metrics.get("sprint_number") == sprint_number:
+                            target_report = r
+                            break
+                    if target_report is None and overall_reports:
+                        target_report = overall_reports[-1]
+
+                    if target_report is not None and target_report.content:
+                        user_summary = (
+                            target_report.content.get("summary")
+                            or target_report.content.get("title")
+                            or "Weekly health summary completed."
+                        )
+                        highlights = target_report.content.get("highlights") or []
+                    else:
+                        user_summary = (
+                            f"Week {sprint_number} of health accompaniment has concluded. "
+                            "Available objective indicators have been processed and recorded in the medical vault (Safe)."
+                        )
+                        highlights = []
+
+                    # 1b. Stage 8A.4: Determine whether an active referral should be announced/followed up in this Weekly Summary
+                    wrapup_ref_plan = self.weekly_service.should_include_referral_in_weekly_wrapup(
                         clean_cycle_id,
-                        referral_id=ref_id_str,
-                        reason="covered_by_weekly_wrapup",
-                        commit=False,
+                        sprint_number=sprint_number,
+                        as_of=turn_dt,
+                    )
+                    include_referral = bool(wrapup_ref_plan.get("include_referral"))
+                    ref_state_for_wrapup = wrapup_ref_plan.get("referral_state")
+
+                    # 2. Build prompt for Gemini Flash
+                    prompt = build_athena_weekly_wrapup_prompt(
+                        user_overall_summary=user_summary,
+                        highlights=highlights,
+                        week_number=sprint_number,
+                        referral_state=ref_state_for_wrapup,
+                        include_referral_followup=include_referral,
                     )
 
-            # Re-verify cycle active status right before DB commit
-            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
-            if fresh_cycle is None or fresh_cycle.status != "active":
-                self.db.rollback()
-                raise ConsiliumCycleInactiveError(
-                    f"Cannot commit weekly wrapup for inactive cycle '{clean_cycle_id}' (status='{getattr(fresh_cycle, 'status', None)}')."
-                )
+                    # 3. Call Gemini Flash with lease renewal
+                    wrapup_output: AthenaWeeklyWrapupOutput = await self._execute_with_lease_renewal(
+                        clean_cycle_id,
+                        lease_owner_id,
+                        lambda: self.gateway.generate_structured(
+                            prompt=prompt,
+                            response_schema=AthenaWeeklyWrapupOutput,
+                            model=GeminiModelRole.FLASH,
+                        ),
+                    )
+                    clean_reply = wrapup_output.message.strip()
 
-            self.db.commit()
+                    message_id = f"msg_{uuid.uuid4().hex[:16]}"
+                    target_sprint_id = f"sprint_{clean_cycle_id}_w{sprint_number}"
+                    max_persist_retries = 8
 
-            return AthenaChatResponse(
-                reply=clean_reply,
-                emergency_trigger=False,
-                emergency_notice=None,
-                cycle_id=clean_cycle_id,
-                sprint_day=7,
-                sprint_number=sprint_number,
-                message_id=message_id,
-                created_at=turn_now_iso,
-                question_id=None,
-                routine_question_status=None,
-                reminders_count=0,
-            )
+                    for persist_attempt in range(max_persist_retries + 1):
+                        if persist_attempt > 0:
+                            self.db.rollback()
+                            self.db.expire_all()
+                            time.sleep(0.015 * persist_attempt)
+                            bind = self.db.get_bind()
+                            if bind is not None and bind.dialect.name == "sqlite":
+                                self.db.execute(sql_text("BEGIN IMMEDIATE"))
+                        elif not self.db.new and not self.db.dirty and not self.db.deleted:
+                            self.db.expire_all()
+
+                        try:
+                            self._verify_cross_process_lease_owned(clean_cycle_id, lease_owner_id)
+
+                            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
+                            if existing_turn is not None:
+                                self.db.rollback()
+                                return existing_turn
+
+                            # Fencing check after Gemini Flash generation against concurrent Neo cycle closure
+                            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
+                            if fresh_cycle is None or fresh_cycle.status != "active":
+                                self.db.rollback()
+                                raise ConsiliumCycleInactiveError(
+                                    f"Cannot send weekly wrapup for inactive cycle '{clean_cycle_id}' (status='{getattr(fresh_cycle, 'status', None)}')."
+                                )
+
+                            eff_sprint_id = (
+                                target_sprint_id
+                                if self.weekly_service.sprint_repo.get(target_sprint_id) is not None
+                                else None
+                            )
+                            base_turn_ver = self.report_repo.get_latest_version_number(
+                                cycle_id=clean_cycle_id,
+                                report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+                                privacy_level=PrivacyLevel.SERVER_ONLY,
+                            )
+
+                            # 4. Save dialogue turn to Server Chat History
+                            self.weekly_service.save_athena_chat_message(
+                                cycle_id=clean_cycle_id,
+                                sender="curator",
+                                text=clean_reply,
+                                sprint_id=eff_sprint_id,
+                                timestamp=turn_now_iso,
+                                message_id=message_id,
+                                commit=False,
+                            )
+
+                            # 5. Flush Idempotency Turn Record
+                            self._save_idempotency_turn(
+                                cycle_id=clean_cycle_id,
+                                sprint_id=eff_sprint_id,
+                                idempotency_key=clean_idem,
+                                message_id=message_id,
+                                reply=clean_reply,
+                                emergency_trigger=False,
+                                emergency_notice=None,
+                                created_at=turn_now_iso,
+                                sprint_day=7,
+                                sprint_number=sprint_number,
+                                event_type="weekly_wrapup",
+                                question_id=None,
+                                routine_question_status=None,
+                                reminders_count=0,
+                                expected_version=base_turn_ver + 1,
+                                commit=False,
+                            )
+
+                            # 5b. Stage 8A.4: Record Weekly Summary referral delivery & cancel any newly-covered pending standalone reminder
+                            if include_referral and isinstance(ref_state_for_wrapup, dict) and ref_state_for_wrapup.get("referral_id"):
+                                ref_id_str = str(ref_state_for_wrapup["referral_id"])
+                                covers_int = wrapup_ref_plan.get("covers_interval")
+                                self.weekly_service.record_weekly_wrapup_referral_delivery(
+                                    cycle_id=clean_cycle_id,
+                                    referral_id=ref_id_str,
+                                    sprint_number=sprint_number,
+                                    message_id=message_id,
+                                    covers_interval=covers_int,
+                                    sent_at_utc=turn_now_iso,
+                                    commit=False,
+                                )
+                                if covers_int is not None and int(covers_int) >= 1:
+                                    from app.services.clinical_automation_service import ClinicalAutomationService
+
+                                    auto_svc = ClinicalAutomationService(
+                                        db=self.db,
+                                        gateway=self.gateway,
+                                        now_provider=self.now_provider,
+                                    )
+                                    auto_svc.cancel_pending_referral_reminders(
+                                        clean_cycle_id,
+                                        referral_id=ref_id_str,
+                                        reason="covered_by_weekly_wrapup",
+                                        commit=False,
+                                    )
+
+                            # Re-verify cycle active status right before DB commit
+                            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
+                            if fresh_cycle is None or fresh_cycle.status != "active":
+                                self.db.rollback()
+                                raise ConsiliumCycleInactiveError(
+                                    f"Cannot commit weekly wrapup for inactive cycle '{clean_cycle_id}' (status='{getattr(fresh_cycle, 'status', None)}')."
+                                )
+
+                            self._verify_and_delete_cross_process_lease_uncommitted(
+                                clean_cycle_id, lease_owner_id
+                            )
+                            self.db.commit()
+                            break
+                        except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
+                            self.db.rollback()
+                            if persist_attempt < max_persist_retries:
+                                continue
+                            raise ReportVersionConflictError(
+                                f"Concurrent persistence conflict during weekly wrapup for cycle '{clean_cycle_id}': {exc}"
+                            ) from exc
+                        except BaseException:
+                            self.db.rollback()
+                            raise
+
+                    return AthenaChatResponse(
+                        reply=clean_reply,
+                        emergency_trigger=False,
+                        emergency_notice=None,
+                        cycle_id=clean_cycle_id,
+                        sprint_day=7,
+                        sprint_number=sprint_number,
+                        message_id=message_id,
+                        created_at=turn_now_iso,
+                        question_id=None,
+                        routine_question_status=None,
+                        reminders_count=0,
+                    )
+                finally:
+                    self._release_cross_process_lease_safe(clean_cycle_id, lease_owner_id)
+
+        task = asyncio.create_task(_execute_shielded_wrapup())
+        return await asyncio.shield(task)
 
     async def send_referral_followup_reminder(
         self,
@@ -1292,169 +1947,214 @@ class AthenaChatService:
             if (idempotency_key and idempotency_key.strip())
             else f"referral_reminder_{clean_cycle_id}_{clean_ref_id}_i{eff_interval}"
         )
+        patient_id = cycle.patient_id
+        payload_hash = hashlib.sha256(
+            f"referral_reminder:{clean_cycle_id}:{clean_ref_id}:i{eff_interval}:{clean_idem}".encode("utf-8")
+        ).hexdigest()
 
-        async with self._get_cycle_lock(clean_cycle_id):
-            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
-            if existing_turn is not None:
-                return existing_turn
+        async def _execute_shielded_referral_reminder() -> Optional[AthenaChatResponse]:
+            async with self._get_cycle_lock(clean_cycle_id):
+                fast_replay = self._check_existing_completed_turn_fresh(
+                    cycle_id=clean_cycle_id,
+                    idempotency_key=clean_idem,
+                    event_type="referral_followup_reminder",
+                )
+                if fast_replay is not None:
+                    return fast_replay
 
-            turn_dt = self._now_utc()
-            turn_now_iso = turn_dt.isoformat()
-
-            sched = self.weekly_service.get_referral_followup_reminder_schedule(
-                clean_cycle_id, as_of=turn_dt
-            )
-            if (
-                not sched.get("eligible")
-                or str(sched.get("referral_id") or "") != clean_ref_id
-                or not sched.get("is_due")
-                or int(sched.get("covered_up_to_interval") or 0) >= eff_interval
-            ):
-                return None
-
-            ref_state = self.weekly_service.get_referral_state_for_athena(clean_cycle_id)
-            if not ref_state.get("has_active_referral"):
-                return None
-
-            reminder_number = int(ref_state.get("reminder_count") or 0) + 1
-            prompt = build_athena_referral_followup_reminder_prompt(
-                referral_state=ref_state,
-                reminder_number=reminder_number,
-            )
-
-            reminder_output: AthenaReferralReminderOutput = await self.gateway.generate_structured(
-                prompt=prompt,
-                response_schema=AthenaReferralReminderOutput,
-                model=GeminiModelRole.FLASH,
-            )
-            clean_reply = reminder_output.message.strip()
-            if not clean_reply:
-                from app.services.gemini_gateway import GeminiGatewayError
-
-                raise GeminiGatewayError("Empty referral follow-up reminder message returned by Gemini Flash.")
-
-            message_id = f"msg_{uuid.uuid4().hex[:16]}"
-            auth_week, auth_day, _ = self.weekly_service.get_authoritative_calendar_schedule(
-                clean_cycle_id, as_of=turn_dt
-            )
-            max_persist_retries = 8
-            new_rem_count = reminder_number
-
-            for persist_attempt in range(max_persist_retries + 1):
-                if persist_attempt > 0:
-                    self.db.rollback()
-                    self.db.expire_all()
-                    time.sleep(0.015 * persist_attempt)
-                    bind = self.db.get_bind()
-                    if bind is not None and bind.dialect.name == "sqlite":
-                        self.db.execute(sql_text("BEGIN IMMEDIATE"))
-                elif not self.db.new and not self.db.dirty and not self.db.deleted:
-                    self.db.expire_all()
+                lease_owner_id, waited_replay = await self._acquire_cross_process_lease_with_wait(
+                    cycle_id=clean_cycle_id,
+                    patient_id=patient_id,
+                    operation="send_referral_followup_reminder",
+                    idempotency_key=clean_idem,
+                    payload_hash=payload_hash,
+                    event_type="referral_followup_reminder",
+                )
+                if waited_replay is not None:
+                    return waited_replay
+                assert lease_owner_id is not None
 
                 try:
-                    existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
-                    if existing_turn is not None:
-                        self.db.rollback()
-                        return existing_turn
+                    post_lease_replay = self._check_existing_completed_turn_fresh(
+                        cycle_id=clean_cycle_id,
+                        idempotency_key=clean_idem,
+                        event_type="referral_followup_reminder",
+                    )
+                    if post_lease_replay is not None:
+                        return post_lease_replay
 
-                    curr_cycle = self.cycle_repo.get(clean_cycle_id)
-                    if curr_cycle is None or curr_cycle.status != "active":
-                        self.db.rollback()
-                        return None
+                    turn_dt = self._now_utc()
+                    turn_now_iso = turn_dt.isoformat()
 
-                    curr_sched = self.weekly_service.get_referral_followup_reminder_schedule(
+                    sched = self.weekly_service.get_referral_followup_reminder_schedule(
                         clean_cycle_id, as_of=turn_dt
                     )
                     if (
-                        not curr_sched.get("eligible")
-                        or str(curr_sched.get("referral_id") or "") != clean_ref_id
-                        or not curr_sched.get("is_due")
-                        or int(curr_sched.get("covered_up_to_interval") or 0) >= eff_interval
+                        not sched.get("eligible")
+                        or str(sched.get("referral_id") or "") != clean_ref_id
+                        or not sched.get("is_due")
+                        or int(sched.get("covered_up_to_interval") or 0) >= eff_interval
                     ):
-                        self.db.rollback()
                         return None
 
-                    eff_sprint_id = self.weekly_service.resolve_active_sprint_id(
+                    ref_state = self.weekly_service.get_referral_state_for_athena(clean_cycle_id)
+                    if not ref_state.get("has_active_referral"):
+                        return None
+
+                    reminder_number = int(ref_state.get("reminder_count") or 0) + 1
+                    prompt = build_athena_referral_followup_reminder_prompt(
+                        referral_state=ref_state,
+                        reminder_number=reminder_number,
+                    )
+
+                    reminder_output: AthenaReferralReminderOutput = await self._execute_with_lease_renewal(
                         clean_cycle_id,
-                        as_of=turn_dt,
-                        commit=False,
+                        lease_owner_id,
+                        lambda: self.gateway.generate_structured(
+                            prompt=prompt,
+                            response_schema=AthenaReferralReminderOutput,
+                            model=GeminiModelRole.FLASH,
+                        ),
                     )
-                    base_turn_ver = self.report_repo.get_latest_version_number(
-                        cycle_id=clean_cycle_id,
-                        report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
-                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                    )
-                    new_rem_count = int(curr_sched.get("reminder_count") or 0) + 1
+                    clean_reply = reminder_output.message.strip()
+                    if not clean_reply:
+                        from app.services.gemini_gateway import GeminiGatewayError
 
-                    self.weekly_service.save_athena_chat_message(
-                        cycle_id=clean_cycle_id,
-                        sender="curator",
-                        text=clean_reply,
-                        sprint_id=eff_sprint_id,
-                        timestamp=turn_now_iso,
-                        commit=False,
-                    )
+                        raise GeminiGatewayError("Empty referral follow-up reminder message returned by Gemini Flash.")
 
-                    self._save_idempotency_turn(
-                        cycle_id=clean_cycle_id,
-                        sprint_id=eff_sprint_id,
-                        idempotency_key=clean_idem,
-                        message_id=message_id,
+                    message_id = f"msg_{uuid.uuid4().hex[:16]}"
+                    auth_week, auth_day, _ = self.weekly_service.get_authoritative_calendar_schedule(
+                        clean_cycle_id, as_of=turn_dt
+                    )
+                    max_persist_retries = 8
+                    new_rem_count = reminder_number
+
+                    for persist_attempt in range(max_persist_retries + 1):
+                        if persist_attempt > 0:
+                            self.db.rollback()
+                            self.db.expire_all()
+                            time.sleep(0.015 * persist_attempt)
+                            bind = self.db.get_bind()
+                            if bind is not None and bind.dialect.name == "sqlite":
+                                self.db.execute(sql_text("BEGIN IMMEDIATE"))
+                        elif not self.db.new and not self.db.dirty and not self.db.deleted:
+                            self.db.expire_all()
+
+                        try:
+                            self._verify_cross_process_lease_owned(clean_cycle_id, lease_owner_id)
+
+                            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
+                            if existing_turn is not None:
+                                self.db.rollback()
+                                return existing_turn
+
+                            curr_cycle = self.cycle_repo.get(clean_cycle_id)
+                            if curr_cycle is None or curr_cycle.status != "active":
+                                self.db.rollback()
+                                return None
+
+                            curr_sched = self.weekly_service.get_referral_followup_reminder_schedule(
+                                clean_cycle_id, as_of=turn_dt
+                            )
+                            if (
+                                not curr_sched.get("eligible")
+                                or str(curr_sched.get("referral_id") or "") != clean_ref_id
+                                or not curr_sched.get("is_due")
+                                or int(curr_sched.get("covered_up_to_interval") or 0) >= eff_interval
+                            ):
+                                self.db.rollback()
+                                return None
+
+                            eff_sprint_id = self.weekly_service.resolve_active_sprint_id(
+                                clean_cycle_id,
+                                as_of=turn_dt,
+                                commit=False,
+                            )
+                            base_turn_ver = self.report_repo.get_latest_version_number(
+                                cycle_id=clean_cycle_id,
+                                report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+                                privacy_level=PrivacyLevel.SERVER_ONLY,
+                            )
+                            new_rem_count = int(curr_sched.get("reminder_count") or 0) + 1
+
+                            self.weekly_service.save_athena_chat_message(
+                                cycle_id=clean_cycle_id,
+                                sender="curator",
+                                text=clean_reply,
+                                sprint_id=eff_sprint_id,
+                                timestamp=turn_now_iso,
+                                message_id=message_id,
+                                commit=False,
+                            )
+
+                            self._save_idempotency_turn(
+                                cycle_id=clean_cycle_id,
+                                sprint_id=eff_sprint_id,
+                                idempotency_key=clean_idem,
+                                message_id=message_id,
+                                reply=clean_reply,
+                                emergency_trigger=False,
+                                emergency_notice=None,
+                                created_at=turn_now_iso,
+                                sprint_day=auth_day,
+                                sprint_number=auth_week,
+                                event_type="referral_followup_reminder",
+                                question_id=None,
+                                routine_question_status=None,
+                                reminders_count=new_rem_count,
+                                expected_version=base_turn_ver + 1,
+                                commit=False,
+                            )
+
+                            self.weekly_service.record_referral_reminder_sent(
+                                cycle_id=clean_cycle_id,
+                                referral_id=clean_ref_id,
+                                target_interval=eff_interval,
+                                message_id=message_id,
+                                sent_at_utc=turn_now_iso,
+                                commit=False,
+                            )
+
+                            # Re-verify cycle active status right before DB commit
+                            fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
+                            if fresh_cycle is None or fresh_cycle.status != "active":
+                                self.db.rollback()
+                                return None
+
+                            self._verify_and_delete_cross_process_lease_uncommitted(
+                                clean_cycle_id, lease_owner_id
+                            )
+                            self.db.commit()
+                            break
+                        except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
+                            self.db.rollback()
+                            if persist_attempt < max_persist_retries:
+                                continue
+                            raise ReportVersionConflictError(
+                                f"Concurrent persistence conflict during referral follow-up reminder for cycle '{clean_cycle_id}': {exc}"
+                            ) from exc
+                        except BaseException:
+                            self.db.rollback()
+                            raise
+
+                    return AthenaChatResponse(
                         reply=clean_reply,
                         emergency_trigger=False,
                         emergency_notice=None,
-                        created_at=turn_now_iso,
+                        cycle_id=clean_cycle_id,
                         sprint_day=auth_day,
                         sprint_number=auth_week,
-                        event_type="referral_followup_reminder",
+                        message_id=message_id,
+                        created_at=turn_now_iso,
                         question_id=None,
                         routine_question_status=None,
                         reminders_count=new_rem_count,
-                        expected_version=base_turn_ver + 1,
-                        commit=False,
                     )
+                finally:
+                    self._release_cross_process_lease_safe(clean_cycle_id, lease_owner_id)
 
-                    self.weekly_service.record_referral_reminder_sent(
-                        cycle_id=clean_cycle_id,
-                        referral_id=clean_ref_id,
-                        target_interval=eff_interval,
-                        message_id=message_id,
-                        sent_at_utc=turn_now_iso,
-                        commit=False,
-                    )
-
-                    # Re-verify cycle active status right before DB commit
-                    fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
-                    if fresh_cycle is None or fresh_cycle.status != "active":
-                        self.db.rollback()
-                        return None
-
-                    self.db.commit()
-                    break
-                except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
-                    self.db.rollback()
-                    if persist_attempt < max_persist_retries:
-                        continue
-                    raise ReportVersionConflictError(
-                        f"Concurrent persistence conflict during referral follow-up reminder for cycle '{clean_cycle_id}': {exc}"
-                    ) from exc
-                except BaseException:
-                    self.db.rollback()
-                    raise
-
-            return AthenaChatResponse(
-                reply=clean_reply,
-                emergency_trigger=False,
-                emergency_notice=None,
-                cycle_id=clean_cycle_id,
-                sprint_day=auth_day,
-                sprint_number=auth_week,
-                message_id=message_id,
-                created_at=turn_now_iso,
-                question_id=None,
-                routine_question_status=None,
-                reminders_count=new_rem_count,
-            )
+        task = asyncio.create_task(_execute_shielded_referral_reminder())
+        return await asyncio.shield(task)
 
     def get_sanitized_history(
         self,
@@ -1481,6 +2181,11 @@ class AthenaChatService:
 
         sanitized_items = [
             AthenaChatMessageItem(
+                message_id=(
+                    str(m.get("message_id")).strip()
+                    if (m.get("message_id") is not None and str(m.get("message_id")).strip())
+                    else None
+                ),
                 sender=str(m.get("sender", "curator")),
                 text=str(m.get("text", "")),
                 timestamp=str(m.get("timestamp", "")),
@@ -1492,6 +2197,13 @@ class AthenaChatService:
             cycle_id=cycle.cycle_id,
             messages=sanitized_items,
         )
+
+    def get_latest_curator_message_id(self, cycle_id: str) -> Optional[str]:
+        """
+        Returns the stable `message_id` of the latest committed, patient-visible
+        Athena ('curator') message for `cycle_id` in authoritative server history order.
+        """
+        return self.weekly_service.get_latest_curator_message_id(cycle_id)
 
     # ==========================================================================
     # INTERNAL HELPERS
@@ -1569,7 +2281,9 @@ class AthenaChatService:
                         cycle_id=cycle_id,
                         sprint_day=1,
                         sprint_number=1,
-                        message_id=f"msg_reused_{cycle_id[:16]}",
+                        message_id=str(
+                            reply_msg.get("message_id") or f"msg_reused_{cycle_id[:16]}"
+                        ),
                         created_at=ts,
                     )
         return None
@@ -1590,6 +2304,210 @@ class AthenaChatService:
             report_type="neo_consilium_execution_log",
         )
         return len(neo_logs) > 0
+
+    def _is_server_daily_questions_policy_active(self) -> bool:
+        """
+        Determines whether the C3-C3.B server-owned daily session scheduling policy
+        (`AEGIS_ENABLE_SERVER_DAILY_QUESTIONS=True` and `AEGIS_ENABLE_WEEKLY_PLAN=True`)
+        is active in the current service, settings, or FastAPI app state.
+        """
+        from app.config import settings
+
+        eff_server_daily = self.enable_server_daily_questions
+        if eff_server_daily is None:
+            eff_server_daily = bool(getattr(settings, "enable_server_daily_questions", False))
+            if not eff_server_daily:
+                try:
+                    from app.main import app as fastapi_app
+
+                    worker = getattr(fastapi_app.state, "automation_worker", None)
+                    eff_server_daily = bool(
+                        getattr(fastapi_app.state, "enable_server_daily_questions", False)
+                        or (worker is not None and getattr(worker, "enable_server_daily_questions", False))
+                    )
+                except Exception:
+                    pass
+
+        eff_weekly_plan = self.enable_weekly_plan
+        if eff_weekly_plan is None:
+            eff_weekly_plan = bool(getattr(settings, "enable_weekly_plan", False))
+            if not eff_weekly_plan:
+                try:
+                    from app.main import app as fastapi_app
+
+                    worker = getattr(fastapi_app.state, "automation_worker", None)
+                    eff_weekly_plan = bool(
+                        getattr(fastapi_app.state, "enable_weekly_plan", False)
+                        or (worker is not None and getattr(worker, "enable_weekly_plan", False))
+                    )
+                except Exception:
+                    pass
+
+        return bool(eff_server_daily and eff_weekly_plan)
+
+    def _enforce_server_daily_session_cooldown_if_active(
+        self,
+        *,
+        cycle_id: str,
+        as_of: datetime,
+    ) -> None:
+        """
+        C3-C3.B.1 Cutover Timing Guard:
+        When server-owned daily session scheduling is active (`AEGIS_ENABLE_SERVER_DAILY_QUESTIONS=True`
+        and `AEGIS_ENABLE_WEEKLY_PLAN=True`), prevents a direct legacy Flutter `daily_pulse`
+        (20h + local midnight) from bypassing the authoritative server 24-hour cooldown
+        measured from the FIRST question of the previous daily session.
+        """
+        if not self._is_server_daily_questions_policy_active():
+            return
+
+        anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle_id)
+        if anchor_dt is None:
+            return
+
+        from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
+
+        plan_svc = AthenaWeeklyPlanService(
+            db=self.db, gateway=self.gateway, now_provider=self.now_provider
+        )
+        elapsed_seconds = (as_of - anchor_dt).total_seconds()
+        k = int(elapsed_seconds // 86400)
+        window_start_utc = anchor_dt + timedelta(days=max(0, k))
+
+        prev_first_q_dt = plan_svc.get_latest_session_first_question_timestamp(
+            cycle_id, before_or_at=as_of
+        )
+        min_next_session_dt = (
+            prev_first_q_dt + timedelta(hours=24)
+            if prev_first_q_dt is not None
+            else anchor_dt + timedelta(hours=24)
+        )
+        eligible_start_dt = max(window_start_utc, min_next_session_dt)
+
+        if as_of < eligible_start_dt:
+            ref_iso = prev_first_q_dt.isoformat() if prev_first_q_dt is not None else anchor_dt.isoformat()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Cannot start new daily session before 24-hour cooldown from previous session's "
+                    f"first question ({ref_iso}); eligible_start_utc is {eligible_start_dt.isoformat()} "
+                    f"(current time: {as_of.isoformat()})."
+                ),
+            )
+
+    def _find_existing_daily_session_turn(
+        self,
+        *,
+        cycle_id: str,
+        sprint_number: Optional[int],
+        sprint_day: Optional[int],
+        auth_week: Optional[int],
+        auth_day: Optional[int],
+        as_of: Optional[datetime] = None,
+    ) -> Optional[AthenaChatResponse]:
+        """
+        Checks if a daily session-opening turn (`daily_pulse` or `first_planned_question`)
+        has already completed for `(sprint_number, sprint_day)` / current 24h calendar window.
+        Prevents duplicate daily session questions when the server automation worker,
+        legacy Flutter AthenaTriggerService, or multiple devices trigger in parallel.
+        """
+        eff_w = sprint_number or auth_week or 1
+        eff_d = sprint_day or auth_day or 1
+        canonical_key = f"athena_daily_pulse_{cycle_id}_w{eff_w}_d{eff_d}"
+
+        reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+        )
+        if not reports:
+            return None
+
+        # 1. Check canonical daily pulse idempotency key (only matching daily_pulse/first_planned_question)
+        for r in reports:
+            c = r.content or {}
+            if c.get("idempotency_key") == canonical_key and c.get("event_type") in (
+                "daily_pulse",
+                "first_planned_question",
+            ):
+                return AthenaChatResponse(
+                    reply=str(c.get("reply", "")),
+                    emergency_trigger=bool(c.get("emergency_trigger", False)),
+                    emergency_notice=c.get("emergency_notice"),
+                    cycle_id=cycle_id,
+                    sprint_day=c.get("sprint_day"),
+                    sprint_number=c.get("sprint_number"),
+                    message_id=str(c.get("message_id", r.report_id)),
+                    created_at=str(c.get("created_at", r.created_at.isoformat())),
+                    question_id=c.get("question_id"),
+                    routine_question_status=c.get("routine_question_status"),
+                    reminders_count=c.get("reminders_count"),
+                )
+
+        # 2. On Week 1 Day 1, if first_planned_question already executed, reuse it
+        if eff_w == 1 and eff_d == 1:
+            first_q_key = f"first_planned_q_{cycle_id}"
+            for r in reports:
+                c = r.content or {}
+                if c.get("idempotency_key") == first_q_key and c.get("event_type") == "first_planned_question":
+                    return AthenaChatResponse(
+                        reply=str(c.get("reply", "")),
+                        emergency_trigger=bool(c.get("emergency_trigger", False)),
+                        emergency_notice=c.get("emergency_notice"),
+                        cycle_id=cycle_id,
+                        sprint_day=c.get("sprint_day"),
+                        sprint_number=c.get("sprint_number"),
+                        message_id=str(c.get("message_id", r.report_id)),
+                        created_at=str(c.get("created_at", r.created_at.isoformat())),
+                        question_id=c.get("question_id"),
+                        routine_question_status=c.get("routine_question_status"),
+                        reminders_count=c.get("reminders_count"),
+                    )
+
+        # 3. Check if any session-opening turn already ran in the current authoritative 24h window
+        if auth_week is not None and auth_day is not None and eff_w == auth_week and eff_d == auth_day:
+            anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle_id)
+            if anchor_dt is not None:
+                k = (auth_week - 1) * 7 + (auth_day - 1)
+                win_start = anchor_dt + timedelta(days=k)
+                win_end = anchor_dt + timedelta(days=k + 1)
+                for r in reports:
+                    c = r.content or {}
+                    ev = c.get("event_type")
+                    if ev not in ("daily_pulse", "first_planned_question"):
+                        continue
+                    # Only match session-opening turns that asked a routine question or matched (eff_w, eff_d)
+                    if c.get("sprint_number") != eff_w or c.get("sprint_day") != eff_d:
+                        continue
+                    ts_str = c.get("created_at")
+                    t_dt: Optional[datetime] = None
+                    if ts_str:
+                        try:
+                            t_dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                            if t_dt.tzinfo is None:
+                                t_dt = t_dt.replace(tzinfo=timezone.utc)
+                        except Exception:
+                            t_dt = None
+                    if t_dt is None and r.created_at is not None:
+                        t_dt = (
+                            r.created_at.replace(tzinfo=timezone.utc)
+                            if r.created_at.tzinfo is None
+                            else r.created_at.astimezone(timezone.utc)
+                        )
+                    if t_dt is not None and (win_start <= t_dt < win_end):
+                        return AthenaChatResponse(
+                            reply=str(c.get("reply", "")),
+                            emergency_trigger=bool(c.get("emergency_trigger", False)),
+                            emergency_notice=c.get("emergency_notice"),
+                            cycle_id=cycle_id,
+                            sprint_day=c.get("sprint_day"),
+                            sprint_number=c.get("sprint_number"),
+                            message_id=str(c.get("message_id", r.report_id)),
+                            created_at=str(c.get("created_at", r.created_at.isoformat())),
+                            question_id=c.get("question_id"),
+                            routine_question_status=c.get("routine_question_status"),
+                            reminders_count=c.get("reminders_count"),
+                        )
+        return None
 
     def _find_idempotent_turn(self, cycle_id: str, idempotency_key: str) -> Optional[AthenaChatResponse]:
         reports = self.report_repo.list_server_only(

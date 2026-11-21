@@ -128,9 +128,12 @@ class HealthMeasurement {
 class HealthDataProvider extends ChangeNotifier {
   VaultService _vaultService;
   VitalsMonitorService _vitalsMonitorService;
+  VitalsMonitorService? _observedVitalsService;
 
   VitalsSyncQueue? _syncQueue;
   VitalsSyncQueue? _observedQueue;
+  int? _trackedVitalsEpoch;
+  int? _trackedQueueGeneration;
   bool _isDisposed = false;
 
   /// Optional outbound persistent synchronization queue
@@ -147,12 +150,43 @@ class HealthDataProvider extends ChangeNotifier {
 
   void _onQueueChanged() {
     if (_isDisposed) return;
+    final currentGen = _syncQueue?.sessionGeneration;
+    if (_trackedQueueGeneration != null && currentGen != null && currentGen != _trackedQueueGeneration) {
+      _latestMeasurement = null;
+      _lastEnqueueError = null;
+      _lastEnqueueErrorAt = null;
+    }
+    _trackedQueueGeneration = currentGen;
     notifyListeners();
+  }
+
+  void _onVitalsServiceChanged() {
+    if (_isDisposed) return;
+    final currentEpoch = _vitalsMonitorService.sessionEpoch;
+    if (_trackedVitalsEpoch != null && currentEpoch != _trackedVitalsEpoch) {
+      _latestMeasurement = null;
+      _lastEnqueueError = null;
+      _lastEnqueueErrorAt = null;
+      notifyListeners();
+    }
+    _trackedVitalsEpoch = currentEpoch;
+  }
+
+  void _attachVitalsListener(VitalsMonitorService service) {
+    _observedVitalsService = service;
+    _trackedVitalsEpoch = service.sessionEpoch;
+    service.addListener(_onVitalsServiceChanged);
+  }
+
+  void _detachVitalsListener() {
+    _observedVitalsService?.removeListener(_onVitalsServiceChanged);
+    _observedVitalsService = null;
   }
 
   void _attachQueueListener(VitalsSyncQueue? queue) {
     if (queue == null) return;
     _observedQueue = queue;
+    _trackedQueueGeneration = queue.sessionGeneration;
     queue.addListener(_onQueueChanged);
   }
 
@@ -244,6 +278,7 @@ class HealthDataProvider extends ChangeNotifier {
   })  : _vaultService = vaultService,
         _vitalsMonitorService = vitalsMonitorService,
         _syncQueue = syncQueue {
+    _attachVitalsListener(_vitalsMonitorService);
     _attachQueueListener(_syncQueue);
   }
 
@@ -254,7 +289,11 @@ class HealthDataProvider extends ChangeNotifier {
     VitalsSyncQueue? syncQueue,
   }) {
     _vaultService = vaultService;
-    _vitalsMonitorService = vitalsMonitorService;
+    if (!identical(_vitalsMonitorService, vitalsMonitorService)) {
+      _detachVitalsListener();
+      _vitalsMonitorService = vitalsMonitorService;
+      _attachVitalsListener(_vitalsMonitorService);
+    }
     if (syncQueue != null) {
       this.syncQueue = syncQueue;
     }
@@ -281,6 +320,7 @@ class HealthDataProvider extends ChangeNotifier {
         timestamp: measurement.timestamp, // Original measurement timestamp
         source: measurement.source.rawValue,
         isSimulated: measurement.isSimulated,
+        spo2: measurement.spo2,
       );
 
       // If in standby/idle mode, persist the pulse sample to SmartWatch Vault heart_rate_samples
@@ -514,6 +554,7 @@ class HealthDataProvider extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _detachVitalsListener();
     _detachQueueListener();
     _activeSensorSubscription?.cancel();
     _vitalsStreamController.close();

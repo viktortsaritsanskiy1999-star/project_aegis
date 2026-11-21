@@ -830,6 +830,8 @@ class AnamnesisIntakeClientResponse(BaseModel):
     status: str = Field(default="processed")
     intake_version: int = Field(..., ge=1)
     created_at_utc: str
+    payload_hash: Optional[str] = Field(default=None)
+    idempotent_replay: bool = Field(default=False)
     privacy_notice: str = Field(
         default="Anamnesis processed in strict blind mode; raw answers stored securely under server_only privacy level."
     )
@@ -1723,6 +1725,29 @@ class LabLedgerUpsertRequest(BaseModel):
     mutations: List[LabMarkerMutationItem] = Field(..., min_length=1)
 
 
+class LabDocumentStatusSummary(BaseModel):
+    """
+    Client-safe technical status summary for an uploaded laboratory document within an OCR operation.
+    Never exposes raw base64 document bytes, internal AI chains of thought, or medical filenames.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    file_sha256: str
+    document_fingerprint: Optional[str] = None
+    mime_type: str
+    status: str
+    has_error: bool = False
+    error_message: Optional[str] = None
+    extracted_markers_count: int = 0
+    confirmed_markers_count: int = 0
+    requires_verification_count: int = 0
+    is_duplicate: bool = False
+    duplicate_of_document_id: Optional[str] = None
+    ocr_report_id: Optional[str] = None
+    operation_id: Optional[str] = None
+
+
 class LabLedgerStateResponse(BaseModel):
     """
     Client-safe view of the versioned laboratory ledger and its AI evaluation status.
@@ -1742,6 +1767,27 @@ class LabLedgerStateResponse(BaseModel):
     safety_notice: str = Field(default=MEDICAL_SAFETY_COOLDOWN_NOTICE)
     active_markers: Dict[str, LabObservationEntry] = Field(default_factory=dict)
     observations_history: List[LabObservationEntry] = Field(default_factory=list)
+    is_lab_ocr_in_flight: bool = Field(default=False)
+    in_flight_lab_ocr_operation_id: Optional[str] = Field(default=None)
+    in_flight_lab_ocr_document_fingerprint: Optional[str] = Field(default=None)
+    in_flight_lab_ocr_idempotency_key: Optional[str] = Field(default=None)
+    lab_ocr_lease_expires_at_utc: Optional[str] = Field(default=None)
+    latest_ocr_operation_id: Optional[str] = Field(default=None)
+    latest_ocr_report_id: Optional[str] = Field(default=None)
+    latest_ocr_document_fingerprint: Optional[str] = Field(default=None)
+    latest_ocr_operation_signature: Optional[str] = Field(default=None)
+    latest_ocr_idempotency_key: Optional[str] = Field(default=None)
+    latest_ocr_status: Optional[str] = Field(default=None)
+    latest_ocr_has_partial_errors: bool = Field(default=False)
+    latest_ocr_extracted_count: int = Field(default=0, ge=0)
+    latest_ocr_confirmed_count: int = Field(default=0, ge=0)
+    latest_ocr_requires_verification_count: int = Field(default=0, ge=0)
+    latest_ocr_document_metadata: Optional["VisionOcrDocumentMetadata"] = Field(default=None)
+    latest_ocr_confirmed_markers: List["VisionOcrMarkerItem"] = Field(default_factory=list)
+    latest_ocr_unconfirmed_markers: List["VisionOcrMarkerItem"] = Field(default_factory=list)
+    latest_ocr_markers: List["VisionOcrMarkerItem"] = Field(default_factory=list)
+    matched_ocr_operation_found: Optional[bool] = Field(default=None)
+    documents: List[LabDocumentStatusSummary] = Field(default_factory=list)
 
 
 class LabDiffItem(BaseModel):
@@ -2358,19 +2404,35 @@ class LabVisionIntakeClientResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cycle_id: str
+    patient_id: Optional[str] = Field(default=None)
+    operation_id: Optional[str] = Field(default=None)
+    report_id: Optional[str] = Field(default=None)
+    document_fingerprint: Optional[str] = Field(default=None)
+    operation_signature: Optional[str] = Field(default=None)
+    idempotency_key: Optional[str] = Field(default=None)
+    idempotent_replay: bool = Field(default=False)
+    is_in_flight: bool = Field(default=False)
     status: str = "processed"
+    has_partial_errors: bool = Field(default=False)
+    processed_documents_count: int = Field(default=0, ge=0)
+    failed_documents_count: int = Field(default=0, ge=0)
     ledger_version: int = Field(..., ge=0)
     extracted_count: int = Field(..., ge=0)
+    confirmed_count: int = Field(default=0, ge=0)
     requires_verification_count: int = Field(default=0, ge=0)
     document_metadata: VisionOcrDocumentMetadata
     markers: List[VisionOcrMarkerItem]
     confirmed_markers: List[VisionOcrMarkerItem] = Field(default_factory=list)
     unconfirmed_markers: List[VisionOcrMarkerItem] = Field(default_factory=list)
+    documents: List[LabDocumentStatusSummary] = Field(default_factory=list)
     has_unreviewed_lab_changes: bool = True
     privacy_notice: str = (
         "Laboratory documents processed server-side. Raw image bytes and unverified "
         "OCR hypotheses are never logged or exposed to the client."
     )
+
+
+LabLedgerStateResponse.model_rebuild()
 
 
 class VisionOcrPageExtraction(BaseModel):
@@ -3008,11 +3070,17 @@ class EcgVisionIntakeClientResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cycle_id: str
+    patient_id: Optional[str] = Field(default=None)
+    report_id: Optional[str] = Field(default=None)
     status: str = "processed"
     intake_version: int = Field(..., ge=1)
     recording_type: str
     recording_quality: str
     created_at_utc: str
+    image_hash: Optional[str] = Field(default=None)
+    idempotency_key: Optional[str] = Field(default=None)
+    idempotent_replay: bool = Field(default=False)
+    is_in_flight: bool = Field(default=False)
     primary_consilium_concluded: bool = False
     privacy_notice: str = (
         "Electrocardiogram securely accepted and analyzed on the server under server_only privacy level. "

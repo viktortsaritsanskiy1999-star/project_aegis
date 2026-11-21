@@ -1,6 +1,98 @@
+from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
+
+BACKEND_ROOT: Path = Path(__file__).resolve().parent.parent
+CANONICAL_PRIMARY_VAULT_PATH: Path = (BACKEND_ROOT / "aegis_private_vault.db").resolve()
+
+
+def resolve_sqlite_path(
+    database_url: str,
+    base_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """
+    Extracts and deterministically resolves the local filesystem Path from a
+    SQLAlchemy SQLite connection URL.
+    - Returns None for non-SQLite URLs or in-memory SQLite (:memory:).
+    - Preserves explicitly configured absolute paths as-is.
+    - Resolves relative paths (e.g. './aegis_private_vault.db') strictly relative
+      to `base_dir` (defaults to `BACKEND_ROOT`), never `os.getcwd()`.
+    """
+    if not isinstance(database_url, str) or not database_url.startswith("sqlite:"):
+        return None
+
+    if database_url.startswith("sqlite:///"):
+        raw_part = database_url[len("sqlite:///"):]
+    elif database_url.startswith("sqlite://"):
+        raw_part = database_url[len("sqlite://"):]
+    else:
+        raw_part = database_url[len("sqlite:"):]
+
+    clean_url = unquote(raw_part.split("?", 1)[0]).strip()
+    if not clean_url or clean_url == ":memory:" or ":memory:" in clean_url:
+        return None
+
+    if len(clean_url) >= 3 and clean_url[0] in ("/", "\\") and clean_url[2] == ":":
+        clean_url = clean_url[1:]
+
+    candidate = Path(clean_url)
+    if candidate.is_absolute():
+        return candidate.resolve()
+
+    anchor_dir = (base_dir or BACKEND_ROOT).resolve()
+    return (anchor_dir / candidate).resolve()
+
+
+def resolve_database_url(
+    database_url: Optional[str] = None,
+    base_dir: Optional[Path] = None,
+) -> str:
+    """
+    Canonicalizes a SQLAlchemy database URL so relative file-based SQLite URLs
+    always point to their deterministic path under `BACKEND_ROOT` regardless of
+    process working directory (`os.getcwd()`), while preserving `:memory:`,
+    explicit absolute SQLite paths, and non-SQLite URLs unchanged.
+    """
+    raw_url = (
+        database_url
+        if database_url is not None
+        else settings.database_url
+    )
+    if not isinstance(raw_url, str) or not raw_url.startswith("sqlite:") or ":memory:" in raw_url:
+        return raw_url
+
+    resolved_path = resolve_sqlite_path(raw_url, base_dir=base_dir)
+    if resolved_path is None:
+        return raw_url
+    return f"sqlite:///{resolved_path.as_posix()}"
+
+
+def resolve_alembic_database_url(
+    configured_ini_url: Optional[str] = None,
+    runtime_database_url: Optional[str] = None,
+    base_dir: Optional[Path] = None,
+) -> str:
+    """
+    Resolves the authoritative SQLAlchemy URL for Alembic migrations:
+    - If `configured_ini_url` is unset or equals the template default
+      `sqlite:///./aegis_private_vault.db`, uses `runtime_database_url`
+      (or `settings.database_url`).
+    - Canonicalizes relative SQLite file paths against `BACKEND_ROOT` so
+      Alembic always targets the same database regardless of current working directory.
+    """
+    eff_runtime = (
+        runtime_database_url
+        if runtime_database_url is not None
+        else settings.database_url
+    )
+    clean_ini = (configured_ini_url or "").strip()
+    if not clean_ini or clean_ini == "sqlite:///./aegis_private_vault.db":
+        target_raw = eff_runtime
+    else:
+        target_raw = clean_ini
+    return resolve_database_url(target_raw, base_dir=base_dir)
 
 
 class Settings(BaseSettings):
@@ -10,7 +102,7 @@ class Settings(BaseSettings):
     Does NOT contain working secret values by default.
     """
     model_config = SettingsConfigDict(
-        env_file=(".env", "backend/.env"),
+        env_file=(str(BACKEND_ROOT / ".env"), ".env", "backend/.env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -156,6 +248,10 @@ class Settings(BaseSettings):
         default=False,
         alias="AEGIS_ENABLE_WEEKLY_PLAN",
     )
+    enable_server_daily_questions: bool = Field(
+        default=False,
+        alias="AEGIS_ENABLE_SERVER_DAILY_QUESTIONS",
+    )
     enable_daily_journal: bool = Field(
         default=False,
         alias="AEGIS_ENABLE_DAILY_JOURNAL",
@@ -247,6 +343,10 @@ class Settings(BaseSettings):
         if isinstance(self.google_client_ids, list):
             return self.google_client_ids
         return [cid.strip() for cid in self.google_client_ids.split(",") if cid.strip()]
+
+    @property
+    def resolved_database_url(self) -> str:
+        return resolve_database_url(self.database_url)
 
 
 settings = Settings()

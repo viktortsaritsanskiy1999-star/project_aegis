@@ -417,9 +417,13 @@ class LabSchedulingService:
             return False, "No active pending lab revision task found."
 
         docs = self.get_document_records(cycle_id)
-        has_active_ocr = any(
-            d.status in (LabDocumentStatus.UPLOADED, LabDocumentStatus.PROCESSING)
-            for d in docs
+        active_ocr_locks = self.vision_ocr_service.list_active_lab_ocr_in_flight_locks(cycle_id)
+        has_active_ocr = (
+            any(
+                d.status in (LabDocumentStatus.UPLOADED, LabDocumentStatus.PROCESSING)
+                for d in docs
+            )
+            or len(active_ocr_locks) > 0
         )
         if has_active_ocr:
             return False, "Pending OCR extraction operations are in progress."
@@ -529,13 +533,27 @@ class LabSchedulingService:
             self.update_pending_task(task)
             return task
 
-    def get_scheduling_status(self, cycle_id: str) -> LabSchedulingStatusResponse:
-        """Client-safe query of scheduling readiness."""
+    def get_scheduling_status(
+        self,
+        cycle_id: str,
+        *,
+        operation_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        document_fingerprint: Optional[str] = None,
+    ) -> LabSchedulingStatusResponse:
+        """Client-safe query of scheduling readiness and operation-level OCR recovery status."""
         is_ready, reason = self.evaluate_task_readiness(cycle_id)
         task = self.get_pending_task(cycle_id)
         docs = self.get_document_records(cycle_id)
         unread_docs = sum(1 for d in docs if d.status in (LabDocumentStatus.UPLOADED, LabDocumentStatus.PROCESSING))
         ledger_state = self.lab_revision_service.get_lab_ledger_state(cycle_id)
+        recovery_fields = self.vision_ocr_service.build_ocr_recovery_fields(
+            cycle_id,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+            document_fingerprint=document_fingerprint,
+        )
+        is_in_flight = bool(recovery_fields.get("is_lab_ocr_in_flight", False))
 
         return LabSchedulingStatusResponse(
             cycle_id=cycle_id,
@@ -544,11 +562,12 @@ class LabSchedulingService:
             debounce_until_utc=task.debounce_until_utc if task else None,
             cooldown_until_utc=task.cooldown_until_utc if task else None,
             effective_ready_at_utc=task.effective_ready_at_utc if task else None,
-            has_pending_ocr=unread_docs > 0,
+            has_pending_ocr=(unread_docs > 0) or is_in_flight,
             accumulated_changes_count=task.accumulated_changes_count if task else 0,
             unread_documents_count=unread_docs,
             evaluation_status=ledger_state.evaluation_status,
             readiness_reason=reason,
+            **recovery_fields,
         )
 
     # =========================================================================

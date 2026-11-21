@@ -158,9 +158,10 @@ class AthenaChatResponse(BaseModel):
 
 
 class AthenaChatMessageItem(BaseModel):
-    """Single sanitized chat history turn (sender and clean text only)."""
+    """Single sanitized chat history turn (sender, clean text, timestamp, and stable message_id)."""
     model_config = ConfigDict(extra="forbid")
 
+    message_id: Optional[str] = None
     sender: str  # user or curator
     text: str
     timestamp: str

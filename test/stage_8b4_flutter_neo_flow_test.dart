@@ -230,7 +230,7 @@ void main() {
           return http.Response(
             json.encode({
               'cycle_id': 'cycle_prev_old',
-              'patient_id': 'p1',
+              'patient_id': 'p4',
               'status': 'active',
               'started_at': DateTime.now().toUtc().toIso8601String(),
             }),
@@ -254,7 +254,7 @@ void main() {
         if (request.url.path.contains('/start-neo-reassessment')) {
           return http.Response(
             json.encode({
-              'patient_id': 'p1',
+              'patient_id': 'p4',
               'cycle_id': 'cycle_neo_new',
               'previous_cycle_id': 'cycle_prev_old',
               'status': 'pending_reassessment',
@@ -687,7 +687,7 @@ void main() {
         if (request.url.path.contains('/client/cascade/status')) {
           return http.Response(
             json.encode({
-              'patient_id': 'p1',
+              'patient_id': 'pat_001',
               'device_id': 'd1',
               'has_active_cycle': true,
               'active_cycle_id': 'cycle_neo_14',

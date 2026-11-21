@@ -38,6 +38,61 @@ class AnamnesisDraftRepository:
             .first()
         )
 
+    def prepare_for_neo_reassessment(
+        self,
+        *,
+        patient_id: str,
+        new_cycle_id: str,
+        now_utc: Optional[datetime] = None,
+        commit: bool = True,
+    ) -> AnamnesisDraft:
+        """
+        Prepares an editable, unfinalized server-side AnamnesisDraft for a newly started
+        Neo reassessment cycle (`new_cycle_id`). Historical Cycle 1 answers remain safely
+        preserved in `model_reports` (`raw_user_anamnesis` and `preparatory_anamnesis_m1`).
+        """
+        now = now_utc or datetime.now(timezone.utc)
+        empty_hash = compute_canonical_draft_hash({}, 0)
+        neo_init_marker = f"neo_init:{new_cycle_id}"[:64]
+
+        existing = self.get_by_patient_id(patient_id)
+        if existing is None:
+            draft = AnamnesisDraft(
+                draft_id=str(uuid.uuid4()),
+                patient_id=patient_id,
+                draft_version=0,
+                client_sequence=0,
+                last_completed_card=0,
+                payload_hash=empty_hash,
+                draft_data={},
+                is_finalized=False,
+                finalized_cycle_id=neo_init_marker,
+                created_at=now,
+                updated_at=now,
+            )
+            self.db.add(draft)
+            if commit:
+                self.db.commit()
+                self.db.refresh(draft)
+            else:
+                self.db.flush()
+            return draft
+
+        existing.draft_version = 0
+        existing.client_sequence = 0
+        existing.last_completed_card = 0
+        existing.payload_hash = empty_hash
+        existing.draft_data = {}
+        existing.is_finalized = False
+        existing.finalized_cycle_id = neo_init_marker
+        existing.updated_at = now
+        if commit:
+            self.db.commit()
+            self.db.refresh(existing)
+        else:
+            self.db.flush()
+        return existing
+
     def upsert_draft(
         self,
         *,
@@ -48,6 +103,8 @@ class AnamnesisDraftRepository:
         payload_hash: Optional[str],
         expected_version: Optional[int],
         now_utc: Optional[datetime] = None,
+        active_cycle_id: Optional[str] = None,
+        active_cycle_status: Optional[str] = None,
     ) -> AnamnesisDraftUpsertResult:
         now = now_utc or datetime.now(timezone.utc)
         canonical_hash = payload_hash or compute_canonical_draft_hash(
@@ -85,12 +142,51 @@ class AnamnesisDraftRepository:
                 if existing is None:
                     raise
 
+        # Self-heal if patient is in a new pending_reassessment Neo cycle while draft still carries
+        # the finalized latch of a previous completed cycle.
+        if (
+            existing.is_finalized
+            and active_cycle_status == "pending_reassessment"
+            and active_cycle_id
+            and existing.finalized_cycle_id != active_cycle_id
+        ):
+            existing = self.prepare_for_neo_reassessment(
+                patient_id=patient_id,
+                new_cycle_id=active_cycle_id,
+                now_utc=now,
+                commit=False,
+            )
+
+        # Freshly initialized Neo reassessment draft awaiting its first card save:
+        # transitions cleanly from draft_version=0 ("neo_init:<cycle_id>") to draft_version=1
+        # without false `already_finalized` or `version_conflict` errors.
+        if (
+            not existing.is_finalized
+            and existing.draft_version == 0
+            and (existing.finalized_cycle_id or "").startswith("neo_init:")
+        ):
+            existing.draft_version = 1
+            existing.client_sequence = max(1, client_sequence)
+            existing.last_completed_card = last_completed_card
+            existing.payload_hash = canonical_hash
+            existing.draft_data = answers_dict
+            existing.is_finalized = False
+            existing.finalized_cycle_id = None
+            existing.updated_at = now
+            self.db.commit()
+            self.db.refresh(existing)
+            return AnamnesisDraftUpsertResult(
+                draft=existing, applied=True, stale_ignored=False
+            )
+
         # 1. Finalization latch guard: stale background draft updates never overwrite finalized intake
         if existing.is_finalized and client_sequence <= existing.client_sequence:
             raise AnamnesisDraftConflictError("already_finalized", existing)
 
         # 2. Out-of-order / delayed retry protection within active sequence stream
-        if client_sequence < existing.client_sequence:
+        if client_sequence < existing.client_sequence and (
+            expected_version is None or expected_version < existing.draft_version
+        ):
             return AnamnesisDraftUpsertResult(
                 draft=existing,
                 applied=False,
@@ -118,7 +214,7 @@ class AnamnesisDraftRepository:
             raise AnamnesisDraftConflictError("version_conflict", existing)
 
         existing.draft_version = existing.draft_version + 1
-        existing.client_sequence = client_sequence
+        existing.client_sequence = max(existing.client_sequence + 1, client_sequence)
         existing.last_completed_card = last_completed_card
         existing.payload_hash = canonical_hash
         existing.draft_data = answers_dict

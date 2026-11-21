@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -38,6 +38,8 @@ from app.services.primary_consilium_service import (
     ConsiliumQualityRejectionError,
     ConsiliumAnamnesisLockedError,
     ConsiliumConcurrencyConflictError,
+    ConsiliumM1InFlightError,
+    ConsiliumIdempotencyKeyConflictError,
 )
 from app.services.weekly_consilium_service import WeeklyConsiliumService
 from app.services.lab_revision_consilium_service import (
@@ -47,10 +49,14 @@ from app.services.lab_revision_consilium_service import (
 from app.services.lab_vision_ocr_service import (
     LabVisionOcrService,
     LabVisionValidationError,
+    LabOcrInFlightError,
+    LabOcrIdempotencyKeyConflictError,
 )
 from app.services.ecg_vision_service import (
     EcgVisionService,
     EcgVisionValidationError,
+    EcgVisionInFlightError,
+    EcgIdempotencyKeyConflictError,
 )
 
 router = APIRouter(prefix="/api/v1/cascade", tags=["Medical Consilium Cascade"])
@@ -80,21 +86,45 @@ def get_server_now_provider() -> Callable[[], datetime]:
 )
 async def submit_anamnesis_intake_endpoint(
     payload: AnamnesisIntakeRequest,
+    response: Response,
     db: Session = Depends(get_db),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
+    now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
     _token: ServiceAdminSession = Depends(require_service_admin_session),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> AnamnesisIntakeClientResponse:
-    service = PrimaryConsiliumService(db=db, gateway=gateway)
+    service = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
     try:
-        return await service.process_anamnesis_intake(
+        result = await service.process_anamnesis_intake(
             cycle_id=payload.cycle_id,
             answers=payload.answers,
+            idempotency_key=idempotency_key,
         )
+        if result.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
+        return result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
-        )
+        ) from exc
+    except ConsiliumM1InFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except ConsiliumIdempotencyKeyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
     except (
         ConsiliumAnamnesisLockedError,
         ConsiliumConcurrencyConflictError,
@@ -420,6 +450,7 @@ async def run_lab_revision_consilium_endpoint(
     ),
 )
 async def submit_lab_images_intake_endpoint(
+    response: Response,
     cycle_id: str = Form(...),
     files: List[UploadFile] = File(...),
     is_correction: bool = Form(default=False),
@@ -428,6 +459,7 @@ async def submit_lab_images_intake_endpoint(
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
     _token: ServiceAdminSession = Depends(require_service_admin_session),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> LabVisionIntakeClientResponse:
     service = LabVisionOcrService(
         db=db,
@@ -435,16 +467,35 @@ async def submit_lab_images_intake_endpoint(
         now_provider=now_provider,
     )
     try:
-        return await service.process_lab_images(
+        res = await service.process_lab_images(
             cycle_id=cycle_id,
             files=files,
             is_correction=is_correction,
             sample_date_override=sample_date,
+            idempotency_key=idempotency_key,
         )
+        if res.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
+        return res
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+        )
+    except LabOcrInFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        )
+    except LabOcrIdempotencyKeyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
         )
     except (ConsiliumConcurrencyConflictError, ReportVersionConflictError) as exc:
         raise HTTPException(
@@ -485,6 +536,7 @@ async def submit_lab_images_intake_endpoint(
     ),
 )
 async def submit_ecg_image_intake_endpoint(
+    response: Response,
     cycle_id: str = Form(...),
     file: UploadFile = File(...),
     record_date: Optional[str] = Form(default=None),
@@ -492,6 +544,7 @@ async def submit_ecg_image_intake_endpoint(
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
     _token: ServiceAdminSession = Depends(require_service_admin_session),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> EcgVisionIntakeClientResponse:
     service = EcgVisionService(
         db=db,
@@ -499,15 +552,36 @@ async def submit_ecg_image_intake_endpoint(
         now_provider=now_provider,
     )
     try:
-        return await service.process_ecg_image(
+        ecg_result = await service.process_ecg_image(
             cycle_id=cycle_id,
             file=file,
             record_date_override=record_date,
+            idempotency_key=idempotency_key,
         )
+        if ecg_result.idempotent_replay:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
+        return ecg_result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+        )
+    except EcgVisionInFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        )
+    except (EcgIdempotencyKeyConflictError, ConsiliumIdempotencyKeyConflictError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
         )
     except (ConsiliumConcurrencyConflictError, ReportVersionConflictError) as exc:
         raise HTTPException(

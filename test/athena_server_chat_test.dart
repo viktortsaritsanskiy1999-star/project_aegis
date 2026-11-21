@@ -58,6 +58,8 @@ Widget _buildChatTestApp({
   required VaultService vaultService,
   TimeService? timeService,
   VitalsMonitorService? vitalsService,
+  Duration initialGreetingPollDelay =
+      CuratorChatScreen.defaultInitialGreetingPollDelay,
 }) {
   final time = timeService ?? TimeService();
   final vitals = vitalsService ?? VitalsMonitorService(time, vaultService);
@@ -76,6 +78,7 @@ Widget _buildChatTestApp({
         authSessionManager: authManager,
         vaultService: vaultService,
         timeService: time,
+        initialGreetingPollDelay: initialGreetingPollDelay,
       ),
     ),
   );
@@ -262,14 +265,27 @@ void main() {
     });
 
     // -------------------------------------------------------------------------
-    // 3. INITIAL GREETING ON EMPTY SERVER HISTORY
+    // 3. INITIAL GREETING ON EMPTY SERVER HISTORY (AFTER PRIMARY + BOUNDED WAIT)
     // -------------------------------------------------------------------------
     testWidgets('3. Empty server history triggers server initial greeting turn without local Gemini', (tester) async {
       int historyCalls = 0;
       int greetingCalls = 0;
       String? greetingEventType;
+      String? greetingIdempotencyKey;
 
       final mockClient = MockClient((request) async {
+        if (request.url.path == '/api/v1/client/cascade/status' && request.method == 'GET') {
+          return http.Response(
+            json.encode({
+              'patient_id': 'pat_chat_empty',
+              'has_active_cycle': true,
+              'active_cycle_id': 'cycle_empty_init',
+              'is_primary_consilium_completed': true,
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
         if (request.url.path == '/api/v1/client/chat/athena/history' && request.method == 'GET') {
           historyCalls++;
           return http.Response(
@@ -285,6 +301,7 @@ void main() {
           greetingCalls++;
           final body = json.decode(request.body) as Map<String, dynamic>;
           greetingEventType = body['event_type'] as String?;
+          greetingIdempotencyKey = body['idempotency_key'] as String?;
           return http.Response(
             json.encode({
               'reply': 'Welcome! I am Athena — your health companion for this cycle.',
@@ -326,13 +343,16 @@ void main() {
           apiClient: client,
           authManager: authManager,
           vaultService: vault,
+          initialGreetingPollDelay: const Duration(milliseconds: 5),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pumpAndSettle(const Duration(milliseconds: 20));
 
-      expect(historyCalls, equals(1));
+      // 1 initial history check + 3 bounded additional checks -> canonical fallback POST
+      expect(historyCalls, equals(4));
       expect(greetingCalls, equals(1));
       expect(greetingEventType, equals('initial_greeting'));
+      expect(greetingIdempotencyKey, equals('athena_init_greeting_cycle_empty_init'));
       expect(find.text('Welcome! I am Athena — your health companion for this cycle.'), findsOneWidget);
       expect(vault.getCuratorChatHistory().length, equals(1));
     });

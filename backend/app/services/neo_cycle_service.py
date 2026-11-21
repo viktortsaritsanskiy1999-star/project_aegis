@@ -9,13 +9,17 @@ from sqlalchemy.orm import Session
 
 from app.models.medical_cycle import MedicalCycle
 from app.models.patient import Patient
+from app.repositories.anamnesis_draft_repository import AnamnesisDraftRepository
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.report_repository import ModelReportRepository
 from app.schemas.cycle import StartNeoReassessmentResponse
 from app.schemas.privacy import PrivacyLevel
 from app.services.clinical_automation_service import ClinicalAutomationService
 from app.services.gemini_gateway import GeminiGateway
-from app.services.primary_consilium_service import PrimaryConsiliumService
+from app.services.primary_consilium_service import (
+    PrimaryConsiliumService,
+    RAW_USER_ANAMNESIS_REPORT_TYPE,
+)
 
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_LIFECYCLE_MODEL = "aegis-neo-lifecycle"
@@ -89,6 +93,19 @@ class NeoCycleService:
         # 2. Idempotency Check: if patient already has a pending_reassessment cycle, return it cleanly
         existing_pending = self.cycle_repo.get_pending_reassessment_for_patient(clean_patient_id)
         if existing_pending is not None:
+            draft_repo = AnamnesisDraftRepository(self.db)
+            existing_draft = draft_repo.get_by_patient_id(clean_patient_id)
+            if existing_draft is None or (
+                existing_draft.is_finalized
+                and existing_draft.finalized_cycle_id != existing_pending.cycle_id
+            ):
+                existing_draft = draft_repo.prepare_for_neo_reassessment(
+                    patient_id=clean_patient_id,
+                    new_cycle_id=existing_pending.cycle_id,
+                    now_utc=self._now_utc(),
+                    commit=True,
+                )
+
             lineage_reports = self.report_repo.list_server_only(
                 cycle_id=existing_pending.cycle_id,
                 report_type=NEO_CYCLE_LINEAGE_REPORT_TYPE,
@@ -115,6 +132,7 @@ class NeoCycleService:
                 status=existing_pending.status,
                 reassessment_status="pending_reassessment",
                 is_pending_reassessment=True,
+                draft_version=existing_draft.draft_version if existing_draft else 0,
                 created_at_utc=created_iso,
                 message="Existing pending Neo reassessment cycle recovered idempotently.",
             )
@@ -203,7 +221,37 @@ class NeoCycleService:
                 )
                 self.db.add(new_cycle)
 
-                # E. Persist neo_cycle_lineage report (SERVER_ONLY)
+                # E. Ensure previous cycle's finalized raw anamnesis is preserved in model_reports,
+                #    then prepare an editable AnamnesisDraft for the new reassessment cycle.
+                draft_repo = AnamnesisDraftRepository(self.db)
+                prev_draft = draft_repo.get_by_patient_id(clean_patient_id)
+                if prev_draft is not None and prev_draft.draft_data:
+                    existing_raw = self.report_repo.list_server_only(
+                        cycle_id=old_cycle_id,
+                        report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+                    )
+                    if not existing_raw:
+                        self.report_repo.create_next_version(
+                            cycle_id=old_cycle_id,
+                            model="client-anamnesis-intake",
+                            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+                            privacy_level=PrivacyLevel.SERVER_ONLY,
+                            content={
+                                "answers": dict(prev_draft.draft_data),
+                                "source": "archived_on_neo_transition",
+                            },
+                            created_at=now,
+                            commit=False,
+                        )
+
+                neo_draft = draft_repo.prepare_for_neo_reassessment(
+                    patient_id=clean_patient_id,
+                    new_cycle_id=new_cycle_id,
+                    now_utc=now,
+                    commit=False,
+                )
+
+                # F. Persist neo_cycle_lineage report (SERVER_ONLY)
                 lineage_content = {
                     "event_type": "neo_cycle_transition",
                     "patient_id": clean_patient_id,
@@ -235,6 +283,7 @@ class NeoCycleService:
                     status="pending_reassessment",
                     reassessment_status="pending_reassessment",
                     is_pending_reassessment=True,
+                    draft_version=neo_draft.draft_version,
                     created_at_utc=now_iso,
                     message="Neo reassessment cycle successfully provisioned and linked to previous cycle.",
                 )

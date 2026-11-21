@@ -3,7 +3,14 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.consilium import LabMarkerMutationItem, LabObservationEntry, LaboratoryDiffReport
+from app.schemas.consilium import (
+    LabDocumentStatusSummary,
+    LabMarkerMutationItem,
+    LabObservationEntry,
+    LaboratoryDiffReport,
+    VisionOcrDocumentMetadata,
+    VisionOcrMarkerItem,
+)
 
 
 class LabDocumentStatus(str, Enum):
@@ -43,9 +50,33 @@ class LabDocumentRecord(BaseModel):
     uploaded_at_utc: str
     processed_at_utc: Optional[str] = None
     extracted_markers_count: int = 0
+    confirmed_markers_count: int = 0
+    requires_verification_count: int = 0
     ocr_report_id: Optional[str] = None
+    operation_id: Optional[str] = None
+    document_fingerprint: Optional[str] = None
+    idempotency_key: Optional[str] = None
     is_duplicate: bool = False
     duplicate_of_document_id: Optional[str] = None
+
+    def to_status_summary(self) -> LabDocumentStatusSummary:
+        status_val = self.status.value if isinstance(self.status, LabDocumentStatus) else str(self.status)
+        return LabDocumentStatusSummary(
+            document_id=self.document_id,
+            file_sha256=self.file_sha256,
+            document_fingerprint=self.document_fingerprint or self.file_sha256,
+            mime_type=self.mime_type,
+            status=status_val,
+            has_error=(self.status == LabDocumentStatus.ERROR or bool(self.error_message)),
+            error_message=self.error_message,
+            extracted_markers_count=self.extracted_markers_count,
+            confirmed_markers_count=self.confirmed_markers_count,
+            requires_verification_count=self.requires_verification_count,
+            is_duplicate=self.is_duplicate,
+            duplicate_of_document_id=self.duplicate_of_document_id,
+            ocr_report_id=self.ocr_report_id,
+            operation_id=self.operation_id,
+        )
 
 
 class LabRevisionPendingTask(BaseModel):
@@ -115,6 +146,27 @@ class LabSchedulingStatusResponse(BaseModel):
     unread_documents_count: int = 0
     evaluation_status: str
     readiness_reason: str
+    is_lab_ocr_in_flight: bool = Field(default=False)
+    in_flight_lab_ocr_operation_id: Optional[str] = Field(default=None)
+    in_flight_lab_ocr_document_fingerprint: Optional[str] = Field(default=None)
+    in_flight_lab_ocr_idempotency_key: Optional[str] = Field(default=None)
+    lab_ocr_lease_expires_at_utc: Optional[str] = Field(default=None)
+    latest_ocr_operation_id: Optional[str] = Field(default=None)
+    latest_ocr_report_id: Optional[str] = Field(default=None)
+    latest_ocr_document_fingerprint: Optional[str] = Field(default=None)
+    latest_ocr_operation_signature: Optional[str] = Field(default=None)
+    latest_ocr_idempotency_key: Optional[str] = Field(default=None)
+    latest_ocr_status: Optional[str] = Field(default=None)
+    latest_ocr_has_partial_errors: bool = Field(default=False)
+    latest_ocr_extracted_count: int = Field(default=0, ge=0)
+    latest_ocr_confirmed_count: int = Field(default=0, ge=0)
+    latest_ocr_requires_verification_count: int = Field(default=0, ge=0)
+    latest_ocr_document_metadata: Optional[VisionOcrDocumentMetadata] = Field(default=None)
+    latest_ocr_confirmed_markers: List[VisionOcrMarkerItem] = Field(default_factory=list)
+    latest_ocr_unconfirmed_markers: List[VisionOcrMarkerItem] = Field(default_factory=list)
+    latest_ocr_markers: List[VisionOcrMarkerItem] = Field(default_factory=list)
+    matched_ocr_operation_found: Optional[bool] = Field(default=None)
+    documents: List[LabDocumentStatusSummary] = Field(default_factory=list)
 
 
 class BackgroundLabRevisionDeputyOutput(BaseModel):

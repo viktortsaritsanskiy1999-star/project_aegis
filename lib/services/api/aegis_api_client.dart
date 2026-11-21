@@ -16,21 +16,81 @@ class AegisApiClient {
     'AEGIS_API_BASE_URL',
   );
 
+  static const Duration defaultCrudTimeout = Duration(seconds: 15);
+  static const Duration defaultM1Timeout = Duration(seconds: 90);
+  static const Duration defaultChatTimeout = Duration(seconds: 90);
+  static const Duration defaultEcgTimeout = Duration(seconds: 120);
+  static const Duration defaultOcrTimeout = Duration(seconds: 180);
+  static const Duration defaultConsiliumTimeout = Duration(seconds: 180);
+
   final String baseUrl;
   TokenProvider? _tokenProvider;
   Object? _attachedSessionManager;
   void Function(Object? manager)? _onSessionManagerChanged;
-  final Duration timeout;
+  final Duration? _globalTimeoutOverride;
+  final Duration? _crudTimeoutOverride;
+  final Duration? _m1TimeoutOverride;
+  final Duration? _chatTimeoutOverride;
+  final Duration? _ecgTimeoutOverride;
+  final Duration? _ocrTimeoutOverride;
+  final Duration? _consiliumTimeoutOverride;
   final http.Client _client;
 
   AegisApiClient({
     String? baseUrl,
     TokenProvider? tokenProvider,
-    this.timeout = const Duration(seconds: 10),
+    Duration? timeout,
+    Duration? crudTimeout,
+    Duration? m1Timeout,
+    Duration? chatTimeout,
+    Duration? ecgTimeout,
+    Duration? ocrTimeout,
+    Duration? consiliumTimeout,
     http.Client? client,
   })  : baseUrl = (baseUrl ?? _defaultBaseUrl()).replaceAll(RegExp(r'/+$'), ''),
         _tokenProvider = tokenProvider,
+        _globalTimeoutOverride = timeout,
+        _crudTimeoutOverride = crudTimeout,
+        _m1TimeoutOverride = m1Timeout,
+        _chatTimeoutOverride = chatTimeout,
+        _ecgTimeoutOverride = ecgTimeout,
+        _ocrTimeoutOverride = ocrTimeout,
+        _consiliumTimeoutOverride = consiliumTimeout,
         _client = client ?? http.Client();
+
+  /// Resolved timeout for standard CRUD / polling / auth / vitals endpoints (`15s` default).
+  Duration get crudTimeout =>
+      _crudTimeoutOverride ?? _globalTimeoutOverride ?? defaultCrudTimeout;
+
+  /// Resolved timeout for M1 Blind Anamnesis intake (`90s` default).
+  Duration get m1Timeout =>
+      _m1TimeoutOverride ?? _globalTimeoutOverride ?? defaultM1Timeout;
+
+  /// Resolved timeout for interactive Athena chat turns (`90s` default).
+  Duration get chatTimeout =>
+      _chatTimeoutOverride ?? _globalTimeoutOverride ?? defaultChatTimeout;
+
+  /// Resolved timeout for ECG Vision analysis (`120s` default).
+  Duration get ecgTimeout =>
+      _ecgTimeoutOverride ?? _globalTimeoutOverride ?? defaultEcgTimeout;
+
+  /// Resolved timeout for multi-page Lab Vision OCR intake (`180s` default).
+  Duration get ocrTimeout =>
+      _ocrTimeoutOverride ?? _globalTimeoutOverride ?? defaultOcrTimeout;
+
+  /// Resolved timeout for multi-model Primary / Weekly Consilium pipelines (`180s` default).
+  Duration get consiliumTimeout =>
+      _consiliumTimeoutOverride ?? _globalTimeoutOverride ?? defaultConsiliumTimeout;
+
+  /// Backward-compatible general timeout getter (reflects [crudTimeout]).
+  Duration get timeout => crudTimeout;
+
+  static String _formatTimeoutLabel(Duration duration) {
+    if (duration.inSeconds >= 1) {
+      return '${duration.inSeconds}s';
+    }
+    return '${duration.inMilliseconds}ms';
+  }
 
   TokenProvider? get tokenProvider => _tokenProvider;
 
@@ -83,11 +143,11 @@ class AegisApiClient {
       return trimmed;
     }
     final bool isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
-    // Android emulator loopback alias is 10.0.2.2; desktop / iOS / tests use 127.0.0.1
+    // Android emulator loopback alias is 10.0.2.2; desktop / iOS / tests / adb reverse use 127.0.0.1
     if (isAndroid) {
-      return 'http://10.0.2.2:8000';
+      return 'http://10.0.2.2:8080';
     }
-    return 'http://127.0.0.1:8000';
+    return 'http://127.0.0.1:8080';
   }
 
   static String _defaultBaseUrl() => resolveDefaultBaseUrl();
@@ -165,14 +225,19 @@ class AegisApiClient {
     debugPrint('[AegisApiClient] $sanitized');
   }
 
-  Duration? _extractRetryAfter(Map<String, String> headers) {
-    String? rawValue;
+  String? _extractHeaderValue(Map<String, String> headers, String targetName) {
+    final needle = targetName.toLowerCase();
     for (final entry in headers.entries) {
-      if (entry.key.toLowerCase() == 'retry-after') {
-        rawValue = entry.value.trim();
-        break;
+      if (entry.key.toLowerCase() == needle) {
+        final trimmed = entry.value.trim();
+        return trimmed.isNotEmpty ? trimmed : null;
       }
     }
+    return null;
+  }
+
+  Duration? _extractRetryAfter(Map<String, String> headers) {
+    final rawValue = _extractHeaderValue(headers, 'retry-after');
     if (rawValue == null || rawValue.isEmpty) return null;
     final seconds = int.tryParse(rawValue);
     if (seconds != null && seconds >= 0) {
@@ -181,12 +246,206 @@ class AegisApiClient {
     return null;
   }
 
+  AegisConflictException _buildConflictException(
+    http.Response response,
+    String safeDetail,
+    String safeBody,
+  ) {
+    String? errorCode = _extractHeaderValue(response.headers, 'x-aegis-error-code');
+    String? cycleId;
+    bool? samePayload;
+    String? payloadHash;
+    String? inFlightPayloadHash;
+    String? expectedPayloadHash;
+    String? actualPayloadHash;
+    bool? sameImage;
+    bool? sameDocument;
+    bool? sameIdempotencyKey;
+    String? imageHash;
+    String? inFlightImageHash;
+    String? documentFingerprint;
+    String? inFlightDocumentFingerprint;
+    String? operationId;
+    String? inFlightOperationId;
+    String? operationSignature;
+    String? inFlightOperationSignature;
+    String? idempotencyKey;
+    String? inFlightIdempotencyKey;
+    String? expiresAtUtc;
+    Duration? retryAfter = _extractRetryAfter(response.headers);
+    String message = safeDetail;
+
+    try {
+      final decoded = json.decode(response.body);
+      if (decoded is Map) {
+        final rawDetail = decoded['detail'];
+        final Map? structured = rawDetail is Map
+            ? rawDetail
+            : (decoded.containsKey('code') || decoded.containsKey('reason')
+                ? decoded
+                : null);
+
+        if (structured != null) {
+          final parsedCode =
+              (structured['code'] ?? structured['reason'] ?? structured['error'])
+                  ?.toString()
+                  .trim();
+          if (parsedCode != null && parsedCode.isNotEmpty) {
+            errorCode = parsedCode;
+          }
+          final rawMsg =
+              (structured['message'] ?? structured['error'])?.toString().trim();
+          if (rawMsg != null && rawMsg.isNotEmpty) {
+            message = sanitizeLogMessage(rawMsg);
+          }
+          cycleId = structured['cycle_id']?.toString().trim();
+          if (structured['same_payload'] is bool) {
+            samePayload = structured['same_payload'] as bool;
+          }
+          if (structured['same_image'] is bool) {
+            sameImage = structured['same_image'] as bool;
+          }
+          if (structured['same_document'] is bool) {
+            sameDocument = structured['same_document'] as bool;
+          }
+          if (structured['same_idempotency_key'] is bool) {
+            sameIdempotencyKey = structured['same_idempotency_key'] as bool;
+          }
+          payloadHash = structured['payload_hash']?.toString().trim();
+          inFlightPayloadHash =
+              structured['in_flight_payload_hash']?.toString().trim();
+          expectedPayloadHash =
+              structured['expected_payload_hash']?.toString().trim();
+          actualPayloadHash =
+              (structured['actual_payload_hash'] ?? structured['payload_hash'])
+                  ?.toString()
+                  .trim();
+          imageHash = structured['image_hash']?.toString().trim();
+          inFlightImageHash =
+              structured['in_flight_image_hash']?.toString().trim();
+          documentFingerprint =
+              structured['document_fingerprint']?.toString().trim();
+          inFlightDocumentFingerprint =
+              structured['in_flight_document_fingerprint']?.toString().trim();
+          operationId = structured['operation_id']?.toString().trim();
+          inFlightOperationId =
+              structured['in_flight_operation_id']?.toString().trim();
+          operationSignature =
+              structured['operation_signature']?.toString().trim();
+          inFlightOperationSignature =
+              structured['in_flight_operation_signature']?.toString().trim();
+          idempotencyKey = structured['idempotency_key']?.toString().trim();
+          inFlightIdempotencyKey =
+              structured['in_flight_idempotency_key']?.toString().trim();
+          expiresAtUtc = structured['expires_at_utc']?.toString().trim();
+          if (retryAfter == null && structured['retry_after_seconds'] is num) {
+            final secs = (structured['retry_after_seconds'] as num).toInt();
+            if (secs >= 0) {
+              retryAfter = Duration(seconds: secs);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (errorCode == null || errorCode.isEmpty) {
+      final lower = message.toLowerCase();
+      if (lower.contains('already_finalized') ||
+          lower.contains('already finalized') ||
+          lower.contains('already been executed') ||
+          lower.contains('already been prepared') ||
+          lower.contains('already completed')) {
+        errorCode = 'already_finalized';
+      } else if (lower.contains('version_conflict') ||
+          lower.contains('version conflict') ||
+          lower.contains('lease') ||
+          lower.contains('superseded')) {
+        errorCode = 'version_conflict';
+      } else if (lower.contains('m1_in_flight')) {
+        errorCode = 'm1_in_flight';
+      } else if (lower.contains('ecg_in_flight')) {
+        errorCode = 'ecg_in_flight';
+      } else if (lower.contains('lab_ocr_in_flight')) {
+        errorCode = 'lab_ocr_in_flight';
+      } else if (lower.contains('mode2_in_flight')) {
+        errorCode = 'mode2_in_flight';
+      } else if (lower.contains('mode2_idempotency_conflict')) {
+        errorCode = 'mode2_idempotency_conflict';
+      } else if (lower.contains('mode2_lease_lost')) {
+        errorCode = 'mode2_lease_lost';
+      } else if (lower.contains('athena_chat_in_flight')) {
+        errorCode = 'athena_chat_in_flight';
+      } else if (lower.contains('athena_chat_idempotency_conflict')) {
+        errorCode = 'athena_chat_idempotency_conflict';
+      } else if (lower.contains('athena_chat_lease_lost')) {
+        errorCode = 'athena_chat_lease_lost';
+      } else if (lower.contains('idempotency_key_payload_mismatch')) {
+        errorCode = 'idempotency_key_payload_mismatch';
+      } else if (lower.contains('invalid_idempotency_key')) {
+        errorCode = 'invalid_idempotency_key';
+      }
+    }
+
+    return AegisConflictException(
+      message,
+      statusCode: 409,
+      responseBody: safeBody,
+      errorCode: errorCode,
+      cycleId: cycleId,
+      samePayload: samePayload,
+      payloadHash: payloadHash,
+      inFlightPayloadHash: inFlightPayloadHash,
+      expectedPayloadHash: expectedPayloadHash,
+      actualPayloadHash: actualPayloadHash,
+      sameImage: sameImage,
+      sameDocument: sameDocument,
+      sameIdempotencyKey: sameIdempotencyKey,
+      imageHash: imageHash,
+      inFlightImageHash: inFlightImageHash,
+      documentFingerprint: documentFingerprint,
+      inFlightDocumentFingerprint: inFlightDocumentFingerprint,
+      operationId: operationId,
+      inFlightOperationId: inFlightOperationId,
+      operationSignature: operationSignature,
+      inFlightOperationSignature: inFlightOperationSignature,
+      idempotencyKey: idempotencyKey,
+      inFlightIdempotencyKey: inFlightIdempotencyKey,
+      retryAfter: retryAfter,
+      expiresAtUtc: expiresAtUtc,
+    );
+  }
+
+  String? _extractStructuredErrorCode(http.Response response) {
+    final headerCode = _extractHeaderValue(response.headers, 'x-aegis-error-code');
+    if (headerCode != null && headerCode.trim().isNotEmpty) {
+      return headerCode.trim();
+    }
+    try {
+      final decoded = json.decode(response.body);
+      if (decoded is Map) {
+        final rawDetail = decoded['detail'];
+        if (rawDetail is Map) {
+          final code = (rawDetail['code'] ?? rawDetail['reason'])?.toString().trim();
+          if (code != null && code.isNotEmpty) return code;
+        }
+        final topCode = decoded['code']?.toString().trim();
+        if (topCode != null && topCode.isNotEmpty) return topCode;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Never _handleErrorResponse(http.Response response) {
     String detail = 'HTTP error ${response.statusCode}';
     try {
       final decoded = json.decode(response.body);
       if (decoded is Map && decoded.containsKey('detail')) {
-        detail = decoded['detail'].toString();
+        final rawDetail = decoded['detail'];
+        if (rawDetail is Map && rawDetail['message'] != null) {
+          detail = rawDetail['message'].toString();
+        } else {
+          detail = rawDetail.toString();
+        }
       }
     } catch (_) {
       detail = response.body.isNotEmpty ? response.body : detail;
@@ -198,7 +457,12 @@ class AegisApiClient {
 
     switch (response.statusCode) {
       case 400:
-        throw AegisBadRequestException(safeDetail, statusCode: 400, responseBody: safeBody);
+        throw AegisBadRequestException(
+          safeDetail,
+          statusCode: 400,
+          responseBody: safeBody,
+          errorCode: _extractStructuredErrorCode(response),
+        );
       case 401:
         throw AegisAuthException(safeDetail, statusCode: 401, responseBody: safeBody);
       case 403:
@@ -218,9 +482,14 @@ class AegisApiClient {
       case 404:
         throw AegisCycleNotFoundException(safeDetail, statusCode: 404, responseBody: safeBody);
       case 409:
-        throw AegisConflictException(safeDetail, statusCode: 409, responseBody: safeBody);
+        throw _buildConflictException(response, safeDetail, safeBody);
       case 422:
-        throw AegisValidationException(safeDetail, statusCode: 422, responseBody: safeBody);
+        throw AegisValidationException(
+          safeDetail,
+          statusCode: 422,
+          responseBody: safeBody,
+          errorCode: _extractStructuredErrorCode(response),
+        );
       case 429:
         throw AegisRateLimitException(
           safeDetail,
@@ -287,10 +556,11 @@ class AegisApiClient {
   Future<DevicePairResponse> pairDevice(DevicePairRequest request) async {
     final uri = Uri.parse('$baseUrl/api/v1/auth/pair');
     final payloadJson = json.encode(request.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final headers = _buildJsonHeaders();
       _log('POST $uri (deviceName: ${request.deviceName}, platform: ${request.platform})');
-      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body) as Map<String, dynamic>;
@@ -299,7 +569,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (_) {
       _log('Timeout on $uri');
-      throw AegisTimeoutException('Device pairing timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Device pairing timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: ${e.message}');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -314,10 +584,11 @@ class AegisApiClient {
   Future<DevicePairResponse> authenticateWithGoogle(GoogleAuthRequest request) async {
     final uri = Uri.parse('$baseUrl/api/v1/auth/google');
     final payloadJson = json.encode(request.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final headers = _buildJsonHeaders();
       _log('POST $uri (deviceName: ${request.deviceName}, platform: ${request.platform})');
-      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body) as Map<String, dynamic>;
@@ -326,7 +597,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (_) {
       _log('Timeout on $uri');
-      throw AegisTimeoutException('Google authentication timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Google authentication timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: ${e.message}');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -341,10 +612,11 @@ class AegisApiClient {
   Future<TokenRefreshResponse> refreshTokens(TokenRefreshRequest request) async {
     final uri = Uri.parse('$baseUrl/api/v1/auth/refresh');
     final payloadJson = json.encode(request.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final headers = _buildJsonHeaders();
       _log('POST $uri (deviceId: ${request.deviceId})');
-      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+      final response = await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body) as Map<String, dynamic>;
@@ -353,7 +625,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (_) {
       _log('Timeout on $uri');
-      throw AegisTimeoutException('Token refresh timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Token refresh timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: ${e.message}');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -372,6 +644,7 @@ class AegisApiClient {
     final uri = Uri.parse('$baseUrl/api/v1/auth/revoke');
     final bodyMap = request.toJson();
     final payloadJson = bodyMap.isNotEmpty ? json.encode(bodyMap) : null;
+    final requestTimeout = crudTimeout;
     try {
       final headers = _buildJsonHeaders();
       if (accessToken != null && accessToken.trim().isNotEmpty) {
@@ -387,7 +660,7 @@ class AegisApiClient {
       _log('POST $uri (deviceId: ${request.deviceId ?? "current"})');
       final response = await _client
           .post(uri, headers: headers, body: payloadJson)
-          .timeout(timeout);
+          .timeout(requestTimeout);
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body) as Map<String, dynamic>;
@@ -396,7 +669,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (_) {
       _log('Timeout on $uri');
-      throw AegisTimeoutException('Device revocation timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Device revocation timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: ${e.message}');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -409,12 +682,13 @@ class AegisApiClient {
   /// Query current active medical cycle
   Future<MedicalCycleResponse> getCurrentCycle({String? accessToken}) async {
     final uri = Uri.parse('$baseUrl/api/v1/cycle/current');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -426,7 +700,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -443,12 +717,13 @@ class AegisApiClient {
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/vitals/batch');
     final payloadJson = json.encode(batch.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('POST $uri (${batch.measurements.length} items for cycle ${batch.cycleId})');
-          return await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -460,7 +735,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Batch ingestion timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Batch ingestion timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -477,12 +752,13 @@ class AegisApiClient {
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/vitals/measurement');
     final payloadJson = json.encode(measurement.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('POST $uri (pulse: ${measurement.pulse}, source: ${measurement.source})');
-          return await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -494,7 +770,119 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Measurement ingestion timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Measurement ingestion timed out after ${_formatTimeoutLabel(requestTimeout)}');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Submits an explicit patient Mode 2 activity response (`POST /api/v1/vitals/mode2/workout-response`).
+  /// Supports both Yes (`is_workout: true`) and No (`is_workout: false`) even before `/vitals/batch` syncs.
+  /// Preserves caller-supplied [idempotencyKey] across 401 auth retries and technical retries.
+  Future<Mode2EpisodeSummaryResponse> postMode2WorkoutResponse(
+    Mode2WorkoutResponseRequest request, {
+    String? idempotencyKey,
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/vitals/mode2/workout-response');
+    final effectiveKey = (idempotencyKey ?? request.idempotencyKey)?.trim();
+    final bodyMap = request.toJson();
+    if (effectiveKey != null && effectiveKey.isNotEmpty) {
+      bodyMap['idempotency_key'] = effectiveKey;
+    }
+    final payloadJson = json.encode(bodyMap);
+    final requestTimeout = chatTimeout;
+
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          if (effectiveKey != null && effectiveKey.isNotEmpty) {
+            headers['Idempotency-Key'] = effectiveKey;
+          }
+          _log(
+            'POST $uri (isWorkout: ${request.isWorkout}, cycle: ${request.cycleId ?? "session"}, session: ${request.sessionId}, hasKey: ${effectiveKey != null && effectiveKey.isNotEmpty})',
+          );
+          return await _client
+              .post(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final data = Map<String, dynamic>.from(
+          json.decode(response.body) as Map,
+        );
+        final replayHeader =
+            _extractHeaderValue(response.headers, 'x-aegis-idempotent-replay');
+        if (replayHeader?.toLowerCase() == 'true' &&
+            data['idempotent_replay'] != true) {
+          data['idempotent_replay'] = true;
+        }
+        return Mode2EpisodeSummaryResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Mode 2 workout response timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Queries the active Mode 2 vitals episode (`GET /api/v1/vitals/mode2/active`).
+  /// Returns null when no active Mode 2 episode exists for the cycle.
+  Future<Mode2EpisodeSummaryResponse?> getActiveMode2Episode({
+    String? cycleId,
+    String? accessToken,
+  }) async {
+    final baseUri = Uri.parse('$baseUrl/api/v1/vitals/mode2/active');
+    final uri = (cycleId != null && cycleId.trim().isNotEmpty)
+        ? baseUri.replace(queryParameters: {'cycle_id': cycleId.trim()})
+        : baseUri;
+    final requestTimeout = crudTimeout;
+
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final trimmed = response.body.trim();
+        if (trimmed.isEmpty || trimmed == 'null') {
+          return null;
+        }
+        final decoded = json.decode(trimmed);
+        if (decoded == null) return null;
+        if (decoded is Map) {
+          return Mode2EpisodeSummaryResponse.fromJson(
+            Map<String, dynamic>.from(decoded),
+          );
+        }
+        return null;
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Active Mode 2 episode query timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -513,14 +901,15 @@ class AegisApiClient {
     final uri = Uri.parse('$baseUrl/api/v1/vitals/mode2/workout-finish');
     final payloadJson = json.encode({
       'cycle_id': cycleId,
-      if (sessionId != null) 'session_id': sessionId,
+      'session_id': ?sessionId,
     });
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('POST $uri (cycle: $cycleId, session: $sessionId)');
-          return await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -531,7 +920,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Workout finish request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Workout finish request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -551,12 +940,13 @@ class AegisApiClient {
       'cycle_id': cycleId,
       if (includeSimulated) 'include_simulated': 'true',
     });
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -568,7 +958,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Latest vitals query timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Latest vitals query timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -580,30 +970,43 @@ class AegisApiClient {
 
   /// Submit raw 17-card anamnesis questionnaire answers (`POST /api/v1/client/cascade/intake/anamnesis`).
   /// Requires `cascade:intake` scope.
+  /// Preserves caller-supplied [idempotencyKey] across 401 auth retries and technical retries.
   Future<AnamnesisIntakeClientResponse> submitAnamnesisIntake(
     AnamnesisIntakeRequest request, {
+    String? idempotencyKey,
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/intake/anamnesis');
     final payloadJson = json.encode(request.toJson());
+    final cleanKey = idempotencyKey?.trim();
+    final requestTimeout = m1Timeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
-          _log('POST $uri');
-          return await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+          if (cleanKey != null && cleanKey.isNotEmpty) {
+            headers['Idempotency-Key'] = cleanKey;
+          }
+          _log('POST $uri (hasIdempotencyKey: ${cleanKey != null && cleanKey.isNotEmpty})');
+          return await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
 
       if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
+        final data = Map<String, dynamic>.from(json.decode(response.body) as Map);
+        final replayHeader =
+            _extractHeaderValue(response.headers, 'x-aegis-idempotent-replay');
+        if (replayHeader?.toLowerCase() == 'true' &&
+            data['idempotent_replay'] == null) {
+          data['idempotent_replay'] = true;
+        }
         return AnamnesisIntakeClientResponse.fromJson(data);
       }
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Anamnesis intake timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Anamnesis intake timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -617,12 +1020,13 @@ class AegisApiClient {
   /// Requires `cycle:read` scope.
   Future<ClientCascadeStatusResponse> getCascadeStatus({String? accessToken}) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/status');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -634,7 +1038,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Cascade status request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Cascade status request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -647,10 +1051,12 @@ class AegisApiClient {
   /// Uploads 1 to 15 laboratory document images for server-side Vision OCR and ledger integration.
   /// (`POST /api/v1/client/cascade/intake/labs`).
   /// Requires `cascade:intake` scope.
+  /// Preserves caller-supplied [idempotencyKey] across 401 auth retries and technical retries.
   Future<LabVisionIntakeClientResponse> uploadLabDocuments({
     required List<LabUploadFileItem> files,
     bool isCorrection = false,
     String? sampleDate,
+    String? idempotencyKey,
     String? accessToken,
   }) async {
     // 1. Client-side pre-validation
@@ -675,7 +1081,7 @@ class AegisApiClient {
       }
       if (!LabUploadFileItem.isSupportedFormat(file.filename, file.bytes)) {
         throw AegisValidationException(
-          'File "${file.filename}" has an unsupported format. Supported formats: JPEG, PNG, WEBP, HEIC.',
+          'File "${file.filename}" has an unsupported format. Supported formats: PDF, JPEG, PNG, WEBP, HEIC.',
         );
       }
       totalBytes += file.bytes.length;
@@ -688,6 +1094,8 @@ class AegisApiClient {
     }
 
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/intake/labs');
+    final requestTimeout = ocrTimeout;
+    final cleanKey = idempotencyKey?.trim();
 
     try {
       final response = await _sendWithAuthRetry(
@@ -697,6 +1105,9 @@ class AegisApiClient {
             request.headers['Authorization'] = 'Bearer ${token.trim()}';
           }
           request.headers['Accept'] = 'application/json';
+          if (cleanKey != null && cleanKey.isNotEmpty) {
+            request.headers['Idempotency-Key'] = cleanKey;
+          }
 
           if (isCorrection) {
             request.fields['is_correction'] = 'true';
@@ -711,25 +1122,32 @@ class AegisApiClient {
                 'files',
                 f.bytes,
                 filename: f.filename,
+                contentType: http.MediaType.parse(f.mimeType),
               ),
             );
           }
 
-          _log('POST (multipart) $uri with ${files.length} pages (${(totalBytes / 1024).toStringAsFixed(1)} KB)');
-          final streamed = await _client.send(request).timeout(timeout);
-          return await http.Response.fromStream(streamed);
+          _log('POST (multipart) $uri with ${files.length} pages (${(totalBytes / 1024).toStringAsFixed(1)} KB, hasIdempotencyKey: ${cleanKey != null && cleanKey.isNotEmpty})');
+          final streamed = await _client.send(request).timeout(requestTimeout);
+          return await http.Response.fromStream(streamed).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
 
       if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
+        final data = Map<String, dynamic>.from(json.decode(response.body) as Map);
+        final replayHeader =
+            _extractHeaderValue(response.headers, 'x-aegis-idempotent-replay');
+        if (replayHeader?.toLowerCase() == 'true' &&
+            data['idempotent_replay'] == null) {
+          data['idempotent_replay'] = true;
+        }
         return LabVisionIntakeClientResponse.fromJson(data);
       }
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Laboratory document upload timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Laboratory document upload timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -741,14 +1159,34 @@ class AegisApiClient {
 
   /// Query laboratory ledger state and unreviewed changes indicator (`GET /api/v1/client/labs/state`).
   /// Requires `cycle:read` scope.
-  Future<LabLedgerStateResponse> getLabLedgerState({String? accessToken}) async {
-    final uri = Uri.parse('$baseUrl/api/v1/client/labs/state');
+  /// Supports C2-D3.2 operation-level recovery query parameters (`operation_id`, `idempotency_key`, `document_fingerprint`).
+  Future<LabLedgerStateResponse> getLabLedgerState({
+    String? operationId,
+    String? idempotencyKey,
+    String? documentFingerprint,
+    String? accessToken,
+  }) async {
+    final queryParams = <String, String>{};
+    if (operationId != null && operationId.trim().isNotEmpty) {
+      queryParams['operation_id'] = operationId.trim();
+    }
+    if (idempotencyKey != null && idempotencyKey.trim().isNotEmpty) {
+      queryParams['idempotency_key'] = idempotencyKey.trim();
+    }
+    if (documentFingerprint != null && documentFingerprint.trim().isNotEmpty) {
+      queryParams['document_fingerprint'] = documentFingerprint.trim();
+    }
+    final baseUri = Uri.parse('$baseUrl/api/v1/client/labs/state');
+    final uri = queryParams.isNotEmpty
+        ? baseUri.replace(queryParameters: queryParams)
+        : baseUri;
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -760,7 +1198,60 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Lab ledger state request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Lab ledger state request timed out after ${_formatTimeoutLabel(requestTimeout)}');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Query background Lab Revision & pending OCR status (`GET /api/v1/client/cascade/labs/scheduling-status`).
+  /// Requires `cycle:read` scope.
+  /// Supports C2-D3.2 operation-level recovery query parameters (`operation_id`, `idempotency_key`, `document_fingerprint`).
+  Future<LabSchedulingStatusResponse> getLabSchedulingStatus({
+    String? operationId,
+    String? idempotencyKey,
+    String? documentFingerprint,
+    String? accessToken,
+  }) async {
+    final queryParams = <String, String>{};
+    if (operationId != null && operationId.trim().isNotEmpty) {
+      queryParams['operation_id'] = operationId.trim();
+    }
+    if (idempotencyKey != null && idempotencyKey.trim().isNotEmpty) {
+      queryParams['idempotency_key'] = idempotencyKey.trim();
+    }
+    if (documentFingerprint != null && documentFingerprint.trim().isNotEmpty) {
+      queryParams['document_fingerprint'] = documentFingerprint.trim();
+    }
+    final baseUri = Uri.parse('$baseUrl/api/v1/client/cascade/labs/scheduling-status');
+    final uri = queryParams.isNotEmpty
+        ? baseUri.replace(queryParameters: queryParams)
+        : baseUri;
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return LabSchedulingStatusResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Lab scheduling status request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -777,6 +1268,7 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/labs/manual-edit');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
@@ -784,7 +1276,7 @@ class AegisApiClient {
           headers['Content-Type'] = 'application/json';
           final body = json.encode({'mutations': mutations});
           _log('POST $uri: $body');
-          return await _client.post(uri, headers: headers, body: body).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: body).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -795,7 +1287,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Manual lab edit request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Manual lab edit request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -808,9 +1300,11 @@ class AegisApiClient {
   /// Upload an electrocardiogram tracing image for server-side Vision ECG analysis.
   /// (`POST /api/v1/client/cascade/intake/ecg`).
   /// Requires `cascade:intake` scope.
+  /// Preserves caller-supplied [idempotencyKey] across 401 auth retries and technical retries.
   Future<EcgVisionIntakeClientResponse> uploadEcgDocument({
     required EcgUploadFileItem file,
     String? recordDate,
+    String? idempotencyKey,
     String? accessToken,
   }) async {
     // 1. Client-side pre-validation
@@ -829,6 +1323,8 @@ class AegisApiClient {
     }
 
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/intake/ecg');
+    final requestTimeout = ecgTimeout;
+    final cleanKey = idempotencyKey?.trim();
 
     try {
       final response = await _sendWithAuthRetry(
@@ -838,6 +1334,9 @@ class AegisApiClient {
             request.headers['Authorization'] = 'Bearer ${token.trim()}';
           }
           request.headers['Accept'] = 'application/json';
+          if (cleanKey != null && cleanKey.isNotEmpty) {
+            request.headers['Idempotency-Key'] = cleanKey;
+          }
 
           if (recordDate != null && recordDate.trim().isNotEmpty) {
             request.fields['record_date'] = recordDate.trim();
@@ -851,21 +1350,27 @@ class AegisApiClient {
             ),
           );
 
-          _log('POST (multipart) $uri: file "${file.filename}" (${(file.bytes.length / 1024).toStringAsFixed(1)} KB)');
-          final streamed = await _client.send(request).timeout(timeout);
-          return await http.Response.fromStream(streamed);
+          _log('POST (multipart) $uri: file "${file.filename}" (${(file.bytes.length / 1024).toStringAsFixed(1)} KB, hasIdempotencyKey: ${cleanKey != null && cleanKey.isNotEmpty})');
+          final streamed = await _client.send(request).timeout(requestTimeout);
+          return await http.Response.fromStream(streamed).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
 
       if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
+        final data = Map<String, dynamic>.from(json.decode(response.body) as Map);
+        final replayHeader =
+            _extractHeaderValue(response.headers, 'x-aegis-idempotent-replay');
+        if (replayHeader?.toLowerCase() == 'true' &&
+            data['idempotent_replay'] == null) {
+          data['idempotent_replay'] = true;
+        }
         return EcgVisionIntakeClientResponse.fromJson(data);
       }
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('ECG intake request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('ECG intake request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -877,14 +1382,30 @@ class AegisApiClient {
 
   /// Query latest confirmed electrocardiogram intake record (`GET /api/v1/client/cascade/ecg/latest`).
   /// Requires `cycle:read` scope.
-  Future<EcgVisionIntakeClientResponse> getLatestEcg({String? accessToken}) async {
-    final uri = Uri.parse('$baseUrl/api/v1/client/cascade/ecg/latest');
+  /// Supports C2-D3.1 operation-level verification via optional [imageHash] and [idempotencyKey] query params.
+  Future<EcgVisionIntakeClientResponse> getLatestEcg({
+    String? imageHash,
+    String? idempotencyKey,
+    String? accessToken,
+  }) async {
+    final queryParams = <String, String>{};
+    if (imageHash != null && imageHash.trim().isNotEmpty) {
+      queryParams['image_hash'] = imageHash.trim();
+    }
+    if (idempotencyKey != null && idempotencyKey.trim().isNotEmpty) {
+      queryParams['idempotency_key'] = idempotencyKey.trim();
+    }
+    final baseUri = Uri.parse('$baseUrl/api/v1/client/cascade/ecg/latest');
+    final uri = queryParams.isNotEmpty
+        ? baseUri.replace(queryParameters: queryParams)
+        : baseUri;
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -896,7 +1417,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Latest ECG request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Latest ECG request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -915,6 +1436,7 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/run-primary');
+    final requestTimeout = consiliumTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
@@ -923,7 +1445,7 @@ class AegisApiClient {
             headers['Idempotency-Key'] = idempotencyKey.trim();
           }
           _log('POST $uri (idempotencyKey: $idempotencyKey)');
-          return await _client.post(uri, headers: headers).timeout(timeout);
+          return await _client.post(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -935,7 +1457,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Primary consilium request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Primary consilium request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -966,6 +1488,7 @@ class AegisApiClient {
       bodyMap['report_date'] = reportDate.trim();
     }
     final bodyJson = bodyMap.isNotEmpty ? json.encode(bodyMap) : null;
+    final requestTimeout = consiliumTimeout;
 
     try {
       final response = await _sendWithAuthRetry(
@@ -980,7 +1503,7 @@ class AegisApiClient {
           _log('POST $uri (sprintId: $sprintId, idempotencyKey: $idempotencyKey)');
           return await _client
               .post(uri, headers: headers, body: bodyJson)
-              .timeout(timeout);
+              .timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -993,7 +1516,7 @@ class AegisApiClient {
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
       throw AegisTimeoutException(
-          'Weekly consilium request timed out after ${timeout.inSeconds}s');
+          'Weekly consilium request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1024,12 +1547,13 @@ class AegisApiClient {
     final uri = Uri.parse('$baseUrl/api/v1/reports/client').replace(
       queryParameters: queryParams,
     );
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1046,7 +1570,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Client reports request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Client reports request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1067,12 +1591,13 @@ class AegisApiClient {
       throw const AegisValidationException('reportId must not be empty.');
     }
     final uri = Uri.parse('$baseUrl/api/v1/reports/client/$cleanReportId');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1084,7 +1609,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Single client report request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Single client report request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1100,12 +1625,13 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/referral/documents');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1117,7 +1643,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Referral documents request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Referral documents request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1138,12 +1664,13 @@ class AegisApiClient {
       throw const AegisValidationException('reportId must not be empty.');
     }
     final uri = Uri.parse('$baseUrl/api/v1/client/referral/documents/$cleanId');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1155,7 +1682,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Referral document detail request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Referral document detail request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1179,12 +1706,13 @@ class AegisApiClient {
     final cleanFormat = format.trim().toLowerCase();
     final uri = Uri.parse('$baseUrl/api/v1/client/referral/documents/$cleanId/export')
         .replace(queryParameters: {'format': cleanFormat});
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1195,7 +1723,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Referral document export timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Referral document export timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1222,13 +1750,14 @@ class AegisApiClient {
     }
     final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena');
     final payloadJson = json.encode(request.toJson());
+    final requestTimeout = chatTimeout;
 
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('POST $uri (eventType: ${request.eventType}, idempotencyKey: ${request.idempotencyKey})');
-          return await _client.post(uri, headers: headers, body: payloadJson).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1240,7 +1769,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Athena chat timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Athena chat timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1254,12 +1783,13 @@ class AegisApiClient {
   /// Requires `chat:read` scope.
   Future<AthenaChatHistoryResponse> getAthenaHistory({String? accessToken}) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/history');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1271,7 +1801,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Athena history request timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Athena history request timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1287,12 +1817,13 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/cycles/start-neo-reassessment');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('POST $uri');
-          return await _client.post(uri, headers: headers).timeout(timeout);
+          return await _client.post(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1304,7 +1835,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Start neo reassessment timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Start neo reassessment timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1322,6 +1853,7 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/cascade/activate-neo');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
@@ -1331,7 +1863,7 @@ class AegisApiClient {
           }
           final body = json.encode(NeoActivationRequest(cycleId: cycleId).toJson());
           _log('POST $uri (body: $body)');
-          return await _client.post(uri, headers: headers, body: body).timeout(timeout);
+          return await _client.post(uri, headers: headers, body: body).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1343,7 +1875,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Activate neo consilium timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Activate neo consilium timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1359,12 +1891,13 @@ class AegisApiClient {
     String? accessToken,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/anamnesis/draft');
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('GET $uri');
-          return await _client.get(uri, headers: headers).timeout(timeout);
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1376,7 +1909,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Anamnesis draft fetch timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Anamnesis draft fetch timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
@@ -1394,12 +1927,13 @@ class AegisApiClient {
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/client/anamnesis/draft');
     final payloadJson = json.encode(request.toJson());
+    final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
         sendRequest: (token) async {
           final headers = await _buildHeaders(accessToken: token);
           _log('PUT $uri (seq: ${request.clientSequence}, card: ${request.lastCompletedCard})');
-          return await _client.put(uri, headers: headers, body: payloadJson).timeout(timeout);
+          return await _client.put(uri, headers: headers, body: payloadJson).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
       );
@@ -1436,7 +1970,7 @@ class AegisApiClient {
       _handleErrorResponse(response);
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
-      throw AegisTimeoutException('Anamnesis draft save timed out after ${timeout.inSeconds}s');
+      throw AegisTimeoutException('Anamnesis draft save timed out after ${_formatTimeoutLabel(requestTimeout)}');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');

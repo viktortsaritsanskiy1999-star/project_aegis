@@ -50,7 +50,20 @@ class AegisInsufficientScopeException extends AegisForbiddenException {
 }
 
 class AegisBadRequestException extends AegisApiException {
-  const AegisBadRequestException(super.message, {super.statusCode, super.responseBody});
+  final String? errorCode;
+
+  const AegisBadRequestException(
+    super.message, {
+    super.statusCode,
+    super.responseBody,
+    this.errorCode,
+  });
+
+  bool get isMode2InvalidTimestamp => errorCode == 'mode2_invalid_timestamp';
+
+  @override
+  String toString() =>
+      'AegisBadRequestException: $message (code: $errorCode, status: $statusCode)';
 }
 
 class AegisCycleNotFoundException extends AegisApiException {
@@ -58,11 +71,109 @@ class AegisCycleNotFoundException extends AegisApiException {
 }
 
 class AegisConflictException extends AegisApiException {
-  const AegisConflictException(super.message, {super.statusCode, super.responseBody});
+  final String? errorCode;
+  final String? cycleId;
+  final bool? samePayload;
+  final String? payloadHash;
+  final String? inFlightPayloadHash;
+  final String? expectedPayloadHash;
+  final String? actualPayloadHash;
+  final bool? sameImage;
+  final bool? sameDocument;
+  final bool? sameIdempotencyKey;
+  final String? imageHash;
+  final String? inFlightImageHash;
+  final String? documentFingerprint;
+  final String? inFlightDocumentFingerprint;
+  final String? operationId;
+  final String? inFlightOperationId;
+  final String? operationSignature;
+  final String? inFlightOperationSignature;
+  final String? idempotencyKey;
+  final String? inFlightIdempotencyKey;
+  final Duration? retryAfter;
+  final String? expiresAtUtc;
+
+  const AegisConflictException(
+    super.message, {
+    super.statusCode = 409,
+    super.responseBody,
+    this.errorCode,
+    this.cycleId,
+    this.samePayload,
+    this.payloadHash,
+    this.inFlightPayloadHash,
+    this.expectedPayloadHash,
+    this.actualPayloadHash,
+    this.sameImage,
+    this.sameDocument,
+    this.sameIdempotencyKey,
+    this.imageHash,
+    this.inFlightImageHash,
+    this.documentFingerprint,
+    this.inFlightDocumentFingerprint,
+    this.operationId,
+    this.inFlightOperationId,
+    this.operationSignature,
+    this.inFlightOperationSignature,
+    this.idempotencyKey,
+    this.inFlightIdempotencyKey,
+    this.retryAfter,
+    this.expiresAtUtc,
+  });
+
+  bool get isM1InFlight => errorCode == 'm1_in_flight';
+
+  bool get isEcgInFlight => errorCode == 'ecg_in_flight';
+
+  bool get isLabOcrInFlight => errorCode == 'lab_ocr_in_flight';
+
+  bool get isMode2InFlight => errorCode == 'mode2_in_flight';
+
+  bool get isMode2IdempotencyConflict =>
+      errorCode == 'mode2_idempotency_conflict';
+
+  bool get isMode2LeaseLost => errorCode == 'mode2_lease_lost';
+
+  bool get isAthenaChatInFlight => errorCode == 'athena_chat_in_flight';
+
+  bool get isAthenaChatIdempotencyConflict =>
+      errorCode == 'athena_chat_idempotency_conflict';
+
+  bool get isAthenaChatLeaseLost => errorCode == 'athena_chat_lease_lost';
+
+  bool get isIdempotencyKeyPayloadMismatch =>
+      errorCode == 'idempotency_key_payload_mismatch' ||
+      errorCode == 'invalid_idempotency_key';
+
+  bool get isAlreadyFinalized => errorCode == 'already_finalized';
+
+  bool get isVersionConflict => errorCode == 'version_conflict';
+
+  @override
+  String toString() =>
+      'AegisConflictException: $message (code: $errorCode, status: $statusCode)';
 }
 
 class AegisValidationException extends AegisApiException {
-  const AegisValidationException(super.message, {super.statusCode, super.responseBody});
+  final String? errorCode;
+
+  const AegisValidationException(
+    super.message, {
+    super.statusCode,
+    super.responseBody,
+    this.errorCode,
+  });
+
+  bool get isMode2TriggerNotDeviated =>
+      errorCode == 'mode2_trigger_not_deviated';
+
+  bool get isMode2SimulatedMeasurementNotAllowed =>
+      errorCode == 'mode2_simulated_measurement_not_allowed';
+
+  @override
+  String toString() =>
+      'AegisValidationException: $message (code: $errorCode, status: $statusCode)';
 }
 
 class AegisConfigurationException extends AegisApiException {
@@ -415,6 +526,167 @@ class MedicalCycleResponse {
       closedAt: json['closed_at'] != null
           ? DateTime.tryParse(json['closed_at'] as String)
           : null,
+    );
+  }
+}
+
+/// Request DTO for `POST /api/v1/vitals/mode2/workout-response` (C3-B / C3-C1 / C3-C1.2).
+/// Mirrors `backend/app/schemas/mode2.py:Mode2WorkoutResponseRequest` (`extra="forbid"`).
+@immutable
+class Mode2WorkoutResponseRequest {
+  final String? cycleId;
+  final bool isWorkout;
+  final String? userMessage;
+  final String? symptoms;
+  final String? idempotencyKey;
+  final String? sessionId;
+  final int? triggerPulse;
+  final int? baselinePulse;
+  final int? spo2;
+  final DateTime? measuredAt;
+  final HealthDataSource? source;
+  final bool? isSimulated;
+
+  const Mode2WorkoutResponseRequest({
+    this.cycleId,
+    required this.isWorkout,
+    this.userMessage,
+    this.symptoms,
+    this.idempotencyKey,
+    this.sessionId,
+    this.triggerPulse,
+    this.baselinePulse,
+    this.spo2,
+    this.measuredAt,
+    this.source,
+    this.isSimulated,
+  });
+
+  Map<String, dynamic> toJson() {
+    final map = <String, dynamic>{
+      'is_workout': isWorkout,
+    };
+    if (cycleId != null && cycleId!.trim().isNotEmpty) {
+      map['cycle_id'] = cycleId!.trim();
+    }
+    if (userMessage != null && userMessage!.trim().isNotEmpty) {
+      map['user_message'] = userMessage!.trim();
+    }
+    if (symptoms != null && symptoms!.trim().isNotEmpty) {
+      map['symptoms'] = symptoms!.trim();
+    }
+    if (idempotencyKey != null && idempotencyKey!.trim().isNotEmpty) {
+      map['idempotency_key'] = idempotencyKey!.trim();
+    }
+    if (sessionId != null && sessionId!.trim().isNotEmpty) {
+      map['session_id'] = sessionId!.trim();
+    }
+    if (triggerPulse != null) {
+      map['trigger_pulse'] = triggerPulse;
+    }
+    if (baselinePulse != null) {
+      map['baseline_pulse'] = baselinePulse;
+    }
+    if (spo2 != null) {
+      map['spo2'] = spo2;
+    }
+    if (measuredAt != null) {
+      map['measured_at'] = measuredAt!.toUtc().toIso8601String();
+    }
+    if (source != null) {
+      map['source'] = source!.rawValue;
+    }
+    if (isSimulated != null) {
+      map['is_simulated'] = isSimulated;
+    }
+    return map;
+  }
+}
+
+/// Response DTO for `POST /api/v1/vitals/mode2/workout-response` and
+/// `GET /api/v1/vitals/mode2/active` (C3-B / C3-C1 / C3-C1.2).
+/// Mirrors `backend/app/schemas/mode2.py:Mode2EpisodeSummaryResponse`.
+@immutable
+class Mode2EpisodeSummaryResponse {
+  final String episodeId;
+  final String cycleId;
+  final String? sessionId;
+  final String status;
+  final DateTime? startedAtUtc;
+  final DateTime? closedAtUtc;
+  final int? baselinePulse;
+  final int? triggerPulse;
+  final String? triggerSource;
+  final int? minPulse;
+  final int? maxPulse;
+  final int? latestPulse;
+  final int? latestSpo2;
+  final String? workoutContext;
+  final int samplesCount;
+  final int eventsCount;
+  final int userStatementsCount;
+  final String? lastAthenaReply;
+  final bool emergencyTrigger;
+  final bool idempotentReplay;
+
+  const Mode2EpisodeSummaryResponse({
+    required this.episodeId,
+    required this.cycleId,
+    this.sessionId,
+    required this.status,
+    this.startedAtUtc,
+    this.closedAtUtc,
+    this.baselinePulse,
+    this.triggerPulse,
+    this.triggerSource,
+    this.minPulse,
+    this.maxPulse,
+    this.latestPulse,
+    this.latestSpo2,
+    this.workoutContext,
+    this.samplesCount = 0,
+    this.eventsCount = 0,
+    this.userStatementsCount = 0,
+    this.lastAthenaReply,
+    this.emergencyTrigger = false,
+    this.idempotentReplay = false,
+  });
+
+  factory Mode2EpisodeSummaryResponse.fromJson(Map<String, dynamic> json) {
+    final rawSessionId = json['session_id']?.toString().trim();
+    final rawReply = json['last_athena_reply']?.toString();
+    final rawTriggerSource = json['trigger_source']?.toString().trim();
+    return Mode2EpisodeSummaryResponse(
+      episodeId: json['episode_id']?.toString() ?? '',
+      cycleId: json['cycle_id']?.toString() ?? '',
+      sessionId: (rawSessionId != null && rawSessionId.isNotEmpty)
+          ? rawSessionId
+          : null,
+      status: json['status']?.toString() ?? '',
+      startedAtUtc: json['started_at_utc'] != null
+          ? DateTime.tryParse(json['started_at_utc'].toString())
+          : null,
+      closedAtUtc: json['closed_at_utc'] != null
+          ? DateTime.tryParse(json['closed_at_utc'].toString())
+          : null,
+      baselinePulse: (json['baseline_pulse'] as num?)?.toInt(),
+      triggerPulse: (json['trigger_pulse'] as num?)?.toInt(),
+      triggerSource: (rawTriggerSource != null && rawTriggerSource.isNotEmpty)
+          ? rawTriggerSource
+          : null,
+      minPulse: (json['min_pulse'] as num?)?.toInt(),
+      maxPulse: (json['max_pulse'] as num?)?.toInt(),
+      latestPulse: (json['latest_pulse'] as num?)?.toInt(),
+      latestSpo2: (json['latest_spo2'] as num?)?.toInt(),
+      workoutContext: json['workout_context']?.toString(),
+      samplesCount: (json['samples_count'] as num?)?.toInt() ?? 0,
+      eventsCount: (json['events_count'] as num?)?.toInt() ?? 0,
+      userStatementsCount: (json['user_statements_count'] as num?)?.toInt() ?? 0,
+      lastAthenaReply: (rawReply != null && rawReply.trim().isNotEmpty)
+          ? rawReply
+          : null,
+      emergencyTrigger: json['emergency_trigger'] == true,
+      idempotentReplay: json['idempotent_replay'] == true,
     );
   }
 }

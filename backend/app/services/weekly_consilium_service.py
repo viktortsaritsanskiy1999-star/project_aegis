@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import re
 import time
@@ -2006,6 +2007,28 @@ class WeeklyConsiliumService:
             lines.append("--------------------------------------------------")
         return "\n".join(lines)
 
+    @staticmethod
+    def _derive_legacy_chat_message_id(
+        *,
+        cycle_id: str,
+        anchor_report_id: str,
+        message_index: int,
+        sender: str,
+    ) -> str:
+        """
+        Deterministically derives a stable, PHI-free message_id for legacy chat
+        history entries that were stored before explicit per-message IDs.
+        Uses immutable cycle identity, earliest history record report_id,
+        0-based message position, and normalized sender role.
+        Never hashes message text or mutates the database on read.
+        """
+        seed = (
+            f"aegis_legacy_chat_msg:{cycle_id.strip()}:"
+            f"{anchor_report_id.strip()}:{int(message_index)}:{sender.strip().lower()}"
+        )
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+        return f"msg_leg_{digest}"
+
     def _get_athena_chat_history_with_version(
         self, cycle_id: str
     ) -> Tuple[List[Dict[str, str]], int]:
@@ -2016,20 +2039,36 @@ class WeeklyConsiliumService:
         if not reports:
             return [], 0
         latest_report = reports[0]
+        anchor_report = reports[-1]
+        anchor_report_id = str(anchor_report.report_id or cycle_id).strip()
         latest_version = int(latest_report.version or 0)
         latest = latest_report.content or {}
         messages = latest.get("messages")
         if not isinstance(messages, list):
             return [], latest_version
-        sanitized = [
-            {
-                "sender": str(m.get("sender", "curator")),
-                "text": str(m.get("text", "")),
-                "timestamp": str(m.get("timestamp", "")),
-            }
-            for m in messages
-            if isinstance(m, dict) and str(m.get("text", "")).strip()
-        ]
+        sanitized: List[Dict[str, str]] = []
+        for m in messages:
+            if not isinstance(m, dict) or not str(m.get("text", "")).strip():
+                continue
+            msg_idx = len(sanitized)
+            sender_str = str(m.get("sender", "curator"))
+            raw_msg_id = m.get("message_id")
+            clean_msg_id = str(raw_msg_id).strip() if raw_msg_id is not None else ""
+            if not clean_msg_id:
+                clean_msg_id = self._derive_legacy_chat_message_id(
+                    cycle_id=cycle_id,
+                    anchor_report_id=anchor_report_id,
+                    message_index=msg_idx,
+                    sender=sender_str,
+                )
+            sanitized.append(
+                {
+                    "message_id": clean_msg_id,
+                    "sender": sender_str,
+                    "text": str(m.get("text", "")),
+                    "timestamp": str(m.get("timestamp", "")),
+                }
+            )
         return sanitized, latest_version
 
     def save_athena_chat_message(
@@ -2039,6 +2078,7 @@ class WeeklyConsiliumService:
         text: str,
         sprint_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        message_id: Optional[str] = None,
         commit: bool = True,
         max_retries: int = 8,
     ) -> ModelReport:
@@ -2061,6 +2101,15 @@ class WeeklyConsiliumService:
         effective_timestamp = timestamp or self._now_utc().isoformat()
         clean_text = text.strip()
         effective_sender = "user" if sender_norm == "user" else "curator"
+        clean_message_id = (
+            str(message_id).strip()
+            if (message_id is not None and str(message_id).strip())
+            else (
+                f"msg_u_{uuid.uuid4().hex[:16]}"
+                if effective_sender == "user"
+                else f"msg_{uuid.uuid4().hex[:16]}"
+            )
+        )
 
         effective_retries = max(0, int(max_retries)) if commit else 0
 
@@ -2086,6 +2135,7 @@ class WeeklyConsiliumService:
                 updated_messages = list(existing_messages)
                 updated_messages.append(
                     {
+                        "message_id": clean_message_id,
                         "sender": effective_sender,
                         "text": clean_text,
                         "timestamp": effective_timestamp,
@@ -2128,6 +2178,23 @@ class WeeklyConsiliumService:
     def get_athena_chat_history(self, cycle_id: str) -> List[Dict[str, str]]:
         messages, _ = self._get_athena_chat_history_with_version(cycle_id)
         return messages
+
+    def get_latest_curator_message_id(self, cycle_id: str) -> Optional[str]:
+        """
+        Returns the stable `message_id` of the latest committed, patient-visible
+        Athena ('curator') message for `cycle_id` in authoritative server append order.
+        Strictly excludes user messages, server_only clinical reports, and uncommitted turns.
+        """
+        messages, _ = self._get_athena_chat_history_with_version(cycle_id)
+        for msg in reversed(messages):
+            if not isinstance(msg, dict):
+                continue
+            if str(msg.get("sender", "")).strip().lower() != "curator":
+                continue
+            msg_id = str(msg.get("message_id") or "").strip()
+            if msg_id:
+                return msg_id
+        return None
 
     # ==========================================================================
     # 2. SERVER-SIDE ACTIVE STRATEGY & SESSION REFRESH FOR ATHENA
@@ -2951,6 +3018,9 @@ class WeeklyConsiliumService:
         )
 
         async with self._get_weekly_lock(cycle_id):
+            if not self.db.new and not self.db.dirty and not self.db.deleted:
+                self.db.expire_all()
+
             # 3. Double-checked locking idempotency
             if idempotency_key and idempotency_key.strip():
                 clean_idemp = idempotency_key.strip()
@@ -2967,18 +3037,24 @@ class WeeklyConsiliumService:
                             return recovered
 
             if sprint_id is not None and sprint_id.strip():
-                existing_sprint = self.sprint_repo.get(sprint_id.strip())
+                clean_target_sprint = sprint_id.strip()
+                existing_sprint = self.sprint_repo.get(clean_target_sprint)
                 if existing_sprint is not None:
                     if existing_sprint.cycle_id != cycle_id:
                         raise ConsiliumSprintConflictError(
-                            f"Sprint '{sprint_id.strip()}' belongs to cycle '{existing_sprint.cycle_id}', not '{cycle_id}'."
+                            f"Sprint '{clean_target_sprint}' belongs to cycle '{existing_sprint.cycle_id}', not '{cycle_id}'."
                         )
                     if existing_sprint.status == "completed":
                         recovered = self.recover_completed_response(
-                            cycle_id, sprint_id=sprint_id.strip()
+                            cycle_id, sprint_id=clean_target_sprint
                         )
                         if recovered is not None:
                             return recovered
+                recovered_direct = self.recover_completed_response(
+                    cycle_id, sprint_id=clean_target_sprint
+                )
+                if recovered_direct is not None:
+                    return recovered_direct
             else:
                 active_sprint = self.sprint_repo.get_active_for_cycle(cycle_id)
                 if active_sprint is None:

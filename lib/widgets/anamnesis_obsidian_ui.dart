@@ -127,7 +127,7 @@ class AnamnesisStepHeader extends StatelessWidget {
   final int totalSteps;
   final String stepName;
   final double progress;
-  final VoidCallback onBack;
+  final VoidCallback? onBack;
 
   static const Map<int, String> stepNamesByPage = {
     1: 'BIO PROFILE',
@@ -183,14 +183,17 @@ class AnamnesisStepHeader extends StatelessWidget {
               child: Row(
                 children: [
                   IconButton(
+                    key: const Key('anamnesis_header_back_button'),
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(
                       minWidth: 44,
                       minHeight: 44,
                     ),
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.arrow_back_rounded,
-                      color: AegisAnamnesisTokens.textSecondary,
+                      color: onBack != null
+                          ? AegisAnamnesisTokens.textSecondary
+                          : AegisAnamnesisTokens.textSecondary.withValues(alpha: 0.35),
                       size: 22,
                     ),
                     onPressed: onBack,
@@ -1497,6 +1500,8 @@ class AnamnesisObsidianActionButton extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.enabled = true,
+    this.isLoading = false,
+    this.loadingIndicatorKey,
     this.buttonKey,
     this.trailingIcon,
     this.letterSpacing = 1.6,
@@ -1505,13 +1510,15 @@ class AnamnesisObsidianActionButton extends StatelessWidget {
   final String label;
   final VoidCallback? onPressed;
   final bool enabled;
+  final bool isLoading;
+  final Key? loadingIndicatorKey;
   final Key? buttonKey;
   final IconData? trailingIcon;
   final double letterSpacing;
 
   @override
   Widget build(BuildContext context) {
-    final bool active = enabled && onPressed != null;
+    final bool active = enabled && !isLoading && onPressed != null;
     final Color foregroundColor = active
         ? AegisAnamnesisTokens.ctaDarkText
         : AegisAnamnesisTokens.textSecondary;
@@ -1560,6 +1567,19 @@ class AnamnesisObsidianActionButton extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (isLoading) ...[
+                  SizedBox(
+                    key: loadingIndicatorKey ??
+                        const Key('anamnesis_action_loading_indicator'),
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      valueColor: AlwaysStoppedAnimation<Color>(foregroundColor),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
                 Text(
                   label,
                   style: TextStyle(
@@ -1569,7 +1589,7 @@ class AnamnesisObsidianActionButton extends StatelessWidget {
                     letterSpacing: letterSpacing,
                   ),
                 ),
-                if (trailingIcon != null) ...[
+                if (!isLoading && trailingIcon != null) ...[
                   const SizedBox(width: 8),
                   Icon(
                     trailingIcon,

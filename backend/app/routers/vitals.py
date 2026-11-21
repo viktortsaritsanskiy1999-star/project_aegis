@@ -1,10 +1,11 @@
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
+from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.measurement_repository import (
     HealthMeasurementRepository,
     IdempotencyKeyConflictError,
@@ -27,7 +28,13 @@ from app.security.auth import (
     verify_cycle_access_for_session,
 )
 from app.services.gemini_gateway import GeminiGateway
-from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
+from app.services.mode2_vitals_service import (
+    Mode2IdempotencyConflictError,
+    Mode2InFlightError,
+    Mode2LeaseLostError,
+    Mode2TriggerValidationError,
+    Mode2VitalsMonitoringService,
+)
 
 router = APIRouter(prefix="/api/v1/vitals", tags=["Vitals Telemetry"])
 
@@ -50,6 +57,8 @@ def _to_utc_datetime(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _build_mode2_summary_response(ep: Any) -> Mode2EpisodeSummaryResponse:
     last_reply = ep.athena_events[-1].athena_reply if ep.athena_events else None
+    last_emergency = bool(ep.athena_events[-1].emergency_trigger) if ep.athena_events else False
+    replay_flag = bool(getattr(ep, "_idempotent_replay", False))
     return Mode2EpisodeSummaryResponse(
         episode_id=ep.episode_id,
         cycle_id=ep.cycle_id,
@@ -59,6 +68,7 @@ def _build_mode2_summary_response(ep: Any) -> Mode2EpisodeSummaryResponse:
         closed_at_utc=ep.closed_at_utc,
         baseline_pulse=ep.baseline_pulse,
         trigger_pulse=ep.trigger_pulse,
+        trigger_source=getattr(ep, "trigger_source", None),
         min_pulse=ep.min_pulse,
         max_pulse=ep.max_pulse,
         latest_pulse=ep.latest_pulse,
@@ -68,6 +78,8 @@ def _build_mode2_summary_response(ep: Any) -> Mode2EpisodeSummaryResponse:
         events_count=len(ep.athena_events),
         user_statements_count=len(ep.user_statements),
         last_athena_reply=last_reply,
+        emergency_trigger=last_emergency,
+        idempotent_replay=replay_flag,
     )
 
 
@@ -160,8 +172,8 @@ async def ingest_measurement_endpoint(
             detail=str(ve),
         )
 
-    # Mode 2: Trigger operational vitals monitoring for new live measurements if enabled (skipped for delayed archival)
-    if is_new and not rec.is_historical and not is_archival_delayed and settings.enable_mode2_monitoring:
+    # Mode 2: Trigger operational vitals monitoring ONLY for new live medically admissible measurements (never simulated/historical/delayed archival)
+    if is_new and rec.is_medically_admissible and not is_archival_delayed and settings.enable_mode2_monitoring:
         mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
         await mode2_svc.process_measurement(
             cycle_id=rec.cycle_id or payload.cycle_id,
@@ -315,11 +327,11 @@ async def ingest_batch_endpoint(
     recorded_count = sum(1 for f in is_new_flags if f)
     deduplicated_count = len(is_new_flags) - recorded_count
 
-    # Mode 2: Trigger operational vitals monitoring for new live measurements if enabled (skipped for delayed archival)
+    # Mode 2: Trigger operational vitals monitoring ONLY for new live medically admissible measurements (never simulated/historical/delayed archival)
     if not is_archival_delayed and settings.enable_mode2_monitoring:
         mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
         for rec, is_new in zip(records, is_new_flags):
-            if is_new and not rec.is_historical:
+            if is_new and rec.is_medically_admissible:
                 await mode2_svc.process_measurement(
                     cycle_id=rec.cycle_id or payload.cycle_id,
                     pulse=rec.pulse,
@@ -453,36 +465,106 @@ def get_latest_vitals_stream_endpoint(
     description=(
         "Registers patient response regarding physical exertion (training vs rest) "
         "and subjective symptoms. Stores original answers verbatim with timestamps. "
+        "If no active Mode 2 episode exists yet (e.g. VitalsSyncQueue batch delayed), "
+        "atomically initializes the episode when validated trigger vitals satisfy clinical thresholds. "
         "Triggers immediate Athena operational guidance without consuming daily planned question quota."
     ),
 )
 async def submit_mode2_workout_response_endpoint(
     payload: Mode2WorkoutResponseRequest,
+    response: Response,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key_header: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
     db: Session = Depends(get_db),
     session: AuthSession = Depends(require_scopes("vitals:write")),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> Mode2EpisodeSummaryResponse:
-    verify_cycle_access_for_session(db, session, payload.cycle_id)
-    mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
-    active_ep = mode2_svc.get_active_episode(payload.cycle_id)
-    if not active_ep:
+    if payload.cycle_id:
+        cycle = verify_cycle_access_for_session(db, session, payload.cycle_id)
+        resolved_cycle_id = cycle.cycle_id
+    else:
+        session_patient_id = getattr(session, "patient_id", None)
+        if not session_patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Field 'cycle_id' is required when not authenticated with a patient DeviceSession.",
+            )
+        active_cycle = MedicalCycleRepository(db).get_active_for_patient(session_patient_id)
+        if active_cycle is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No active medical cycle found for authenticated patient '{session_patient_id}'.",
+            )
+        cycle = verify_cycle_access_for_session(db, session, active_cycle.cycle_id)
+        resolved_cycle_id = cycle.cycle_id
+
+    if cycle.status != "active":
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No active Mode 2 episode found for cycle '{payload.cycle_id}'.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Medical cycle '{resolved_cycle_id}' is not active (status='{cycle.status}').",
         )
+
+    mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
     msg = payload.user_message or ("Да, тренируюсь" if payload.is_workout else "Нет, не тренируюсь")
-    updated_ep = await mode2_svc.handle_user_statement(
-        cycle_id=payload.cycle_id,
-        user_text=msg,
-        is_workout=payload.is_workout,
-        symptoms=payload.symptoms,
+    resolved_idempotency_key = (
+        payload.idempotency_key
+        or idempotency_key_header
+        or x_idempotency_key_header
     )
+    try:
+        updated_ep = await mode2_svc.handle_user_statement(
+            cycle_id=resolved_cycle_id,
+            user_text=msg,
+            is_workout=payload.is_workout,
+            symptoms=payload.symptoms,
+            idempotency_key=resolved_idempotency_key,
+            session_id=payload.session_id,
+            trigger_pulse=payload.trigger_pulse,
+            baseline_pulse=payload.baseline_pulse,
+            spo2=payload.spo2,
+            measured_at=payload.measured_at,
+            source=payload.source,
+            is_simulated=payload.is_simulated,
+        )
+    except Mode2InFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except (Mode2IdempotencyConflictError, Mode2LeaseLostError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+    except Mode2TriggerValidationError as exc:
+        err_status = (
+            status.HTTP_400_BAD_REQUEST
+            if exc.code == "mode2_invalid_timestamp"
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(
+            status_code=err_status,
+            detail=exc.to_error_detail(),
+            headers={
+                "X-Aegis-Error-Code": exc.code,
+            },
+        ) from exc
+
     if not updated_ep:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to update Mode 2 episode with user statement.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No active Mode 2 episode found for cycle '{resolved_cycle_id}'.",
         )
+    if getattr(updated_ep, "_idempotent_replay", False):
+        response.headers["X-Aegis-Idempotent-Replay"] = "true"
     return _build_mode2_summary_response(updated_ep)
 
 
@@ -492,13 +574,28 @@ async def submit_mode2_workout_response_endpoint(
     summary="Retrieve active Mode 2 episode for medical cycle",
 )
 def get_mode2_active_episode_endpoint(
-    cycle_id: str = Query(..., min_length=3, max_length=64),
+    cycle_id: Optional[str] = Query(default=None, min_length=3, max_length=64),
     db: Session = Depends(get_db),
     session: AuthSession = Depends(require_scopes("vitals:read")),
 ) -> Optional[Mode2EpisodeSummaryResponse]:
-    verify_cycle_access_for_session(db, session, cycle_id)
+    if cycle_id:
+        cycle = verify_cycle_access_for_session(db, session, cycle_id)
+        resolved_cycle_id = cycle.cycle_id
+    else:
+        session_patient_id = getattr(session, "patient_id", None)
+        if not session_patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Query parameter 'cycle_id' is required when not authenticated with a patient DeviceSession.",
+            )
+        active_cycle = MedicalCycleRepository(db).get_active_for_patient(session_patient_id)
+        if active_cycle is None:
+            return None
+        cycle = verify_cycle_access_for_session(db, session, active_cycle.cycle_id)
+        resolved_cycle_id = cycle.cycle_id
+
     mode2_svc = Mode2VitalsMonitoringService(db=db)
-    active_ep = mode2_svc.get_active_episode(cycle_id)
+    active_ep = mode2_svc.get_active_episode(resolved_cycle_id)
     if not active_ep:
         return None
     return _build_mode2_summary_response(active_ep)
@@ -535,6 +632,12 @@ def finish_mode2_workout_endpoint(
 ) -> Dict[str, Any]:
     resolved_cycle_id = (payload.cycle_id if payload and payload.cycle_id else None) or cycle_id
     if not resolved_cycle_id:
+        session_patient_id = getattr(session, "patient_id", None)
+        if session_patient_id:
+            active_cycle = MedicalCycleRepository(db).get_active_for_patient(session_patient_id)
+            if active_cycle is not None:
+                resolved_cycle_id = active_cycle.cycle_id
+    if not resolved_cycle_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cycle_id is required either in payload body or query parameter.",
@@ -542,7 +645,14 @@ def finish_mode2_workout_endpoint(
     resolved_session_id = (payload.session_id if payload and payload.session_id else None) or session_id
     verify_cycle_access_for_session(db, session, resolved_cycle_id)
     mode2_svc = Mode2VitalsMonitoringService(db=db, now_provider=now_provider)
-    ws = mode2_svc.complete_workout_session(resolved_cycle_id, session_id=resolved_session_id)
+    try:
+        ws = mode2_svc.complete_workout_session(resolved_cycle_id, session_id=resolved_session_id)
+    except Mode2IdempotencyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
+        ) from exc
     return {
         "status": "success",
         "message": "Workout session completed, transitioned to recovery.",

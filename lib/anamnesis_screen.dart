@@ -48,6 +48,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   bool _isSmokingFrequencyBranch = false;
   bool _isAlcoholBranch = false;
   bool _isSubmitting = false;
+  bool _hasNavigatedAfterSubmit = false;
+  bool _isScreenDisposed = false;
+  bool _hasCheckedPendingM1OnMount = false;
+  String? _m1RecoveryNoticeMessage;
   int? _lastSeenEpoch;
   String? _lastSeenPatientId;
   int? _lastSeenHydrationRevision;
@@ -310,6 +314,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
         (_lastSeenEpoch != null && _lastSeenEpoch != vault.sessionEpoch);
     bool shouldCheckRestoredPage = false;
     if (patientOrEpochChanged) {
+      _hasCheckedPendingM1OnMount = false;
+      _m1RecoveryNoticeMessage = null;
       final int resetPage =
           isInitialDependencies ? (widget.initialPage ?? 0).clamp(0, _totalPages - 1) : 0;
       _resetLocalState(targetPage: resetPage);
@@ -319,6 +325,19 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
         _lastSeenHydrationRevision != vault.hydrationRevision) {
       _restoreLocalStateFromVault(vault);
       shouldCheckRestoredPage = true;
+    }
+    if (!_hasCheckedPendingM1OnMount && vault.isPatientVaultReady) {
+      _hasCheckedPendingM1OnMount = true;
+      if (vault.hasPendingM1Submission) {
+        final capturedPatientId = vault.activePatientId;
+        final capturedEpoch = vault.sessionEpoch;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _checkPendingM1OnScreenResume(
+            expectedPatientId: capturedPatientId,
+            expectedEpoch: capturedEpoch,
+          );
+        });
+      }
     }
     if (shouldCheckRestoredPage &&
         widget.managedByRootGate &&
@@ -993,6 +1012,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     _isSmokingBranch = false;
     _isSmokingFrequencyBranch = false;
     _isAlcoholBranch = false;
+    _isSubmitting = false;
+    _hasNavigatedAfterSubmit = false;
     _clearError(immediate: true);
     _currentPage = targetPage;
     if (_controller.hasClients) {
@@ -1085,6 +1106,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   }
 
   void _previousPage() {
+    if (_isSubmitting) return;
     if (_currentPage == 3 && _nicotineSubStep > 0) {
       _clearError(immediate: true);
       setState(() {
@@ -1161,6 +1183,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   @override
   void dispose() {
+    _isScreenDisposed = true;
     _errorDismissTimer?.cancel();
     _errorAnimationController.dispose();
     _controller.dispose();
@@ -1301,11 +1324,165 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     );
   }
 
+  Future<void> _checkPendingM1OnScreenResume({
+    required String? expectedPatientId,
+    required int expectedEpoch,
+  }) async {
+    if (!mounted || _isScreenDisposed || _isSubmitting || _hasNavigatedAfterSubmit) {
+      return;
+    }
+    AuthSessionManager? auth;
+    AegisApiClient? apiClient;
+    VaultService? vault;
+    try {
+      auth = Provider.of<AuthSessionManager?>(context, listen: false);
+      apiClient = Provider.of<AegisApiClient?>(context, listen: false);
+      vault = Provider.of<VaultService>(context, listen: false);
+    } catch (_) {
+      return;
+    }
+    if (auth == null || !auth.isAuthenticated || apiClient == null) return;
+    if (vault.activePatientId != expectedPatientId ||
+        vault.sessionEpoch != expectedEpoch ||
+        !vault.hasPendingM1Submission) {
+      return;
+    }
+
+    final result = await vault.checkPendingM1RecoveryStatus(
+      apiClient: apiClient,
+      authSessionManager: auth,
+      pollIfInFlight: false,
+      shouldContinuePolling: () =>
+          mounted &&
+          !_isScreenDisposed &&
+          vault!.activePatientId == expectedPatientId &&
+          vault.sessionEpoch == expectedEpoch,
+    );
+
+    if (!mounted ||
+        _isScreenDisposed ||
+        vault.activePatientId != expectedPatientId ||
+        vault.sessionEpoch != expectedEpoch ||
+        result == null) {
+      return;
+    }
+
+    if (result.isSuccess) {
+      _clearError(immediate: true);
+      if (!_hasNavigatedAfterSubmit) {
+        _hasNavigatedAfterSubmit = true;
+        widget.onM1Completed?.call();
+        if (!widget.managedByRootGate && mounted) {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(
+              builder: (context) => const SmartWatchImportScreen(),
+            ),
+          );
+        }
+      }
+    } else if (result.status == AnamnesisSyncStatus.inFlight ||
+        result.status == AnamnesisSyncStatus.uncertain) {
+      setState(() {
+        _m1RecoveryNoticeMessage = result.errorMessage;
+      });
+    }
+  }
+
+  Widget _buildPendingM1StatusBanner(String message, {required bool isInFlight}) {
+    return Container(
+      key: Key(isInFlight
+          ? 'anamnesis_in_flight_banner'
+          : 'anamnesis_recovery_status_banner'),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: isInFlight ? const Color(0xEB081922) : const Color(0xEB151822),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isInFlight
+              ? const Color(0x8C00E5FF)
+              : AegisAnamnesisTokens.warningBorder,
+          width: 1.1,
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          if (isInFlight)
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: AegisAnamnesisTokens.bioCyan,
+              ),
+            )
+          else
+            const Icon(
+              Icons.info_outline_rounded,
+              color: AegisAnamnesisTokens.warningText,
+              size: 20,
+            ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  isInFlight ? 'SERVER PROCESSING //' : 'PENDING RECOVERY //',
+                  style: TextStyle(
+                    color: isInFlight
+                        ? AegisAnamnesisTokens.bioCyan
+                        : AegisAnamnesisTokens.warningText,
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.0,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  message,
+                  style: const TextStyle(
+                    color: Color(0xFFF2F7FA),
+                    fontSize: 13,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final double progress = ((_currentPage) / (_totalPages - 1)).clamp(0.0, 1.0);
-    final bool hasDraftConflict = context.watch<VaultService>().hasDraftSyncConflict;
+    final vaultWatch = context.watch<VaultService>();
+    final bool hasDraftConflict = vaultWatch.hasDraftSyncConflict;
+    final bool showInFlightHud =
+        vaultWatch.isM1InFlightOnServer ||
+        (vaultWatch.m1InFlightStatusMessage != null &&
+            vaultWatch.m1InFlightStatusMessage!.isNotEmpty);
+    final String? statusBannerMessage = showInFlightHud
+        ? (vaultWatch.m1InFlightStatusMessage ??
+            'Server is processing your anamnesis. Checking status...')
+        : (_m1RecoveryNoticeMessage ??
+            (vaultWatch.anamnesisSyncStatus == AnamnesisSyncStatus.uncertain
+                ? (vaultWatch.m1RecoveryBlockerMessage ??
+                    vaultWatch.anamnesisSyncError)
+                : null));
 
-    return Scaffold(
+    return PopScope(
+      canPop: !_isSubmitting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || _isSubmitting) return;
+      },
+      child: Scaffold(
       backgroundColor: (_currentPage >= 0 && _currentPage <= 16)
           ? AegisAnamnesisTokens.bgDeepObsidian
           : const Color(0xFF1A1A1A),
@@ -1323,7 +1500,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     totalSteps: _totalPages - 1,
                     stepName: AnamnesisStepHeader.stepNameForPage(_currentPage),
                     progress: progress,
-                    onBack: _previousPage,
+                    onBack: _isSubmitting ? null : _previousPage,
                   )
                 else if (_currentPage > 0) ...[
                   LinearProgressIndicator(
@@ -1336,12 +1513,17 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     alignment: Alignment.centerLeft,
                     child: IconButton(
                       icon: const Icon(Icons.arrow_back, color: Colors.white70),
-                      onPressed: _previousPage,
+                      onPressed: _isSubmitting ? null : _previousPage,
                       tooltip: 'Back',
                     ),
                   ),
                 ],
                 if (hasDraftConflict) _buildDraftConflictBanner(),
+                if (statusBannerMessage != null && _currentError == null)
+                  _buildPendingM1StatusBanner(
+                    statusBannerMessage,
+                    isInFlight: showInFlightHud,
+                  ),
                 Expanded(
                   child: PageView(
                     controller: _controller,
@@ -1396,6 +1578,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               ),
           ],
         ),
+      ),
       ),
       ),
     );
@@ -8054,9 +8237,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       bottomBar: AnamnesisObsidianActionButton(
         buttonKey: const Key('meds_finish_button'),
         label: 'FINISH',
-        onPressed: () async {
+        enabled: !_isSubmitting,
+        isLoading: _isSubmitting,
+        loadingIndicatorKey: const Key('meds_finish_loading_indicator'),
+        onPressed: _isSubmitting
+            ? null
+            : () async {
           FocusScope.of(context).unfocus();
-          if (_isSubmitting) return;
+          if (_isSubmitting || _hasNavigatedAfterSubmit) return;
 
           if (_medicationsStatus == null) {
             _triggerStage4InlineError(
@@ -8170,26 +8358,59 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               return;
             }
 
+            final capturedPatientId = vault.activePatientId;
+            final capturedEpoch = vault.sessionEpoch;
+            setState(() {
+              _m1RecoveryNoticeMessage = null;
+            });
+
             final syncResult = await vault.syncAnamnesisToServer(
               apiClient: apiClient,
               authSessionManager: auth,
+              shouldContinuePolling: () =>
+                  mounted &&
+                  !_isScreenDisposed &&
+                  vault.activePatientId == capturedPatientId &&
+                  vault.sessionEpoch == capturedEpoch,
             );
 
-            if (!mounted) return;
+            if (!mounted ||
+                _isScreenDisposed ||
+                vault.activePatientId != capturedPatientId ||
+                vault.sessionEpoch != capturedEpoch) {
+              return;
+            }
 
             if (syncResult.isSuccess) {
               _clearError(immediate: true);
-              widget.onM1Completed?.call();
-              if (!widget.managedByRootGate && mounted) {
-                Navigator.pushReplacement(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const SmartWatchImportScreen(),
-                  ),
-                );
+              if (!_hasNavigatedAfterSubmit) {
+                _hasNavigatedAfterSubmit = true;
+                widget.onM1Completed?.call();
+                if (!widget.managedByRootGate && mounted) {
+                  Navigator.pushReplacement(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const SmartWatchImportScreen(),
+                    ),
+                  );
+                }
               }
             } else {
-              if (syncResult.status == AnamnesisSyncStatus.offline) {
+              if (syncResult.status == AnamnesisSyncStatus.inFlight) {
+                // Non-error informational notice: server continues processing;
+                // user may navigate away safely without losing pending operation.
+                _clearError(immediate: true);
+                setState(() {
+                  _m1RecoveryNoticeMessage = syncResult.errorMessage ??
+                      'Server is still analyzing your anamnesis. Your submission is saved safely.';
+                });
+              } else if (syncResult.status == AnamnesisSyncStatus.uncertain) {
+                _clearError(immediate: true);
+                setState(() {
+                  _m1RecoveryNoticeMessage = syncResult.errorMessage ??
+                      'Unable to verify server status right now. Your submission key is saved safely.';
+                });
+              } else if (syncResult.status == AnamnesisSyncStatus.offline) {
                 _showError(
                   "Connection timeout or network failure. Draft saved securely. Tap 'FINISH' to retry.",
                 );

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'api/aegis_api_client.dart';
 import 'api/medical_ai_api_models.dart';
@@ -15,8 +16,10 @@ enum AnamnesisSyncStatus {
   idle,
   draftSaved,
   syncing,
+  inFlight,
   synced,
   offline,
+  uncertain,
   unauthorized,
   insufficientScopes,
   error,
@@ -28,12 +31,14 @@ class AnamnesisSyncResult {
   final AnamnesisSyncStatus status;
   final AnamnesisIntakeClientResponse? response;
   final String? errorMessage;
+  final String? blockerCode;
 
   const AnamnesisSyncResult._({
     required this.isSuccess,
     required this.status,
     this.response,
     this.errorMessage,
+    this.blockerCode,
   });
 
   factory AnamnesisSyncResult.success(AnamnesisIntakeClientResponse response) =>
@@ -43,12 +48,888 @@ class AnamnesisSyncResult {
         response: response,
       );
 
-  factory AnamnesisSyncResult.failure(AnamnesisSyncStatus status, String errorMessage) =>
+  factory AnamnesisSyncResult.failure(
+    AnamnesisSyncStatus status,
+    String errorMessage, {
+    String? blockerCode,
+  }) =>
       AnamnesisSyncResult._(
         isSuccess: false,
         status: status,
         errorMessage: errorMessage,
+        blockerCode: blockerCode,
       );
+}
+
+/// Encrypted-vault record for an active/timed-out/in-flight M1 FINISH operation.
+/// Preserves the stable `Idempotency-Key` and immutable snapshot of what was sent
+/// so retries and post-timeout recovery never mutate or silently forge answers.
+@immutable
+class PendingM1Submission {
+  final String idempotencyKey;
+  final String patientId;
+  final String? expectedCycleId;
+  final String? inFlightCycleId;
+  final bool isNeoCycle;
+  final Map<String, dynamic> answersSnapshotJson;
+  final String answersSnapshotHash;
+  final String? serverPayloadHash;
+  final String state;
+  final String? lastBlockerCode;
+  final String? lastBlockerMessage;
+  final String? expiresAtUtc;
+  final String createdAtUtc;
+  final String updatedAtUtc;
+
+  const PendingM1Submission({
+    required this.idempotencyKey,
+    required this.patientId,
+    this.expectedCycleId,
+    this.inFlightCycleId,
+    this.isNeoCycle = false,
+    required this.answersSnapshotJson,
+    required this.answersSnapshotHash,
+    this.serverPayloadHash,
+    this.state = 'submitting',
+    this.lastBlockerCode,
+    this.lastBlockerMessage,
+    this.expiresAtUtc,
+    required this.createdAtUtc,
+    required this.updatedAtUtc,
+  });
+
+  PendingM1Submission copyWith({
+    String? idempotencyKey,
+    String? patientId,
+    String? expectedCycleId,
+    bool clearExpectedCycleId = false,
+    String? inFlightCycleId,
+    bool? isNeoCycle,
+    Map<String, dynamic>? answersSnapshotJson,
+    String? answersSnapshotHash,
+    String? serverPayloadHash,
+    String? state,
+    String? lastBlockerCode,
+    bool clearBlocker = false,
+    String? lastBlockerMessage,
+    String? expiresAtUtc,
+    String? updatedAtUtc,
+  }) {
+    return PendingM1Submission(
+      idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      patientId: patientId ?? this.patientId,
+      expectedCycleId: clearExpectedCycleId
+          ? null
+          : (expectedCycleId ?? this.expectedCycleId),
+      inFlightCycleId: inFlightCycleId ?? this.inFlightCycleId,
+      isNeoCycle: isNeoCycle ?? this.isNeoCycle,
+      answersSnapshotJson: answersSnapshotJson ?? this.answersSnapshotJson,
+      answersSnapshotHash: answersSnapshotHash ?? this.answersSnapshotHash,
+      serverPayloadHash: serverPayloadHash ?? this.serverPayloadHash,
+      state: state ?? this.state,
+      lastBlockerCode:
+          clearBlocker ? null : (lastBlockerCode ?? this.lastBlockerCode),
+      lastBlockerMessage:
+          clearBlocker ? null : (lastBlockerMessage ?? this.lastBlockerMessage),
+      expiresAtUtc: expiresAtUtc ?? this.expiresAtUtc,
+      createdAtUtc: createdAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'idempotency_key': idempotencyKey,
+    'patient_id': patientId,
+    if (expectedCycleId != null) 'expected_cycle_id': expectedCycleId,
+    if (inFlightCycleId != null) 'in_flight_cycle_id': inFlightCycleId,
+    'is_neo_cycle': isNeoCycle,
+    'answers_snapshot': answersSnapshotJson,
+    'answers_snapshot_hash': answersSnapshotHash,
+    if (serverPayloadHash != null) 'server_payload_hash': serverPayloadHash,
+    'state': state,
+    if (lastBlockerCode != null) 'last_blocker_code': lastBlockerCode,
+    if (lastBlockerMessage != null) 'last_blocker_message': lastBlockerMessage,
+    if (expiresAtUtc != null) 'expires_at_utc': expiresAtUtc,
+    'created_at_utc': createdAtUtc,
+    'updated_at_utc': updatedAtUtc,
+  };
+
+  static PendingM1Submission? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final key = jsonMap['idempotency_key']?.toString().trim();
+    final patId = jsonMap['patient_id']?.toString().trim();
+    final snapHash = jsonMap['answers_snapshot_hash']?.toString().trim();
+    final rawSnap = jsonMap['answers_snapshot'];
+    if (key == null ||
+        key.isEmpty ||
+        patId == null ||
+        patId.isEmpty ||
+        snapHash == null ||
+        snapHash.isEmpty ||
+        rawSnap is! Map) {
+      return null;
+    }
+    return PendingM1Submission(
+      idempotencyKey: key,
+      patientId: patId,
+      expectedCycleId: jsonMap['expected_cycle_id']?.toString().trim(),
+      inFlightCycleId: jsonMap['in_flight_cycle_id']?.toString().trim(),
+      isNeoCycle: jsonMap['is_neo_cycle'] == true,
+      answersSnapshotJson: Map<String, dynamic>.from(
+        json.decode(json.encode(rawSnap)) as Map,
+      ),
+      answersSnapshotHash: snapHash,
+      serverPayloadHash: jsonMap['server_payload_hash']?.toString().trim(),
+      state: jsonMap['state']?.toString().trim() ?? 'timed_out',
+      lastBlockerCode: jsonMap['last_blocker_code']?.toString().trim(),
+      lastBlockerMessage: jsonMap['last_blocker_message']?.toString(),
+      expiresAtUtc: jsonMap['expires_at_utc']?.toString().trim(),
+      createdAtUtc: jsonMap['created_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+    );
+  }
+}
+
+/// Encrypted-vault record for an unfinished / timed-out Athena Chat user turn.
+/// Stored strictly inside the patient-isolated encrypted [VaultService] snapshot
+/// (never in SharedPreferences) and linked to the single user message entry in
+/// `_curatorChatHistory` via [clientMessageId] so the medical text is never
+/// duplicated in unencrypted storage.
+@immutable
+class PendingAthenaChatMessage {
+  final String patientId;
+  final String? cycleId;
+  final String clientMessageId;
+  final String idempotencyKey;
+  final String createdAtUtc;
+  final String updatedAtUtc;
+
+  /// Lifecycle state:
+  /// - `sending`: HTTP request currently in-flight
+  /// - `timeout_uncertain`: HTTP timed out; server may still be processing
+  /// - `retry_ready`: network/server failure before confirmed completion
+  /// - `blocked_forbidden`: 403 insufficient scope
+  final String state;
+  final String? lastError;
+  final int retryCount;
+
+  const PendingAthenaChatMessage({
+    required this.patientId,
+    this.cycleId,
+    required this.clientMessageId,
+    required this.idempotencyKey,
+    required this.createdAtUtc,
+    required this.updatedAtUtc,
+    this.state = 'sending',
+    this.lastError,
+    this.retryCount = 0,
+  });
+
+  PendingAthenaChatMessage copyWith({
+    String? cycleId,
+    String? state,
+    String? lastError,
+    bool clearLastError = false,
+    String? updatedAtUtc,
+    int? retryCount,
+  }) {
+    return PendingAthenaChatMessage(
+      patientId: patientId,
+      cycleId: cycleId ?? this.cycleId,
+      clientMessageId: clientMessageId,
+      idempotencyKey: idempotencyKey,
+      createdAtUtc: createdAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+      state: state ?? this.state,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      retryCount: retryCount ?? this.retryCount,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'patient_id': patientId,
+    if (cycleId != null && cycleId!.isNotEmpty) 'cycle_id': cycleId,
+    'client_message_id': clientMessageId,
+    'idempotency_key': idempotencyKey,
+    'created_at_utc': createdAtUtc,
+    'updated_at_utc': updatedAtUtc,
+    'state': state,
+    if (lastError != null) 'last_error': lastError,
+    'retry_count': retryCount,
+  };
+
+  static PendingAthenaChatMessage? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final patId = jsonMap['patient_id']?.toString().trim();
+    final msgId = jsonMap['client_message_id']?.toString().trim();
+    final idemKey = jsonMap['idempotency_key']?.toString().trim();
+    if (patId == null ||
+        patId.isEmpty ||
+        msgId == null ||
+        msgId.isEmpty ||
+        idemKey == null ||
+        idemKey.isEmpty) {
+      return null;
+    }
+    final rawCycle = jsonMap['cycle_id']?.toString().trim();
+    final rawState = jsonMap['state']?.toString().trim();
+    final normalizedState =
+        (rawState == null || rawState.isEmpty || rawState == 'sending')
+            ? 'timeout_uncertain'
+            : rawState;
+    return PendingAthenaChatMessage(
+      patientId: patId,
+      cycleId: (rawCycle != null && rawCycle.isNotEmpty) ? rawCycle : null,
+      clientMessageId: msgId,
+      idempotencyKey: idemKey,
+      createdAtUtc: jsonMap['created_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+      state: normalizedState,
+      lastError: jsonMap['last_error']?.toString(),
+      retryCount: (jsonMap['retry_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Encrypted patient-scoped metadata for an unfinished Weekly Consilium operation (C2-D3).
+/// Persisted exclusively inside encrypted Vault storage (never SharedPreferences).
+class PendingWeeklyOperation {
+  final String patientId;
+  final String cycleId;
+  final String sprintId;
+  final int? sprintNumber;
+  final String idempotencyKey;
+  final String status; // 'in_flight' | 'uncertain_timeout' | 'step_a_completed_followups_pending'
+  final String startedAtUtc;
+  final String updatedAtUtc;
+  final String? lastError;
+
+  const PendingWeeklyOperation({
+    required this.patientId,
+    required this.cycleId,
+    required this.sprintId,
+    this.sprintNumber,
+    required this.idempotencyKey,
+    required this.status,
+    required this.startedAtUtc,
+    required this.updatedAtUtc,
+    this.lastError,
+  });
+
+  PendingWeeklyOperation copyWith({
+    String? status,
+    int? sprintNumber,
+    String? updatedAtUtc,
+    String? lastError,
+    bool clearLastError = false,
+  }) {
+    return PendingWeeklyOperation(
+      patientId: patientId,
+      cycleId: cycleId,
+      sprintId: sprintId,
+      sprintNumber: sprintNumber ?? this.sprintNumber,
+      idempotencyKey: idempotencyKey,
+      status: status ?? this.status,
+      startedAtUtc: startedAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'patient_id': patientId,
+        'cycle_id': cycleId,
+        'sprint_id': sprintId,
+        if (sprintNumber != null) 'sprint_number': sprintNumber,
+        'idempotency_key': idempotencyKey,
+        'status': status,
+        'started_at_utc': startedAtUtc,
+        'updated_at_utc': updatedAtUtc,
+        if (lastError != null) 'last_error': lastError,
+      };
+
+  static PendingWeeklyOperation? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final pid = jsonMap['patient_id']?.toString().trim() ?? '';
+    final cid = jsonMap['cycle_id']?.toString().trim() ?? '';
+    final sid = jsonMap['sprint_id']?.toString().trim() ?? '';
+    final idem = jsonMap['idempotency_key']?.toString().trim() ?? '';
+    if (pid.isEmpty || cid.isEmpty || sid.isEmpty || idem.isEmpty) return null;
+    final rawStatus = jsonMap['status']?.toString().trim() ?? 'uncertain_timeout';
+    const allowed = {'in_flight', 'uncertain_timeout', 'step_a_completed_followups_pending'};
+    return PendingWeeklyOperation(
+      patientId: pid,
+      cycleId: cid,
+      sprintId: sid,
+      sprintNumber: (jsonMap['sprint_number'] as num?)?.toInt(),
+      idempotencyKey: idem,
+      status: allowed.contains(rawStatus) ? rawStatus : 'uncertain_timeout',
+      startedAtUtc: jsonMap['started_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+      lastError: jsonMap['last_error']?.toString(),
+    );
+  }
+}
+
+/// Encrypted patient-scoped metadata for an unfinished ECG upload operation (C2-D3 / C2-D3.3).
+/// Stores ONLY metadata + SHA-256 fingerprint + stable Idempotency-Key — NEVER raw ECG image bytes.
+/// Backward-compatible with legacy records serialized before C2-D3.3 (where [idempotencyKey] is null).
+class PendingEcgOperation {
+  final String patientId;
+  final String? cycleId;
+  final String operationId;
+  final String? idempotencyKey;
+  final String? reportId;
+  final String? recordDate;
+  final String fileSha256;
+  final String filename;
+  final int baselineIntakeVersion;
+  final String? baselineCreatedAtUtc;
+  final String status; // 'in_flight' | 'uncertain_timeout' | 'mismatch_blocked' | 'conflict_blocked'
+  final String startedAtUtc;
+  final String updatedAtUtc;
+  final String? lastError;
+  final String? errorCode;
+
+  const PendingEcgOperation({
+    required this.patientId,
+    this.cycleId,
+    required this.operationId,
+    this.idempotencyKey,
+    this.reportId,
+    this.recordDate,
+    required this.fileSha256,
+    required this.filename,
+    required this.baselineIntakeVersion,
+    this.baselineCreatedAtUtc,
+    required this.status,
+    required this.startedAtUtc,
+    required this.updatedAtUtc,
+    this.lastError,
+    this.errorCode,
+  });
+
+  PendingEcgOperation copyWith({
+    String? cycleId,
+    String? idempotencyKey,
+    String? reportId,
+    String? recordDate,
+    String? status,
+    String? updatedAtUtc,
+    String? lastError,
+    String? errorCode,
+    bool clearLastError = false,
+  }) {
+    return PendingEcgOperation(
+      patientId: patientId,
+      cycleId: cycleId ?? this.cycleId,
+      operationId: operationId,
+      idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      reportId: reportId ?? this.reportId,
+      recordDate: recordDate ?? this.recordDate,
+      fileSha256: fileSha256,
+      filename: filename,
+      baselineIntakeVersion: baselineIntakeVersion,
+      baselineCreatedAtUtc: baselineCreatedAtUtc,
+      status: status ?? this.status,
+      startedAtUtc: startedAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      errorCode: clearLastError ? null : (errorCode ?? this.errorCode),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'patient_id': patientId,
+        if (cycleId != null) 'cycle_id': cycleId,
+        'operation_id': operationId,
+        if (idempotencyKey != null && idempotencyKey!.trim().isNotEmpty)
+          'idempotency_key': idempotencyKey!.trim(),
+        if (reportId != null && reportId!.trim().isNotEmpty)
+          'report_id': reportId!.trim(),
+        if (recordDate != null && recordDate!.trim().isNotEmpty)
+          'record_date': recordDate!.trim(),
+        'file_sha256': fileSha256,
+        'filename': filename,
+        'baseline_intake_version': baselineIntakeVersion,
+        if (baselineCreatedAtUtc != null) 'baseline_created_at_utc': baselineCreatedAtUtc,
+        'status': status,
+        'started_at_utc': startedAtUtc,
+        'updated_at_utc': updatedAtUtc,
+        if (lastError != null) 'last_error': lastError,
+        if (errorCode != null) 'error_code': errorCode,
+      };
+
+  static PendingEcgOperation? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final pid = jsonMap['patient_id']?.toString().trim() ?? '';
+    final opId = jsonMap['operation_id']?.toString().trim() ?? '';
+    final hash = jsonMap['file_sha256']?.toString().trim() ?? '';
+    if (pid.isEmpty || opId.isEmpty || hash.isEmpty) return null;
+    final rawCycle = jsonMap['cycle_id']?.toString().trim();
+    // Strictly preserve null when legacy record has no idempotency_key (never fabricate a fake key!)
+    final rawIdem = jsonMap['idempotency_key']?.toString().trim();
+    final rawRepId = jsonMap['report_id']?.toString().trim();
+    final rawRecDate = jsonMap['record_date']?.toString().trim();
+    final rawStatus = jsonMap['status']?.toString().trim() ?? 'uncertain_timeout';
+    const allowed = {
+      'in_flight',
+      'uncertain_timeout',
+      'mismatch_blocked',
+      'conflict_blocked',
+    };
+    return PendingEcgOperation(
+      patientId: pid,
+      cycleId: (rawCycle != null && rawCycle.isNotEmpty) ? rawCycle : null,
+      operationId: opId,
+      idempotencyKey: (rawIdem != null && rawIdem.isNotEmpty) ? rawIdem : null,
+      reportId: (rawRepId != null && rawRepId.isNotEmpty) ? rawRepId : null,
+      recordDate: (rawRecDate != null && rawRecDate.isNotEmpty) ? rawRecDate : null,
+      fileSha256: hash,
+      filename: jsonMap['filename']?.toString() ?? 'ecg_image',
+      baselineIntakeVersion: (jsonMap['baseline_intake_version'] as num?)?.toInt() ?? 0,
+      baselineCreatedAtUtc: jsonMap['baseline_created_at_utc']?.toString(),
+      status: allowed.contains(rawStatus) ? rawStatus : 'uncertain_timeout',
+      startedAtUtc: jsonMap['started_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+      lastError: jsonMap['last_error']?.toString(),
+      errorCode: jsonMap['error_code']?.toString(),
+    );
+  }
+}
+
+/// Encrypted patient-scoped metadata for an unfinished or awaiting-review Lab OCR operation (C2-D3 / C2-D3.3).
+/// Stores ONLY metadata, file hashes, operation identity, and recovered marker/document descriptors —
+/// NEVER raw PDF/image bytes. Backward-compatible with legacy records without [idempotencyKey].
+class PendingLabOcrOperation {
+  final String patientId;
+  final String? cycleId;
+  final String operationId;
+  final String? serverOperationId;
+  final String? idempotencyKey;
+  final String? reportId;
+  final String batchFingerprint;
+  final String? serverDocumentFingerprint;
+  final List<String> fileHashes;
+  final List<String> filenames;
+  final List<String> fileMimeTypes;
+  final int fileCount;
+  final bool isCorrection;
+  final String? sampleDate;
+  final bool baselineKnown;
+  final int baselineLedgerVersion;
+  final List<String> baselineObservationIds;
+  /// Lifecycle status:
+  /// - `in_flight`: POST sent / in-flight
+  /// - `uncertain_timeout`: client timed out or offline; status unconfirmed
+  /// - `server_processing`: server confirmed `is_lab_ocr_in_flight=true`
+  /// - `awaiting_user_review`: OCR finished with `unconfirmed_markers` or `partial_success` needing user review/action
+  /// - `mismatch_blocked`: HTTP 409 `idempotency_key_payload_mismatch` / `invalid_idempotency_key`
+  /// - `error`: terminal operation failure
+  final String status;
+  final bool hasPartialErrors;
+  final List<VisionOcrMarkerItem> confirmedMarkers;
+  final List<VisionOcrMarkerItem> unconfirmedMarkers;
+  final List<LabDocumentStatusSummary> documents;
+  final String startedAtUtc;
+  final String updatedAtUtc;
+  final String? lastError;
+  final String? errorCode;
+
+  const PendingLabOcrOperation({
+    required this.patientId,
+    this.cycleId,
+    required this.operationId,
+    this.serverOperationId,
+    this.idempotencyKey,
+    this.reportId,
+    required this.batchFingerprint,
+    this.serverDocumentFingerprint,
+    this.fileHashes = const [],
+    required this.filenames,
+    this.fileMimeTypes = const [],
+    required this.fileCount,
+    this.isCorrection = false,
+    this.sampleDate,
+    required this.baselineKnown,
+    required this.baselineLedgerVersion,
+    required this.baselineObservationIds,
+    required this.status,
+    this.hasPartialErrors = false,
+    this.confirmedMarkers = const [],
+    this.unconfirmedMarkers = const [],
+    this.documents = const [],
+    required this.startedAtUtc,
+    required this.updatedAtUtc,
+    this.lastError,
+    this.errorCode,
+  });
+
+  PendingLabOcrOperation copyWith({
+    String? cycleId,
+    String? serverOperationId,
+    String? idempotencyKey,
+    String? reportId,
+    String? serverDocumentFingerprint,
+    List<String>? fileHashes,
+    List<String>? filenames,
+    List<String>? fileMimeTypes,
+    int? fileCount,
+    bool? isCorrection,
+    String? sampleDate,
+    String? status,
+    bool? hasPartialErrors,
+    List<VisionOcrMarkerItem>? confirmedMarkers,
+    List<VisionOcrMarkerItem>? unconfirmedMarkers,
+    List<LabDocumentStatusSummary>? documents,
+    String? updatedAtUtc,
+    String? lastError,
+    String? errorCode,
+    bool clearLastError = false,
+  }) {
+    return PendingLabOcrOperation(
+      patientId: patientId,
+      cycleId: cycleId ?? this.cycleId,
+      operationId: operationId,
+      serverOperationId: serverOperationId ?? this.serverOperationId,
+      idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      reportId: reportId ?? this.reportId,
+      batchFingerprint: batchFingerprint,
+      serverDocumentFingerprint:
+          serverDocumentFingerprint ?? this.serverDocumentFingerprint,
+      fileHashes: fileHashes ?? this.fileHashes,
+      filenames: filenames ?? this.filenames,
+      fileMimeTypes: fileMimeTypes ?? this.fileMimeTypes,
+      fileCount: fileCount ?? this.fileCount,
+      isCorrection: isCorrection ?? this.isCorrection,
+      sampleDate: sampleDate ?? this.sampleDate,
+      baselineKnown: baselineKnown,
+      baselineLedgerVersion: baselineLedgerVersion,
+      baselineObservationIds: baselineObservationIds,
+      status: status ?? this.status,
+      hasPartialErrors: hasPartialErrors ?? this.hasPartialErrors,
+      confirmedMarkers: confirmedMarkers ?? this.confirmedMarkers,
+      unconfirmedMarkers: unconfirmedMarkers ?? this.unconfirmedMarkers,
+      documents: documents ?? this.documents,
+      startedAtUtc: startedAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      errorCode: clearLastError ? null : (errorCode ?? this.errorCode),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'patient_id': patientId,
+        if (cycleId != null) 'cycle_id': cycleId,
+        'operation_id': operationId,
+        if (serverOperationId != null && serverOperationId!.trim().isNotEmpty)
+          'server_operation_id': serverOperationId!.trim(),
+        if (idempotencyKey != null && idempotencyKey!.trim().isNotEmpty)
+          'idempotency_key': idempotencyKey!.trim(),
+        if (reportId != null && reportId!.trim().isNotEmpty)
+          'report_id': reportId!.trim(),
+        'batch_fingerprint': batchFingerprint,
+        if (serverDocumentFingerprint != null &&
+            serverDocumentFingerprint!.trim().isNotEmpty)
+          'server_document_fingerprint': serverDocumentFingerprint!.trim(),
+        if (fileHashes.isNotEmpty) 'file_hashes': fileHashes,
+        'filenames': filenames,
+        if (fileMimeTypes.isNotEmpty) 'file_mime_types': fileMimeTypes,
+        'file_count': fileCount,
+        'is_correction': isCorrection,
+        if (sampleDate != null && sampleDate!.trim().isNotEmpty)
+          'sample_date': sampleDate!.trim(),
+        'baseline_known': baselineKnown,
+        'baseline_ledger_version': baselineLedgerVersion,
+        'baseline_observation_ids': baselineObservationIds,
+        'status': status,
+        'has_partial_errors': hasPartialErrors,
+        if (confirmedMarkers.isNotEmpty)
+          'confirmed_markers': confirmedMarkers.map((m) => m.toJson()).toList(),
+        if (unconfirmedMarkers.isNotEmpty)
+          'unconfirmed_markers':
+              unconfirmedMarkers.map((m) => m.toJson()).toList(),
+        if (documents.isNotEmpty)
+          'documents': documents.map((d) => d.toJson()).toList(),
+        'started_at_utc': startedAtUtc,
+        'updated_at_utc': updatedAtUtc,
+        if (lastError != null) 'last_error': lastError,
+        if (errorCode != null) 'error_code': errorCode,
+      };
+
+  static PendingLabOcrOperation? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final pid = jsonMap['patient_id']?.toString().trim() ?? '';
+    final opId = jsonMap['operation_id']?.toString().trim() ?? '';
+    final fp = jsonMap['batch_fingerprint']?.toString().trim() ?? '';
+    if (pid.isEmpty || opId.isEmpty || fp.isEmpty) return null;
+    final rawCycle = jsonMap['cycle_id']?.toString().trim();
+    final rawSrvOpId = jsonMap['server_operation_id']?.toString().trim();
+    // Preserve null for legacy records without idempotency_key
+    final rawIdem = jsonMap['idempotency_key']?.toString().trim();
+    final rawRepId = jsonMap['report_id']?.toString().trim();
+    final rawSrvFp = jsonMap['server_document_fingerprint']?.toString().trim();
+    final rawSampleDate = jsonMap['sample_date']?.toString().trim();
+    final rawStatus = jsonMap['status']?.toString().trim() ?? 'uncertain_timeout';
+    const allowed = {
+      'in_flight',
+      'uncertain_timeout',
+      'server_processing',
+      'awaiting_user_review',
+      'mismatch_blocked',
+      'error',
+    };
+    final rawHashes = jsonMap['file_hashes'];
+    final hashes = rawHashes is List
+        ? rawHashes.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        : <String>[];
+    final rawNames = jsonMap['filenames'];
+    final names = rawNames is List
+        ? rawNames.map((e) => e.toString()).toList()
+        : <String>[];
+    final rawMimes = jsonMap['file_mime_types'];
+    final mimes = rawMimes is List
+        ? rawMimes.map((e) => e.toString()).toList()
+        : <String>[];
+    final rawObsIds = jsonMap['baseline_observation_ids'];
+    final obsIds = rawObsIds is List
+        ? rawObsIds.map((e) => e.toString()).toList()
+        : <String>[];
+
+    List<VisionOcrMarkerItem> parseMarkers(dynamic raw) {
+      if (raw is! List) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => VisionOcrMarkerItem.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+    }
+
+    final rawDocs = jsonMap['documents'];
+    final docs = rawDocs is List
+        ? rawDocs
+            .whereType<Map>()
+            .map((d) => LabDocumentStatusSummary.fromJson(Map<String, dynamic>.from(d)))
+            .toList()
+        : const <LabDocumentStatusSummary>[];
+
+    return PendingLabOcrOperation(
+      patientId: pid,
+      cycleId: (rawCycle != null && rawCycle.isNotEmpty) ? rawCycle : null,
+      operationId: opId,
+      serverOperationId:
+          (rawSrvOpId != null && rawSrvOpId.isNotEmpty) ? rawSrvOpId : null,
+      idempotencyKey:
+          (rawIdem != null && rawIdem.isNotEmpty) ? rawIdem : null,
+      reportId: (rawRepId != null && rawRepId.isNotEmpty) ? rawRepId : null,
+      batchFingerprint: fp,
+      serverDocumentFingerprint:
+          (rawSrvFp != null && rawSrvFp.isNotEmpty) ? rawSrvFp : null,
+      fileHashes: hashes,
+      filenames: names,
+      fileMimeTypes: mimes,
+      fileCount: (jsonMap['file_count'] as num?)?.toInt() ?? names.length,
+      isCorrection: jsonMap['is_correction'] == true,
+      sampleDate:
+          (rawSampleDate != null && rawSampleDate.isNotEmpty) ? rawSampleDate : null,
+      baselineKnown: jsonMap['baseline_known'] == true,
+      baselineLedgerVersion: (jsonMap['baseline_ledger_version'] as num?)?.toInt() ?? 0,
+      baselineObservationIds: obsIds,
+      status: allowed.contains(rawStatus) ? rawStatus : 'uncertain_timeout',
+      hasPartialErrors: jsonMap['has_partial_errors'] == true,
+      confirmedMarkers: parseMarkers(jsonMap['confirmed_markers']),
+      unconfirmedMarkers: parseMarkers(jsonMap['unconfirmed_markers']),
+      documents: docs,
+      startedAtUtc: jsonMap['started_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+      lastError: jsonMap['last_error']?.toString(),
+      errorCode: jsonMap['error_code']?.toString(),
+    );
+  }
+}
+
+/// Encrypted patient-scoped pending operation for an explicit Mode 2 activity response
+/// (`POST /api/v1/vitals/mode2/workout-response`) (C3-C1).
+/// Persists the stable `idempotency_key` and exact original triggering context inside the
+/// encrypted per-patient Vault (NEVER plaintext SharedPreferences) so retries, token refreshes,
+/// timeouts, and app restarts preserve exact identity without duplicating AI calls.
+class PendingMode2ResponseOperation {
+  final String patientId;
+  final String? cycleId;
+  final String idempotencyKey;
+  final bool isWorkout;
+  final String? sessionId;
+  final int triggerPulse;
+  final int? baselinePulse;
+  final int? spo2;
+  final String measuredAtUtc;
+  final String? source;
+  final bool? isSimulated;
+  final String? userMessage;
+  final String? symptoms;
+  final String status; // 'in_flight' | 'timeout_uncertain' | 'retry_ready' | 'in_flight_conflict' | 'conflict_blocked' | 'validation_rejected'
+  final String createdAtUtc;
+  final String updatedAtUtc;
+  final String? lastError;
+  final String? errorCode;
+  final int retryCount;
+  final String? serverEpisodeId;
+
+  const PendingMode2ResponseOperation({
+    required this.patientId,
+    this.cycleId,
+    required this.idempotencyKey,
+    required this.isWorkout,
+    this.sessionId,
+    required this.triggerPulse,
+    this.baselinePulse,
+    this.spo2,
+    required this.measuredAtUtc,
+    this.source,
+    this.isSimulated,
+    this.userMessage,
+    this.symptoms,
+    required this.status,
+    required this.createdAtUtc,
+    required this.updatedAtUtc,
+    this.lastError,
+    this.errorCode,
+    this.retryCount = 0,
+    this.serverEpisodeId,
+  });
+
+  bool get isProvenanceSimulated {
+    final norm = source?.trim().toLowerCase();
+    return isSimulated == true || norm == 'test_chip' || norm == 'simulated';
+  }
+
+  bool get isRetryable =>
+      !isProvenanceSimulated &&
+      (status == 'in_flight' ||
+          status == 'timeout_uncertain' ||
+          status == 'retry_ready' ||
+          status == 'in_flight_conflict');
+
+  bool get isBlocked =>
+      isProvenanceSimulated ||
+      status == 'conflict_blocked' ||
+      status == 'validation_rejected';
+
+  DateTime? get measuredAtDateTime => DateTime.tryParse(measuredAtUtc)?.toUtc();
+
+  PendingMode2ResponseOperation copyWith({
+    String? cycleId,
+    String? sessionId,
+    String? status,
+    String? updatedAtUtc,
+    String? lastError,
+    String? errorCode,
+    int? retryCount,
+    String? serverEpisodeId,
+    bool clearLastError = false,
+  }) {
+    return PendingMode2ResponseOperation(
+      patientId: patientId,
+      cycleId: cycleId ?? this.cycleId,
+      idempotencyKey: idempotencyKey,
+      isWorkout: isWorkout,
+      sessionId: sessionId ?? this.sessionId,
+      triggerPulse: triggerPulse,
+      baselinePulse: baselinePulse,
+      spo2: spo2,
+      measuredAtUtc: measuredAtUtc,
+      source: source,
+      isSimulated: isSimulated,
+      userMessage: userMessage,
+      symptoms: symptoms,
+      status: status ?? this.status,
+      createdAtUtc: createdAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      errorCode: clearLastError ? null : (errorCode ?? this.errorCode),
+      retryCount: retryCount ?? this.retryCount,
+      serverEpisodeId: serverEpisodeId ?? this.serverEpisodeId,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'patient_id': patientId,
+        if (cycleId != null && cycleId!.trim().isNotEmpty) 'cycle_id': cycleId!.trim(),
+        'idempotency_key': idempotencyKey,
+        'is_workout': isWorkout,
+        if (sessionId != null && sessionId!.trim().isNotEmpty) 'session_id': sessionId!.trim(),
+        'trigger_pulse': triggerPulse,
+        if (baselinePulse != null) 'baseline_pulse': baselinePulse,
+        if (spo2 != null) 'spo2': spo2,
+        'measured_at_utc': measuredAtUtc,
+        if (source != null && source!.trim().isNotEmpty) 'source': source!.trim(),
+        if (isSimulated != null) 'is_simulated': isSimulated,
+        if (userMessage != null && userMessage!.trim().isNotEmpty)
+          'user_message': userMessage!.trim(),
+        if (symptoms != null && symptoms!.trim().isNotEmpty)
+          'symptoms': symptoms!.trim(),
+        'status': status,
+        'created_at_utc': createdAtUtc,
+        'updated_at_utc': updatedAtUtc,
+        if (lastError != null) 'last_error': lastError,
+        if (errorCode != null) 'error_code': errorCode,
+        'retry_count': retryCount,
+        if (serverEpisodeId != null && serverEpisodeId!.trim().isNotEmpty)
+          'server_episode_id': serverEpisodeId!.trim(),
+      };
+
+  static PendingMode2ResponseOperation? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final pid = jsonMap['patient_id']?.toString().trim() ?? '';
+    final idem = jsonMap['idempotency_key']?.toString().trim() ?? '';
+    final measured = jsonMap['measured_at_utc']?.toString().trim() ?? '';
+    final triggerPulse = (jsonMap['trigger_pulse'] as num?)?.toInt();
+    final isWorkoutRaw = jsonMap['is_workout'];
+    if (pid.isEmpty ||
+        idem.isEmpty ||
+        measured.isEmpty ||
+        triggerPulse == null ||
+        isWorkoutRaw is! bool) {
+      return null;
+    }
+    final rawCycle = jsonMap['cycle_id']?.toString().trim();
+    final rawSession = jsonMap['session_id']?.toString().trim();
+    final rawStatus = jsonMap['status']?.toString().trim() ?? 'timeout_uncertain';
+    const allowed = {
+      'in_flight',
+      'timeout_uncertain',
+      'retry_ready',
+      'in_flight_conflict',
+      'conflict_blocked',
+      'validation_rejected',
+    };
+    final rawUserMessage = jsonMap['user_message']?.toString().trim();
+    final rawSymptoms = jsonMap['symptoms']?.toString().trim();
+    final rawEpisodeId = jsonMap['server_episode_id']?.toString().trim();
+    final rawSource = jsonMap['source']?.toString().trim();
+    final rawIsSimulated = jsonMap['is_simulated'];
+    return PendingMode2ResponseOperation(
+      patientId: pid,
+      cycleId: (rawCycle != null && rawCycle.isNotEmpty) ? rawCycle : null,
+      idempotencyKey: idem,
+      isWorkout: isWorkoutRaw,
+      sessionId: (rawSession != null && rawSession.isNotEmpty) ? rawSession : null,
+      triggerPulse: triggerPulse,
+      baselinePulse: (jsonMap['baseline_pulse'] as num?)?.toInt(),
+      spo2: (jsonMap['spo2'] as num?)?.toInt(),
+      measuredAtUtc: measured,
+      // Strictly preserve null for legacy pending records without provenance (never fabricate watch_sensor / false!)
+      source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
+      isSimulated: rawIsSimulated is bool ? rawIsSimulated : null,
+      userMessage: (rawUserMessage != null && rawUserMessage.isNotEmpty)
+          ? rawUserMessage
+          : null,
+      symptoms:
+          (rawSymptoms != null && rawSymptoms.isNotEmpty) ? rawSymptoms : null,
+      status: allowed.contains(rawStatus) ? rawStatus : 'timeout_uncertain',
+      createdAtUtc: jsonMap['created_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+      lastError: jsonMap['last_error']?.toString(),
+      errorCode: jsonMap['error_code']?.toString(),
+      retryCount: (jsonMap['retry_count'] as num?)?.toInt() ?? 0,
+      serverEpisodeId: (rawEpisodeId != null && rawEpisodeId.isNotEmpty)
+          ? rawEpisodeId
+          : null,
+    );
+  }
 }
 
 class VaultService extends ChangeNotifier {
@@ -78,12 +959,124 @@ class VaultService extends ChangeNotifier {
     }
   };
 
-  // Flag for the red badge "1" and Athena notifications
-  bool _hasUnreadAthenaMessage = false;
-  bool get hasUnreadAthenaMessage => _hasUnreadAthenaMessage;
+  // C3-C2.2: Separated internal unread causes whose union drives the red badge.
+  // Keeping local, routine-question, and general server-curator unread states
+  // distinct ensures viewing one source never silently erases another.
+  bool _hasLocalUnreadAthenaMessage = false;
+  bool _hasUnreadRoutineQuestion = false;
+  bool _hasUnreadCuratorMessage = false;
+
+  bool get hasLocalUnreadAthenaMessage => _hasLocalUnreadAthenaMessage;
+  bool get hasUnreadRoutineQuestion => _hasUnreadRoutineQuestion;
+  bool get hasUnreadCuratorMessage => _hasUnreadCuratorMessage;
+  bool get hasUnreadAthenaMessage =>
+      _hasLocalUnreadAthenaMessage ||
+      _hasUnreadRoutineQuestion ||
+      _hasUnreadCuratorMessage;
+
+  static const int _maxTrackedSeenIdsPerCycle = 64;
+
+  // C3-C2: Encrypted per-patient, per-cycle seen-marker for server routine questions.
+  // Maps cycleId -> last seen server `activeRoutineQuestionId` so `unread` is
+  // strictly separated from `unanswered` across polls, app resume, and app restarts.
+  final Map<String, String> _seenRoutineQuestionIdByCycle = {};
+  final Map<String, List<String>> _seenRoutineQuestionIdsHistoryByCycle = {};
+  String? _latestKnownActiveRoutineQuestionId;
+  String? _latestKnownRoutineQuestionCycleId;
+
+  // C3-C2.2: Encrypted per-patient, per-cycle seen-marker for all server-originated
+  // Athena ('curator') messages (`latest_curator_message_id` / `message_id`).
+  // Maps cycleId -> last confirmed displayed curator message_id (opaque IDs only,
+  // zero medical text, never compared lexicographically).
+  final Map<String, String> _seenCuratorMessageIdByCycle = {};
+  // Bounded per-cycle history of confirmed seen opaque curator message_ids so
+  // stale GET /cascade/status responses returning an older already-seen ID never
+  // re-enable the unread badge.
+  final Map<String, List<String>> _seenCuratorMessageIdsHistoryByCycle = {};
+  String? _latestKnownCuratorMessageId;
+  String? _latestKnownCuratorMessageCycleId;
+
+  String? getSeenRoutineQuestionId(String? cycleId) {
+    final normalized = cycleId?.trim();
+    if (normalized == null || normalized.isEmpty) return null;
+    return _seenRoutineQuestionIdByCycle[normalized];
+  }
+
+  Map<String, String> get seenRoutineQuestionIdsByCycle =>
+      Map.unmodifiable(_seenRoutineQuestionIdByCycle);
+
+  String? get latestKnownActiveRoutineQuestionId =>
+      _latestKnownActiveRoutineQuestionId;
+
+  String? get latestKnownRoutineQuestionCycleId =>
+      _latestKnownRoutineQuestionCycleId;
+
+  String? getSeenCuratorMessageId(String? cycleId) {
+    final normalized = cycleId?.trim();
+    if (normalized == null || normalized.isEmpty) return null;
+    return _seenCuratorMessageIdByCycle[normalized];
+  }
+
+  Map<String, String> get seenCuratorMessageIdsByCycle =>
+      Map.unmodifiable(_seenCuratorMessageIdByCycle);
+
+  String? get latestKnownCuratorMessageId => _latestKnownCuratorMessageId;
+
+  String? get latestKnownCuratorMessageCycleId =>
+      _latestKnownCuratorMessageCycleId;
+
+  bool isRoutineQuestionSeen(String? cycleId, String? questionId) {
+    final normalizedCycle = cycleId?.trim();
+    final normalizedQuestion = questionId?.trim();
+    if (normalizedCycle == null ||
+        normalizedCycle.isEmpty ||
+        normalizedQuestion == null ||
+        normalizedQuestion.isEmpty) {
+      return false;
+    }
+    if (_seenRoutineQuestionIdByCycle[normalizedCycle] == normalizedQuestion) {
+      return true;
+    }
+    final history = _seenRoutineQuestionIdsHistoryByCycle[normalizedCycle];
+    return history != null && history.contains(normalizedQuestion);
+  }
+
+  bool isCuratorMessageSeen(String? cycleId, String? messageId) {
+    final normalizedCycle = cycleId?.trim();
+    final normalizedMsg = messageId?.trim();
+    if (normalizedCycle == null ||
+        normalizedCycle.isEmpty ||
+        normalizedMsg == null ||
+        normalizedMsg.isEmpty) {
+      return false;
+    }
+    if (_seenCuratorMessageIdByCycle[normalizedCycle] == normalizedMsg) {
+      return true;
+    }
+    final history = _seenCuratorMessageIdsHistoryByCycle[normalizedCycle];
+    return history != null && history.contains(normalizedMsg);
+  }
+
+  void _recordSeenIdInBoundedHistory(
+    Map<String, List<String>> map,
+    String cycleId,
+    String opaqueId,
+  ) {
+    final list = map.putIfAbsent(cycleId, () => <String>[]);
+    list.remove(opaqueId);
+    list.add(opaqueId);
+    if (list.length > _maxTrackedSeenIdsPerCycle) {
+      list.removeRange(0, list.length - _maxTrackedSeenIdsPerCycle);
+    }
+  }
 
   // Storage for Curator chat history
   final List<Map<String, String>> _curatorChatHistory = [];
+  PendingAthenaChatMessage? _pendingAthenaChatMessage;
+  PendingWeeklyOperation? _pendingWeeklyOperation;
+  PendingEcgOperation? _pendingEcgOperation;
+  PendingLabOcrOperation? _pendingLabOcrOperation;
+  PendingMode2ResponseOperation? _pendingMode2ResponseOperation;
 
   // System folders + Training sandbox + New shelves according to cascade plan + DEDICATED FOLDER FOR NOTES
   final Map<String, Map<String, dynamic>> _systemFolders = {
@@ -316,20 +1309,74 @@ class VaultService extends ChangeNotifier {
     if (expectedPatientId != null && _activePatientId != expectedPatientId) {
       return false;
     }
+    final statusPatientId = status.patientId.trim();
+    if (statusPatientId.isNotEmpty &&
+        _activePatientId != null &&
+        statusPatientId != _activePatientId) {
+      return false;
+    }
     final cycleId = status.activeCycleId?.trim();
     if (!status.hasActiveCycle || cycleId == null || cycleId.isEmpty) {
       return false;
     }
+    if (_isNeoReassessment &&
+        ((_neoPreviousCycleId != null && cycleId == _neoPreviousCycleId) ||
+            !status.isNeoReassessment ||
+            _consiliumHistory.containsKey(cycleId))) {
+      return false;
+    }
 
     bool changed = false;
-    if (status.hasPreparatoryAnamnesis) {
-      if (_anamnesisSyncStatus != AnamnesisSyncStatus.synced ||
-          _anamnesisCycleId != cycleId) {
-        _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
-        _anamnesisCycleId = cycleId;
-        _anamnesisSyncError = null;
-        _systemFolders['global']?['age_confirmation'] = 'Confirmed';
+
+    // Align cold-restart / cross-device Neo reassessment cycle metadata cleanly
+    // without accepting old Cycle 1 M1 as Cycle 2 M1.
+    if (status.isNeoReassessment && !status.isPrimaryConsiliumCompleted) {
+      final global = _systemFolders['global'] ??= <String, dynamic>{};
+      if (!_isNeoReassessment || _consiliumCycleId != cycleId) {
+        _isNeoReassessment = true;
+        _consiliumCycleId = cycleId;
+        _isConsiliumCompleted = false;
+        global['age_confirmation'] = 'Confirmed';
         changed = true;
+      }
+      if (!status.hasPreparatoryAnamnesis &&
+          _anamnesisSyncStatus == AnamnesisSyncStatus.synced &&
+          _anamnesisCycleId != cycleId) {
+        _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
+        _anamnesisCycleId = null;
+        _anamnesisIntakeVersion = null;
+        _anamnesisPayloadHash = null;
+        _anamnesisSyncedAt = null;
+        _anamnesisSyncError = null;
+        changed = true;
+      }
+    }
+
+    if (status.hasPreparatoryAnamnesis) {
+      final bool pendingEdited = hasPendingM1EditedSinceSubmit;
+      final bool pendingHashMismatch =
+          _pendingM1Submission != null &&
+          status.preparatoryAnamnesisPayloadHash != null &&
+          status.preparatoryAnamnesisPayloadHash !=
+              (_pendingM1Submission!.serverPayloadHash ??
+                  _pendingM1Submission!.answersSnapshotHash);
+      if (!pendingEdited && !pendingHashMismatch) {
+        if (_anamnesisSyncStatus != AnamnesisSyncStatus.synced ||
+            _anamnesisCycleId != cycleId) {
+          _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
+          _anamnesisCycleId = cycleId;
+          _anamnesisIntakeVersion =
+              status.preparatoryAnamnesisVersion ?? _anamnesisIntakeVersion;
+          _anamnesisPayloadHash =
+              status.preparatoryAnamnesisPayloadHash ?? _anamnesisPayloadHash;
+          _anamnesisSyncError = null;
+          _pendingM1Submission = null;
+          _m1PendingRecoveryCheck = false;
+          _m1PendingRecoveryPatientId = null;
+          _m1PendingRecoveryDraftHash = null;
+          _systemFolders['global']?['age_confirmation'] = 'Confirmed';
+          changed = true;
+        }
       }
       if (status.hasPreparatoryEcg && !isOnboardingTelemetryDoneForCycle(cycleId)) {
         _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
@@ -354,9 +1401,51 @@ class VaultService extends ChangeNotifier {
   AnamnesisSyncStatus _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
   String? _anamnesisCycleId;
   int? _anamnesisIntakeVersion;
+  String? _anamnesisPayloadHash;
   DateTime? _anamnesisSyncedAt;
   String? _anamnesisSyncError;
+  String? _m1InFlightStatusMessage;
   bool _isAnamnesisSyncing = false;
+  bool _m1PendingRecoveryCheck = false;
+  String? _m1PendingRecoveryPatientId;
+  String? _m1PendingRecoveryDraftHash;
+  PendingM1Submission? _pendingM1Submission;
+  static int _idempotencyKeySeq = 0;
+
+  static const Duration defaultM1RetryAfterDelay = Duration(seconds: 3);
+  static const int defaultM1MaxStatusPolls = 8;
+
+  bool get hasPendingM1Submission =>
+      _pendingM1Submission != null &&
+      _activePatientId != null &&
+      _pendingM1Submission!.patientId == _activePatientId;
+
+  PendingM1Submission? get pendingM1Submission =>
+      hasPendingM1Submission ? _pendingM1Submission : null;
+
+  String? get pendingM1IdempotencyKey => pendingM1Submission?.idempotencyKey;
+
+  String? get anamnesisPayloadHash => _anamnesisPayloadHash;
+
+  String? get m1InFlightStatusMessage => _m1InFlightStatusMessage;
+
+  String? get m1RecoveryBlockerCode => pendingM1Submission?.lastBlockerCode;
+
+  String? get m1RecoveryBlockerMessage =>
+      pendingM1Submission?.lastBlockerMessage;
+
+  bool get isM1InFlightOnServer =>
+      _anamnesisSyncStatus == AnamnesisSyncStatus.inFlight ||
+      pendingM1Submission?.state == 'in_flight';
+
+  bool get hasPendingM1EditedSinceSubmit {
+    final pending = pendingM1Submission;
+    if (pending == null) return false;
+    final current = buildAnamnesisAnswers();
+    if (current == null) return true;
+    final currentHash = computeCanonicalM1AnswersHash(current.toJson());
+    return currentHash != pending.answersSnapshotHash;
+  }
 
   // Stage 3: Server-side progressive Anamnesis Draft sync state (patient-isolated)
   int _draftClientSequence = 0;
@@ -640,8 +1729,23 @@ class VaultService extends ChangeNotifier {
 
   void _clearSensitiveMemoryData() {
     _selectedSystem = null;
-    _hasUnreadAthenaMessage = false;
+    _hasLocalUnreadAthenaMessage = false;
+    _hasUnreadRoutineQuestion = false;
+    _hasUnreadCuratorMessage = false;
+    _seenRoutineQuestionIdByCycle.clear();
+    _seenRoutineQuestionIdsHistoryByCycle.clear();
+    _latestKnownActiveRoutineQuestionId = null;
+    _latestKnownRoutineQuestionCycleId = null;
+    _seenCuratorMessageIdByCycle.clear();
+    _seenCuratorMessageIdsHistoryByCycle.clear();
+    _latestKnownCuratorMessageId = null;
+    _latestKnownCuratorMessageCycleId = null;
     _curatorChatHistory.clear();
+    _pendingAthenaChatMessage = null;
+    _pendingWeeklyOperation = null;
+    _pendingEcgOperation = null;
+    _pendingLabOcrOperation = null;
+    _pendingMode2ResponseOperation = null;
     _athenaClinicalLogs.clear();
 
     _data.clear();
@@ -655,9 +1759,15 @@ class VaultService extends ChangeNotifier {
     _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
     _anamnesisCycleId = null;
     _anamnesisIntakeVersion = null;
+    _anamnesisPayloadHash = null;
     _anamnesisSyncedAt = null;
     _anamnesisSyncError = null;
+    _m1InFlightStatusMessage = null;
     _isAnamnesisSyncing = false;
+    _m1PendingRecoveryCheck = false;
+    _m1PendingRecoveryPatientId = null;
+    _m1PendingRecoveryDraftHash = null;
+    _pendingM1Submission = null;
     _draftClientSequence = 0;
     _draftServerVersion = null;
     _draftConfirmedCard = 0;
@@ -675,6 +1785,7 @@ class VaultService extends ChangeNotifier {
     _draftConflictServerHash = null;
     _draftConflictUpdatedAt = null;
     _cachedLabLedgerState = null;
+    _labLedgerHistoryByCycle.clear();
     _clientSystemReports.clear();
     _clientOverallReport = null;
     _isConsiliumCompleted = false;
@@ -833,6 +1944,99 @@ class VaultService extends ChangeNotifier {
         }
       });
     }
+    final bool hasGranularUnreadFlags =
+        loadedData.containsKey('has_local_unread_athena_message') ||
+        loadedData.containsKey('has_unread_routine_question') ||
+        loadedData.containsKey('has_unread_curator_message');
+    if (hasGranularUnreadFlags) {
+      _hasLocalUnreadAthenaMessage =
+          loadedData['has_local_unread_athena_message'] == true;
+      _hasUnreadRoutineQuestion =
+          loadedData['has_unread_routine_question'] == true;
+      _hasUnreadCuratorMessage =
+          loadedData['has_unread_curator_message'] == true;
+    } else if (loadedData['has_unread_athena_message'] is bool) {
+      // Backward compatibility with pre-C3-C2.2 encrypted Vault snapshots
+      _hasLocalUnreadAthenaMessage =
+          loadedData['has_unread_athena_message'] as bool;
+      _hasUnreadRoutineQuestion = false;
+      _hasUnreadCuratorMessage = false;
+    } else {
+      _hasLocalUnreadAthenaMessage = false;
+      _hasUnreadRoutineQuestion = false;
+      _hasUnreadCuratorMessage = false;
+    }
+    _seenRoutineQuestionIdByCycle.clear();
+    _seenRoutineQuestionIdsHistoryByCycle.clear();
+    if (loadedData['seen_routine_question_by_cycle'] is Map) {
+      final rawSeen = loadedData['seen_routine_question_by_cycle'] as Map;
+      rawSeen.forEach((k, v) {
+        final cycleKey = k?.toString().trim() ?? '';
+        final questionVal = v?.toString().trim() ?? '';
+        if (cycleKey.isNotEmpty && questionVal.isNotEmpty) {
+          _seenRoutineQuestionIdByCycle[cycleKey] = questionVal;
+          _recordSeenIdInBoundedHistory(
+            _seenRoutineQuestionIdsHistoryByCycle,
+            cycleKey,
+            questionVal,
+          );
+        }
+      });
+    }
+    if (loadedData['seen_routine_question_ids_by_cycle'] is Map) {
+      final rawHist = loadedData['seen_routine_question_ids_by_cycle'] as Map;
+      rawHist.forEach((k, v) {
+        final cycleKey = k?.toString().trim() ?? '';
+        if (cycleKey.isNotEmpty && v is List) {
+          for (final item in v) {
+            final qId = item?.toString().trim() ?? '';
+            if (qId.isNotEmpty) {
+              _recordSeenIdInBoundedHistory(
+                _seenRoutineQuestionIdsHistoryByCycle,
+                cycleKey,
+                qId,
+              );
+            }
+          }
+        }
+      });
+    }
+    _seenCuratorMessageIdByCycle.clear();
+    _seenCuratorMessageIdsHistoryByCycle.clear();
+    if (loadedData['seen_curator_message_by_cycle'] is Map) {
+      final rawSeenCurator = loadedData['seen_curator_message_by_cycle'] as Map;
+      rawSeenCurator.forEach((k, v) {
+        final cycleKey = k?.toString().trim() ?? '';
+        final msgVal = v?.toString().trim() ?? '';
+        if (cycleKey.isNotEmpty && msgVal.isNotEmpty) {
+          _seenCuratorMessageIdByCycle[cycleKey] = msgVal;
+          _recordSeenIdInBoundedHistory(
+            _seenCuratorMessageIdsHistoryByCycle,
+            cycleKey,
+            msgVal,
+          );
+        }
+      });
+    }
+    if (loadedData['seen_curator_message_ids_by_cycle'] is Map) {
+      final rawCuratorHist =
+          loadedData['seen_curator_message_ids_by_cycle'] as Map;
+      rawCuratorHist.forEach((k, v) {
+        final cycleKey = k?.toString().trim() ?? '';
+        if (cycleKey.isNotEmpty && v is List) {
+          for (final item in v) {
+            final mId = item?.toString().trim() ?? '';
+            if (mId.isNotEmpty) {
+              _recordSeenIdInBoundedHistory(
+                _seenCuratorMessageIdsHistoryByCycle,
+                cycleKey,
+                mId,
+              );
+            }
+          }
+        }
+      });
+    }
     if (loadedData.containsKey('curator_chat_history')) {
       final savedChat = loadedData['curator_chat_history'] as List;
       _curatorChatHistory.clear();
@@ -841,6 +2045,76 @@ class VaultService extends ChangeNotifier {
           _curatorChatHistory.add(Map<String, String>.from(item));
         }
       }
+    }
+    if (loadedData['pending_athena_chat_message'] is Map) {
+      final parsedPendingChat = PendingAthenaChatMessage.fromJson(
+        loadedData['pending_athena_chat_message'] as Map,
+      );
+      if (parsedPendingChat != null &&
+          (_activePatientId == null ||
+              parsedPendingChat.patientId == _activePatientId)) {
+        _pendingAthenaChatMessage = parsedPendingChat;
+      } else {
+        _pendingAthenaChatMessage = null;
+      }
+    } else {
+      _pendingAthenaChatMessage = null;
+    }
+    if (loadedData['pending_weekly_operation'] is Map) {
+      final parsedPendingWeekly = PendingWeeklyOperation.fromJson(
+        loadedData['pending_weekly_operation'] as Map,
+      );
+      if (parsedPendingWeekly != null &&
+          (_activePatientId == null ||
+              parsedPendingWeekly.patientId == _activePatientId)) {
+        _pendingWeeklyOperation = parsedPendingWeekly;
+      } else {
+        _pendingWeeklyOperation = null;
+      }
+    } else {
+      _pendingWeeklyOperation = null;
+    }
+    if (loadedData['pending_ecg_operation'] is Map) {
+      final parsedPendingEcg = PendingEcgOperation.fromJson(
+        loadedData['pending_ecg_operation'] as Map,
+      );
+      if (parsedPendingEcg != null &&
+          (_activePatientId == null ||
+              parsedPendingEcg.patientId == _activePatientId)) {
+        _pendingEcgOperation = parsedPendingEcg;
+      } else {
+        _pendingEcgOperation = null;
+      }
+    } else {
+      _pendingEcgOperation = null;
+    }
+    if (loadedData['pending_lab_ocr_operation'] is Map) {
+      final parsedPendingLabOcr = PendingLabOcrOperation.fromJson(
+        loadedData['pending_lab_ocr_operation'] as Map,
+      );
+      if (parsedPendingLabOcr != null &&
+          (_activePatientId == null ||
+              parsedPendingLabOcr.patientId == _activePatientId)) {
+        _pendingLabOcrOperation = parsedPendingLabOcr;
+      } else {
+        _pendingLabOcrOperation = null;
+      }
+    } else {
+      _pendingLabOcrOperation = null;
+    }
+    if (loadedData['pending_mode2_response_op'] is Map) {
+      final parsedPendingMode2 = PendingMode2ResponseOperation.fromJson(
+        loadedData['pending_mode2_response_op'] as Map,
+      );
+      if (parsedPendingMode2 != null &&
+          (_activePatientId == null ||
+              parsedPendingMode2.patientId == _activePatientId)) {
+        _pendingMode2ResponseOperation = parsedPendingMode2;
+      } else {
+        _pendingMode2ResponseOperation = null;
+      }
+    } else {
+      _pendingMode2ResponseOperation = null;
     }
     if (loadedData.containsKey('athena_clinical_logs')) {
       final savedLogs = loadedData['athena_clinical_logs'] as List;
@@ -860,6 +2134,7 @@ class VaultService extends ChangeNotifier {
       final syncMap = loadedData['anamnesis_sync'] as Map;
       _anamnesisCycleId = syncMap['cycle_id'] as String?;
       _anamnesisIntakeVersion = syncMap['intake_version'] as int?;
+      _anamnesisPayloadHash = syncMap['payload_hash'] as String?;
       if (syncMap['synced_at'] != null) {
         _anamnesisSyncedAt = DateTime.tryParse(syncMap['synced_at'].toString());
       }
@@ -870,11 +2145,30 @@ class VaultService extends ChangeNotifier {
           orElse: () => AnamnesisSyncStatus.idle,
         );
       }
+      final rawPending = syncMap['pending_m1'];
+      if (rawPending is Map) {
+        final parsed = PendingM1Submission.fromJson(rawPending);
+        if (parsed != null &&
+            (_activePatientId == null || parsed.patientId == _activePatientId)) {
+          _pendingM1Submission = parsed;
+          _m1PendingRecoveryCheck = true;
+          _m1PendingRecoveryPatientId = parsed.patientId;
+        } else {
+          _pendingM1Submission = null;
+          _m1PendingRecoveryCheck = false;
+        }
+      } else {
+        _pendingM1Submission = null;
+        _m1PendingRecoveryCheck = false;
+      }
     } else {
       _anamnesisCycleId = null;
       _anamnesisIntakeVersion = null;
+      _anamnesisPayloadHash = null;
       _anamnesisSyncedAt = null;
       _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
+      _pendingM1Submission = null;
+      _m1PendingRecoveryCheck = false;
     }
 
     if (loadedData.containsKey('anamnesis_draft_sync') &&
@@ -907,6 +2201,20 @@ class VaultService extends ChangeNotifier {
       }
     } else {
       _cachedLabLedgerState = null;
+    }
+
+    _labLedgerHistoryByCycle.clear();
+    if (_systemFolders['global']?['lab_ledger_history_by_cycle'] is Map) {
+      final rawHistMap = _systemFolders['global']!['lab_ledger_history_by_cycle'] as Map;
+      rawHistMap.forEach((k, v) {
+        if (v is Map) {
+          try {
+            _labLedgerHistoryByCycle[k.toString()] = LabLedgerStateResponse.fromJson(
+              Map<String, dynamic>.from(v),
+            );
+          } catch (_) {}
+        }
+      });
     }
 
     if (loadedData.containsKey('client_consilium') && loadedData['client_consilium'] is Map) {
@@ -1024,7 +2332,33 @@ class VaultService extends ChangeNotifier {
     final raw = {
       'health_systems': _data['health_systems'],
       'system_folders': _systemFolders,
+      'has_unread_athena_message': hasUnreadAthenaMessage,
+      'has_local_unread_athena_message': _hasLocalUnreadAthenaMessage,
+      'has_unread_routine_question': _hasUnreadRoutineQuestion,
+      'has_unread_curator_message': _hasUnreadCuratorMessage,
+      if (_seenRoutineQuestionIdByCycle.isNotEmpty)
+        'seen_routine_question_by_cycle':
+            Map<String, String>.from(_seenRoutineQuestionIdByCycle),
+      if (_seenRoutineQuestionIdsHistoryByCycle.isNotEmpty)
+        'seen_routine_question_ids_by_cycle': _seenRoutineQuestionIdsHistoryByCycle
+            .map((k, v) => MapEntry(k, List<String>.from(v))),
+      if (_seenCuratorMessageIdByCycle.isNotEmpty)
+        'seen_curator_message_by_cycle':
+            Map<String, String>.from(_seenCuratorMessageIdByCycle),
+      if (_seenCuratorMessageIdsHistoryByCycle.isNotEmpty)
+        'seen_curator_message_ids_by_cycle': _seenCuratorMessageIdsHistoryByCycle
+            .map((k, v) => MapEntry(k, List<String>.from(v))),
       'curator_chat_history': _curatorChatHistory,
+      if (_pendingAthenaChatMessage != null)
+        'pending_athena_chat_message': _pendingAthenaChatMessage!.toJson(),
+      if (_pendingWeeklyOperation != null)
+        'pending_weekly_operation': _pendingWeeklyOperation!.toJson(),
+      if (_pendingEcgOperation != null)
+        'pending_ecg_operation': _pendingEcgOperation!.toJson(),
+      if (_pendingLabOcrOperation != null)
+        'pending_lab_ocr_operation': _pendingLabOcrOperation!.toJson(),
+      if (_pendingMode2ResponseOperation != null)
+        'pending_mode2_response_op': _pendingMode2ResponseOperation!.toJson(),
       'vitals_thresholds': _systemFolders['global']?['vitals_thresholds'],
       'athena_clinical_logs': _athenaClinicalLogs,
       'is_neo_reassessment': _isNeoReassessment,
@@ -1035,7 +2369,10 @@ class VaultService extends ChangeNotifier {
         'status': _anamnesisSyncStatus.name,
         'cycle_id': _anamnesisCycleId,
         'intake_version': _anamnesisIntakeVersion,
+        if (_anamnesisPayloadHash != null) 'payload_hash': _anamnesisPayloadHash,
         'synced_at': _anamnesisSyncedAt?.toIso8601String(),
+        if (_pendingM1Submission != null)
+          'pending_m1': _pendingM1Submission!.toJson(),
       },
       'anamnesis_draft_sync': {
         'client_sequence': _draftClientSequence,
@@ -1812,6 +3149,58 @@ class VaultService extends ChangeNotifier {
     return sha256Hex(json.encode(canonical));
   }
 
+  static dynamic _canonicalizeM1Value(dynamic value) {
+    if (value is Map) {
+      final sorted = SplayTreeMap<String, dynamic>();
+      for (final entry in value.entries) {
+        if (entry.value != null) {
+          sorted[entry.key.toString()] = _canonicalizeM1Value(entry.value);
+        }
+      }
+      return sorted;
+    }
+    if (value is List) {
+      return value.map(_canonicalizeM1Value).toList();
+    }
+    if (value is double && value.isFinite && value == value.truncateToDouble()) {
+      return value.toInt();
+    }
+    if (value is String) {
+      return value.trim();
+    }
+    return value;
+  }
+
+  /// Computes the canonical SHA-256 digest of validated M1 questionnaire answers,
+  /// aligned with backend `compute_canonical_m1_payload_hash` (strictly distinct
+  /// from `computeCanonicalDraftHash`, which hashes progressive draft structure).
+  static String computeCanonicalM1AnswersHash(Map<String, dynamic> answersJson) {
+    final canonical = _canonicalizeM1Value(answersJson);
+    return sha256Hex(json.encode(canonical));
+  }
+
+  /// Generates an opaque, patient-bound, cycle-independent Idempotency-Key for a
+  /// single logical M1 FINISH operation. Contains zero plaintext medical answers.
+  static String generateM1IdempotencyKey({
+    required String patientId,
+    required String answersSnapshotHash,
+    String? expectedCycleId,
+  }) {
+    final rng = Random.secure();
+    final nonce = '${DateTime.now().microsecondsSinceEpoch}_'
+        '${++_idempotencyKeySeq}_'
+        '${rng.nextInt(1 << 30)}_${rng.nextInt(1 << 30)}';
+    final patientTag = sha256Hex('aegis_m1_patient:$patientId').substring(0, 12);
+    final cycleTag =
+        (expectedCycleId != null && expectedCycleId.trim().isNotEmpty)
+            ? expectedCycleId.trim()
+            : 'auto';
+    final opTag = sha256Hex(
+      'aegis_m1_op:$patientId:$cycleTag:$answersSnapshotHash:$nonce',
+    ).substring(0, 24);
+    return 'm1_${patientTag}_$opTag';
+  }
+
   /// Extracts an allowlisted snapshot of confirmed anamnesis fields for server draft sync.
   Map<String, dynamic> buildAnamnesisDraftPayload() {
     final global = _systemFolders['global'];
@@ -1947,10 +3336,32 @@ class VaultService extends ChangeNotifier {
         computeCanonicalDraftHash(
             serverDraft.answers, serverDraft.lastCompletedCard);
 
-    if (_draftClientSequence == 0 && localPayload.isEmpty) {
+    const pristineDraftKeys = {'age_confirmation', 'anamnesis_last_page'};
+    final bool isLocalPristine = _draftClientSequence == 0 &&
+        localPayload.keys.every(pristineDraftKeys.contains);
+
+    // Freshly initialized empty Neo server draft (draft_version == 0, empty answers):
+    // align server version without wiping age_confirmation or raising a false conflict.
+    if (serverDraft.answers.isEmpty && serverDraft.draftVersion == 0) {
+      if (isLocalPristine) {
+        _draftServerVersion = 0;
+        _draftHasConflict = false;
+        await _persist();
+        notifyListeners();
+      }
+      return;
+    }
+
+    if (isLocalPristine) {
+      final bool hadConfirmedAge =
+          _systemFolders['global']?['age_confirmation'] == 'Confirmed';
       _applyDraftAnswersMap(serverDraft.answers);
       final global = _systemFolders['global'] ??= <String, dynamic>{};
-      if (global['anamnesis_last_page'] == null &&
+      if (hadConfirmedAge && global['age_confirmation'] == null) {
+        global['age_confirmation'] = 'Confirmed';
+      }
+      if ((global['anamnesis_last_page'] == null ||
+              (_isNeoReassessment && serverDraft.lastCompletedCard > 0)) &&
           (global['age_confirmation'] == 'Confirmed' ||
               serverDraft.lastCompletedCard >= 0)) {
         global['anamnesis_last_page'] =
@@ -2176,21 +3587,849 @@ class VaultService extends ChangeNotifier {
     }
   }
 
+  Future<void> _persistBestEffort() async {
+    try {
+      await _persist();
+    } catch (_) {}
+  }
+
+  bool _isFenceBroken(
+    int capturedEpoch,
+    String capturedPatientId, [
+    bool Function()? shouldContinuePolling,
+  ]) {
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        _activePatientId != capturedPatientId) {
+      return true;
+    }
+    if (shouldContinuePolling != null && !shouldContinuePolling()) {
+      return true;
+    }
+    return false;
+  }
+
+  static Duration _resolveM1PollDelay(
+    Duration? retryAfter,
+    Duration? pollDelayOverride,
+  ) {
+    if (pollDelayOverride != null) return pollDelayOverride;
+    if (retryAfter != null && retryAfter.inSeconds >= 0) {
+      // Respect server Retry-After bounded safely between 1s and 10s (or 0 in tests).
+      if (retryAfter == Duration.zero) return Duration.zero;
+      if (retryAfter > const Duration(seconds: 10)) {
+        return const Duration(seconds: 10);
+      }
+      return retryAfter;
+    }
+    return defaultM1RetryAfterDelay;
+  }
+
+  /// Evaluates server `GET /cascade/status` against [pending] and current local answers,
+  /// enforcing patient attribution, Initial vs Neo cycle isolation, and snapshot identity.
+  ({
+    String kind, // completed | in_flight | not_started | blocker
+    AnamnesisIntakeClientResponse? response,
+    String? blockerCode,
+    String? blockerMessage,
+    String? inFlightCycleId,
+    String? inFlightHash,
+    String? expiresAtUtc,
+  }) _evaluateServerStatusForPending(
+    ClientCascadeStatusResponse status, {
+    required PendingM1Submission pending,
+    required String? currentAnswersHash,
+    required bool allowEditedSnapshotComparison,
+  }) {
+    final statusPatient = status.patientId.trim();
+    if (statusPatient.isNotEmpty && statusPatient != pending.patientId) {
+      return (
+        kind: 'blocker',
+        response: null,
+        blockerCode: 'patient_mismatch',
+        blockerMessage:
+            'Server cascade status belongs to a different patient session.',
+        inFlightCycleId: null,
+        inFlightHash: null,
+        expiresAtUtc: null,
+      );
+    }
+
+    if (!allowEditedSnapshotComparison &&
+        currentAnswersHash != null &&
+        currentAnswersHash != pending.answersSnapshotHash) {
+      return (
+        kind: 'blocker',
+        response: null,
+        blockerCode: 'changed_answers_while_pending',
+        blockerMessage:
+            'Anamnesis answers were edited after the previous submission. Review and tap FINISH to submit updated answers.',
+        inFlightCycleId: null,
+        inFlightHash: null,
+        expiresAtUtc: null,
+      );
+    }
+
+    final statusCycleId = status.activeCycleId?.trim();
+    final bool hasCycleId =
+        status.hasActiveCycle && statusCycleId != null && statusCycleId.isNotEmpty;
+
+    final bool isNeoContext = pending.isNeoCycle || _isNeoReassessment;
+    if (hasCycleId && isNeoContext) {
+      final bool matchesPreviousCycle1 =
+          _neoPreviousCycleId != null && statusCycleId == _neoPreviousCycleId;
+      final bool inCompletedHistory = _consiliumHistory.containsKey(statusCycleId);
+      if (matchesPreviousCycle1 ||
+          !status.isNeoReassessment ||
+          inCompletedHistory) {
+        return (
+          kind: 'blocker',
+          response: null,
+          blockerCode: 'stale_cycle1_result_for_neo',
+          blockerMessage:
+              'Server returned Cycle 1 status instead of active Neo Cycle 2; refusing to mark Neo M1 complete.',
+          inFlightCycleId: null,
+          inFlightHash: null,
+          expiresAtUtc: null,
+        );
+      }
+    }
+
+    if (pending.expectedCycleId != null &&
+        hasCycleId &&
+        statusCycleId != pending.expectedCycleId) {
+      return (
+        kind: 'blocker',
+        response: null,
+        blockerCode: 'cycle_mismatch',
+        blockerMessage:
+            'Server active cycle ($statusCycleId) does not match expected cycle (${pending.expectedCycleId}).',
+        inFlightCycleId: null,
+        inFlightHash: null,
+        expiresAtUtc: null,
+      );
+    }
+
+    if (hasCycleId && status.isM1InFlight) {
+      return (
+        kind: 'in_flight',
+        response: null,
+        blockerCode: null,
+        blockerMessage: null,
+        inFlightCycleId: statusCycleId,
+        inFlightHash: status.inFlightM1PayloadHash,
+        expiresAtUtc: status.m1LeaseExpiresAtUtc,
+      );
+    }
+
+    if (hasCycleId && status.hasPreparatoryAnamnesis) {
+      final String? srvHash = status.preparatoryAnamnesisPayloadHash?.trim();
+      final String expectedHash =
+          pending.serverPayloadHash ?? pending.answersSnapshotHash;
+
+      if (srvHash != null && srvHash.isNotEmpty) {
+        if (srvHash != pending.answersSnapshotHash &&
+            srvHash != pending.serverPayloadHash) {
+          return (
+            kind: 'blocker',
+            response: null,
+            blockerCode: 'm1_result_snapshot_mismatch',
+            blockerMessage:
+                'Server completed M1 for a different answer snapshot (hash mismatch); cannot confirm this submission automatically.',
+            inFlightCycleId: null,
+            inFlightHash: null,
+            expiresAtUtc: null,
+          );
+        }
+      } else if (pending.serverPayloadHash != null) {
+        return (
+          kind: 'blocker',
+          response: null,
+          blockerCode: 'missing_server_payload_hash',
+          blockerMessage:
+              'Cannot verify completed M1 snapshot ownership without server payload hash.',
+          inFlightCycleId: null,
+          inFlightHash: null,
+          expiresAtUtc: null,
+        );
+      }
+
+      return (
+        kind: 'completed',
+        response: AnamnesisIntakeClientResponse(
+          cycleId: statusCycleId,
+          status: 'processed',
+          intakeVersion:
+              status.preparatoryAnamnesisVersion ?? _anamnesisIntakeVersion ?? 1,
+          createdAtUtc: DateTime.now().toUtc().toIso8601String(),
+          payloadHash: srvHash ?? expectedHash,
+          idempotentReplay: true,
+          privacyNotice: 'Recovered completed M1 intake status from server',
+        ),
+        blockerCode: null,
+        blockerMessage: null,
+        inFlightCycleId: statusCycleId,
+        inFlightHash: srvHash,
+        expiresAtUtc: null,
+      );
+    }
+
+    return (
+      kind: 'not_started',
+      response: null,
+      blockerCode: null,
+      blockerMessage: null,
+      inFlightCycleId: statusCycleId,
+      inFlightHash: null,
+      expiresAtUtc: null,
+    );
+  }
+
+  Future<AnamnesisIntakeClientResponse?> _performSafeIdempotentReplay({
+    required AegisApiClient apiClient,
+    required PendingM1Submission pending,
+    required int capturedEpoch,
+    required String capturedPatientId,
+  }) async {
+    final frozenAnswers =
+        AnamnesisQuestionnaireAnswers.fromMap(pending.answersSnapshotJson);
+    final resp = await apiClient.submitAnamnesisIntake(
+      AnamnesisIntakeRequest(answers: frozenAnswers),
+      idempotencyKey: pending.idempotencyKey,
+    );
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        _activePatientId != capturedPatientId) {
+      return null;
+    }
+    return resp;
+  }
+
+  /// Queries `GET /api/v1/client/cascade/status` before dispatching a retry of M1 intake
+  /// to avoid re-invoking M1 if the backend already completed it during a timed-out request.
+  Future<AnamnesisIntakeClientResponse?> _tryRecoverCompletedM1FromServer({
+    required AegisApiClient apiClient,
+    required String capturedPatientId,
+    required int capturedEpoch,
+    PendingM1Submission? pending,
+    String? currentAnswersHash,
+  }) async {
+    try {
+      final status = await apiClient.getCascadeStatus();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != capturedPatientId) {
+        return null;
+      }
+      final effectivePending = pending ?? _pendingM1Submission;
+      if (effectivePending == null) {
+        final statusPatient = status.patientId.trim();
+        if (statusPatient.isNotEmpty && statusPatient != capturedPatientId) {
+          return null;
+        }
+        final activeCycleId = status.activeCycleId?.trim();
+        if (_isNeoReassessment &&
+            ((_neoPreviousCycleId != null &&
+                    activeCycleId == _neoPreviousCycleId) ||
+                !status.isNeoReassessment ||
+                (activeCycleId != null &&
+                    _consiliumHistory.containsKey(activeCycleId)))) {
+          return null;
+        }
+        if (status.hasActiveCycle &&
+            !status.isM1InFlight &&
+            status.hasPreparatoryAnamnesis &&
+            activeCycleId != null &&
+            activeCycleId.isNotEmpty) {
+          return AnamnesisIntakeClientResponse(
+            cycleId: activeCycleId,
+            status: 'processed',
+            intakeVersion:
+                status.preparatoryAnamnesisVersion ?? _anamnesisIntakeVersion ?? 1,
+            createdAtUtc: DateTime.now().toUtc().toIso8601String(),
+            payloadHash: status.preparatoryAnamnesisPayloadHash,
+            idempotentReplay: true,
+            privacyNotice: 'Recovered completed M1 intake status from server',
+          );
+        }
+        return null;
+      }
+
+      final outcome = _evaluateServerStatusForPending(
+        status,
+        pending: effectivePending,
+        currentAnswersHash: currentAnswersHash,
+        allowEditedSnapshotComparison: false,
+      );
+      if (outcome.kind == 'completed') {
+        return outcome.response;
+      }
+      return null;
+    } on AegisCycleNotFoundException {
+      // Legacy unit mocks may not mock GET /cascade/status; allow normal POST fallback.
+      return null;
+    }
+  }
+
+  /// Bounded polling loop when server reports `m1_in_flight` (`HTTP 409` or `status.isM1InFlight`).
+  /// Never issues blind duplicate POST requests; respects `Retry-After` (default 3s);
+  /// stops immediately on patient switch, disposal, or screen destruction.
+  Future<({
+    AnamnesisIntakeClientResponse? completedResponse,
+    AnamnesisSyncStatus? failureStatus,
+    String? failureMessage,
+    String? blockerCode,
+  })> _pollCascadeStatusDuringM1InFlight({
+    required AegisApiClient apiClient,
+    required PendingM1Submission pending,
+    required int capturedEpoch,
+    required String capturedPatientId,
+    required String? currentAnswersHash,
+    Duration? initialRetryAfter,
+    Duration? pollDelayOverride,
+    int? maxStatusPollsOverride,
+    bool performIdempotentReplay = false,
+    bool Function()? shouldContinuePolling,
+  }) async {
+    final int maxPolls = (maxStatusPollsOverride ?? defaultM1MaxStatusPolls).clamp(1, 30);
+    final Duration delay = _resolveM1PollDelay(initialRetryAfter, pollDelayOverride);
+    PendingM1Submission workingPending = pending;
+
+    for (int poll = 0; poll < maxPolls; poll++) {
+      if (_isFenceBroken(capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.inFlight,
+          failureMessage:
+              'Polling stopped cleanly; pending anamnesis submission is preserved.',
+          blockerCode: 'polling_cancelled',
+        );
+      }
+
+      _anamnesisSyncStatus = AnamnesisSyncStatus.inFlight;
+      _m1InFlightStatusMessage =
+          'Server is analyzing your anamnesis (${poll + 1}/$maxPolls)...';
+      _anamnesisSyncError = null;
+      notifyListeners();
+
+      if (delay > Duration.zero) {
+        await Future<void>.delayed(delay);
+      }
+
+      if (_isFenceBroken(capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.inFlight,
+          failureMessage:
+              'Polling stopped cleanly; pending anamnesis submission is preserved.',
+          blockerCode: 'polling_cancelled',
+        );
+      }
+
+      ClientCascadeStatusResponse status;
+      try {
+        status = await apiClient.getCascadeStatus();
+      } on AegisCycleNotFoundException {
+        workingPending = workingPending.copyWith(
+          state: 'uncertain',
+          lastBlockerCode: 'status_endpoint_not_found',
+          lastBlockerMessage:
+              'Unable to verify server M1 status (status endpoint unavailable).',
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = workingPending;
+        _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+        _m1InFlightStatusMessage = null;
+        await _persistBestEffort();
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.uncertain,
+          failureMessage: workingPending.lastBlockerMessage,
+          blockerCode: workingPending.lastBlockerCode,
+        );
+      } on AegisAuthException catch (e) {
+        _anamnesisSyncStatus = AnamnesisSyncStatus.unauthorized;
+        _m1InFlightStatusMessage = null;
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.unauthorized,
+          failureMessage: 'Session expired during status verification: ${e.message}',
+          blockerCode: 'unauthorized',
+        );
+      } on AegisForbiddenException catch (e) {
+        _anamnesisSyncStatus = AnamnesisSyncStatus.insufficientScopes;
+        _m1InFlightStatusMessage = null;
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.insufficientScopes,
+          failureMessage: 'Forbidden during status verification: ${e.message}',
+          blockerCode: 'insufficient_scopes',
+        );
+      } on AegisApiException catch (e) {
+        // Transient GET /status network, timeout, or 5xx error:
+        // NEVER treat GET failure as completion or trigger duplicate POST!
+        if (poll < maxPolls - 1 &&
+            (e is AegisNetworkException ||
+                e is AegisTimeoutException ||
+                e is AegisServiceUnavailableException)) {
+          continue;
+        }
+        workingPending = workingPending.copyWith(
+          state: 'uncertain',
+          lastBlockerCode: 'status_unavailable',
+          lastBlockerMessage:
+              'Server is temporarily unreachable while verifying anamnesis status. Your submission key is preserved safely.',
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = workingPending;
+        _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+        _m1InFlightStatusMessage = null;
+        await _persistBestEffort();
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.uncertain,
+          failureMessage: workingPending.lastBlockerMessage,
+          blockerCode: 'status_unavailable',
+        );
+      }
+
+      if (_isFenceBroken(capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.inFlight,
+          failureMessage:
+              'Polling stopped cleanly; pending anamnesis submission is preserved.',
+          blockerCode: 'polling_cancelled',
+        );
+      }
+
+      final outcome = _evaluateServerStatusForPending(
+        status,
+        pending: workingPending,
+        currentAnswersHash: currentAnswersHash,
+        allowEditedSnapshotComparison: false,
+      );
+
+      if (outcome.kind == 'completed') {
+        var finalResp = outcome.response!;
+        if (performIdempotentReplay) {
+          final replayed = await _performSafeIdempotentReplay(
+            apiClient: apiClient,
+            pending: workingPending,
+            capturedEpoch: capturedEpoch,
+            capturedPatientId: capturedPatientId,
+          );
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+            return (
+              completedResponse: null,
+              failureStatus: AnamnesisSyncStatus.inFlight,
+              failureMessage: 'Patient or screen changed during replay.',
+              blockerCode: 'polling_cancelled',
+            );
+          }
+          if (replayed != null) {
+            finalResp = replayed;
+          }
+        }
+        _m1InFlightStatusMessage = null;
+        return (
+          completedResponse: finalResp,
+          failureStatus: null,
+          failureMessage: null,
+          blockerCode: null,
+        );
+      }
+
+      if (outcome.kind == 'in_flight') {
+        workingPending = workingPending.copyWith(
+          inFlightCycleId: outcome.inFlightCycleId,
+          serverPayloadHash: outcome.inFlightHash,
+          expiresAtUtc: outcome.expiresAtUtc,
+          state: 'in_flight',
+          clearBlocker: true,
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = workingPending;
+        await _persistBestEffort();
+        continue;
+      }
+
+      if (outcome.kind == 'blocker') {
+        workingPending = workingPending.copyWith(
+          state: 'uncertain',
+          lastBlockerCode: outcome.blockerCode,
+          lastBlockerMessage: outcome.blockerMessage,
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = workingPending;
+        _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+        _m1InFlightStatusMessage = null;
+        await _persistBestEffort();
+        return (
+          completedResponse: null,
+          failureStatus: AnamnesisSyncStatus.uncertain,
+          failureMessage: outcome.blockerMessage,
+          blockerCode: outcome.blockerCode,
+        );
+      }
+
+      // outcome.kind == 'not_started': server lease cleared without saved M1 (e.g. server crash).
+      workingPending = workingPending.copyWith(
+        state: 'timed_out',
+        lastBlockerCode: 'server_in_flight_cleared_without_result',
+        lastBlockerMessage:
+            'Previous server processing did not finish. Draft and Idempotency-Key saved — tap FINISH to retry.',
+        updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+      );
+      _pendingM1Submission = workingPending;
+      _anamnesisSyncStatus = AnamnesisSyncStatus.offline;
+      _m1InFlightStatusMessage = null;
+      await _persistBestEffort();
+      return (
+        completedResponse: null,
+        failureStatus: AnamnesisSyncStatus.offline,
+        failureMessage: workingPending.lastBlockerMessage,
+        blockerCode: workingPending.lastBlockerCode,
+      );
+    }
+
+    // Bounded poll budget exhausted while server still reported is_m1_in_flight=true.
+    workingPending = workingPending.copyWith(
+      state: 'in_flight',
+      lastBlockerCode: 'poll_budget_exhausted',
+      lastBlockerMessage:
+          'Server is still analyzing your anamnesis. You can safely continue using the app and return later.',
+      updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+    );
+    _pendingM1Submission = workingPending;
+    _anamnesisSyncStatus = AnamnesisSyncStatus.inFlight;
+    _m1InFlightStatusMessage = workingPending.lastBlockerMessage;
+    await _persistBestEffort();
+    return (
+      completedResponse: null,
+      failureStatus: AnamnesisSyncStatus.inFlight,
+      failureMessage: workingPending.lastBlockerMessage,
+      blockerCode: 'poll_budget_exhausted',
+    );
+  }
+
+  /// Passively verifies a preserved pending M1 submission via `GET /api/v1/client/cascade/status`.
+  /// NEVER triggers a blind `POST /intake/anamnesis`. Used when reopening AnamnesisScreen
+  /// or returning to the flow while an M1 submission is pending.
+  Future<AnamnesisSyncResult?> checkPendingM1RecoveryStatus({
+    required AegisApiClient apiClient,
+    AuthSessionManager? authSessionManager,
+    bool performIdempotentReplay = false,
+    bool pollIfInFlight = false,
+    Duration? pollDelayOverride,
+    int? maxStatusPollsOverride,
+    bool Function()? shouldContinuePolling,
+  }) async {
+    final sessionManager = authSessionManager ?? _authSessionManager;
+    final String? confirmedPatientId =
+        sessionManager?.confirmedAttributionPatientId ?? _activePatientId;
+    if (confirmedPatientId == null || !hasPendingM1Submission) {
+      return null;
+    }
+    final PendingM1Submission pending = _pendingM1Submission!;
+    final int capturedEpoch = _sessionEpoch;
+    final String capturedPatientId = confirmedPatientId;
+
+    final currentAnswers = buildAnamnesisAnswers();
+    final String? currentAnswersHash = currentAnswers != null
+        ? computeCanonicalM1AnswersHash(currentAnswers.toJson())
+        : null;
+
+    if (currentAnswersHash == null ||
+        currentAnswersHash != pending.answersSnapshotHash) {
+      final blocked = pending.copyWith(
+        state: 'uncertain',
+        lastBlockerCode: 'changed_answers_while_pending',
+        lastBlockerMessage:
+            'Anamnesis answers changed after the previous submission. Review and tap FINISH to submit a new version.',
+        updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+      );
+      _pendingM1Submission = blocked;
+      _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+      _anamnesisSyncError = blocked.lastBlockerMessage;
+      await _persistBestEffort();
+      notifyListeners();
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.uncertain,
+        blocked.lastBlockerMessage!,
+        blockerCode: blocked.lastBlockerCode,
+      );
+    }
+
+    try {
+      final status = await apiClient.getCascadeStatus();
+      if (_isFenceBroken(
+          capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+        return AnamnesisSyncResult.failure(
+          AnamnesisSyncStatus.idle,
+          'Patient switched or screen closed during recovery status check.',
+        );
+      }
+
+      final outcome = _evaluateServerStatusForPending(
+        status,
+        pending: pending,
+        currentAnswersHash: currentAnswersHash,
+        allowEditedSnapshotComparison: false,
+      );
+
+      if (outcome.kind == 'completed') {
+        var finalResp = outcome.response!;
+        if (performIdempotentReplay) {
+          final replayed = await _performSafeIdempotentReplay(
+            apiClient: apiClient,
+            pending: pending,
+            capturedEpoch: capturedEpoch,
+            capturedPatientId: capturedPatientId,
+          );
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.idle,
+              'Patient switched during safe replay.',
+            );
+          }
+          if (replayed != null) {
+            finalResp = replayed;
+          }
+        }
+        return await _completeM1SyncSuccess(
+          response: finalResp,
+          capturedEpoch: capturedEpoch,
+          capturedPatientId: capturedPatientId,
+          finalDraftHash: computeCanonicalDraftHash(buildAnamnesisDraftPayload(), 16),
+        );
+      }
+
+      if (outcome.kind == 'in_flight') {
+        final updatedPending = pending.copyWith(
+          inFlightCycleId: outcome.inFlightCycleId,
+          serverPayloadHash: outcome.inFlightHash,
+          expiresAtUtc: outcome.expiresAtUtc,
+          state: 'in_flight',
+          clearBlocker: true,
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = updatedPending;
+        _anamnesisSyncStatus = AnamnesisSyncStatus.inFlight;
+        _m1InFlightStatusMessage =
+            'Server is finishing anamnesis analysis on cycle ${outcome.inFlightCycleId ?? "active"}...';
+        await _persistBestEffort();
+        notifyListeners();
+
+        if (pollIfInFlight) {
+          final pollResult = await _pollCascadeStatusDuringM1InFlight(
+            apiClient: apiClient,
+            pending: updatedPending,
+            capturedEpoch: capturedEpoch,
+            capturedPatientId: capturedPatientId,
+            currentAnswersHash: currentAnswersHash,
+            pollDelayOverride: pollDelayOverride,
+            maxStatusPollsOverride: maxStatusPollsOverride,
+            performIdempotentReplay: performIdempotentReplay,
+            shouldContinuePolling: shouldContinuePolling,
+          );
+          if (pollResult.completedResponse != null) {
+            return await _completeM1SyncSuccess(
+              response: pollResult.completedResponse!,
+              capturedEpoch: capturedEpoch,
+              capturedPatientId: capturedPatientId,
+              finalDraftHash:
+                  computeCanonicalDraftHash(buildAnamnesisDraftPayload(), 16),
+            );
+          }
+          return AnamnesisSyncResult.failure(
+            pollResult.failureStatus ?? AnamnesisSyncStatus.inFlight,
+            pollResult.failureMessage ??
+                'Server is still analyzing your anamnesis.',
+            blockerCode: pollResult.blockerCode,
+          );
+        }
+
+        return AnamnesisSyncResult.failure(
+          AnamnesisSyncStatus.inFlight,
+          _m1InFlightStatusMessage!,
+          blockerCode: 'm1_in_flight',
+        );
+      }
+
+      if (outcome.kind == 'blocker') {
+        final blocked = pending.copyWith(
+          state: 'uncertain',
+          lastBlockerCode: outcome.blockerCode,
+          lastBlockerMessage: outcome.blockerMessage,
+          updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+        );
+        _pendingM1Submission = blocked;
+        _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+        _anamnesisSyncError = blocked.lastBlockerMessage;
+        await _persistBestEffort();
+        notifyListeners();
+        return AnamnesisSyncResult.failure(
+          AnamnesisSyncStatus.uncertain,
+          blocked.lastBlockerMessage!,
+          blockerCode: blocked.lastBlockerCode,
+        );
+      }
+
+      // not_started on server: preserve pending key/snapshot for manual tap, do NOT auto-POST.
+      final readyForRetry = pending.copyWith(
+        state: 'timed_out',
+        clearBlocker: true,
+        updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+      );
+      _pendingM1Submission = readyForRetry;
+      _anamnesisSyncStatus = AnamnesisSyncStatus.offline;
+      _anamnesisSyncError =
+          'Previous submission was not completed on server. Tap FINISH to retry safely.';
+      await _persistBestEffort();
+      notifyListeners();
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.offline,
+        _anamnesisSyncError!,
+        blockerCode: 'ready_for_manual_retry',
+      );
+    } on AegisCycleNotFoundException {
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.offline,
+        'Server status endpoint unavailable. Tap FINISH to retry safely.',
+        blockerCode: 'status_endpoint_not_found',
+      );
+    } on AegisApiException catch (e) {
+      if (_isFenceBroken(
+          capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+        return AnamnesisSyncResult.failure(
+          AnamnesisSyncStatus.idle,
+          'Patient switched during status recovery.',
+        );
+      }
+      final uncertain = pending.copyWith(
+        state: 'uncertain',
+        lastBlockerCode: 'status_unavailable',
+        lastBlockerMessage:
+            'Could not verify server status (${e.message}). Pending operation saved safely.',
+        updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+      );
+      _pendingM1Submission = uncertain;
+      _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+      _anamnesisSyncError = uncertain.lastBlockerMessage;
+      await _persistBestEffort();
+      notifyListeners();
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.uncertain,
+        uncertain.lastBlockerMessage!,
+        blockerCode: 'status_unavailable',
+      );
+    }
+  }
+
+  Future<AnamnesisSyncResult> _completeM1SyncSuccess({
+    required AnamnesisIntakeClientResponse response,
+    required int capturedEpoch,
+    required String capturedPatientId,
+    required String finalDraftHash,
+  }) async {
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        _activePatientId != capturedPatientId) {
+      debugPrint(
+          '[VaultService] Discarding anamnesis response: active patient or session epoch changed during request.');
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.idle,
+        'Patient switched during network dispatch; response discarded.',
+      );
+    }
+
+    _m1PendingRecoveryCheck = false;
+    _m1PendingRecoveryPatientId = null;
+    _m1PendingRecoveryDraftHash = null;
+    _pendingM1Submission = null;
+    _m1InFlightStatusMessage = null;
+    _anamnesisCycleId = response.cycleId;
+    _anamnesisIntakeVersion = response.intakeVersion;
+    if (response.payloadHash != null && response.payloadHash!.isNotEmpty) {
+      _anamnesisPayloadHash = response.payloadHash;
+    }
+    _anamnesisSyncedAt = DateTime.now().toUtc();
+    _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
+    _anamnesisSyncError = null;
+    _draftPendingHash = null;
+    _draftHasConflict = false;
+    _draftLastSyncedHash = finalDraftHash;
+
+    _systemFolders['core_cascade']?['flash_general_shelf'] =
+        'Anamnesis processed by server (Cycle ${response.cycleId}, v${response.intakeVersion})';
+
+    // Persist confirmed sync state in patient secure vault and VERIFY PERSISTENCE
+    // BEFORE guest draft deletion.
+    try {
+      await _persist();
+      await flushPendingWrites(patientId: capturedPatientId);
+    } catch (storageError) {
+      debugPrint(
+          '[VaultService] Secure storage failed to persist sync metadata: $storageError');
+      _anamnesisSyncStatus = AnamnesisSyncStatus.error;
+      _anamnesisSyncError =
+          'Failed to securely persist sync confirmation: $storageError';
+      notifyListeners();
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.error,
+        'Failed to securely persist intake confirmation: $storageError',
+      );
+    }
+
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        _activePatientId != capturedPatientId) {
+      debugPrint(
+          '[VaultService] Patient changed during persistence; aborting draft cleanup.');
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.idle,
+        'Patient switched during storage write; cleanup aborted.',
+      );
+    }
+
+    await clearGuestDraftAfterServerSync();
+
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        _activePatientId != capturedPatientId) {
+      return AnamnesisSyncResult.failure(
+        AnamnesisSyncStatus.idle,
+        'Patient switched after draft clear; response discarded.',
+      );
+    }
+
+    notifyListeners();
+    return AnamnesisSyncResult.success(response);
+  }
+
   /// Synchronizes complete raw anamnesis questionnaire with Aegis Server M1.
-  /// Follows strict Project Aegis Stage 5.4D-3 protocol:
+  /// Follows strict C2-B.2 idempotency & recovery contract:
   /// 1. Concurrency guard prevents duplicate in-flight requests.
-  /// 2. Completeness validation: rejects submission if any of the 17 cards are incomplete.
-  /// 3. Confirmed patient authorization: checks active session binding.
-  /// 4. Scope verification: requires `cascade:intake` permission.
-  /// 5. Epoch fencing: verifies patient attribution both before and after network dispatch.
-  /// 6. Confirmation: updates sync status and clears guest draft ONLY upon HTTP 200 confirmation.
+  /// 2. Persists opaque patient-bound `Idempotency-Key` & immutable answer snapshot in encrypted Vault.
+  /// 3. Checks `GET /cascade/status` before any technical retry (`m1_in_flight`, completed M1, Initial vs Neo).
+  /// 4. On HTTP 409 `m1_in_flight`, never immediately re-POSTs; runs bounded status polling with `Retry-After`.
+  /// 5. On HTTP 409 `idempotency_key_payload_mismatch`, stops with blocker without retrying same key.
+  /// 6. Verifies storage persistence BEFORE clearing guest draft on HTTP 200 / verified recovery.
   Future<AnamnesisSyncResult> syncAnamnesisToServer({
     required AegisApiClient apiClient,
     AuthSessionManager? authSessionManager,
+    Duration? pollDelayOverride,
+    int? maxStatusPollsOverride,
+    bool performIdempotentReplayOnRecovery = false,
+    bool Function()? shouldContinuePolling,
   }) async {
     // 1. Guard against parallel concurrent submissions
     if (_isAnamnesisSyncing) {
-      debugPrint('[VaultService] Anamnesis sync already in progress. Ignoring concurrent call.');
+      debugPrint(
+          '[VaultService] Anamnesis sync already in progress. Ignoring concurrent call.');
       return AnamnesisSyncResult.failure(
         _anamnesisSyncStatus,
         'Sync already in progress',
@@ -2211,12 +4450,15 @@ class VaultService extends ChangeNotifier {
 
     // 3. Authorization check
     final sessionManager = authSessionManager ?? _authSessionManager;
-    final String? confirmedPatientId = sessionManager?.confirmedAttributionPatientId ?? _activePatientId;
-    final bool isAuthenticated = (sessionManager?.isAuthenticated ?? false) && confirmedPatientId != null;
+    final String? confirmedPatientId =
+        sessionManager?.confirmedAttributionPatientId ?? _activePatientId;
+    final bool isAuthenticated =
+        (sessionManager?.isAuthenticated ?? false) && confirmedPatientId != null;
 
     if (!isAuthenticated) {
       _anamnesisSyncStatus = AnamnesisSyncStatus.unauthorized;
-      _anamnesisSyncError = 'Device pairing required to synchronize anamnesis with server.';
+      _anamnesisSyncError =
+          'Device pairing required to synchronize anamnesis with server.';
       notifyListeners();
       return AnamnesisSyncResult.failure(
         AnamnesisSyncStatus.unauthorized,
@@ -2228,25 +4470,24 @@ class VaultService extends ChangeNotifier {
     final int capturedEpoch = _sessionEpoch;
     final String capturedPatientId = confirmedPatientId;
 
-    // ACQUIRE SINGLE-FLIGHT LOCK BEFORE ANY ASYNC OPERATIONS (including scope upgrade)
     _isAnamnesisSyncing = true;
     _anamnesisSyncStatus = AnamnesisSyncStatus.syncing;
     _anamnesisSyncError = null;
+    _m1InFlightStatusMessage = null;
     notifyListeners();
 
+    String? recoveryDraftHash;
+    PendingM1Submission? activePending;
     try {
       // 5. Scope check & planned upgrade: cascade:intake required
       final session = sessionManager?.currentSession;
       if (session != null && !session.hasScope('cascade:intake')) {
         if (sessionManager != null) {
-          // Attempt planned one-off token rotation via ensureRequiredScopes
           final upgraded = await sessionManager.ensureRequiredScopes(
             requiredScopes: const [AegisScopes.cascadeIntake],
           );
-          // Epoch fencing check after async scope upgrade
-          if (_isDisposed ||
-              _sessionEpoch != capturedEpoch ||
-              _activePatientId != capturedPatientId) {
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
             return AnamnesisSyncResult.failure(
               AnamnesisSyncStatus.idle,
               'Patient switched during scope upgrade; aborting sync.',
@@ -2256,7 +4497,8 @@ class VaultService extends ChangeNotifier {
               sessionManager.currentSession == null ||
               !sessionManager.currentSession!.hasScope('cascade:intake')) {
             _anamnesisSyncStatus = AnamnesisSyncStatus.insufficientScopes;
-            _anamnesisSyncError = 'Access denied: session lacks required scope (cascade:intake).';
+            _anamnesisSyncError =
+                'Access denied: session lacks required scope (cascade:intake).';
             notifyListeners();
             return AnamnesisSyncResult.failure(
               AnamnesisSyncStatus.insufficientScopes,
@@ -2265,7 +4507,8 @@ class VaultService extends ChangeNotifier {
           }
         } else {
           _anamnesisSyncStatus = AnamnesisSyncStatus.insufficientScopes;
-          _anamnesisSyncError = 'Access denied: session lacks required scope (cascade:intake).';
+          _anamnesisSyncError =
+              'Access denied: session lacks required scope (cascade:intake).';
           notifyListeners();
           return AnamnesisSyncResult.failure(
             AnamnesisSyncStatus.insufficientScopes,
@@ -2277,10 +4520,8 @@ class VaultService extends ChangeNotifier {
       // 6. Ensure all pending local storage writes are committed before network call
       await flushPendingWrites(patientId: capturedPatientId);
 
-      // Epoch fencing check after local write flush
-      if (_isDisposed ||
-          _sessionEpoch != capturedEpoch ||
-          _activePatientId != capturedPatientId) {
+      if (_isFenceBroken(
+          capturedEpoch, capturedPatientId, shouldContinuePolling)) {
         return AnamnesisSyncResult.failure(
           AnamnesisSyncStatus.idle,
           'Patient switched during local write flush; aborting sync.',
@@ -2292,9 +4533,8 @@ class VaultService extends ChangeNotifier {
         try {
           await _activeDraftSyncFuture;
         } catch (_) {}
-        if (_isDisposed ||
-            _sessionEpoch != capturedEpoch ||
-            _activePatientId != capturedPatientId) {
+        if (_isFenceBroken(
+            capturedEpoch, capturedPatientId, shouldContinuePolling)) {
           return AnamnesisSyncResult.failure(
             AnamnesisSyncStatus.idle,
             'Patient switched during draft alignment; aborting sync.',
@@ -2302,10 +4542,331 @@ class VaultService extends ChangeNotifier {
         }
       }
 
-      // 6c. Align final anamnesis answers (including Card 16) with server draft if supported
+      // 6c. Build canonical snapshot + resolve/preserve stable Idempotency-Key
       final finalDraftPayload = buildAnamnesisDraftPayload();
       final finalDraftHash = computeCanonicalDraftHash(finalDraftPayload, 16);
-      if (finalDraftHash != _draftLastSyncedHash && !_draftHasConflict) {
+      recoveryDraftHash = finalDraftHash;
+
+      final Map<String, dynamic> currentSnapshotJson =
+          Map<String, dynamic>.from(
+        json.decode(json.encode(answers.toJson())) as Map,
+      );
+      final String currentSnapshotHash =
+          computeCanonicalM1AnswersHash(currentSnapshotJson);
+      final String? expectedCycleId =
+          (_isNeoReassessment ? _consiliumCycleId : activeOnboardingCycleId)
+              ?.trim();
+      final String nowIso = DateTime.now().toUtc().toIso8601String();
+
+      AnamnesisIntakeClientResponse? response;
+      final existingPending =
+          (_pendingM1Submission != null &&
+                  _pendingM1Submission!.patientId == capturedPatientId)
+              ? _pendingM1Submission
+              : null;
+
+      if (existingPending != null &&
+          existingPending.answersSnapshotHash != currentSnapshotHash) {
+        // Answers were intentionally modified after an earlier pending/timed-out operation!
+        // Never reuse the old Idempotency-Key for different answers; check cycle rules first.
+        try {
+          final status = await apiClient.getCascadeStatus();
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.idle,
+              'Patient switched during cycle validation for modified answers.',
+            );
+          }
+
+          final bool isCycleLocked =
+              status.isPrimaryConsiliumCompleted ||
+              (status.isNeoReassessment &&
+                  (status.reassessmentStatus == 'prepared' ||
+                      status.reassessmentStatus == 'activated'));
+          if (status.isM1InFlight) {
+            final blocked = existingPending.copyWith(
+              state: 'in_flight',
+              inFlightCycleId: status.activeCycleId,
+              serverPayloadHash: status.inFlightM1PayloadHash,
+              expiresAtUtc: status.m1LeaseExpiresAtUtc,
+              lastBlockerCode: 'previous_m1_still_in_flight',
+              lastBlockerMessage:
+                  'Your previous submission is still being processed on the server. Please wait before submitting edited answers.',
+              updatedAtUtc: nowIso,
+            );
+            _pendingM1Submission = blocked;
+            _anamnesisSyncStatus = AnamnesisSyncStatus.inFlight;
+            _anamnesisSyncError = blocked.lastBlockerMessage;
+            await _persistBestEffort();
+            notifyListeners();
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.inFlight,
+              blocked.lastBlockerMessage!,
+              blockerCode: blocked.lastBlockerCode,
+            );
+          }
+          if (isCycleLocked) {
+            final blocked = existingPending.copyWith(
+              state: 'conflict_blocked',
+              lastBlockerCode: 'already_finalized',
+              lastBlockerMessage:
+                  'Baseline anamnesis cannot be modified because the medical consilium is already prepared/completed for this cycle.',
+              updatedAtUtc: nowIso,
+            );
+            _pendingM1Submission = blocked;
+            _anamnesisSyncStatus = AnamnesisSyncStatus.error;
+            _anamnesisSyncError = blocked.lastBlockerMessage;
+            await _persistBestEffort();
+            notifyListeners();
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.error,
+              blocked.lastBlockerMessage!,
+              blockerCode: 'already_finalized',
+            );
+          }
+
+          // Cycle allows submitting edited answers -> issue NEW Idempotency-Key!
+          activePending = PendingM1Submission(
+            idempotencyKey: generateM1IdempotencyKey(
+              patientId: capturedPatientId,
+              answersSnapshotHash: currentSnapshotHash,
+              expectedCycleId: status.activeCycleId ?? expectedCycleId,
+            ),
+            patientId: capturedPatientId,
+            expectedCycleId:
+                status.activeCycleId?.trim().isNotEmpty == true
+                    ? status.activeCycleId!.trim()
+                    : (expectedCycleId?.isNotEmpty == true
+                        ? expectedCycleId
+                        : null),
+            isNeoCycle: _isNeoReassessment,
+            answersSnapshotJson: currentSnapshotJson,
+            answersSnapshotHash: currentSnapshotHash,
+            state: 'submitting',
+            createdAtUtc: nowIso,
+            updatedAtUtc: nowIso,
+          );
+        } on AegisCycleNotFoundException {
+          activePending = PendingM1Submission(
+            idempotencyKey: generateM1IdempotencyKey(
+              patientId: capturedPatientId,
+              answersSnapshotHash: currentSnapshotHash,
+              expectedCycleId: expectedCycleId,
+            ),
+            patientId: capturedPatientId,
+            expectedCycleId:
+                (expectedCycleId != null && expectedCycleId.isNotEmpty)
+                    ? expectedCycleId
+                    : null,
+            isNeoCycle: _isNeoReassessment,
+            answersSnapshotJson: currentSnapshotJson,
+            answersSnapshotHash: currentSnapshotHash,
+            state: 'submitting',
+            createdAtUtc: nowIso,
+            updatedAtUtc: nowIso,
+          );
+        } on AegisApiException catch (e) {
+          // Do not discard original pending snapshot or trigger blind POST if status is unreachable
+          final uncertain = existingPending.copyWith(
+            state: 'uncertain',
+            lastBlockerCode: 'status_unavailable',
+            lastBlockerMessage:
+                'Cannot verify previous submission before sending updated answers (${e.message}).',
+            updatedAtUtc: nowIso,
+          );
+          _pendingM1Submission = uncertain;
+          _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+          _anamnesisSyncError = uncertain.lastBlockerMessage;
+          await _persistBestEffort();
+          notifyListeners();
+          return AnamnesisSyncResult.failure(
+            AnamnesisSyncStatus.uncertain,
+            uncertain.lastBlockerMessage!,
+            blockerCode: 'status_unavailable',
+          );
+        }
+      } else if (existingPending != null) {
+        if (existingPending.state == 'mismatch_blocked') {
+          _anamnesisSyncStatus = AnamnesisSyncStatus.error;
+          _anamnesisSyncError = existingPending.lastBlockerMessage ??
+              'Idempotency key mismatch detected. Automatic retry with the rejected key is blocked.';
+          notifyListeners();
+          return AnamnesisSyncResult.failure(
+            AnamnesisSyncStatus.error,
+            _anamnesisSyncError!,
+            blockerCode: existingPending.lastBlockerCode ??
+                'idempotency_key_payload_mismatch',
+          );
+        }
+        // Unchanged answers: strictly preserve original Idempotency-Key & immutable snapshot!
+        activePending = existingPending.copyWith(
+          state: existingPending.state,
+          updatedAtUtc: nowIso,
+        );
+      } else {
+        activePending = PendingM1Submission(
+          idempotencyKey: generateM1IdempotencyKey(
+            patientId: capturedPatientId,
+            answersSnapshotHash: currentSnapshotHash,
+            expectedCycleId: expectedCycleId,
+          ),
+          patientId: capturedPatientId,
+          expectedCycleId:
+              (expectedCycleId != null && expectedCycleId.isNotEmpty)
+                  ? expectedCycleId
+                  : null,
+          isNeoCycle: _isNeoReassessment,
+          answersSnapshotJson: currentSnapshotJson,
+          answersSnapshotHash: currentSnapshotHash,
+          state: 'submitting',
+          createdAtUtc: nowIso,
+          updatedAtUtc: nowIso,
+        );
+      }
+
+      PendingM1Submission resolvedPending = activePending;
+      _pendingM1Submission = resolvedPending;
+      await _persistBestEffort();
+
+      // 6d. Before any technical retry of the SAME unchanged M1 submission,
+      // verify server state via GET /cascade/status first.
+      // (If user intentionally submitted edited answers for v2, Step 6c already
+      // checked cycle lock / in-flight status and generated a fresh key.)
+      final bool isIntentionalEditSubmission =
+          existingPending != null &&
+          existingPending.answersSnapshotHash != currentSnapshotHash;
+      final bool shouldCheckStatusBeforePost =
+          !isIntentionalEditSubmission &&
+          (existingPending != null ||
+              (_m1PendingRecoveryCheck &&
+                  _m1PendingRecoveryPatientId == capturedPatientId &&
+                  _m1PendingRecoveryDraftHash == finalDraftHash));
+
+      if (shouldCheckStatusBeforePost) {
+        try {
+          final status = await apiClient.getCascadeStatus();
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.idle,
+              'Patient switched during server M1 verification; response discarded.',
+            );
+          }
+          final outcome = _evaluateServerStatusForPending(
+            status,
+            pending: resolvedPending,
+            currentAnswersHash: currentSnapshotHash,
+            allowEditedSnapshotComparison: false,
+          );
+          if (outcome.kind == 'completed') {
+            response = outcome.response;
+            if (performIdempotentReplayOnRecovery) {
+              final replayed = await _performSafeIdempotentReplay(
+                apiClient: apiClient,
+                pending: resolvedPending,
+                capturedEpoch: capturedEpoch,
+                capturedPatientId: capturedPatientId,
+              );
+              if (_isFenceBroken(
+                  capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+                return AnamnesisSyncResult.failure(
+                  AnamnesisSyncStatus.idle,
+                  'Patient switched during safe replay; response discarded.',
+                );
+              }
+              if (replayed != null) {
+                response = replayed;
+              }
+            }
+          } else if (outcome.kind == 'in_flight') {
+            resolvedPending = resolvedPending.copyWith(
+              inFlightCycleId: outcome.inFlightCycleId,
+              serverPayloadHash: outcome.inFlightHash,
+              expiresAtUtc: outcome.expiresAtUtc,
+              state: 'in_flight',
+              clearBlocker: true,
+              updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            );
+            activePending = resolvedPending;
+            _pendingM1Submission = resolvedPending;
+            await _persistBestEffort();
+
+            final pollRes = await _pollCascadeStatusDuringM1InFlight(
+              apiClient: apiClient,
+              pending: resolvedPending,
+              capturedEpoch: capturedEpoch,
+              capturedPatientId: capturedPatientId,
+              currentAnswersHash: currentSnapshotHash,
+              pollDelayOverride: pollDelayOverride,
+              maxStatusPollsOverride: maxStatusPollsOverride,
+              performIdempotentReplay: performIdempotentReplayOnRecovery,
+              shouldContinuePolling: shouldContinuePolling,
+            );
+            if (pollRes.completedResponse != null) {
+              response = pollRes.completedResponse;
+            } else {
+              _anamnesisSyncStatus =
+                  pollRes.failureStatus ?? AnamnesisSyncStatus.inFlight;
+              _anamnesisSyncError = pollRes.failureMessage;
+              notifyListeners();
+              return AnamnesisSyncResult.failure(
+                _anamnesisSyncStatus,
+                pollRes.failureMessage ??
+                    'Server is continuing M1 processing.',
+                blockerCode: pollRes.blockerCode,
+              );
+            }
+          } else if (outcome.kind == 'blocker') {
+            final blocked = resolvedPending.copyWith(
+              state: 'uncertain',
+              lastBlockerCode: outcome.blockerCode,
+              lastBlockerMessage: outcome.blockerMessage,
+              updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            );
+            _pendingM1Submission = blocked;
+            _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+            _anamnesisSyncError = blocked.lastBlockerMessage;
+            await _persistBestEffort();
+            notifyListeners();
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.uncertain,
+              blocked.lastBlockerMessage!,
+              blockerCode: blocked.lastBlockerCode,
+            );
+          }
+          // outcome.kind == 'not_started': safe to proceed with preserved resolvedPending.idempotencyKey!
+        } on AegisCycleNotFoundException {
+          // Legacy mock without /cascade/status: allow controlled POST with same key
+        } on AegisAuthException {
+          rethrow;
+        } on AegisForbiddenException {
+          rethrow;
+        } on AegisApiException catch (e) {
+          // GET /status temporarily unavailable during recovery check -> DO NOT fire blind POST!
+          final uncertain = resolvedPending.copyWith(
+            state: 'uncertain',
+            lastBlockerCode: 'status_unavailable',
+            lastBlockerMessage:
+                'Could not verify server M1 status (${e.message}). Pending operation and key preserved safely.',
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          );
+          _pendingM1Submission = uncertain;
+          _anamnesisSyncStatus = AnamnesisSyncStatus.uncertain;
+          _anamnesisSyncError = uncertain.lastBlockerMessage;
+          await _persistBestEffort();
+          notifyListeners();
+          return AnamnesisSyncResult.failure(
+            AnamnesisSyncStatus.uncertain,
+            uncertain.lastBlockerMessage!,
+            blockerCode: 'status_unavailable',
+          );
+        }
+      }
+
+      if (response == null &&
+          finalDraftHash != _draftLastSyncedHash &&
+          !_draftHasConflict) {
         try {
           _draftClientSequence += 1;
           _draftConfirmedCard = 16;
@@ -2318,9 +4879,8 @@ class VaultService extends ChangeNotifier {
               expectedVersion: _draftServerVersion,
             ),
           );
-          if (_isDisposed ||
-              _sessionEpoch != capturedEpoch ||
-              _activePatientId != capturedPatientId) {
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
             return AnamnesisSyncResult.failure(
               AnamnesisSyncStatus.idle,
               'Patient switched during final draft alignment; response discarded.',
@@ -2331,8 +4891,23 @@ class VaultService extends ChangeNotifier {
             _draftLastSyncedHash = finalDraftHash;
             _draftPendingHash = null;
           }
-        } on AnamnesisDraftConflictException {
-          // Proceed carefully to M1 intake; M1 enforces authoritative cycle/version rules
+        } on AnamnesisDraftConflictException catch (e) {
+          if (e.isFinalized) {
+            response = await _tryRecoverCompletedM1FromServer(
+              apiClient: apiClient,
+              capturedPatientId: capturedPatientId,
+              capturedEpoch: capturedEpoch,
+              pending: resolvedPending,
+              currentAnswersHash: currentSnapshotHash,
+            );
+            if (_isFenceBroken(
+                capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+              return AnamnesisSyncResult.failure(
+                AnamnesisSyncStatus.idle,
+                'Patient switched during finalized draft recovery; response discarded.',
+              );
+            }
+          }
         } on AegisNetworkException {
           rethrow;
         } on AegisTimeoutException {
@@ -2342,83 +4917,124 @@ class VaultService extends ChangeNotifier {
         }
       }
 
-      // 7. Dispatch to server
-      final request = AnamnesisIntakeRequest(answers: answers);
-      final response = await apiClient.submitAnamnesisIntake(request);
-
-      // 8. Re-verify epoch and patient attribution after async network call
-      if (_isDisposed ||
-          _sessionEpoch != capturedEpoch ||
-          _activePatientId != capturedPatientId) {
-        debugPrint('[VaultService] Discarding anamnesis response: active patient or session epoch changed during request.');
-        return AnamnesisSyncResult.failure(
-          AnamnesisSyncStatus.idle,
-          'Patient switched during network dispatch; response discarded.',
+      // 7. Dispatch immutable snapshot with stable Idempotency-Key if not already completed
+      if (response == null) {
+        final frozenAnswers = AnamnesisQuestionnaireAnswers.fromMap(
+          resolvedPending.answersSnapshotJson,
         );
+        final request = AnamnesisIntakeRequest(answers: frozenAnswers);
+        try {
+          response = await apiClient.submitAnamnesisIntake(
+            request,
+            idempotencyKey: resolvedPending.idempotencyKey,
+          );
+        } on AegisConflictException catch (conflict) {
+          if (_isFenceBroken(
+              capturedEpoch, capturedPatientId, shouldContinuePolling)) {
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.idle,
+              'Patient switched during conflict handling; response discarded.',
+            );
+          }
+
+          if (conflict.isM1InFlight) {
+            resolvedPending = resolvedPending.copyWith(
+              inFlightCycleId:
+                  conflict.cycleId ?? resolvedPending.inFlightCycleId,
+              serverPayloadHash: conflict.samePayload == false
+                  ? resolvedPending.serverPayloadHash
+                  : (conflict.inFlightPayloadHash ??
+                      resolvedPending.serverPayloadHash),
+              expiresAtUtc: conflict.expiresAtUtc,
+              state: 'in_flight',
+              clearBlocker: true,
+              updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            );
+            activePending = resolvedPending;
+            _pendingM1Submission = resolvedPending;
+            await _persistBestEffort();
+
+            final pollRes = await _pollCascadeStatusDuringM1InFlight(
+              apiClient: apiClient,
+              pending: resolvedPending,
+              capturedEpoch: capturedEpoch,
+              capturedPatientId: capturedPatientId,
+              currentAnswersHash: currentSnapshotHash,
+              initialRetryAfter: conflict.retryAfter,
+              pollDelayOverride: pollDelayOverride,
+              maxStatusPollsOverride: maxStatusPollsOverride,
+              performIdempotentReplay: performIdempotentReplayOnRecovery,
+              shouldContinuePolling: shouldContinuePolling,
+            );
+            if (pollRes.completedResponse != null) {
+              response = pollRes.completedResponse;
+            } else {
+              _anamnesisSyncStatus =
+                  pollRes.failureStatus ?? AnamnesisSyncStatus.inFlight;
+              _anamnesisSyncError = pollRes.failureMessage;
+              notifyListeners();
+              return AnamnesisSyncResult.failure(
+                _anamnesisSyncStatus,
+                pollRes.failureMessage ??
+                    'Server is continuing M1 processing.',
+                blockerCode: pollRes.blockerCode,
+              );
+            }
+          } else if (conflict.isIdempotencyKeyPayloadMismatch) {
+            final blocked = resolvedPending.copyWith(
+              state: 'mismatch_blocked',
+              lastBlockerCode:
+                  conflict.errorCode ?? 'idempotency_key_payload_mismatch',
+              lastBlockerMessage: conflict.message,
+              updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            );
+            _pendingM1Submission = blocked;
+            _anamnesisSyncStatus = AnamnesisSyncStatus.error;
+            _anamnesisSyncError = blocked.lastBlockerMessage;
+            await _persistBestEffort();
+            notifyListeners();
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.error,
+              blocked.lastBlockerMessage!,
+              blockerCode: blocked.lastBlockerCode,
+            );
+          } else {
+            final code = conflict.errorCode ?? 'conflict';
+            final blocked = resolvedPending.copyWith(
+              state: 'conflict_blocked',
+              lastBlockerCode: code,
+              lastBlockerMessage: conflict.message,
+              updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+            );
+            _pendingM1Submission = blocked;
+            _anamnesisSyncStatus = AnamnesisSyncStatus.error;
+            _anamnesisSyncError = conflict.message;
+            await _persistBestEffort();
+            notifyListeners();
+            return AnamnesisSyncResult.failure(
+              AnamnesisSyncStatus.error,
+              conflict.message,
+              blockerCode: code,
+            );
+          }
+        }
       }
 
-      // 9. Server confirmed 200 OK:
-      // Update in-memory sync metadata and establish final synced status
-      _anamnesisCycleId = response.cycleId;
-      _anamnesisIntakeVersion = response.intakeVersion;
-      _anamnesisSyncedAt = DateTime.now().toUtc();
-      _anamnesisSyncStatus = AnamnesisSyncStatus.synced;
-      _anamnesisSyncError = null;
-      _draftPendingHash = null;
-      _draftHasConflict = false;
-      _draftLastSyncedHash = finalDraftHash;
-
-      // Update shelf for consilium status in UI
-      _systemFolders['core_cascade']?['flash_general_shelf'] =
-          'Anamnesis processed by server (Cycle ${response.cycleId}, v${response.intakeVersion})';
-
-      // 10. Persist confirmed sync state in patient secure vault and VERIFY PERSISTENCE!
-      // This ensures status: 'synced' is written to storage BEFORE guest draft deletion.
-      try {
-        await _persist();
-        await flushPendingWrites(patientId: capturedPatientId);
-      } catch (storageError) {
-        debugPrint('[VaultService] Secure storage failed to persist sync metadata: $storageError');
-        _anamnesisSyncStatus = AnamnesisSyncStatus.error;
-        _anamnesisSyncError = 'Failed to securely persist sync confirmation: $storageError';
-        notifyListeners();
-        // CRITICAL: Return failure; guest draft is NOT cleared!
-        return AnamnesisSyncResult.failure(
-          AnamnesisSyncStatus.error,
-          'Failed to securely persist intake confirmation: $storageError',
-        );
-      }
-
-      // 11. Re-verify epoch after patient vault persistence
-      if (_isDisposed ||
-          _sessionEpoch != capturedEpoch ||
-          _activePatientId != capturedPatientId) {
-        debugPrint('[VaultService] Patient changed during persistence; aborting draft cleanup.');
-        return AnamnesisSyncResult.failure(
-          AnamnesisSyncStatus.idle,
-          'Patient switched during storage write; cleanup aborted.',
-        );
-      }
-
-      // 12. Local persistence confirmed! NOW AND ONLY NOW: clear guest draft
-      await clearGuestDraftAfterServerSync();
-
-      // 13. Re-verify epoch after draft cleanup
-      if (_isDisposed ||
-          _sessionEpoch != capturedEpoch ||
-          _activePatientId != capturedPatientId) {
-        return AnamnesisSyncResult.failure(
-          AnamnesisSyncStatus.idle,
-          'Patient switched after draft clear; response discarded.',
-        );
-      }
-
-      notifyListeners();
-      return AnamnesisSyncResult.success(response);
+      // 8. Complete confirmed / recovered M1
+      return await _completeM1SyncSuccess(
+        response: response!,
+        capturedEpoch: capturedEpoch,
+        capturedPatientId: capturedPatientId,
+        finalDraftHash: finalDraftHash,
+      );
     } on AegisForbiddenException catch (e) {
       if (_sessionEpoch == capturedEpoch) {
+        if (_pendingM1Submission?.state == 'submitting') {
+          _pendingM1Submission = null;
+        }
         _anamnesisSyncStatus = AnamnesisSyncStatus.insufficientScopes;
         _anamnesisSyncError = 'Access denied: ${e.message}';
+        _m1InFlightStatusMessage = null;
         notifyListeners();
       }
       return AnamnesisSyncResult.failure(
@@ -2427,8 +5043,12 @@ class VaultService extends ChangeNotifier {
       );
     } on AegisAuthException catch (e) {
       if (_sessionEpoch == capturedEpoch) {
+        if (_pendingM1Submission?.state == 'submitting') {
+          _pendingM1Submission = null;
+        }
         _anamnesisSyncStatus = AnamnesisSyncStatus.unauthorized;
         _anamnesisSyncError = 'Session expired: ${e.message}';
+        _m1InFlightStatusMessage = null;
         notifyListeners();
       }
       return AnamnesisSyncResult.failure(
@@ -2436,9 +5056,22 @@ class VaultService extends ChangeNotifier {
         'Unauthorized: session expired or token invalid.',
       );
     } on AegisTimeoutException catch (e) {
-      if (_sessionEpoch == capturedEpoch) {
+      if (_sessionEpoch == capturedEpoch &&
+          _activePatientId == capturedPatientId) {
+        _m1PendingRecoveryCheck = true;
+        _m1PendingRecoveryPatientId = capturedPatientId;
+        _m1PendingRecoveryDraftHash = recoveryDraftHash;
+        if (activePending != null) {
+          _pendingM1Submission = activePending.copyWith(
+            state: 'timed_out',
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          );
+          await _persistBestEffort();
+        }
         _anamnesisSyncStatus = AnamnesisSyncStatus.offline;
-        _anamnesisSyncError = 'Connection timed out. Draft saved securely. Tap to retry.';
+        _m1InFlightStatusMessage = null;
+        _anamnesisSyncError =
+            'Connection timed out. Draft and submission key saved securely. Tap FINISH to check status and recover.';
         notifyListeners();
       }
       return AnamnesisSyncResult.failure(
@@ -2446,9 +5079,22 @@ class VaultService extends ChangeNotifier {
         'Timeout during intake submission: ${e.message}',
       );
     } on AegisNetworkException catch (e) {
-      if (_sessionEpoch == capturedEpoch) {
+      if (_sessionEpoch == capturedEpoch &&
+          _activePatientId == capturedPatientId) {
+        _m1PendingRecoveryCheck = true;
+        _m1PendingRecoveryPatientId = capturedPatientId;
+        _m1PendingRecoveryDraftHash = recoveryDraftHash;
+        if (activePending != null) {
+          _pendingM1Submission = activePending.copyWith(
+            state: 'timed_out',
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          );
+          await _persistBestEffort();
+        }
         _anamnesisSyncStatus = AnamnesisSyncStatus.offline;
-        _anamnesisSyncError = 'Network connection failed. Draft saved securely. Tap to retry.';
+        _m1InFlightStatusMessage = null;
+        _anamnesisSyncError =
+            'Network connection failed. Draft saved securely. Tap FINISH to retry.';
         notifyListeners();
       }
       return AnamnesisSyncResult.failure(
@@ -2457,8 +5103,13 @@ class VaultService extends ChangeNotifier {
       );
     } catch (e) {
       if (_sessionEpoch == capturedEpoch) {
+        if (_pendingM1Submission?.state == 'submitting') {
+          _pendingM1Submission = null;
+          await _persistBestEffort();
+        }
         _anamnesisSyncStatus = AnamnesisSyncStatus.error;
         _anamnesisSyncError = 'Sync failed: $e';
+        _m1InFlightStatusMessage = null;
         notifyListeners();
       }
       return AnamnesisSyncResult.failure(
@@ -3135,7 +5786,21 @@ class VaultService extends ChangeNotifier {
     required EcgVisionIntakeClientResponse response,
     String? recordDate,
     String? localFilename,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
   }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) {
+      debugPrint('[VaultService] Patient attribution mismatch when recording ECG intake. Discarding.');
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      debugPrint('[VaultService] Session epoch mismatch when recording ECG intake. Discarding.');
+      return false;
+    }
+    final int capturedEpoch = _sessionEpoch;
+
     final healthSystems = Map<String, dynamic>.from(_data['health_systems'] ?? <String, dynamic>{});
     final cvs = Map<String, dynamic>.from(healthSystems['cvs'] ?? <String, dynamic>{});
     final markers = Map<String, dynamic>.from(cvs['markers'] ?? <String, dynamic>{});
@@ -3152,6 +5817,11 @@ class VaultService extends ChangeNotifier {
     smartWatch['ecg_status'] = <String, dynamic>{
       "value": statusSummary,
       "date": recordDate ?? DateTime.now().toIso8601String().split('T')[0],
+      "cycle_id": response.cycleId,
+      if (response.reportId != null) "report_id": response.reportId,
+      if (response.imageHash != null) "image_hash": response.imageHash,
+      if (response.idempotencyKey != null)
+        "idempotency_key": response.idempotencyKey,
       "intake_version": response.intakeVersion,
       "recording_type": response.recordingType,
       "recording_quality": response.recordingQuality,
@@ -3160,12 +5830,18 @@ class VaultService extends ChangeNotifier {
       ...? (localFilename != null ? {"local_path": localFilename} : null),
     };
 
-    // Append to versioned history (ecg_records)
+    // Append to versioned history (ecg_records) with deterministic deduplication
+    // across idempotent replays / recovery checks (report_id / image_hash / idempotency_key / version).
     final List<dynamic> existingHistory = smartWatch['ecg_records'] is List
         ? List<dynamic>.from(smartWatch['ecg_records'])
         : <dynamic>[];
 
     final newEntry = {
+      'cycle_id': response.cycleId,
+      if (response.reportId != null) 'report_id': response.reportId,
+      if (response.imageHash != null) 'image_hash': response.imageHash,
+      if (response.idempotencyKey != null)
+        'idempotency_key': response.idempotencyKey,
       'version': response.intakeVersion,
       'recording_type': response.recordingType,
       'recording_quality': response.recordingQuality,
@@ -3176,7 +5852,28 @@ class VaultService extends ChangeNotifier {
     };
 
     final existingIndex = existingHistory.indexWhere(
-      (e) => e is Map && e['version'] == response.intakeVersion,
+      (e) {
+        if (e is! Map) return false;
+        final bool sameCycle =
+            e['cycle_id'] == null || e['cycle_id'] == response.cycleId;
+        if (!sameCycle) return false;
+        if (response.reportId != null &&
+            response.reportId!.isNotEmpty &&
+            e['report_id'] == response.reportId) {
+          return true;
+        }
+        if (response.idempotencyKey != null &&
+            response.idempotencyKey!.isNotEmpty &&
+            e['idempotency_key'] == response.idempotencyKey) {
+          return true;
+        }
+        if (response.imageHash != null &&
+            response.imageHash!.isNotEmpty &&
+            e['image_hash'] == response.imageHash) {
+          return true;
+        }
+        return e['version'] == response.intakeVersion;
+      },
     );
     if (existingIndex >= 0) {
       existingHistory[existingIndex] = newEntry;
@@ -3190,11 +5887,28 @@ class VaultService extends ChangeNotifier {
     healthSystems['cvs'] = cvs;
     _data['health_systems'] = healthSystems;
 
+    // Clear matching pending ECG operation once confirmed from server
+    if (_pendingEcgOperation != null &&
+        (_pendingEcgOperation!.cycleId == null ||
+            _pendingEcgOperation!.cycleId == response.cycleId)) {
+      _pendingEcgOperation = null;
+    }
+
     _mirrorToNotesExport('vitals_smart_watch', smartWatch);
+
+    if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+      return false;
+    }
 
     try {
       await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
       await flushPendingWrites(patientId: _activePatientId);
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
       if (hasPersistenceError) {
         return false;
       }
@@ -3392,6 +6106,13 @@ class VaultService extends ChangeNotifier {
       'recorded_at': DateTime.now().toUtc().toIso8601String(),
     };
 
+    // Clear matching pending weekly operation once Step A reports are confirmed & recorded
+    if (_pendingWeeklyOperation != null &&
+        _pendingWeeklyOperation!.cycleId == cycleId &&
+        _pendingWeeklyOperation!.sprintId == sprintId) {
+      _pendingWeeklyOperation = null;
+    }
+
     // 5. Epoch fencing check before persistence
     if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
       return false;
@@ -3439,9 +6160,12 @@ class VaultService extends ChangeNotifier {
 
     final int capturedEpoch = _sessionEpoch;
 
-    // 2. Parse and assign reports
+    // 2. Parse and assign Primary vs Weekly reports cleanly without cross-mixing
     ClientModelReportResponse? overall;
-    final Map<String, ClientModelReportResponse> systems = {};
+    final Map<String, ClientModelReportResponse> primarySystems = {};
+    final Map<String, ClientModelReportResponse> fallbackSystems = {};
+    final Map<String, ClientModelReportResponse> weeklyOverallBySprint = {};
+    final Map<String, Map<String, ClientModelReportResponse>> weeklySystemsBySprint = {};
 
     for (final rep in reports) {
       if (rep.privacyLevel != 'client_facing') {
@@ -3449,15 +6173,41 @@ class VaultService extends ChangeNotifier {
         continue;
       }
 
+      final String? repSprintId = rep.sprintId?.trim();
+      final bool hasSprint = repSprintId != null && repSprintId.isNotEmpty;
+
       if (rep.reportType == 'user_overall_report') {
         overall = rep;
+      } else if (rep.reportType == 'weekly_user_overall_report' && hasSprint) {
+        if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
+          weeklyOverallBySprint[repSprintId] = rep;
+        }
       } else if (rep.reportType.startsWith('system_user_report_')) {
         final sysKey = rep.reportType.substring('system_user_report_'.length);
-        systems[sysKey] = rep;
+        if (hasSprint) {
+          if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
+            weeklySystemsBySprint.putIfAbsent(repSprintId, () => {})[sysKey] = rep;
+          }
+          fallbackSystems.putIfAbsent(sysKey, () => rep);
+        } else {
+          primarySystems[sysKey] = rep;
+        }
       } else if (rep.content.systemKey != null && rep.content.systemKey!.isNotEmpty) {
-        systems[rep.content.systemKey!] = rep;
+        if (hasSprint) {
+          if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
+            weeklySystemsBySprint.putIfAbsent(repSprintId, () => {})[rep.content.systemKey!] = rep;
+          }
+          fallbackSystems.putIfAbsent(rep.content.systemKey!, () => rep);
+        } else {
+          primarySystems[rep.content.systemKey!] = rep;
+        }
       }
     }
+
+    final Map<String, ClientModelReportResponse> systems = {
+      ...fallbackSystems,
+      ...primarySystems,
+    };
 
     // Require user_overall_report: consilium cannot be marked completed without overall synthesis
     if (overall == null) {
@@ -3466,7 +6216,8 @@ class VaultService extends ChangeNotifier {
     }
 
     // 3. Preserve history: archive previous completed cycle if different
-    if (_isConsiliumCompleted && _consiliumCycleId != null && _consiliumCycleId != cycleId && _clientOverallReport != null) {
+    final bool isSwitchingCycle = _consiliumCycleId != null && _consiliumCycleId != cycleId;
+    if (_isConsiliumCompleted && isSwitchingCycle && _clientOverallReport != null) {
       _consiliumHistory[_consiliumCycleId!] = {
         'cycle_id': _consiliumCycleId,
         'is_completed': true,
@@ -3474,6 +6225,29 @@ class VaultService extends ChangeNotifier {
         'system_reports': _clientSystemReports.map((k, v) => MapEntry(k, v.toJson())),
         'archived_at': DateTime.now().toUtc().toIso8601String(),
       };
+    }
+
+    // Isolate active weekly state on cycle switch (Cycle 1 -> Neo Cycle 2) so previous cycle weekly reports never leak
+    if (isSwitchingCycle) {
+      if (_activeWeeklySprintId != null && _activeWeeklyOverallReport != null) {
+        _weeklyConsiliumHistory[_activeWeeklySprintId!] = {
+          'cycle_id': _consiliumCycleId,
+          'sprint_id': _activeWeeklySprintId,
+          'sprint_number': _activeWeeklySprintNumber,
+          'report_date': _activeWeeklyReportDate,
+          'overall_report': _activeWeeklyOverallReport!.toJson(),
+          'system_reports': _activeWeeklySystemReports.map((k, v) => MapEntry(k, v.toJson())),
+          'archived_at': DateTime.now().toUtc().toIso8601String(),
+        };
+      }
+      _activeWeeklySprintId = null;
+      _activeWeeklySprintNumber = null;
+      _activeWeeklyReportDate = null;
+      _activeWeeklyOverallReport = null;
+      _activeWeeklySystemReports.clear();
+      if (_pendingWeeklyOperation != null && _pendingWeeklyOperation!.cycleId != cycleId) {
+        _pendingWeeklyOperation = null;
+      }
     }
 
     // 4. Update in-memory state: isolate new cycle and clear previous active shelves
@@ -3515,6 +6289,82 @@ class VaultService extends ChangeNotifier {
       'system_reports': systems.map((k, v) => MapEntry(k, v.toJson())),
       'recorded_at': DateTime.now().toUtc().toIso8601String(),
     };
+
+    // 4b. Hydrate complete client-facing Weekly Consilium reports directly from GET /reports/client
+    // Enables clean reinstall / lost local cache recovery of `weekly_user_overall_report` with 0 POST calls.
+    const requiredWeeklySystems = [
+      'cvs',
+      'gi_tract',
+      'respiratory',
+      'nervous',
+      'musculoskeletal',
+      'kidneys',
+      'immune',
+      'endocrine',
+    ];
+    String? latestRecoveredSprintId;
+    int latestRecoveredSprintNum = -1;
+    String latestRecoveredReportDate = '';
+    ClientModelReportResponse? latestRecoveredOverall;
+    Map<String, ClientModelReportResponse>? latestRecoveredSystems;
+
+    for (final entry in weeklyOverallBySprint.entries) {
+      final String sprintId = entry.key;
+      final ClientModelReportResponse weeklyOverall = entry.value;
+      final Map<String, ClientModelReportResponse>? sysMap = weeklySystemsBySprint[sprintId];
+      if (sysMap == null || sysMap.length != 8) continue;
+
+      bool allEightValid = true;
+      for (final sysKey in requiredWeeklySystems) {
+        final sRep = sysMap[sysKey];
+        if (sRep == null || sRep.privacyLevel != 'client_facing' || sRep.sprintId != sprintId) {
+          allEightValid = false;
+          break;
+        }
+      }
+      if (!allEightValid) continue;
+
+      final dynamic rawNum = weeklyOverall.content.metrics['sprint_number'];
+      final int sprintNum = rawNum is int
+          ? rawNum
+          : (rawNum is num ? rawNum.toInt() : 1);
+      final String reportDate = weeklyOverall.content.reportDate ?? '';
+
+      _weeklyConsiliumHistory[sprintId] = {
+        'cycle_id': cycleId,
+        'sprint_id': sprintId,
+        'sprint_number': sprintNum,
+        'report_date': reportDate,
+        'overall_report': weeklyOverall.toJson(),
+        'system_reports': sysMap.map((k, v) => MapEntry(k, v.toJson())),
+        'recorded_at': DateTime.now().toUtc().toIso8601String(),
+      };
+
+      if (sprintNum >= latestRecoveredSprintNum) {
+        latestRecoveredSprintNum = sprintNum;
+        latestRecoveredSprintId = sprintId;
+        latestRecoveredReportDate = reportDate;
+        latestRecoveredOverall = weeklyOverall;
+        latestRecoveredSystems = Map<String, ClientModelReportResponse>.from(sysMap);
+      }
+    }
+
+    if (latestRecoveredSprintId != null &&
+        latestRecoveredOverall != null &&
+        latestRecoveredSystems != null) {
+      _activeWeeklySprintId = latestRecoveredSprintId;
+      _activeWeeklySprintNumber = latestRecoveredSprintNum;
+      _activeWeeklyReportDate = latestRecoveredReportDate;
+      _activeWeeklyOverallReport = latestRecoveredOverall;
+      _activeWeeklySystemReports
+        ..clear()
+        ..addAll(latestRecoveredSystems);
+      if (_pendingWeeklyOperation != null &&
+          _pendingWeeklyOperation!.cycleId == cycleId &&
+          _weeklyConsiliumHistory.containsKey(_pendingWeeklyOperation!.sprintId)) {
+        _pendingWeeklyOperation = null;
+      }
+    }
 
     // 5. Epoch fencing check before persistence
     if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
@@ -3560,6 +6410,7 @@ class VaultService extends ChangeNotifier {
     final int capturedEpoch = _sessionEpoch;
 
     // Archive previous completed consilium if present
+    final bool isSwitchingCycle = _consiliumCycleId != null && _consiliumCycleId != cycleId;
     if (_isConsiliumCompleted && _consiliumCycleId != null && _clientOverallReport != null) {
       _consiliumHistory[_consiliumCycleId!] = {
         'cycle_id': _consiliumCycleId,
@@ -3568,6 +6419,38 @@ class VaultService extends ChangeNotifier {
         'system_reports': _clientSystemReports.map((k, v) => MapEntry(k, v.toJson())),
         'archived_at': DateTime.now().toUtc().toIso8601String(),
       };
+    }
+
+    if (isSwitchingCycle) {
+      if (_activeWeeklySprintId != null && _activeWeeklyOverallReport != null) {
+        _weeklyConsiliumHistory[_activeWeeklySprintId!] = {
+          'cycle_id': _consiliumCycleId,
+          'sprint_id': _activeWeeklySprintId,
+          'sprint_number': _activeWeeklySprintNumber,
+          'report_date': _activeWeeklyReportDate,
+          'overall_report': _activeWeeklyOverallReport!.toJson(),
+          'system_reports': _activeWeeklySystemReports.map((k, v) => MapEntry(k, v.toJson())),
+          'archived_at': DateTime.now().toUtc().toIso8601String(),
+        };
+      }
+      _activeWeeklySprintId = null;
+      _activeWeeklySprintNumber = null;
+      _activeWeeklyReportDate = null;
+      _activeWeeklyOverallReport = null;
+      _activeWeeklySystemReports.clear();
+      if (_pendingWeeklyOperation != null && _pendingWeeklyOperation!.cycleId != cycleId) {
+        _pendingWeeklyOperation = null;
+      }
+      if (_pendingEcgOperation != null &&
+          _pendingEcgOperation!.cycleId != null &&
+          _pendingEcgOperation!.cycleId != cycleId) {
+        _pendingEcgOperation = null;
+      }
+      if (_pendingLabOcrOperation != null &&
+          _pendingLabOcrOperation!.cycleId != null &&
+          _pendingLabOcrOperation!.cycleId != cycleId) {
+        _pendingLabOcrOperation = null;
+      }
     }
 
     _isConsiliumCompleted = false;
@@ -3612,15 +6495,20 @@ class VaultService extends ChangeNotifier {
   /// Safely transitions Vault to Neo reassessment for a new cycle:
   /// - Archives previous completed consilium into `_consiliumHistory`
   /// - Archives previous cycle's chat into `_archivedChatHistoryByCycle`
-  /// - Clears active chat for the new cycle
-  /// - Clears active clinical logs for the new cycle
+  /// - Clears active chat & clinical logs for the new cycle
   /// - Sets active consiliumCycleId = newCycleId, resets isConsiliumCompleted = false
-  /// - Clears active shelves, active reports, anamnesis data draft
-  /// - Preserves all Doctor documents, historical measurements, patient pairing and identity
+  /// - Performs a complete safe draft/onboarding working reset (`_draftServerVersion`,
+  ///   `_draftClientSequence`, `_draftConfirmedCard`, hashes, conflicts, `anamnesis_last_page = 1`,
+  ///   temporary onboarding telemetry/labs flags, and old Cycle 1 anamnesis draft answers)
+  /// - Is strictly idempotent when called again for the same already-active Neo cycle:
+  ///   NEVER wipes partially filled Neo draft answers or an active pending M1 submission
+  /// - Preserves all Doctor documents, historical consiliums, labs, ECG, vitals, workouts,
+  ///   thresholds, patient pairing and identity
   /// - Never deletes Vault or touches resetVault()
   Future<bool> prepareForNeoReassessment({
     required String newCycleId,
     required String previousCycleId,
+    int? serverDraftVersion,
     String? expectedPatientId,
   }) async {
     if (_isDisposed) return false;
@@ -3631,10 +6519,64 @@ class VaultService extends ChangeNotifier {
       return false;
     }
 
+    final String normalizedNewCycle = newCycleId.trim();
+    if (normalizedNewCycle.isEmpty) {
+      return false;
+    }
+
     final int capturedEpoch = _sessionEpoch;
+    final String normalizedPrev = previousCycleId.trim();
+
+    // Idempotent re-entry guard: if already in this exact active Neo reassessment cycle,
+    // NEVER wipe partially filled new-cycle draft cards or an active pending M1 submission.
+    final bool isSameActiveNeoCycle =
+        _isNeoReassessment &&
+        !_isConsiliumCompleted &&
+        _consiliumCycleId == normalizedNewCycle;
+
+    if (isSameActiveNeoCycle) {
+      final global = _systemFolders['global'] ??= <String, dynamic>{};
+      if (global['age_confirmation'] != 'Confirmed') {
+        global['age_confirmation'] = 'Confirmed';
+      }
+      if (global['anamnesis_last_page'] == null) {
+        global['anamnesis_last_page'] =
+            _draftConfirmedCard > 0 ? (_draftConfirmedCard + 1).clamp(1, 16) : 1;
+      }
+      if (serverDraftVersion != null &&
+          _draftServerVersion == null &&
+          _draftClientSequence == 0) {
+        _draftServerVersion = serverDraftVersion;
+      }
+      if ((_neoPreviousCycleId == null || _neoPreviousCycleId!.isEmpty) &&
+          normalizedPrev.isNotEmpty) {
+        _neoPreviousCycleId = normalizedPrev;
+      }
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      try {
+        await _persist();
+        if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+          return false;
+        }
+        if (activeId != null) {
+          await flushPendingWrites(patientId: activeId);
+          if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+            return false;
+          }
+        }
+        notifyListeners();
+        return true;
+      } catch (e) {
+        debugPrint('[VaultService] Failed to persist idempotent Neo re-entry: $e');
+        notifyListeners();
+        return false;
+      }
+    }
 
     // 1. Archive previous consilium if present
-    final prevCycle = previousCycleId.isNotEmpty ? previousCycleId : (_consiliumCycleId ?? '');
+    final prevCycle = normalizedPrev.isNotEmpty ? normalizedPrev : (_consiliumCycleId ?? '');
     if (_isConsiliumCompleted && prevCycle.isNotEmpty && _clientOverallReport != null) {
       _consiliumHistory[prevCycle] = {
         'cycle_id': prevCycle,
@@ -3651,14 +6593,27 @@ class VaultService extends ChangeNotifier {
     }
     _curatorChatHistory.clear();
     _athenaClinicalLogs.clear();
+    _hasLocalUnreadAthenaMessage = false;
+    _hasUnreadRoutineQuestion = false;
+    _hasUnreadCuratorMessage = false;
+    _latestKnownActiveRoutineQuestionId = null;
+    _latestKnownRoutineQuestionCycleId = null;
+    _latestKnownCuratorMessageId = null;
+    _latestKnownCuratorMessageCycleId = null;
+    _seenRoutineQuestionIdByCycle.remove(normalizedNewCycle);
+    _seenRoutineQuestionIdsHistoryByCycle.remove(normalizedNewCycle);
+    _seenCuratorMessageIdByCycle.remove(normalizedNewCycle);
+    _seenCuratorMessageIdsHistoryByCycle.remove(normalizedNewCycle);
 
     // 3. Reset active consilium state
     _isConsiliumCompleted = false;
-    _consiliumCycleId = newCycleId;
+    _consiliumCycleId = normalizedNewCycle;
     _clientOverallReport = null;
     _clientSystemReports.clear();
 
-    // 4. Reset active shelves
+    // 4. Reset active shelves and temporary onboarding/draft working keys ONLY
+    // (Preserves labs, shared_labs_shelf, lab_ledger_snapshot, vitals_thresholds,
+    // latest_clinical_report, smart_watch/ECG/vitals/workouts, and all historical records.)
     for (final sysKey in _systemFolders.keys) {
       if (sysKey != 'notes_export' && sysKey != 'global' && sysKey != 'core_cascade') {
         _systemFolders[sysKey]?.remove('system_user_report');
@@ -3667,27 +6622,88 @@ class VaultService extends ChangeNotifier {
     }
     _systemFolders['core_cascade']?['pro_general_shelf'] = null;
     _systemFolders['core_cascade']?['flash_general_shelf'] = null;
-    _systemFolders['global']?.remove('athena_welcomed');
 
-    // 5. Reset anamnesis state for fresh assessment
+    final global = _systemFolders['global'] ??= <String, dynamic>{};
+    global.remove('athena_welcomed');
+    global.remove('onboarding_telemetry_cycle_id');
+    global.remove('onboarding_telemetry_status');
+    global.remove('onboarding_labs_cycle_id');
+    global.remove('onboarding_labs_status');
+
+    // Clear old Cycle 1 anamnesis draft answers while keeping 18+ confirmation
+    for (final key in _allowedDraftAnswerKeys) {
+      if (key == 'age_confirmation') continue;
+      global.remove(key);
+    }
+    if (_systemFolders['notes_export'] != null) {
+      for (final key in _allowedDraftAnswerKeys) {
+        if (key == 'age_confirmation') continue;
+        _systemFolders['notes_export']!.remove('anamnesis_$key');
+        _systemFolders['notes_export']!.remove('anamnesis_text_$key');
+      }
+    }
+    global['age_confirmation'] = 'Confirmed';
+    global['anamnesis_last_page'] = 1;
+    _rebuildAnamnesisDerivations();
+
+    // 5. Reset anamnesis & draft sync metadata for fresh assessment
     _anamnesisSyncStatus = AnamnesisSyncStatus.idle;
     _anamnesisCycleId = null;
     _anamnesisIntakeVersion = null;
+    _anamnesisPayloadHash = null;
     _anamnesisSyncedAt = null;
     _anamnesisSyncError = null;
+    _m1InFlightStatusMessage = null;
     _isAnamnesisSyncing = false;
+    _m1PendingRecoveryCheck = false;
+    _m1PendingRecoveryPatientId = null;
+    _m1PendingRecoveryDraftHash = null;
+    if (_pendingM1Submission != null &&
+        _pendingM1Submission!.expectedCycleId != normalizedNewCycle) {
+      _pendingM1Submission = null;
+    }
 
-    // 6. Reset weekly sprint state for new cycle
+    _draftServerVersion = serverDraftVersion;
+    _draftClientSequence = 0;
+    _draftConfirmedCard = 0;
+    _draftLastSyncedHash = null;
+    _draftPendingHash = null;
+    _draftPendingSequence = 0;
+    _draftLastSyncError = null;
+    _isDraftSyncInFlight = false;
+    _activeDraftSyncFuture = null;
+    _draftHasConflict = false;
+    _draftConflictServerVersion = null;
+    _draftConflictServerSequence = 0;
+    _draftConflictServerCard = 0;
+    _draftConflictServerAnswers = null;
+    _draftConflictServerHash = null;
+    _draftConflictUpdatedAt = null;
+
+    // 6. Reset active weekly sprint & previous-cycle pending ECG/Lab OCR state for new cycle (historical reports preserved)
     _activeWeeklySprintId = null;
     _activeWeeklySprintNumber = null;
     _activeWeeklyReportDate = null;
     _activeWeeklyOverallReport = null;
     _activeWeeklySystemReports.clear();
+    if (_pendingWeeklyOperation != null &&
+        _pendingWeeklyOperation!.cycleId != normalizedNewCycle) {
+      _pendingWeeklyOperation = null;
+    }
+    if (_pendingEcgOperation != null &&
+        _pendingEcgOperation!.cycleId != normalizedNewCycle) {
+      _pendingEcgOperation = null;
+    }
+    if (_pendingLabOcrOperation != null &&
+        _pendingLabOcrOperation!.cycleId != normalizedNewCycle) {
+      _pendingLabOcrOperation = null;
+    }
 
     // 7. Mark Neo state
     _isNeoReassessment = true;
     _neoPreviousCycleId = prevCycle;
     _needsNeoWelcome = false;
+    _hydrationRevision++;
 
     if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
       return false;
@@ -3873,6 +6889,12 @@ class VaultService extends ChangeNotifier {
     final smartWatch = Map<String, dynamic>.from(markers['smart_watch'] ?? <String, dynamic>{});
     final List<dynamic> sessions = (smartWatch['workout_sessions'] as List<dynamic>? ?? []).toList();
 
+    // Idempotency guard (C3-C1): never create a duplicate WorkoutSession with the same session_id
+    if (sessions.any((s) => s is Map && s['session_id'] == sessionId)) {
+      debugPrint("ℹ️ [createWorkoutSession] session $sessionId already exists; skipping duplicate creation.");
+      return;
+    }
+
     final sessionContext = <String, dynamic>{
       'baseline_pulse': baselinePulse,
       'peak_pulse': peakPulse,
@@ -3882,6 +6904,10 @@ class VaultService extends ChangeNotifier {
       'confirmed_at': activityConfirmedAt.toIso8601String(),
     };
 
+    final bool sessionIsSimulated = initialIsSimulated ||
+        initialSource.trim().toLowerCase() == 'test_chip' ||
+        initialSource.trim().toLowerCase() == 'simulated';
+
     final newSession = <String, dynamic>{
       'session_id': sessionId,
       'anomaly_detected_at': anomalyDetectedAt.toIso8601String(),
@@ -3890,6 +6916,8 @@ class VaultService extends ChangeNotifier {
       'physiological_end_time': null,
       'status': 'active',
       'is_data_collection_finished': false,
+      'source': initialSource,
+      'is_simulated': sessionIsSimulated,
       'workout_context': sessionContext,
       'workout_samples': <Map<String, dynamic>>[],
       'recovery_samples': <Map<String, dynamic>>[],
@@ -4175,33 +7203,127 @@ class VaultService extends ChangeNotifier {
 
 // LABORATORIES
   LabLedgerStateResponse? _cachedLabLedgerState;
+  final Map<String, LabLedgerStateResponse> _labLedgerHistoryByCycle = {};
 
   /// Authoritative laboratory ledger state snapshot retrieved from the server.
   LabLedgerStateResponse? get cachedLabLedgerState => _cachedLabLedgerState;
 
-  /// Complete list of laboratory observations across all historical studies.
+  /// Historical laboratory ledger snapshots archived from previous cycles for the active patient.
+  Map<String, LabLedgerStateResponse> get labLedgerHistoryByCycle =>
+      Map.unmodifiable(_labLedgerHistoryByCycle);
+
+  /// Complete list of laboratory observations across all historical studies in the active cycle.
   List<LabObservationEntry> get labObservationsHistory =>
       _cachedLabLedgerState?.observationsHistory ?? const [];
+
+  /// Complete list of laboratory observations across active and archived previous cycles
+  /// for the current patient (deduplicated by observationId).
+  List<LabObservationEntry> get allHistoricalLabObservations {
+    final result = <LabObservationEntry>[];
+    final seenIds = <String>{};
+    for (final archived in _labLedgerHistoryByCycle.values) {
+      for (final obs in archived.observationsHistory) {
+        if (obs.observationId.isEmpty || seenIds.add(obs.observationId)) {
+          result.add(obs);
+        }
+      }
+    }
+    for (final obs in labObservationsHistory) {
+      if (obs.observationId.isEmpty || seenIds.add(obs.observationId)) {
+        result.add(obs);
+      }
+    }
+    return result;
+  }
 
   /// Current active laboratory markers from the authoritative ledger.
   Map<String, LabObservationEntry> get activeLabMarkers =>
       _cachedLabLedgerState?.activeMarkers ?? const {};
 
   /// Updates the local Vault cache of the server-authoritative laboratory ledger state.
-  /// Preserves patient isolation and applies session epoch fencing.
-  /// Updates shared_labs_shelf with active markers for backward compatibility with local consumers (BrainService).
-  void updateLabLedgerSnapshot(LabLedgerStateResponse ledgerState) {
-    _cachedLabLedgerState = ledgerState;
+  /// Preserves patient isolation, session epoch fencing, and historical lab analyses
+  /// across updates and cycle transitions.
+  /// Updates shared_labs_shelf with active markers for backward compatibility.
+  bool updateLabLedgerSnapshot(
+    LabLedgerStateResponse ledgerState, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    if (expectedPatientId != null &&
+        expectedPatientId.trim().isNotEmpty &&
+        _activePatientId != expectedPatientId.trim()) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return false;
+    }
+
+    final previous = _cachedLabLedgerState;
+    LabLedgerStateResponse effectiveState = ledgerState;
+
+    if (previous != null) {
+      final prevCycle = previous.cycleId.trim();
+      final nextCycle = ledgerState.cycleId.trim();
+      if (prevCycle.isNotEmpty && nextCycle.isNotEmpty && prevCycle != nextCycle) {
+        // Archive previous cycle ledger snapshot so historical analyses are never destroyed.
+        if (previous.activeMarkers.isNotEmpty || previous.observationsHistory.isNotEmpty) {
+          _labLedgerHistoryByCycle[prevCycle] = previous;
+        }
+      } else if (prevCycle == nextCycle && previous.observationsHistory.isNotEmpty) {
+        // Within the same cycle, preserve any prior observations not overwritten by incoming history.
+        final mergedHistory = <LabObservationEntry>[];
+        final incomingById = <String, LabObservationEntry>{};
+        for (final obs in ledgerState.observationsHistory) {
+          if (obs.observationId.isNotEmpty) {
+            incomingById[obs.observationId] = obs;
+          }
+        }
+        final addedIds = <String>{};
+        for (final oldObs in previous.observationsHistory) {
+          if (oldObs.observationId.isNotEmpty) {
+            final replacement = incomingById[oldObs.observationId];
+            mergedHistory.add(replacement ?? oldObs);
+            addedIds.add(oldObs.observationId);
+          } else {
+            mergedHistory.add(oldObs);
+          }
+        }
+        for (final newObs in ledgerState.observationsHistory) {
+          if (newObs.observationId.isEmpty || addedIds.add(newObs.observationId)) {
+            mergedHistory.add(newObs);
+          }
+        }
+        effectiveState = LabLedgerStateResponse(
+          cycleId: ledgerState.cycleId,
+          ledgerVersion: ledgerState.ledgerVersion,
+          lastEvaluatedLedgerVersion: ledgerState.lastEvaluatedLedgerVersion,
+          hasUnreviewedLabChanges: ledgerState.hasUnreviewedLabChanges,
+          evaluationStatus: ledgerState.evaluationStatus,
+          evaluationNotice: ledgerState.evaluationNotice,
+          hasCriticalFlags: ledgerState.hasCriticalFlags,
+          safetyNotice: ledgerState.safetyNotice,
+          activeMarkers: ledgerState.activeMarkers,
+          observationsHistory: mergedHistory,
+        );
+      }
+    }
+
+    _cachedLabLedgerState = effectiveState;
 
     final sharedLabs = <String, dynamic>{};
-    for (final entry in ledgerState.activeMarkers.entries) {
+    for (final entry in effectiveState.activeMarkers.entries) {
       sharedLabs[entry.key] = entry.value.toJson();
     }
     _systemFolders['global']!['shared_labs_shelf'] = sharedLabs;
-    _systemFolders['global']!['lab_ledger_snapshot'] = ledgerState.toJson();
+    _systemFolders['global']!['lab_ledger_snapshot'] = effectiveState.toJson();
+    if (_labLedgerHistoryByCycle.isNotEmpty) {
+      _systemFolders['global']!['lab_ledger_history_by_cycle'] =
+          _labLedgerHistoryByCycle.map((k, v) => MapEntry(k, v.toJson()));
+    }
     _mirrorToNotesExport('shared_labs_shelf', sharedLabs);
     _persist();
     notifyListeners();
+    return true;
   }
 
   /// Safely updates the local Vault cache from a successful [LabVisionIntakeClientResponse]
@@ -4380,6 +7502,329 @@ class VaultService extends ChangeNotifier {
     return List.unmodifiable(_curatorChatHistory);
   }
 
+  /// Active pending Athena Chat message for the currently attributed patient and cycle,
+  /// or `null` if none exists, belongs to another patient/cycle, or its local text
+  /// reference is no longer present in the active cycle's encrypted chat history.
+  PendingAthenaChatMessage? get pendingAthenaChatMessage =>
+      getPendingAthenaChatMessageForCycle(
+        expectedPatientId: _activePatientId,
+        cycleId: _consiliumCycleId,
+      );
+
+  /// Resolves the active pending Athena Chat message scoped strictly to
+  /// [expectedPatientId] and [cycleId]. Never leaks messages across patients or cycles.
+  PendingAthenaChatMessage? getPendingAthenaChatMessageForCycle({
+    String? expectedPatientId,
+    String? cycleId,
+  }) {
+    final pending = _pendingAthenaChatMessage;
+    if (pending == null) return null;
+
+    final activePatient = _activePatientId?.trim();
+    if (activePatient == null ||
+        activePatient.isEmpty ||
+        pending.patientId != activePatient) {
+      return null;
+    }
+    if (expectedPatientId != null &&
+        expectedPatientId.trim().isNotEmpty &&
+        pending.patientId != expectedPatientId.trim()) {
+      return null;
+    }
+
+    final pendingCycle = pending.cycleId?.trim();
+    final targetCycle = (cycleId != null && cycleId.trim().isNotEmpty)
+        ? cycleId.trim()
+        : _consiliumCycleId?.trim();
+    if (pendingCycle != null &&
+        pendingCycle.isNotEmpty &&
+        targetCycle != null &&
+        targetCycle.isNotEmpty &&
+        pendingCycle != targetCycle) {
+      return null;
+    }
+
+    // Verify the referenced message text still exists in this cycle's encrypted history
+    // (automatically isolates archived Cycle 1 messages when Neo Cycle 2 starts).
+    final linkedText = resolvePendingAthenaMessageText(pending);
+    if (linkedText == null || linkedText.trim().isEmpty) {
+      return null;
+    }
+
+    return pending;
+  }
+
+  /// Resolves the original user message text for [pending] from the encrypted
+  /// `_curatorChatHistory` by stable [PendingAthenaChatMessage.clientMessageId].
+  String? resolvePendingAthenaMessageText(PendingAthenaChatMessage pending) {
+    for (int i = _curatorChatHistory.length - 1; i >= 0; i--) {
+      final msg = _curatorChatHistory[i];
+      if (msg['client_message_id'] == pending.clientMessageId) {
+        return msg['text'];
+      }
+    }
+    return null;
+  }
+
+  /// Atomically creates and persists a new pending Athena Chat message operation
+  /// inside the encrypted patient Vault BEFORE the HTTP turn is dispatched.
+  /// Always mints a fresh [clientMessageId] and [idempotencyKey] per new logical
+  /// user message so two intentionally identical user messages remain independent.
+  Future<PendingAthenaChatMessage?> beginPendingAthenaChatMessage({
+    required String patientId,
+    String? cycleId,
+    required String text,
+    String? idempotencyKey,
+    String? clientMessageId,
+  }) async {
+    if (_isDisposed) return null;
+    final cleanPatientId = patientId.trim();
+    final cleanText = text.trim();
+    if (cleanPatientId.isEmpty || cleanText.isEmpty) return null;
+    if (_activePatientId != null && _activePatientId != cleanPatientId) {
+      debugPrint(
+        '[VaultService] Patient attribution mismatch when starting pending Athena chat message. Discarding.',
+      );
+      return null;
+    }
+
+    final int capturedEpoch = _sessionEpoch;
+    final String? resolvedCycle =
+        (cycleId != null && cycleId.trim().isNotEmpty)
+            ? cycleId.trim()
+            : (_consiliumCycleId != null && _consiliumCycleId!.trim().isNotEmpty
+                ? _consiliumCycleId!.trim()
+                : null);
+
+    final String msgId =
+        (clientMessageId != null && clientMessageId.trim().isNotEmpty)
+            ? clientMessageId.trim()
+            : 'cmsg_${AthenaChatRequest.generateUuidV4()}';
+    final String idemKey =
+        (idempotencyKey != null && idempotencyKey.trim().isNotEmpty)
+            ? idempotencyKey.trim()
+            : AthenaChatRequest.generateUuidV4();
+    final String nowIso = DateTime.now().toUtc().toIso8601String();
+
+    final pending = PendingAthenaChatMessage(
+      patientId: cleanPatientId,
+      cycleId: resolvedCycle,
+      clientMessageId: msgId,
+      idempotencyKey: idemKey,
+      createdAtUtc: nowIso,
+      updatedAtUtc: nowIso,
+      state: 'sending',
+      retryCount: 0,
+    );
+
+    _curatorChatHistory.add({
+      'sender': 'user',
+      'text': cleanText,
+      'client_message_id': msgId,
+      'delivery_status': 'pending',
+    });
+    _pendingAthenaChatMessage = pending;
+
+    if (_isDisposed || _sessionEpoch != capturedEpoch) {
+      return null;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          (_activePatientId != null && _activePatientId != cleanPatientId)) {
+        return null;
+      }
+      notifyListeners();
+      return pending;
+    } catch (e) {
+      debugPrint('[VaultService] Failed to persist pending Athena chat message: $e');
+      notifyListeners();
+      return pending;
+    }
+  }
+
+  /// Updates the persisted lifecycle state (e.g. `sending`, `timeout_uncertain`,
+  /// `retry_ready`, `blocked_forbidden`) of an active pending Athena Chat message
+  /// without mutating its `clientMessageId` or `idempotencyKey`.
+  Future<bool> updatePendingAthenaChatMessageState({
+    required String clientMessageId,
+    required String expectedPatientId,
+    required String state,
+    String? lastError,
+    bool clearLastError = false,
+    String? cycleId,
+    bool incrementRetryCount = false,
+  }) async {
+    if (_isDisposed) return false;
+    final cleanPatientId = expectedPatientId.trim();
+    if (_activePatientId != null && _activePatientId != cleanPatientId) {
+      return false;
+    }
+    final current = _pendingAthenaChatMessage;
+    if (current == null ||
+        current.clientMessageId != clientMessageId ||
+        current.patientId != cleanPatientId) {
+      return false;
+    }
+
+    final int capturedEpoch = _sessionEpoch;
+    final String? effectiveCycle =
+        (current.cycleId == null || current.cycleId!.isEmpty) &&
+                cycleId != null &&
+                cycleId.trim().isNotEmpty
+            ? cycleId.trim()
+            : current.cycleId;
+
+    _pendingAthenaChatMessage = current.copyWith(
+      cycleId: effectiveCycle,
+      state: state,
+      lastError: lastError,
+      clearLastError: clearLastError,
+      updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+      retryCount: incrementRetryCount ? current.retryCount + 1 : current.retryCount,
+    );
+
+    if (_isDisposed || _sessionEpoch != capturedEpoch) {
+      return false;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          (_activePatientId != null && _activePatientId != cleanPatientId)) {
+        return false;
+      }
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('[VaultService] Failed to persist pending Athena chat state: $e');
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Finalizes a confirmed Athena Chat turn ONLY after server confirmation (HTTP 200)
+  /// and durable local persistence. Deduplicates cleanly if server history already
+  /// contained the committed turn before an idempotent retry replay.
+  Future<bool> completePendingAthenaChatMessage({
+    required String clientMessageId,
+    required String expectedPatientId,
+    required String replyText,
+    String? serverMessageId,
+    String? cycleId,
+    int? lastPromptTimeMs,
+  }) async {
+    if (_isDisposed) return false;
+    final cleanPatientId = expectedPatientId.trim();
+    if (_activePatientId != null && _activePatientId != cleanPatientId) {
+      debugPrint(
+        '[VaultService] Patient attribution mismatch completing pending Athena chat message. Discarding.',
+      );
+      return false;
+    }
+
+    final current = _pendingAthenaChatMessage;
+    if (current == null ||
+        current.clientMessageId != clientMessageId ||
+        current.patientId != cleanPatientId) {
+      return false;
+    }
+
+    final String? targetCycle = cycleId?.trim();
+    if (current.cycleId != null &&
+        current.cycleId!.isNotEmpty &&
+        targetCycle != null &&
+        targetCycle.isNotEmpty &&
+        current.cycleId != targetCycle) {
+      debugPrint(
+        '[VaultService] Cycle mismatch completing pending Athena chat message (${current.cycleId} vs $targetCycle). Discarding.',
+      );
+      return false;
+    }
+
+    final int capturedEpoch = _sessionEpoch;
+
+    final int pendingIdx = _curatorChatHistory
+        .lastIndexWhere((m) => m['client_message_id'] == clientMessageId);
+
+    if (pendingIdx >= 0) {
+      final pendingText = _curatorChatHistory[pendingIdx]['text'] ?? '';
+
+      // If GET /history already synced [user(pendingText), curator(replyText)] right before
+      // our re-attached pending bubble (e.g. server committed before timeout, then user tapped RETRY
+      // and received an idempotent replay), remove the temporary pending bubble instead of duplicating.
+      final bool alreadySyncedFromServerHistory =
+          pendingIdx >= 2 &&
+          _curatorChatHistory[pendingIdx - 2]['sender'] == 'user' &&
+          _curatorChatHistory[pendingIdx - 2]['text'] == pendingText &&
+          _curatorChatHistory[pendingIdx - 1]['sender'] == 'curator' &&
+          _curatorChatHistory[pendingIdx - 1]['text'] == replyText;
+
+      if (alreadySyncedFromServerHistory) {
+        _curatorChatHistory.removeAt(pendingIdx);
+      } else {
+        final updatedUser = Map<String, String>.from(_curatorChatHistory[pendingIdx]);
+        updatedUser['delivery_status'] = 'sent';
+        _curatorChatHistory[pendingIdx] = updatedUser;
+        _curatorChatHistory.add({
+          'sender': 'curator',
+          'text': replyText,
+          if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
+            'message_id': serverMessageId.trim(),
+        });
+      }
+    } else {
+      _curatorChatHistory.add({
+        'sender': 'curator',
+        'text': replyText,
+        if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
+          'message_id': serverMessageId.trim(),
+      });
+    }
+
+    if (lastPromptTimeMs != null) {
+      _systemFolders['global'] ??= <String, dynamic>{};
+      _systemFolders['global']!['athena_last_prompt_time'] = lastPromptTimeMs;
+    }
+
+    // Clear pending state ONLY alongside confirmed history update and persistence
+    _pendingAthenaChatMessage = null;
+
+    if (_isDisposed ||
+        _sessionEpoch != capturedEpoch ||
+        (_activePatientId != null && _activePatientId != cleanPatientId)) {
+      return false;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          (_activePatientId != null && _activePatientId != cleanPatientId)) {
+        return false;
+      }
+      if (_activePatientId != null) {
+        await flushPendingWrites(patientId: _activePatientId);
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != cleanPatientId) {
+          return false;
+        }
+      }
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('[VaultService] Failed to securely persist completed Athena chat turn: $e');
+      // Restore pending state on storage failure so operation is not lost
+      _pendingAthenaChatMessage = current;
+      notifyListeners();
+      return false;
+    }
+  }
+
   void saveCuratorChatMessage(Map<String, String> message) {
     _curatorChatHistory.add(message);
     _persist();
@@ -4389,6 +7834,7 @@ class VaultService extends ChangeNotifier {
   /// Synchronizes sanitized curator chat history from server for active patient.
   /// Strictly checks [expectedPatientId] against active patient attribution to prevent cross-patient contamination.
   /// Preserves local history if incoming history is empty or if patient attribution does not match.
+  /// Preserves any active cycle-matched pending user message without guessing completion from similar text.
   bool syncCuratorChatHistory(
     List<Map<String, String>> history, {
     String? cycleId,
@@ -4406,8 +7852,29 @@ class VaultService extends ChangeNotifier {
         return false;
       }
     }
+
+    // Preserve active pending user message entry for this patient & cycle so GET /history
+    // never silently drops an unconfirmed local pending operation.
+    Map<String, String>? preservedPendingBubble;
+    final activePending = getPendingAthenaChatMessageForCycle(
+      expectedPatientId: expectedPatientId ?? _activePatientId,
+      cycleId: cycleId,
+    );
+    if (activePending != null) {
+      final idx = _curatorChatHistory.lastIndexWhere(
+        (m) => m['client_message_id'] == activePending.clientMessageId,
+      );
+      if (idx >= 0) {
+        preservedPendingBubble = Map<String, String>.from(_curatorChatHistory[idx]);
+        preservedPendingBubble['delivery_status'] = 'pending';
+      }
+    }
+
     _curatorChatHistory.clear();
     _curatorChatHistory.addAll(history);
+    if (preservedPendingBubble != null) {
+      _curatorChatHistory.add(preservedPendingBubble);
+    }
     _persist();
     notifyListeners();
     return true;
@@ -4555,8 +8022,335 @@ class VaultService extends ChangeNotifier {
   }
 
   void setUnreadAthenaMessage(bool value) {
-    _hasUnreadAthenaMessage = value;
+    final changed = _hasLocalUnreadAthenaMessage != value;
+    _hasLocalUnreadAthenaMessage = value;
+    if (changed) {
+      _persist();
+    }
     notifyListeners();
+  }
+
+  /// Clears only the local (non-server-tracked) unread Athena flag, strictly
+  /// respecting patientId/sessionEpoch fencing and never erasing pending
+  /// server routine-question or general curator unread states.
+  void clearLocalUnreadAthenaMessage({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return;
+    }
+    if (expectedPatientId != null && expectedPatientId.trim().isNotEmpty) {
+      final activePat = _activePatientId?.trim();
+      if (activePat != null &&
+          activePat.isNotEmpty &&
+          activePat != expectedPatientId.trim()) {
+        return;
+      }
+    }
+    if (_hasLocalUnreadAthenaMessage) {
+      _hasLocalUnreadAthenaMessage = false;
+      _persist();
+      notifyListeners();
+    }
+  }
+
+  /// C3-C2 / C3-C2.2: Reconciles server routine-question status from
+  /// `GET /api/v1/client/cascade/status` against the encrypted per-patient,
+  /// per-cycle `seenRoutineQuestionId` marker.
+  ///
+  /// Strictly separates `unread` from `unanswered`, preserves unrelated unread
+  /// sources (`_hasUnreadCuratorMessage`, `_hasLocalUnreadAthenaMessage`), and
+  /// rejects stale status responses carrying older already-seen question IDs.
+  bool reconcileServerRoutineQuestionUnread({
+    required String cycleId,
+    required bool hasUnansweredRoutineQuestion,
+    required String? activeRoutineQuestionId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    final normalizedCycle = cycleId.trim();
+    if (normalizedCycle.isEmpty) return false;
+
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return false;
+    }
+    if (expectedPatientId != null && expectedPatientId.trim().isNotEmpty) {
+      final activePat = _activePatientId?.trim();
+      if (activePat != null &&
+          activePat.isNotEmpty &&
+          activePat != expectedPatientId.trim()) {
+        return false;
+      }
+    }
+
+    final normalizedQuestionId = activeRoutineQuestionId?.trim();
+    if (hasUnansweredRoutineQuestion &&
+        normalizedQuestionId != null &&
+        normalizedQuestionId.isNotEmpty) {
+      if (isRoutineQuestionSeen(normalizedCycle, normalizedQuestionId)) {
+        // Stale or already-seen unanswered routine question: never re-enable badge,
+        // and never overwrite a newer unseen active routine question pointer.
+        if (_latestKnownRoutineQuestionCycleId != normalizedCycle ||
+            _latestKnownActiveRoutineQuestionId == null ||
+            isRoutineQuestionSeen(
+                normalizedCycle, _latestKnownActiveRoutineQuestionId)) {
+          _latestKnownActiveRoutineQuestionId = normalizedQuestionId;
+          _latestKnownRoutineQuestionCycleId = normalizedCycle;
+          if (_hasUnreadRoutineQuestion) {
+            _hasUnreadRoutineQuestion = false;
+            _persist();
+            notifyListeners();
+          }
+        }
+        return false;
+      }
+
+      _latestKnownActiveRoutineQuestionId = normalizedQuestionId;
+      _latestKnownRoutineQuestionCycleId = normalizedCycle;
+      if (!_hasUnreadRoutineQuestion) {
+        _hasUnreadRoutineQuestion = true;
+        _persist();
+        notifyListeners();
+      }
+      return true;
+    }
+
+    if (_latestKnownRoutineQuestionCycleId == normalizedCycle) {
+      _latestKnownActiveRoutineQuestionId = null;
+      _latestKnownRoutineQuestionCycleId = null;
+      if (_hasUnreadRoutineQuestion) {
+        _hasUnreadRoutineQuestion = false;
+        _persist();
+        notifyListeners();
+      }
+    }
+    return false;
+  }
+
+  /// C3-C2 / C3-C2.2: Persists [questionId] as seen for `(patientId, cycleId)`
+  /// inside the encrypted per-patient Vault. Clears ONLY `_hasUnreadRoutineQuestion`
+  /// (when no newer unseen routine question is pending) and NEVER erases
+  /// `_hasUnreadCuratorMessage` or `_hasLocalUnreadAthenaMessage`.
+  Future<bool> markRoutineQuestionSeen({
+    required String cycleId,
+    required String questionId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    final normalizedCycle = cycleId.trim();
+    final normalizedQuestion = questionId.trim();
+    if (normalizedCycle.isEmpty || normalizedQuestion.isEmpty) return false;
+
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return false;
+    }
+    if (expectedPatientId != null && expectedPatientId.trim().isNotEmpty) {
+      final activePat = _activePatientId?.trim();
+      if (activePat != null &&
+          activePat.isNotEmpty &&
+          activePat != expectedPatientId.trim()) {
+        return false;
+      }
+    }
+
+    final bool wasSeen = isRoutineQuestionSeen(normalizedCycle, normalizedQuestion);
+    _recordSeenIdInBoundedHistory(
+      _seenRoutineQuestionIdsHistoryByCycle,
+      normalizedCycle,
+      normalizedQuestion,
+    );
+    bool changed = !wasSeen;
+    if (_seenRoutineQuestionIdByCycle[normalizedCycle] != normalizedQuestion &&
+        (_latestKnownRoutineQuestionCycleId != normalizedCycle ||
+            _latestKnownActiveRoutineQuestionId == null ||
+            _latestKnownActiveRoutineQuestionId == normalizedQuestion ||
+            isRoutineQuestionSeen(
+                normalizedCycle, _latestKnownActiveRoutineQuestionId))) {
+      _seenRoutineQuestionIdByCycle[normalizedCycle] = normalizedQuestion;
+      changed = true;
+    }
+
+    final bool latestRoutineStillUnseen =
+        _latestKnownRoutineQuestionCycleId == normalizedCycle &&
+            _latestKnownActiveRoutineQuestionId != null &&
+            !isRoutineQuestionSeen(
+                normalizedCycle, _latestKnownActiveRoutineQuestionId);
+
+    if (!latestRoutineStillUnseen && _hasUnreadRoutineQuestion) {
+      _hasUnreadRoutineQuestion = false;
+      changed = true;
+    }
+
+    if (changed) {
+      await _persist();
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// C3-C2.2: Reconciles server `latest_curator_message_id` from
+  /// `GET /api/v1/client/cascade/status` against the encrypted per-patient,
+  /// per-cycle `seen_curator_message_by_cycle` marker.
+  ///
+  /// - Treats `latestCuratorMessageId` as an opaque identifier (never compared
+  ///   lexicographically, never fabricated from text or timestamps).
+  /// - Enables `_hasUnreadCuratorMessage` when a new unseen server curator message
+  ///   appears (initial_greeting, routine question, weekly_wrapup, referral_reminder,
+  ///   Mode 2 reply, legacy `msg_leg_*`).
+  /// - Never re-enables the badge for already-seen IDs (including stale status
+  ///   responses returning an older seen ID).
+  /// - Never erases `_hasUnreadRoutineQuestion` or `_hasLocalUnreadAthenaMessage`.
+  bool reconcileServerCuratorMessageUnread({
+    required String cycleId,
+    required String? latestCuratorMessageId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    final normalizedCycle = cycleId.trim();
+    if (normalizedCycle.isEmpty) return false;
+
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return false;
+    }
+    if (expectedPatientId != null && expectedPatientId.trim().isNotEmpty) {
+      final activePat = _activePatientId?.trim();
+      if (activePat != null &&
+          activePat.isNotEmpty &&
+          activePat != expectedPatientId.trim()) {
+        return false;
+      }
+    }
+
+    final normalizedMsgId = latestCuratorMessageId?.trim();
+    if (normalizedMsgId == null || normalizedMsgId.isEmpty) {
+      // Null / omitted latest_curator_message_id: backward compatible no-op.
+      // Never erases unrelated unread causes without confirmed reason.
+      if (_latestKnownCuratorMessageCycleId == normalizedCycle) {
+        _latestKnownCuratorMessageId = null;
+        _latestKnownCuratorMessageCycleId = null;
+      }
+      return false;
+    }
+
+    if (isCuratorMessageSeen(normalizedCycle, normalizedMsgId)) {
+      // Already confirmed seen for this (patientId, cycleId).
+      // Protect against stale GET /cascade/status overwriting a newer unseen ID.
+      if (_latestKnownCuratorMessageCycleId != normalizedCycle ||
+          _latestKnownCuratorMessageId == null ||
+          isCuratorMessageSeen(normalizedCycle, _latestKnownCuratorMessageId)) {
+        _latestKnownCuratorMessageId = normalizedMsgId;
+        _latestKnownCuratorMessageCycleId = normalizedCycle;
+        if (_hasUnreadCuratorMessage) {
+          _hasUnreadCuratorMessage = false;
+          _persist();
+          notifyListeners();
+        }
+      }
+      return false;
+    }
+
+    _latestKnownCuratorMessageId = normalizedMsgId;
+    _latestKnownCuratorMessageCycleId = normalizedCycle;
+    if (!_hasUnreadCuratorMessage) {
+      _hasUnreadCuratorMessage = true;
+      _persist();
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// C3-C2.2: Marks one or more actually displayed server curator [messageIds]
+  /// (in server chronological order) as seen for `(patientId, cycleId)` inside
+  /// the encrypted per-patient Vault.
+  ///
+  /// Async-race safe:
+  /// - Only clears `_hasUnreadCuratorMessage` if the latest known server
+  ///   `latest_curator_message_id` for [cycleId] is now confirmed seen.
+  ///   If a stale GET /history returned `[A]` after Atlas already learned about
+  ///   newer unseen message `B`, `_hasUnreadCuratorMessage` remains `true`!
+  /// - Never wipes `_hasUnreadRoutineQuestion` or `_hasLocalUnreadAthenaMessage`.
+  Future<bool> markCuratorMessagesSeen({
+    required String cycleId,
+    required Iterable<String> messageIds,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    final normalizedCycle = cycleId.trim();
+    if (normalizedCycle.isEmpty) return false;
+
+    if (expectedSessionEpoch != null && _sessionEpoch != expectedSessionEpoch) {
+      return false;
+    }
+    if (expectedPatientId != null && expectedPatientId.trim().isNotEmpty) {
+      final activePat = _activePatientId?.trim();
+      if (activePat != null &&
+          activePat.isNotEmpty &&
+          activePat != expectedPatientId.trim()) {
+        return false;
+      }
+    }
+
+    final cleanIds = messageIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toList();
+    if (cleanIds.isEmpty) return false;
+
+    bool changed = false;
+    for (final msgId in cleanIds) {
+      if (!isCuratorMessageSeen(normalizedCycle, msgId)) {
+        changed = true;
+      }
+      _recordSeenIdInBoundedHistory(
+        _seenCuratorMessageIdsHistoryByCycle,
+        normalizedCycle,
+        msgId,
+      );
+    }
+
+    final String lastDisplayedId = cleanIds.last;
+    final bool latestKnownStillUnseen =
+        _latestKnownCuratorMessageCycleId == normalizedCycle &&
+            _latestKnownCuratorMessageId != null &&
+            !isCuratorMessageSeen(normalizedCycle, _latestKnownCuratorMessageId);
+
+    // Update the primary seen-marker to the last displayed curator ID unless
+    // this response was strictly older than an already-recorded newer seen ID
+    // (or a known unseen newer ID is still pending and a marker already exists).
+    final String? existingPrimary = _seenCuratorMessageIdByCycle[normalizedCycle];
+    if (existingPrimary == null ||
+        existingPrimary.isEmpty ||
+        (!latestKnownStillUnseen && existingPrimary != lastDisplayedId)) {
+      _seenCuratorMessageIdByCycle[normalizedCycle] = lastDisplayedId;
+      changed = true;
+    }
+
+    if (!latestKnownStillUnseen && _hasUnreadCuratorMessage) {
+      _hasUnreadCuratorMessage = false;
+      changed = true;
+    }
+
+    if (changed) {
+      await _persist();
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Convenience wrapper for marking a single displayed curator message seen.
+  Future<bool> markCuratorMessageSeen({
+    required String cycleId,
+    required String messageId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    return markCuratorMessagesSeen(
+      cycleId: cycleId,
+      messageIds: [messageId],
+      expectedPatientId: expectedPatientId,
+      expectedSessionEpoch: expectedSessionEpoch,
+    );
   }
 
   // ==========================================
@@ -4585,5 +8379,364 @@ class VaultService extends ChangeNotifier {
     }
     setAthenaSprintDay(currentDay);
     return currentDay;
+  }
+
+  // =========================================================================
+  // C2-D3: ENCRYPTED PENDING OPERATION METADATA (WEEKLY / ECG / LAB OCR)
+  // Never stores raw medical PDF/image bytes. Patient- & cycle-fenced.
+  // =========================================================================
+
+  PendingWeeklyOperation? get pendingWeeklyOperation => _pendingWeeklyOperation;
+
+  PendingWeeklyOperation? getPendingWeeklyOperationForCycle(String? cycleId) {
+    final op = _pendingWeeklyOperation;
+    if (op == null) return null;
+    if (_activePatientId != null && op.patientId != _activePatientId) return null;
+    if (cycleId != null && cycleId.trim().isNotEmpty && op.cycleId != cycleId.trim()) {
+      return null;
+    }
+    return op;
+  }
+
+  Future<bool> savePendingWeeklyOperation(
+    PendingWeeklyOperation operation, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (activeId != null && operation.patientId != activeId) return false;
+    final capturedEpoch = _sessionEpoch;
+    _pendingWeeklyOperation = operation;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearPendingWeeklyOperation({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (_pendingWeeklyOperation == null) return true;
+    final capturedEpoch = _sessionEpoch;
+    _pendingWeeklyOperation = null;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  PendingEcgOperation? get pendingEcgOperation => _pendingEcgOperation;
+
+  PendingEcgOperation? getPendingEcgOperationForCycle(String? cycleId) {
+    final op = _pendingEcgOperation;
+    if (op == null) return null;
+    if (_activePatientId != null && op.patientId != _activePatientId) return null;
+    if (cycleId != null &&
+        cycleId.trim().isNotEmpty &&
+        op.cycleId != null &&
+        op.cycleId!.isNotEmpty &&
+        op.cycleId != cycleId.trim()) {
+      return null;
+    }
+    return op;
+  }
+
+  Future<bool> savePendingEcgOperation(
+    PendingEcgOperation operation, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (activeId != null && operation.patientId != activeId) return false;
+    final capturedEpoch = _sessionEpoch;
+    _pendingEcgOperation = operation;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearPendingEcgOperation({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (_pendingEcgOperation == null) return true;
+    final capturedEpoch = _sessionEpoch;
+    _pendingEcgOperation = null;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  PendingLabOcrOperation? get pendingLabOcrOperation => _pendingLabOcrOperation;
+
+  PendingLabOcrOperation? getPendingLabOcrOperationForCycle(String? cycleId) {
+    final op = _pendingLabOcrOperation;
+    if (op == null) return null;
+    if (_activePatientId != null && op.patientId != _activePatientId) return null;
+    if (cycleId != null &&
+        cycleId.trim().isNotEmpty &&
+        op.cycleId != null &&
+        op.cycleId!.isNotEmpty &&
+        op.cycleId != cycleId.trim()) {
+      return null;
+    }
+    return op;
+  }
+
+  Future<bool> savePendingLabOcrOperation(
+    PendingLabOcrOperation operation, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (activeId != null && operation.patientId != activeId) return false;
+    final capturedEpoch = _sessionEpoch;
+    _pendingLabOcrOperation = operation;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearPendingLabOcrOperation({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (_pendingLabOcrOperation == null) return true;
+    final capturedEpoch = _sessionEpoch;
+    _pendingLabOcrOperation = null;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Checks whether a local WorkoutSession with [sessionId] already exists in Vault.
+  bool hasWorkoutSession(String sessionId) {
+    final sessions = getWorkoutSessions();
+    return sessions.any((s) => s['session_id'] == sessionId);
+  }
+
+  /// Returns true if the local WorkoutSession with [sessionId] originated from simulated/test telemetry.
+  bool isWorkoutSessionSimulated(String sessionId) {
+    final sessions = getWorkoutSessions();
+    for (final s in sessions) {
+      if (s['session_id'] == sessionId) {
+        if (s['is_simulated'] == true) return true;
+        final src = s['source']?.toString().trim().toLowerCase();
+        if (src == 'test_chip' || src == 'simulated') return true;
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /// Marks an existing local WorkoutSession as simulated (e.g. after server 422 rejection).
+  void markWorkoutSessionSimulated(
+    String sessionId, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    if (_isDisposed) return;
+    if (expectedPatientId != null && expectedPatientId != _activePatientId) return;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return;
+
+    _ensureSmartWatchStructure();
+    final sessions = (_smartWatchData['workout_sessions'] as List<dynamic>? ?? []);
+    bool updated = false;
+    for (final item in sessions) {
+      if (item is Map && item['session_id'] == sessionId) {
+        item['is_simulated'] = true;
+        item['server_confirmed'] = false;
+        updated = true;
+        break;
+      }
+    }
+    if (updated) {
+      _persist();
+      notifyListeners();
+    }
+  }
+
+  /// Marks an existing local WorkoutSession as confirmed by the backend Mode 2 episode.
+  void markWorkoutSessionServerConfirmed(
+    String sessionId, {
+    String? serverEpisodeId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) {
+    if (_isDisposed) return;
+    if (expectedPatientId != null && expectedPatientId != _activePatientId) return;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return;
+
+    _ensureSmartWatchStructure();
+    final sessions = (_smartWatchData['workout_sessions'] as List<dynamic>? ?? []);
+    bool updated = false;
+    for (final item in sessions) {
+      if (item is Map && item['session_id'] == sessionId) {
+        item['server_confirmed'] = true;
+        if (serverEpisodeId != null && serverEpisodeId.trim().isNotEmpty) {
+          item['server_episode_id'] = serverEpisodeId.trim();
+        }
+        updated = true;
+        break;
+      }
+    }
+    if (updated) {
+      _persist();
+      notifyListeners();
+    }
+  }
+
+  PendingMode2ResponseOperation? get pendingMode2ResponseOperation =>
+      _pendingMode2ResponseOperation;
+
+  PendingMode2ResponseOperation? getPendingMode2ResponseOperationForCycle(
+    String? cycleId, {
+    String? expectedPatientId,
+  }) {
+    final op = _pendingMode2ResponseOperation;
+    if (op == null) return null;
+    final activeId = expectedPatientId ?? _activePatientId;
+    if (activeId != null && op.patientId != activeId) return null;
+    if (cycleId != null &&
+        cycleId.trim().isNotEmpty &&
+        op.cycleId != null &&
+        op.cycleId!.isNotEmpty &&
+        op.cycleId != cycleId.trim()) {
+      return null;
+    }
+    return op;
+  }
+
+  Future<bool> savePendingMode2ResponseOperation(
+    PendingMode2ResponseOperation operation, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (activeId != null && operation.patientId != activeId) return false;
+    final capturedEpoch = _sessionEpoch;
+    _pendingMode2ResponseOperation = operation;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearPendingMode2ResponseOperation({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return false;
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) return false;
+    if (_pendingMode2ResponseOperation == null) return true;
+    final capturedEpoch = _sessionEpoch;
+    _pendingMode2ResponseOperation = null;
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }

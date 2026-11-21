@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Callable, Optional
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -11,7 +11,12 @@ from app.schemas.chat import (
 )
 from app.security.auth import DeviceSession, require_device_session, require_scopes
 from app.security.tokens import SCOPE_CHAT_READ, SCOPE_CHAT_WRITE
-from app.services.athena_chat_service import AthenaChatService
+from app.services.athena_chat_service import (
+    AthenaChatIdempotencyConflictError,
+    AthenaChatInFlightError,
+    AthenaChatLeaseLostError,
+    AthenaChatService,
+)
 from app.services.gemini_gateway import GeminiGateway
 
 router = APIRouter(
@@ -49,10 +54,45 @@ async def athena_chat_turn_endpoint(
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> AthenaChatResponse:
     service = AthenaChatService(db=db, gateway=gateway, now_provider=now_provider)
-    return await service.handle_turn(
-        patient_id=session.patient_id,
-        request=payload,
-    )
+    try:
+        return await service.handle_turn(
+            patient_id=session.patient_id,
+            request=payload,
+        )
+    except AthenaChatInFlightError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "athena_chat_in_flight",
+                "message": str(exc),
+                "cycle_id": exc.cycle_id,
+                "idempotency_key": exc.idempotency_key,
+                "in_flight": True,
+                "same_key": exc.same_key,
+                "expires_at_utc": exc.expires_at_utc,
+                "retry_after_seconds": exc.retry_after_seconds,
+            },
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except AthenaChatIdempotencyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "athena_chat_idempotency_conflict",
+                "message": str(exc),
+                "cycle_id": exc.cycle_id,
+                "idempotency_key": exc.idempotency_key,
+            },
+        ) from exc
+    except AthenaChatLeaseLostError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "athena_chat_lease_lost",
+                "message": str(exc),
+                "cycle_id": exc.cycle_id,
+            },
+        ) from exc
 
 
 @router.get(

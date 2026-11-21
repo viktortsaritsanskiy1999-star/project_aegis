@@ -32,7 +32,6 @@ import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 
 /// Test SharedPreferences store supporting intentional failure injection and initial data seeding.
 class TestSharedPreferencesStore extends SharedPreferencesStorePlatform {
@@ -1151,10 +1150,6 @@ void main() {
             ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
             ChangeNotifierProvider<TimeService>.value(value: TimeService()),
             Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
-            ChangeNotifierProxyProvider<VaultService, AegisCascadeController>(
-              create: (ctx) => AegisCascadeController(vaultService: ctx.read<VaultService>()),
-              update: (ctx, vault, prev) => prev ?? AegisCascadeController(vaultService: vault),
-            ),
             ChangeNotifierProxyProvider2<TimeService, VaultService, VitalsMonitorService>(
               create: (ctx) => VitalsMonitorService(ctx.read<TimeService>(), ctx.read<VaultService>()),
               update: (ctx, time, vault, prev) => prev!..updateTimeService(time),

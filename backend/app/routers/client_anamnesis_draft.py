@@ -66,6 +66,26 @@ def get_client_anamnesis_draft(
     if draft is None:
         return AnamnesisDraftResponse(exists=False)
 
+    cycle_repo = MedicalCycleRepository(db)
+    active_cycle = cycle_repo.get_active_for_patient(session.patient_id)
+    if (
+        active_cycle is not None
+        and active_cycle.status == "pending_reassessment"
+        and draft.is_finalized
+        and draft.finalized_cycle_id != active_cycle.cycle_id
+    ):
+        report_repo = ModelReportRepository(db)
+        m1_reports = report_repo.list_server_only(
+            cycle_id=active_cycle.cycle_id,
+            report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+        )
+        if not m1_reports:
+            draft = repo.prepare_for_neo_reassessment(
+                patient_id=session.patient_id,
+                new_cycle_id=active_cycle.cycle_id,
+                commit=True,
+            )
+
     logger.info(
         "Fetched anamnesis draft patient_id=%s draft_version=%s last_completed_card=%s",
         session.patient_id,
@@ -140,6 +160,8 @@ def put_client_anamnesis_draft(
             payload_hash=payload.payload_hash,
             expected_version=payload.expected_version,
             now_utc=now_provider(),
+            active_cycle_id=active_cycle.cycle_id if active_cycle else None,
+            active_cycle_status=active_cycle.status if active_cycle else None,
         )
     except AnamnesisDraftConflictError as exc:
         existing = exc.existing

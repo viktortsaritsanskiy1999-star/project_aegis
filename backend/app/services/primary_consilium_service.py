@@ -11,6 +11,7 @@ from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.measurement_repository import HealthMeasurementRepository
 from app.repositories.report_repository import ModelReportRepository
+from app.schemas.anamnesis_draft import compute_canonical_m1_payload_hash
 from app.schemas.consilium import (
     SYSTEM_KEYS,
     SYSTEM_TITLES,
@@ -54,6 +55,9 @@ RAW_USER_ANAMNESIS_REPORT_TYPE = "raw_user_anamnesis"
 PREPARATORY_ANAMNESIS_REPORT_TYPE = "preparatory_anamnesis_m1"
 PREPARATORY_OCR_REPORT_TYPE = "preparatory_vision_ocr"
 PREPARATORY_ECG_REPORT_TYPE = "preparatory_vision_ecg"
+ANAMNESIS_M1_IN_FLIGHT_LOCK_REPORT_TYPE = "anamnesis_m1_in_flight_lock"
+ANAMNESIS_M1_LOCK_TTL_SECONDS = 120
+ANAMNESIS_M1_RETRY_AFTER_SECONDS = 3
 PRIMARY_CONSILIUM_IN_FLIGHT_LOCK_REPORT_TYPE = "primary_consilium_in_flight_lock"
 PRIMARY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "primary_consilium_execution_log"
 PRIMARY_CONSILIUM_LOCK_TTL_SECONDS = 300
@@ -99,6 +103,93 @@ class ConsiliumConcurrencyConflictError(ConsiliumError):
     Raised when concurrent worker processes attempt to commit conflicting intake
     versions or answers simultaneously.
     """
+
+
+class ConsiliumM1InFlightError(ConsiliumConcurrencyConflictError):
+    """
+    Raised when an Anamnesis M1 generation is already in-flight for the target medical cycle.
+    Maps to HTTP 409 Conflict with machine-readable code `m1_in_flight`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        payload_hash: Optional[str] = None,
+        in_flight_payload_hash: Optional[str] = None,
+        target_version: Optional[int] = None,
+        expires_at_utc: Optional[str] = None,
+        retry_after_seconds: int = ANAMNESIS_M1_RETRY_AFTER_SECONDS,
+    ) -> None:
+        super().__init__(message)
+        self.code = "m1_in_flight"
+        self.cycle_id = cycle_id
+        self.patient_id = patient_id
+        self.payload_hash = payload_hash
+        self.in_flight_payload_hash = in_flight_payload_hash
+        self.same_payload = bool(
+            payload_hash
+            and in_flight_payload_hash
+            and payload_hash == in_flight_payload_hash
+        )
+        self.target_version = target_version
+        self.expires_at_utc = expires_at_utc
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+    def to_conflict_detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "error": self.code,
+            "reason": self.code,
+            "message": str(self),
+            "cycle_id": self.cycle_id,
+            "patient_id": self.patient_id,
+            "in_flight": True,
+            "same_payload": self.same_payload,
+            "payload_hash": self.payload_hash,
+            "in_flight_payload_hash": self.in_flight_payload_hash,
+            "target_version": self.target_version,
+            "expires_at_utc": self.expires_at_utc,
+            "retry_after_seconds": self.retry_after_seconds,
+        }
+
+
+class ConsiliumIdempotencyKeyConflictError(ConsiliumConcurrencyConflictError):
+    """
+    Raised when a client supplies an invalid Idempotency-Key or reuses an Idempotency-Key
+    with a different canonical questionnaire payload_hash on the same cycle.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        idempotency_key: str,
+        code: str = "idempotency_key_payload_mismatch",
+        expected_payload_hash: Optional[str] = None,
+        actual_payload_hash: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.cycle_id = cycle_id
+        self.idempotency_key = idempotency_key
+        self.expected_payload_hash = expected_payload_hash
+        self.actual_payload_hash = actual_payload_hash
+
+    def to_conflict_detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "error": self.code,
+            "reason": self.code,
+            "message": str(self),
+            "cycle_id": self.cycle_id,
+            "idempotency_key": self.idempotency_key,
+            "expected_payload_hash": self.expected_payload_hash,
+            "actual_payload_hash": self.actual_payload_hash,
+        }
 
 
 class PrimaryConsiliumService:
@@ -632,104 +723,623 @@ class PrimaryConsiliumService:
 
         return server_mode
 
+    @staticmethod
+    def _m1_lock_report_id(cycle_id: str) -> str:
+        return f"lock_m1_{cycle_id}"[:64]
+
+    @staticmethod
+    def _normalize_idempotency_key(
+        idempotency_key: Optional[str],
+        *,
+        cycle_id: str,
+    ) -> Optional[str]:
+        if idempotency_key is None:
+            return None
+        if not isinstance(idempotency_key, str):
+            raise ConsiliumIdempotencyKeyConflictError(
+                "Idempotency-Key must be a valid string.",
+                cycle_id=cycle_id,
+                idempotency_key=str(idempotency_key),
+                code="invalid_idempotency_key",
+            )
+        cleaned = idempotency_key.strip()
+        if not cleaned:
+            raise ConsiliumIdempotencyKeyConflictError(
+                "Idempotency-Key header cannot be empty or whitespace-only when provided.",
+                cycle_id=cycle_id,
+                idempotency_key=idempotency_key,
+                code="invalid_idempotency_key",
+            )
+        if len(cleaned) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ConsiliumIdempotencyKeyConflictError(
+                "Idempotency-Key header contains invalid characters or exceeds 128 characters.",
+                cycle_id=cycle_id,
+                idempotency_key=cleaned[:128],
+                code="invalid_idempotency_key",
+            )
+        return cleaned
+
+    @staticmethod
+    def _extract_raw_report_payload_hash(raw_report: Optional[ModelReport]) -> Optional[str]:
+        if raw_report is None or not isinstance(raw_report.content, dict):
+            return None
+        stored_hash = raw_report.content.get("payload_hash")
+        if isinstance(stored_hash, str) and len(stored_hash.strip()) == 64:
+            return stored_hash.strip()
+        raw_answers = raw_report.content.get("answers")
+        if isinstance(raw_answers, dict):
+            return compute_canonical_m1_payload_hash(raw_answers)
+        return None
+
     def get_latest_raw_anamnesis(self, cycle_id: str) -> Optional[ModelReport]:
-        reports = self.report_repo.list_server_only(
-            cycle_id=cycle_id,
-            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+        reports = (
+            self.db.query(ModelReport)
+            .filter(
+                ModelReport.cycle_id == cycle_id,
+                ModelReport.report_type == RAW_USER_ANAMNESIS_REPORT_TYPE,
+                ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+            )
+            .order_by(ModelReport.version.desc(), ModelReport.created_at.desc())
+            .populate_existing()
+            .all()
         )
         return reports[0] if reports else None
+
+    def get_latest_m1_report(self, cycle_id: str) -> Optional[ModelReport]:
+        reports = (
+            self.db.query(ModelReport)
+            .filter(
+                ModelReport.cycle_id == cycle_id,
+                ModelReport.report_type == PREPARATORY_ANAMNESIS_REPORT_TYPE,
+                ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+            )
+            .order_by(ModelReport.version.desc(), ModelReport.created_at.desc())
+            .populate_existing()
+            .all()
+        )
+        return reports[0] if reports else None
+
+    def get_latest_m1_payload_hash(self, cycle_id: str) -> Optional[str]:
+        latest_raw = self.get_latest_raw_anamnesis(cycle_id)
+        return self._extract_raw_report_payload_hash(latest_raw)
+
+    def get_active_m1_in_flight_lock(self, cycle_id: str) -> Optional[ModelReport]:
+        """
+        Checks for an active cross-process Anamnesis M1 execution lease row in `model_reports`.
+        If an expired M1 lease row exists from a crashed or stalled worker (> TTL without renewal),
+        atomically deletes it matching exact stale `lease_owner_id` and `expires_at_utc`.
+        """
+        lock_id = self._m1_lock_report_id(cycle_id)
+        now_dt = self._now_utc()
+
+        lock_row = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == lock_id)
+            .populate_existing()
+            .first()
+        )
+        if lock_row is not None:
+            lock_content = lock_row.content or {}
+            stale_owner_id = lock_content.get("lease_owner_id")
+            stale_expires_iso = lock_content.get("expires_at_utc")
+            expires_dt = self._parse_iso_utc(stale_expires_iso)
+            if (
+                expires_dt is not None
+                and expires_dt <= now_dt
+                and stale_owner_id
+                and stale_expires_iso
+            ):
+                stmt = (
+                    delete(ModelReport)
+                    .where(ModelReport.report_id == lock_id)
+                    .where(ModelReport.content["lease_owner_id"].as_string() == stale_owner_id)
+                    .where(ModelReport.content["expires_at_utc"].as_string() == stale_expires_iso)
+                )
+                self.db.execute(stmt)
+                self.db.commit()
+                lock_row = None
+
+        fresh_lock = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == lock_id)
+            .populate_existing()
+            .first()
+        )
+        if fresh_lock is not None:
+            exp = self._parse_iso_utc((fresh_lock.content or {}).get("expires_at_utc"))
+            if exp is not None and exp > now_dt:
+                return fresh_lock
+        return None
+
+    def _raise_m1_in_flight_from_lock(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        payload_hash: str,
+        idempotency_key: Optional[str],
+        lock_row: ModelReport,
+    ) -> None:
+        lock_content = lock_row.content or {}
+        in_flight_hash = lock_content.get("payload_hash")
+        in_flight_idem_key = lock_content.get("idempotency_key")
+        if (
+            idempotency_key
+            and in_flight_idem_key
+            and idempotency_key == in_flight_idem_key
+            and in_flight_hash
+            and in_flight_hash != payload_hash
+        ):
+            raise ConsiliumIdempotencyKeyConflictError(
+                f"Idempotency-Key '{idempotency_key}' is already in-flight for cycle '{cycle_id}' "
+                "with a different questionnaire payload_hash.",
+                cycle_id=cycle_id,
+                idempotency_key=idempotency_key,
+                expected_payload_hash=in_flight_hash,
+                actual_payload_hash=payload_hash,
+            )
+        expires_iso = lock_content.get("expires_at_utc")
+        target_ver = lock_content.get("target_version")
+        raise ConsiliumM1InFlightError(
+            f"Anamnesis M1 intake for cycle '{cycle_id}' is currently in progress "
+            f"(m1_in_flight, lease active until {expires_iso}).",
+            cycle_id=cycle_id,
+            patient_id=patient_id or lock_content.get("patient_id"),
+            payload_hash=payload_hash,
+            in_flight_payload_hash=in_flight_hash,
+            target_version=int(target_ver) if isinstance(target_ver, int) else None,
+            expires_at_utc=expires_iso,
+        )
+
+    def _acquire_m1_cross_process_lease(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        payload_hash: str,
+        target_version: int,
+        idempotency_key: Optional[str] = None,
+    ) -> str:
+        """
+        Atomically acquires the SQLite execution lease `lock_m1_{cycle_id}` in `model_reports`.
+        Stores strictly non-medical operational metadata (no raw answers or PHI).
+        Commits immediately so no SQLite write transaction is held during the Gemini call.
+        """
+        active_lock = self.get_active_m1_in_flight_lock(cycle_id)
+        if active_lock is not None:
+            self._raise_m1_in_flight_from_lock(
+                cycle_id=cycle_id,
+                patient_id=patient_id,
+                payload_hash=payload_hash,
+                idempotency_key=idempotency_key,
+                lock_row=active_lock,
+            )
+
+        now_dt = self._now_utc()
+        m1_ttl = min(self.lease_ttl_seconds, ANAMNESIS_M1_LOCK_TTL_SECONDS)
+        expires_dt = now_dt + timedelta(seconds=m1_ttl)
+        lock_id = self._m1_lock_report_id(cycle_id)
+        lease_owner_id = f"lease_m1_{uuid.uuid4().hex}"
+
+        try:
+            lock_report = ModelReport(
+                report_id=lock_id,
+                cycle_id=cycle_id,
+                sprint_id=None,
+                session_id=None,
+                model="aegis-concurrency-guard",
+                report_type=ANAMNESIS_M1_IN_FLIGHT_LOCK_REPORT_TYPE,
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                version=1,
+                content={
+                    "lease_owner_id": lease_owner_id,
+                    "operation": "anamnesis_m1",
+                    "patient_id": patient_id,
+                    "cycle_id": cycle_id,
+                    "payload_hash": payload_hash,
+                    "idempotency_key": idempotency_key,
+                    "target_version": int(target_version),
+                    "acquired_at_utc": now_dt.isoformat(),
+                    "renewed_at_utc": now_dt.isoformat(),
+                    "expires_at_utc": expires_dt.isoformat(),
+                    "renewal_count": 0,
+                },
+                created_at=now_dt,
+            )
+            self.db.add(lock_report)
+            self.db.commit()
+            return lease_owner_id
+        except IntegrityError as exc:
+            self.db.rollback()
+            active_lock = self.get_active_m1_in_flight_lock(cycle_id)
+            if active_lock is not None:
+                self._raise_m1_in_flight_from_lock(
+                    cycle_id=cycle_id,
+                    patient_id=patient_id,
+                    payload_hash=payload_hash,
+                    idempotency_key=idempotency_key,
+                    lock_row=active_lock,
+                )
+            raise ConsiliumM1InFlightError(
+                f"Anamnesis M1 intake for cycle '{cycle_id}' is currently in progress (m1_in_flight).",
+                cycle_id=cycle_id,
+                patient_id=patient_id,
+                payload_hash=payload_hash,
+                target_version=target_version,
+            ) from exc
+        except OperationalError as exc:
+            self.db.rollback()
+            try:
+                active_lock = self.get_active_m1_in_flight_lock(cycle_id)
+            except Exception:
+                active_lock = None
+            if active_lock is not None:
+                self._raise_m1_in_flight_from_lock(
+                    cycle_id=cycle_id,
+                    patient_id=patient_id,
+                    payload_hash=payload_hash,
+                    idempotency_key=idempotency_key,
+                    lock_row=active_lock,
+                )
+            raise ConsiliumConcurrencyConflictError(
+                f"Concurrent intake transaction conflict for cycle '{cycle_id}': {exc}"
+            ) from exc
+
+    def _renew_m1_cross_process_lease(
+        self, cycle_id: str, lease_owner_id: str, db: Optional[Session] = None
+    ) -> None:
+        target_db = db or self.db
+        lock_id = self._m1_lock_report_id(cycle_id)
+        lock_row = (
+            target_db.query(ModelReport)
+            .filter(ModelReport.report_id == lock_id)
+            .populate_existing()
+            .first()
+        )
+        lock_content = dict(lock_row.content or {}) if lock_row is not None else {}
+        if lock_row is None or lock_content.get("lease_owner_id") != lease_owner_id:
+            raise ConsiliumConcurrencyConflictError(
+                f"Anamnesis M1 lease '{lease_owner_id}' for cycle '{cycle_id}' is no longer "
+                "owned by this worker; aborting stale M1 execution."
+            )
+
+        now_dt = self._now_utc()
+        m1_ttl = min(self.lease_ttl_seconds, ANAMNESIS_M1_LOCK_TTL_SECONDS)
+        new_expires_dt = now_dt + timedelta(seconds=m1_ttl)
+        updated_content = dict(lock_content)
+        updated_content["renewed_at_utc"] = now_dt.isoformat()
+        updated_content["expires_at_utc"] = new_expires_dt.isoformat()
+        updated_content["renewal_count"] = int(updated_content.get("renewal_count", 0)) + 1
+
+        stmt = (
+            update(ModelReport)
+            .where(ModelReport.report_id == lock_id)
+            .where(ModelReport.content["lease_owner_id"].as_string() == lease_owner_id)
+            .values(content=updated_content, version=ModelReport.version + 1)
+        )
+        res = target_db.execute(stmt)
+        if res.rowcount != 1:
+            target_db.rollback()
+            raise ConsiliumConcurrencyConflictError(
+                f"Anamnesis M1 lease '{lease_owner_id}' for cycle '{cycle_id}' was lost "
+                f"(expected 1 lock row renewed, got {res.rowcount}); aborting stale M1 execution."
+            )
+        target_db.commit()
+
+    async def _execute_m1_with_lease_renewal(
+        self,
+        cycle_id: str,
+        lease_owner_id: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        stop_event = asyncio.Event()
+        heartbeat_error: List[Exception] = []
+        engine = self.db.get_bind()
+
+        call_task = asyncio.create_task(coro_factory())
+
+        async def _heartbeat() -> None:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self.lease_heartbeat_interval_seconds,
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    if not stop_event.is_set():
+                        try:
+                            with Session(bind=engine, autocommit=False, autoflush=False) as hb_session:
+                                self._renew_m1_cross_process_lease(
+                                    cycle_id, lease_owner_id, db=hb_session
+                                )
+                        except Exception as exc:
+                            heartbeat_error.append(exc)
+                            call_task.cancel()
+                            break
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            try:
+                result = await call_task
+            except asyncio.CancelledError:
+                if heartbeat_error:
+                    raise heartbeat_error[0]
+                raise
+        finally:
+            stop_event.set()
+            await hb_task
+
+        if heartbeat_error:
+            raise heartbeat_error[0]
+
+        return result
+
+    def _verify_and_delete_m1_cross_process_lease_uncommitted(
+        self, cycle_id: str, lease_owner_id: str
+    ) -> None:
+        """
+        Fencing check before final atomic persistence of M1 reports:
+        verifies and deletes `lock_m1_{cycle_id}` in the uncommitted transaction matching `lease_owner_id`.
+        If rowcount != 1, the lease expired and was lost or superseded; raises ConsiliumConcurrencyConflictError
+        to prevent a stale worker from overwriting a newer owner's result.
+        """
+        lock_id = self._m1_lock_report_id(cycle_id)
+        stmt = (
+            delete(ModelReport)
+            .where(ModelReport.report_id == lock_id)
+            .where(ModelReport.content["lease_owner_id"].as_string() == lease_owner_id)
+        )
+        res = self.db.execute(stmt)
+        if res.rowcount != 1:
+            raise ConsiliumConcurrencyConflictError(
+                f"Cannot commit Anamnesis M1 for cycle '{cycle_id}': "
+                f"execution lease '{lease_owner_id}' was lost or superseded by another owner."
+            )
+
+    def _release_m1_cross_process_lease_safe(
+        self, cycle_id: str, lease_owner_id: str
+    ) -> None:
+        try:
+            lock_id = self._m1_lock_report_id(cycle_id)
+            stmt = (
+                delete(ModelReport)
+                .where(ModelReport.report_id == lock_id)
+                .where(ModelReport.content["lease_owner_id"].as_string() == lease_owner_id)
+            )
+            with Session(bind=self.db.get_bind(), autocommit=False, autoflush=False) as safe_session:
+                safe_session.execute(stmt)
+                safe_session.commit()
+        except Exception:
+            pass
+
+    def _check_idempotency_key_history_for_cycle(
+        self,
+        *,
+        cycle_id: str,
+        idempotency_key: Optional[str],
+        payload_hash: str,
+    ) -> None:
+        if not idempotency_key:
+            return
+        raw_reports = (
+            self.db.query(ModelReport)
+            .filter(
+                ModelReport.cycle_id == cycle_id,
+                ModelReport.report_type == RAW_USER_ANAMNESIS_REPORT_TYPE,
+                ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+            )
+            .order_by(ModelReport.version.desc())
+            .populate_existing()
+            .all()
+        )
+        for rep in raw_reports:
+            if not isinstance(rep.content, dict):
+                continue
+            rep_key = rep.content.get("idempotency_key")
+            if rep_key and rep_key == idempotency_key:
+                rep_hash = self._extract_raw_report_payload_hash(rep)
+                if rep_hash and rep_hash != payload_hash:
+                    raise ConsiliumIdempotencyKeyConflictError(
+                        f"Idempotency-Key '{idempotency_key}' was already used for cycle '{cycle_id}' "
+                        "with different questionnaire answers.",
+                        cycle_id=cycle_id,
+                        idempotency_key=idempotency_key,
+                        expected_payload_hash=rep_hash,
+                        actual_payload_hash=payload_hash,
+                    )
 
     async def process_anamnesis_intake(
         self,
         cycle_id: str,
         answers: AnamnesisQuestionnaireAnswers,
+        idempotency_key: Optional[str] = None,
     ) -> AnamnesisIntakeClientResponse:
         """
-        Processes raw questionnaire answers from the client:
-        1. Validates that the medical cycle exists.
-        2. Strictly blocks modification if Primary Consilium has already concluded for this cycle.
-        3. Idempotently returns existing version if identical answers are resubmitted.
-        4. Reconstructs blind Anamnesis M1 context deterministically on the server.
-        5. Invokes Gemini Flash (GeminiModelRole.FLASH) as the Anamnesis M1 agent.
-        6. Atomically persists:
-           - raw_user_anamnesis (server_only, raw answers)
-           - preparatory_anamnesis_m1 (server_only, verified M1 output, agent_role=anamnesis_m1)
-        7. Returns safe client response with only service-level confirmation metadata.
+        Processes raw questionnaire answers from the client with cross-process SQLite lease,
+        canonical SHA-256 payload_hash verification, and strict in-flight conflict detection:
+        1. Validates that the medical cycle exists and is not archived/completed.
+        2. Validates optional client Idempotency-Key and checks for key-reuse payload mismatch.
+        3. Idempotently returns existing version (`idempotent_replay=True`, 0 Gemini calls) if
+           the latest committed M1 for `cycle_id` already has the exact same `payload_hash`
+           (including for prepared Neo cycles before Primary Consilium lock).
+        4. Rejects modification (`ConsiliumAnamnesisLockedError`) if Primary Consilium (or
+           prepared/activated Neo Consilium with changed answers) has already concluded.
+        5. Acquires an atomic cross-process SQLite lease (`lock_m1_{cycle_id}`) and commits it
+           BEFORE invoking Gemini Flash (M1). Any concurrent request while M1 is in-flight
+           immediately receives `ConsiliumM1InFlightError` (`HTTP 409`, `code="m1_in_flight"`)
+           with 0 duplicate Gemini calls.
+        6. Renews the lease via background heartbeat during Gemini I/O and performs an
+           uncommitted fencing DELETE (`WHERE lease_owner_id = :owner`) in the final commit
+           transaction alongside `raw_user_anamnesis` and `preparatory_anamnesis_m1`.
         """
-        if not self.cycle_repo.get(cycle_id):
+        cycle = self.cycle_repo.get_fresh(cycle_id)
+        if not cycle:
             raise ConsiliumCycleNotFoundError(f"Medical cycle '{cycle_id}' not found.")
 
-        # 1. Reject any alteration of baseline preparatory anamnesis if Primary Consilium was already executed
+        if cycle.status == "completed":
+            raise ConsiliumAnamnesisLockedError(
+                f"Medical cycle '{cycle_id}' is already completed and archived; "
+                "anamnesis intake cannot modify a historical cycle."
+            )
+
+        clean_idempotency_key = self._normalize_idempotency_key(
+            idempotency_key,
+            cycle_id=cycle_id,
+        )
+        payload_hash = compute_canonical_m1_payload_hash(answers)
+
+        # 1. Reject alteration of baseline preparatory anamnesis if Primary Consilium was already executed
         if self.is_primary_consilium_completed(cycle_id):
             raise ConsiliumAnamnesisLockedError(
                 f"Anamnesis baseline snapshot cannot be modified: Primary Consilium has already "
                 f"been executed and published for cycle '{cycle_id}'."
             )
 
-        lock = self._get_intake_lock(cycle_id)
-        async with lock:
-            # Re-check completion under lock
+        gate_lock = self._get_intake_lock(cycle_id)
+        async with gate_lock:
             if self.is_primary_consilium_completed(cycle_id):
                 raise ConsiliumAnamnesisLockedError(
                     f"Anamnesis baseline snapshot cannot be modified: Primary Consilium has already "
                     f"been executed and published for cycle '{cycle_id}'."
                 )
 
+            # Check if client reused an Idempotency-Key with different answers on this cycle
+            self._check_idempotency_key_history_for_cycle(
+                cycle_id=cycle_id,
+                idempotency_key=clean_idempotency_key,
+                payload_hash=payload_hash,
+            )
+
             # 2. Check for duplicate/identical submission within this cycle (idempotency)
             latest_raw = self.get_latest_raw_anamnesis(cycle_id)
-            if (
-                latest_raw
-                and isinstance(latest_raw.content, dict)
-                and latest_raw.content.get("answers") == answers.model_dump()
-            ):
-                m1_reports = self.report_repo.list_server_only(
-                    cycle_id=cycle_id,
-                    report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
-                )
-                if m1_reports:
+            latest_hash = self._extract_raw_report_payload_hash(latest_raw)
+            if latest_raw is not None and latest_hash == payload_hash:
+                m1_report = self.get_latest_m1_report(cycle_id)
+                if m1_report is not None:
                     return AnamnesisIntakeClientResponse(
                         cycle_id=cycle_id,
                         status="processed",
-                        intake_version=m1_reports[0].version,
+                        intake_version=m1_report.version,
                         created_at_utc=(
-                            m1_reports[0].created_at.isoformat()
-                            if m1_reports[0].created_at
-                            else datetime.now(timezone.utc).isoformat()
+                            m1_report.created_at.isoformat()
+                            if m1_report.created_at
+                            else self._now_utc().isoformat()
                         ),
+                        payload_hash=payload_hash,
+                        idempotent_replay=True,
                     )
+
+            # If Neo Consilium (10-model cascade) was already prepared/activated and answers changed, lock M1
+            if self.is_neo_consilium_prepared(cycle_id) or self.is_neo_consilium_activated(cycle_id):
+                raise ConsiliumAnamnesisLockedError(
+                    f"Anamnesis baseline snapshot cannot be modified: Neo Consilium has already "
+                    f"been prepared for reassessment cycle '{cycle_id}'."
+                )
 
             base_version = latest_raw.version if latest_raw is not None else 0
             target_version = base_version + 1
 
-            # 3. Reconstruct blind M1 context deterministically on server from allowlisted answers
+            # 3. Acquire cross-process SQLite lease BEFORE calling Gemini (raises ConsiliumM1InFlightError if busy)
+            lease_owner_id = self._acquire_m1_cross_process_lease(
+                cycle_id=cycle_id,
+                patient_id=cycle.patient_id,
+                payload_hash=payload_hash,
+                target_version=target_version,
+                idempotency_key=clean_idempotency_key,
+            )
+
+            # Double-check after lease acquisition in case a prior owner committed right before lease check
+            post_lock_raw = self.get_latest_raw_anamnesis(cycle_id)
+            post_lock_hash = self._extract_raw_report_payload_hash(post_lock_raw)
+            if post_lock_raw is not None and post_lock_hash == payload_hash:
+                m1_report = self.get_latest_m1_report(cycle_id)
+                if m1_report is not None:
+                    self._release_m1_cross_process_lease_safe(cycle_id, lease_owner_id)
+                    return AnamnesisIntakeClientResponse(
+                        cycle_id=cycle_id,
+                        status="processed",
+                        intake_version=m1_report.version,
+                        created_at_utc=(
+                            m1_report.created_at.isoformat()
+                            if m1_report.created_at
+                            else self._now_utc().isoformat()
+                        ),
+                        payload_hash=payload_hash,
+                        idempotent_replay=True,
+                    )
+            if post_lock_raw is not None and post_lock_raw.version != base_version:
+                base_version = post_lock_raw.version
+                target_version = base_version + 1
+
+        # 4. Reconstruct blind M1 context and invoke Gemini Flash outside the in-process gate lock
+        # so concurrent requests immediately observe the SQLite lease and fail fast with 409 m1_in_flight.
+        try:
             blind_context = build_anamnesis_m1_context_from_answers(answers)
             prompt = build_anamnesis_prompt(blind_context)
 
-            # 4. Invoke Gemini Flash (M1)
-            parsed: AnamnesisModelOutput = await self.gateway.generate_structured(
-                prompt=prompt,
-                response_schema=AnamnesisModelOutput,
-                model=GeminiModelRole.FLASH,
-            )
+            with audit_scope(
+                patient_id=cycle.patient_id or "unassigned_patient",
+                cycle_id=cycle_id,
+                stage="preparatory_anamnesis_m1",
+            ):
+                parsed: AnamnesisModelOutput = await self._execute_m1_with_lease_renewal(
+                    cycle_id=cycle_id,
+                    lease_owner_id=lease_owner_id,
+                    coro_factory=lambda: self.gateway.generate_structured(
+                        prompt=prompt,
+                        response_schema=AnamnesisModelOutput,
+                        model=GeminiModelRole.FLASH,
+                    ),
+                )
+        except Exception:
+            self._release_m1_cross_process_lease_safe(cycle_id, lease_owner_id)
+            raise
 
-            # 5. Atomic database transaction with cross-process concurrency recovery
+        # 5. Atomic database transaction with lease fencing verification
+        async with gate_lock:
             raw_version = target_version
             prefix_raw = f"rep_{cycle_id}_{RAW_USER_ANAMNESIS_REPORT_TYPE}_v{raw_version}"
-            raw_id = prefix_raw if len(prefix_raw) <= 64 else f"rep_{raw_version}_{RAW_USER_ANAMNESIS_REPORT_TYPE}_{cycle_id}"[:64]
+            raw_id = (
+                prefix_raw
+                if len(prefix_raw) <= 64
+                else f"rep_{raw_version}_{RAW_USER_ANAMNESIS_REPORT_TYPE}_{cycle_id}"[:64]
+            )
             prefix_m1 = f"rep_{cycle_id}_{PREPARATORY_ANAMNESIS_REPORT_TYPE}_v{raw_version}"
-            m1_id = prefix_m1 if len(prefix_m1) <= 64 else f"rep_{raw_version}_{PREPARATORY_ANAMNESIS_REPORT_TYPE}_{cycle_id}"[:64]
+            m1_id = (
+                prefix_m1
+                if len(prefix_m1) <= 64
+                else f"rep_{raw_version}_{PREPARATORY_ANAMNESIS_REPORT_TYPE}_{cycle_id}"[:64]
+            )
 
             try:
+                if self.is_primary_consilium_completed(cycle_id):
+                    self._release_m1_cross_process_lease_safe(cycle_id, lease_owner_id)
+                    raise ConsiliumAnamnesisLockedError(
+                        f"Anamnesis baseline snapshot cannot be modified: Primary Consilium has already "
+                        f"been executed and published for cycle '{cycle_id}'."
+                    )
+
+                self._verify_and_delete_m1_cross_process_lease_uncommitted(
+                    cycle_id, lease_owner_id
+                )
+
+                raw_content: Dict[str, Any] = {
+                    "answers": answers.model_dump(),
+                    "payload_hash": payload_hash,
+                    "lease_owner_id": lease_owner_id,
+                    "source": "client_intake_questionnaire",
+                }
+                if clean_idempotency_key:
+                    raw_content["idempotency_key"] = clean_idempotency_key
+
                 self.report_repo.create(
                     report_id=raw_id,
                     cycle_id=cycle_id,
                     model="client-anamnesis-intake",
                     report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
-                    content={
-                        "answers": answers.model_dump(),
-                        "source": "client_intake_questionnaire",
-                    },
+                    content=raw_content,
                     version=raw_version,
                     commit=False,
                 )
@@ -749,31 +1359,12 @@ class PrimaryConsiliumService:
 
                 self.db.commit()
                 self.db.refresh(m1_report)
+            except ConsiliumAnamnesisLockedError:
+                self.db.rollback()
+                raise
             except Exception as exc:
                 self.db.rollback()
-                # Cross-process idempotency check: if another process committed identical answers concurrently
-                concurrent_raw = self.get_latest_raw_anamnesis(cycle_id)
-                if (
-                    concurrent_raw
-                    and isinstance(concurrent_raw.content, dict)
-                    and concurrent_raw.content.get("answers") == answers.model_dump()
-                ):
-                    m1_reports = self.report_repo.list_server_only(
-                        cycle_id=cycle_id,
-                        report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
-                    )
-                    if m1_reports:
-                        return AnamnesisIntakeClientResponse(
-                            cycle_id=cycle_id,
-                            status="processed",
-                            intake_version=m1_reports[0].version,
-                            created_at_utc=(
-                                m1_reports[0].created_at.isoformat()
-                                if m1_reports[0].created_at
-                                else datetime.now(timezone.utc).isoformat()
-                            ),
-                        )
-                # If answers are different or transaction failed, NEVER return false success
+                self._release_m1_cross_process_lease_safe(cycle_id, lease_owner_id)
                 raise ConsiliumConcurrencyConflictError(
                     f"Concurrent intake transaction conflict for cycle '{cycle_id}': {exc}"
                 ) from exc
@@ -781,7 +1372,7 @@ class PrimaryConsiliumService:
             created_at_utc = (
                 m1_report.created_at.isoformat()
                 if m1_report.created_at
-                else datetime.now(timezone.utc).isoformat()
+                else self._now_utc().isoformat()
             )
 
             return AnamnesisIntakeClientResponse(
@@ -789,6 +1380,8 @@ class PrimaryConsiliumService:
                 status="processed",
                 intake_version=m1_report.version,
                 created_at_utc=created_at_utc,
+                payload_hash=payload_hash,
+                idempotent_replay=False,
             )
 
     # ==========================================================================

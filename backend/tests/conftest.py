@@ -20,6 +20,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.base import Base
 from app.main import app
+from app.security.orm_encryption import reset_encryption_service_cache
 
 # In-memory SQLite for isolated test runs
 TEST_DATABASE_URL = "sqlite:///:memory:"
@@ -83,6 +84,12 @@ def configure_test_settings():
     original_db_url = settings.database_url
     original_backup_dir = settings.backup_dir
     original_gemini_api_key = settings.gemini_api_key
+    original_data_encryption_keys = settings.data_encryption_keys
+    original_active_encryption_kid = settings.active_encryption_kid
+    original_require_data_encryption = settings.require_data_encryption
+    original_allow_plaintext_legacy_read = settings.allow_plaintext_legacy_read
+    original_blind_index_keys = settings.blind_index_keys
+    original_active_blind_index_kid = settings.active_blind_index_kid
     original_state_engine = getattr(app.state, "engine", None)
     original_state_backup_dir = getattr(app.state, "backup_dir", None)
     original_env_vars = {
@@ -93,6 +100,12 @@ def configure_test_settings():
             "AEGIS_BACKUP_DIR",
             "AEGIS_API_SECRET",
             "GEMINI_API_KEY",
+            "AEGIS_DATA_ENCRYPTION_KEYS",
+            "AEGIS_ACTIVE_ENCRYPTION_KID",
+            "AEGIS_REQUIRE_DATA_ENCRYPTION",
+            "AEGIS_ALLOW_PLAINTEXT_LEGACY_READ",
+            "AEGIS_BLIND_INDEX_KEYS",
+            "AEGIS_ACTIVE_BLIND_INDEX_KID",
         )
     }
 
@@ -100,7 +113,23 @@ def configure_test_settings():
     settings.env = "testing"
     settings.database_url = TEST_DATABASE_URL
     settings.gemini_api_key = ""
-    os.environ.pop("GEMINI_API_KEY", None)
+    settings.data_encryption_keys = ""
+    settings.active_encryption_kid = ""
+    settings.require_data_encryption = False
+    settings.allow_plaintext_legacy_read = False
+    settings.blind_index_keys = ""
+    settings.active_blind_index_kid = ""
+    for env_key in (
+        "GEMINI_API_KEY",
+        "AEGIS_DATA_ENCRYPTION_KEYS",
+        "AEGIS_ACTIVE_ENCRYPTION_KID",
+        "AEGIS_REQUIRE_DATA_ENCRYPTION",
+        "AEGIS_ALLOW_PLAINTEXT_LEGACY_READ",
+        "AEGIS_BLIND_INDEX_KEYS",
+        "AEGIS_ACTIVE_BLIND_INDEX_KID",
+    ):
+        os.environ.pop(env_key, None)
+    reset_encryption_service_cache()
     app.state.engine = test_engine
 
     try:
@@ -111,6 +140,13 @@ def configure_test_settings():
         settings.database_url = original_db_url
         settings.backup_dir = original_backup_dir
         settings.gemini_api_key = original_gemini_api_key
+        settings.data_encryption_keys = original_data_encryption_keys
+        settings.active_encryption_kid = original_active_encryption_kid
+        settings.require_data_encryption = original_require_data_encryption
+        settings.allow_plaintext_legacy_read = original_allow_plaintext_legacy_read
+        settings.blind_index_keys = original_blind_index_keys
+        settings.active_blind_index_kid = original_active_blind_index_kid
+        reset_encryption_service_cache()
         app.state.engine = original_state_engine
         if original_state_backup_dir is not None:
             app.state.backup_dir = original_state_backup_dir

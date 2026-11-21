@@ -7,17 +7,42 @@ from typing import Any, Dict, Generator, List, Optional, Union
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import sessionmaker, Session
-from app.config import settings
+from app.config import (
+    BACKEND_ROOT,
+    CANONICAL_PRIMARY_VAULT_PATH,
+    resolve_database_url,
+    settings,
+)
 from app.models.base import Base
 from app.services.backup_service import create_sqlite_backup, get_sqlite_path
 
 logger = logging.getLogger("aegis.database")
 
-_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+_BACKEND_ROOT = BACKEND_ROOT
 _PROTECTED_PRIMARY_VAULT_PATHS = frozenset({
-    (_BACKEND_ROOT / "aegis_private_vault.db").resolve(),
+    CANONICAL_PRIMARY_VAULT_PATH,
     (_BACKEND_ROOT / "data" / "local_pairing_test.db").resolve(),
+    (_BACKEND_ROOT.parent / "aegis_private_vault.db").resolve(),
 })
+
+
+def get_engine_sqlite_path(target_engine: Optional[Engine]) -> Optional[Path]:
+    """
+    Resolves the canonical filesystem Path for a file-based SQLite SQLAlchemy Engine,
+    or returns None for in-memory (:memory:) or non-SQLite engines.
+    Relative SQLite paths are always resolved relative to `_BACKEND_ROOT`, never `os.getcwd()`.
+    """
+    if target_engine is None:
+        return None
+    url_str = target_engine.url.render_as_string(hide_password=False)
+    if ":memory:" in url_str or target_engine.url.database in (None, ":memory:"):
+        return None
+    db_path = get_sqlite_path(url_str)
+    if db_path is not None:
+        return db_path
+    if target_engine.url.database:
+        return get_sqlite_path(f"sqlite:///{target_engine.url.database}")
+    return None
 
 
 def is_test_execution_context() -> bool:
@@ -36,16 +61,7 @@ def is_protected_primary_vault_engine(target_engine: Optional[Engine]) -> bool:
     Returns True when the SQLAlchemy engine points to one of the protected primary
     local SQLite database files (rather than :memory: or an isolated temp DB).
     """
-    if target_engine is None:
-        return False
-    url_str = str(target_engine.url)
-    if ":memory:" in url_str or target_engine.url.database in (None, ":memory:"):
-        return False
-    db_path = (
-        Path(target_engine.url.database).resolve()
-        if target_engine.url.database
-        else get_sqlite_path(url_str)
-    )
+    db_path = get_engine_sqlite_path(target_engine)
     return db_path is not None and db_path.resolve() in _PROTECTED_PRIMARY_VAULT_PATHS
 
 
@@ -80,7 +96,7 @@ if settings.database_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
 
 engine = create_engine(
-    settings.database_url,
+    resolve_database_url(settings.database_url),
     connect_args=connect_args,
     pool_pre_ping=True,
 )
@@ -115,15 +131,12 @@ def init_db(
       never masking migration errors with create_all().
     """
     target_engine = db_engine if db_engine is not None else engine
-    url_str = str(target_engine.url)
+    url_str = target_engine.url.render_as_string(hide_password=False)
     if ":memory:" in url_str or target_engine.url.database in (None, ":memory:"):
         Base.metadata.create_all(bind=target_engine)
         return None
 
-    if target_engine.url.database:
-        db_path: Optional[Path] = Path(target_engine.url.database).resolve()
-    else:
-        db_path = get_sqlite_path(url_str)
+    db_path = get_engine_sqlite_path(target_engine)
 
     assert_safe_migration_target(db_path)
 

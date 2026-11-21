@@ -1,17 +1,28 @@
 // lib/widgets/debug_time_panel.dart
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/time_service.dart';
 
 class DebugTimePanel extends StatelessWidget {
-  const DebugTimePanel({super.key});
+  @visibleForTesting
+  final bool? debugToolsEnabledOverride;
+
+  const DebugTimePanel({super.key, this.debugToolsEnabledOverride});
+
+  bool get _isDebugEnabled => kDebugMode && (debugToolsEnabledOverride ?? true);
 
   @override
   Widget build(BuildContext context) {
+    if (!_isDebugEnabled) {
+      return const SizedBox.shrink();
+    }
+
     final timeService = context.watch<TimeService>();
 
     return Column(
+      key: const Key('debug_time_panel_root'),
       mainAxisSize: MainAxisSize.min,
       children: [
         // 🕒 LARGE TIME INDICATOR WITH TICKING SECONDS
@@ -49,11 +60,11 @@ class DebugTimePanel extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
-            Expanded(child: _buildBtn("+10m", () => timeService.fastForward(const Duration(minutes: 10)))),
+            Expanded(child: _buildBtn("+10m", () { if (_isDebugEnabled) timeService.fastForward(const Duration(minutes: 10)); })),
             const SizedBox(width: 8),
-            Expanded(child: _buildBtn("+1m", () => timeService.fastForward(const Duration(minutes: 1)))),
+            Expanded(child: _buildBtn("+1m", () { if (_isDebugEnabled) timeService.fastForward(const Duration(minutes: 1)); })),
             const SizedBox(width: 8),
-            Expanded(child: _buildBtn("+30m", () => timeService.fastForward(const Duration(minutes: 30)))),
+            Expanded(child: _buildBtn("+30m", () { if (_isDebugEnabled) timeService.fastForward(const Duration(minutes: 30)); })),
           ],
         ),
 
@@ -63,11 +74,11 @@ class DebugTimePanel extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
-            Expanded(child: _buildBtn("+1h", () => timeService.fastForward(const Duration(hours: 1)))),
+            Expanded(child: _buildBtn("+1h", () { if (_isDebugEnabled) timeService.fastForward(const Duration(hours: 1)); })),
             const SizedBox(width: 8),
-            Expanded(child: _buildBtn("+4h", () => timeService.fastForward(const Duration(hours: 4)))),
+            Expanded(child: _buildBtn("+4h", () { if (_isDebugEnabled) timeService.fastForward(const Duration(hours: 4)); })),
             const SizedBox(width: 8),
-            Expanded(child: _buildBtn("+24h", () => timeService.fastForward(const Duration(hours: 24)))),
+            Expanded(child: _buildBtn("+24h", () { if (_isDebugEnabled) timeService.fastForward(const Duration(hours: 24)); })),
           ],
         ),
 
@@ -76,7 +87,7 @@ class DebugTimePanel extends StatelessWidget {
         // 🔄 RESET BUTTON
         SizedBox(
           width: double.infinity,
-          child: _buildResetBtn(() => timeService.resetToRealTime()),
+          child: _buildResetBtn(() { if (_isDebugEnabled) timeService.resetToRealTime(); }),
         ),
       ],
     );

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/api/aegis_api_client.dart';
+import '../services/auth/auth_session_manager.dart';
 import '../services/vault_service.dart';
 
 class LabManualEditModal extends StatefulWidget {
@@ -9,6 +10,8 @@ class LabManualEditModal extends StatefulWidget {
   final String initialValue;
   final String? initialUnit;
   final String? initialDate;
+  final String? observationId;
+  final String? studyId;
 
   const LabManualEditModal({
     super.key,
@@ -17,6 +20,8 @@ class LabManualEditModal extends StatefulWidget {
     required this.initialValue,
     this.initialUnit,
     this.initialDate,
+    this.observationId,
+    this.studyId,
   });
 
   static Future<bool?> show(
@@ -26,6 +31,8 @@ class LabManualEditModal extends StatefulWidget {
     required String initialValue,
     String? initialUnit,
     String? initialDate,
+    String? observationId,
+    String? studyId,
   }) {
     return showDialog<bool>(
       context: context,
@@ -35,6 +42,8 @@ class LabManualEditModal extends StatefulWidget {
         initialValue: initialValue,
         initialUnit: initialUnit,
         initialDate: initialDate,
+        observationId: observationId,
+        studyId: studyId,
       ),
     );
   }
@@ -66,7 +75,55 @@ class _LabManualEditModalState extends State<LabManualEditModal> {
     super.dispose();
   }
 
+  VaultService? _tryReadVault() {
+    try {
+      return Provider.of<VaultService?>(context, listen: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  AuthSessionManager? _tryReadAuthManager() {
+    try {
+      return Provider.of<AuthSessionManager?>(context, listen: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  bool _isPatientFenceIntact({
+    required AuthSessionManager? authManager,
+    required VaultService? vault,
+    required String? capturedPatientId,
+    required int? capturedVaultEpoch,
+  }) {
+    if (authManager != null &&
+        capturedPatientId != null &&
+        authManager.confirmedAttributionPatientId != capturedPatientId) {
+      return false;
+    }
+    if (vault != null) {
+      if (capturedVaultEpoch != null && vault.sessionEpoch != capturedVaultEpoch) {
+        return false;
+      }
+      if (capturedPatientId != null &&
+          vault.activePatientId != null &&
+          vault.activePatientId != capturedPatientId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<void> _onApplyPressed() async {
+    final trimmedValue = _valueController.text.trim();
+    if (trimmedValue.isEmpty) {
+      setState(() {
+        _errorMessage = "Value cannot be empty.";
+      });
+      return;
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -90,10 +147,29 @@ class _LabManualEditModalState extends State<LabManualEditModal> {
       ),
     );
 
-    if (confirmed != true) {
+    if (confirmed != true || !mounted) {
       // Cancel does not save changes or trigger processing
       return;
     }
+
+    final client = context.read<AegisApiClient>();
+    final vault = _tryReadVault();
+    final authManager = _tryReadAuthManager();
+    final String? capturedPatientId =
+        authManager?.confirmedAttributionPatientId ?? vault?.activePatientId;
+    final int? capturedVaultEpoch = vault?.sessionEpoch;
+
+    final existingActive = vault?.activeLabMarkers[widget.markerKey];
+    final String? targetObsId =
+        (widget.observationId != null && widget.observationId!.trim().isNotEmpty)
+            ? widget.observationId!.trim()
+            : (existingActive != null && existingActive.observationId.trim().isNotEmpty
+                ? existingActive.observationId.trim()
+                : null);
+    final String? targetStudyId =
+        (widget.studyId != null && widget.studyId!.trim().isNotEmpty)
+            ? widget.studyId!.trim()
+            : existingActive?.studyId;
 
     setState(() {
       _isSaving = true;
@@ -101,20 +177,65 @@ class _LabManualEditModalState extends State<LabManualEditModal> {
     });
 
     try {
-      final client = context.read<AegisApiClient>();
-      final numVal = double.tryParse(_valueController.text.trim().replaceAll(',', '.'));
-      final mutations = [
-        {
-          'marker_key': widget.markerKey,
-          'display_name': widget.displayName,
-          'value': numVal ?? _valueController.text.trim(),
-          'unit': _unitController.text.trim().isEmpty ? null : _unitController.text.trim(),
-          'sample_date': _dateController.text.trim().isEmpty ? null : _dateController.text.trim(),
-          'is_user_corrected': true,
-        }
-      ];
+      final numVal = double.tryParse(trimmedValue.replaceAll(',', '.'));
+      final mutation = <String, dynamic>{
+        'marker_key': widget.markerKey,
+        'display_name': widget.displayName,
+        'value': numVal ?? trimmedValue,
+        'unit': _unitController.text.trim().isEmpty ? null : _unitController.text.trim(),
+        'sample_date': _dateController.text.trim().isEmpty ? null : _dateController.text.trim(),
+        'is_user_corrected': true,
+      };
+      if (targetObsId != null) {
+        mutation['event_type'] = 'correction';
+        mutation['supersedes_observation_id'] = targetObsId;
+        mutation['correction_reason'] = 'Manual user edit';
+      }
+      if (targetStudyId != null) {
+        mutation['study_id'] = targetStudyId;
+      }
 
-      await client.submitManualLabEdit(mutations: mutations);
+      // 1. Confirm server mutation (never re-runs OCR)
+      await client.submitManualLabEdit(mutations: [mutation]);
+
+      // 2. Fence against patient or session switch before refreshing ledger
+      if (!mounted) return;
+      if (!_isPatientFenceIntact(
+        authManager: authManager,
+        vault: vault,
+        capturedPatientId: capturedPatientId,
+        capturedVaultEpoch: capturedVaultEpoch,
+      )) {
+        Navigator.of(context).pop(false);
+        return;
+      }
+
+      // 3. Refresh authoritative server LabLedger snapshot and sync local Vault
+      final updatedLedger = await client.getLabLedgerState();
+
+      if (!mounted) return;
+      if (!_isPatientFenceIntact(
+        authManager: authManager,
+        vault: vault,
+        capturedPatientId: capturedPatientId,
+        capturedVaultEpoch: capturedVaultEpoch,
+      )) {
+        Navigator.of(context).pop(false);
+        return;
+      }
+
+      if (vault != null) {
+        final applied = vault.updateLabLedgerSnapshot(
+          updatedLedger,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedVaultEpoch,
+        );
+        if (!applied) {
+          Navigator.of(context).pop(false);
+          return;
+        }
+      }
+
       if (mounted) {
         Navigator.of(context).pop(true);
       }

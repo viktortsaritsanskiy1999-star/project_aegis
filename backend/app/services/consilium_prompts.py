@@ -173,23 +173,71 @@ def build_anamnesis_m1_context_from_answers(
                 system_folders["respiratory"]["respiratory_depression_risk"] = "Opioid respiratory depression risk"
                 system_folders["nervous"]["opioid_receptor_engagement"] = "Opioid exposure"
 
-    # 5. Sleep (endocrine, nervous)
+    # 5. Sleep (endocrine, nervous, respiratory, cvs)
     sleep = answers.sleep_quality
     system_folders["endocrine"]["circadian_desynchronosis"] = f"Circadian desynchronosis (Sleep quality: {sleep})"
-    if sleep in ("Бессонница", "Сбит режим", "Schedule off", "Insomnia"):
+    sleep_combined = " ".join(
+        filter(
+            None,
+            [
+                answers.sleep_quality,
+                answers.sleep_duration,
+                " ".join(answers.sleep_symptoms or []),
+                answers.sleep_schedule,
+                answers.sleep_schedule_notes,
+                answers.user_text_sleep,
+            ],
+        )
+    ).lower()
+    if sleep in ("Бессонница", "Сбит режим", "Schedule off", "Insomnia") or any(
+        s in sleep_combined
+        for s in (
+            "бессонница",
+            "сбит режим",
+            "schedule off",
+            "insomnia",
+            "difficulty falling asleep",
+            "frequent night awakenings",
+            "awakenings",
+            "fragmented",
+            "early morning awakening",
+        )
+    ):
         system_folders["nervous"]["glymphatic_clearance_disruption"] = True
+    if any(
+        s in sleep_combined
+        for s in (
+            "apnea",
+            "snoring",
+            "храп",
+            "апноэ",
+            "breathing pauses",
+            "остановки дыхания",
+        )
+    ):
+        system_folders["respiratory"]["sleep_apnea_risk"] = True
+        system_folders["cvs"]["nocturnal_hypoxemia_risk"] = True
 
-    # 6. Diet Types (gi_tract, kidneys, endocrine, cvs, musculoskeletal, immune)
-    diet_types = answers.diet_types.lower()
-    if any(s in diet_types for s in ("мясо", "meat", "diet_meat")):
+    # 6. Diet Types & Staples (gi_tract, kidneys, endocrine, cvs, musculoskeletal, immune)
+    diet_types = " ".join(
+        filter(
+            None,
+            [
+                answers.diet_types,
+                " ".join(answers.diet_staples or []),
+                answers.diet_custom_details,
+            ],
+        )
+    ).lower()
+    if any(s in diet_types for s in ("мясо", "meat", "diet_meat", "poultry", "птиц")):
         system_folders["gi_tract"]["protease_load"] = "High protease demand (meat diet)"
         system_folders["kidneys"]["nitrogen_waste_load"] = "Increased nitrogen waste load"
-    if any(s in diet_types for s in ("овощи", "vegetables", "diet_veg")):
+    if any(s in diet_types for s in ("овощи", "vegetables", "diet_veg", "greens", "зелень")):
         system_folders["gi_tract"]["microbiome_substrate"] = "Sufficient dietary fiber"
-    if any(s in diet_types for s in ("фастфуд", "fastfood", "diet_junk", "junk")):
+    if any(s in diet_types for s in ("фастфуд", "fastfood", "fast food", "diet_junk", "junk")):
         system_folders["endocrine"]["insulin_spike_risk"] = "High glycemic load index (fast food)"
         system_folders["cvs"]["endothelial_lipid_damage"] = "Atherogenic dietary profile (trans fats)"
-    if any(s in diet_types for s in ("рыба", "fish", "diet_fish")):
+    if any(s in diet_types for s in ("рыба", "fish", "diet_fish", "seafood", "морепродукт")):
         system_folders["cvs"]["omega3_cardioprotection"] = "Omega-3 protection active"
     if any(s in diet_types for s in ("молочн", "milk", "dairy", "diet_milk")):
         system_folders["gi_tract"]["lactase_check"] = "Consumption of lactose-containing products"
@@ -198,35 +246,65 @@ def build_anamnesis_m1_context_from_answers(
         system_folders["immune"]["leukopoiesis_deficiency_risk"] = True
         system_folders["cvs"]["hyperhomocysteinemia_endothelial_destruction"] = True
 
-    # 7. Diet Habits (endocrine, cvs, kidneys, nervous, gi_tract)
-    diet_habits = f"{answers.diet_habits} {answers.user_text_diet_habits or ''}".lower()
-    if any(s in diet_habits for s in ("сладкое", "sugar", "hab_sugar")):
+    # 7. Diet Habits, Occasional Foods & Hydration (endocrine, cvs, kidneys, nervous, gi_tract)
+    diet_habits = " ".join(
+        filter(
+            None,
+            [
+                answers.diet_habits,
+                " ".join(answers.diet_occasional_foods or []),
+                answers.user_text_diet_habits,
+                " ".join(answers.drinks_types or []),
+                " ".join(answers.drinks_coffee_types or []),
+                answers.drinks_coffee_frequency,
+                answers.drinks_caffeine_frequency,
+                answers.user_text_drinks,
+            ],
+        )
+    ).lower()
+    if any(s in diet_habits for s in ("фастфуд", "fastfood", "fast food", "fried")):
+        system_folders["endocrine"]["insulin_spike_risk"] = "High glycemic load index (fast food)"
+        system_folders["cvs"]["endothelial_lipid_damage"] = "Atherogenic dietary profile (trans fats)"
+    if any(s in diet_habits for s in ("сладкое", "sugar", "hab_sugar", "sweet", "dessert", "sugary", "soda")):
         system_folders["endocrine"]["carb_metabolism_glycation"] = "Excess simple carbohydrates (glycation risk)"
-    if any(s in diet_habits for s in ("солен", "salt", "hab_salt")):
+    if any(s in diet_habits for s in ("солен", "salt", "hab_salt", "salty", "chips")):
         system_folders["cvs"]["volemic_hypertension_load"] = "Sodium-dependent volemic load"
         system_folders["kidneys"]["tubular_osmotic_load"] = "Increased tubular osmotic load"
-    if any(s in diet_habits for s in ("кофе", "coffee", "hab_coffee")):
+    if any(s in diet_habits for s in ("кофе", "coffee", "hab_coffee", "caffeine", "кофеин", "energy", "энергет")):
         system_folders["nervous"]["adenosine_receptor_blockade"] = "Chronic adenosine receptor blockade"
         system_folders["cvs"]["arrhythmogenic_potential_bp_fluctuation"] = "Catecholamine blood pressure shift (caffeine)"
         system_folders["gi_tract"]["gastric_acid_stimulation"] = "Stimulation of HCl secretion by parietal cells"
-    if any(s in diet_habits for s in ("дожор", "night", "hab_night")):
+    if any(s in diet_habits for s in ("дожор", "night", "hab_night", "late-night")):
         system_folders["gi_tract"]["nocturnal_reflux_risk"] = "Risk of nocturnal reflux"
         system_folders["endocrine"]["nocturnal_sth_blockade"] = "Risk of suppressing nocturnal GH (STH) secretion"
-    if any(s in diet_habits for s in ("мало воды", "water", "hab_water")):
+    drinks_vol_low = (answers.drinks_total_volume or "").lower()
+    if any(s in diet_habits for s in ("мало воды", "water", "hab_water")) or any(
+        s in drinks_vol_low for s in ("< 1", "less than 1", "less than 0.5", "менее 1", "менее 0.5", "low water")
+    ):
         system_folders["kidneys"]["hypersthenuria_urolithiasis_risk"] = "Risk of hypersthenuria and urolithiasis"
         system_folders["cvs"]["hemoconcentration_viscosity_load"] = "Hemoconcentration syndrome (circulating blood volume deficit)"
 
     # 8. GI Signals (gi_tract)
     gi_signals = f"{answers.gi_signals} {answers.user_text_gi_signals or ''}".lower()
-    if not any(s in gi_signals for s in ("gi_ok", "no discomfort", "нет дискомфорта", "норма")) and gi_signals.strip():
+    has_active_gi_symptoms = bool(
+        answers.gi_symptoms
+        and any(
+            s.strip().lower() not in ("none of the above", "ничего из перечисленного", "none", "no discomfort", "gi_ok")
+            for s in answers.gi_symptoms
+        )
+    )
+    if (
+        not any(s in gi_signals for s in ("gi_ok", "no discomfort", "нет дискомфорта", "норма", "none of the above"))
+        and gi_signals.strip()
+    ) or has_active_gi_symptoms:
         system_folders["gi_tract"]["symptoms_motility_sibr"] = "Dyspepsia symptoms / GI motility disorders recorded"
 
     # 9. Work & Sport (musculoskeletal, cvs, nervous, endocrine)
     work_type = answers.work_type
     system_folders["musculoskeletal"]["biomechanics_work_type"] = f"Biomechanics specificity: {work_type}"
     system_folders["cvs"]["cardio_adaptation_index"] = f"Physiological adaptation level: {work_type}"
-    work_str = f"{work_type} {answers.work_schedule or ''}".lower()
-    if any(s in work_str for s in ("смен", "ноч", "без выходных", "shift", "no days off")):
+    work_str = f"{work_type} {answers.work_schedule or ''} {answers.work_stress or ''}".lower()
+    if any(s in work_str for s in ("смен", "ноч", "без выходных", "shift", "no days off", "high", "very high", "высок")):
         system_folders["nervous"]["sympathicotonia_stress"] = "Chronic sympathicotonia (stress-induced)"
         system_folders["endocrine"]["adrenal_distress_cortisol"] = "Signs of adrenal distress (cortisol shift)"
     if answers.work_schedule:
@@ -238,22 +316,31 @@ def build_anamnesis_m1_context_from_answers(
         )
 
     # 10. Chronic Diseases (endocrine, cvs, kidneys, respiratory, immune, musculoskeletal, nervous, gi_tract)
-    chr_dis = f"{answers.chronic_diseases} {answers.user_text_chronic_diseases or ''}".lower()
-    if any(s in chr_dis for s in ("диабет", "diabetes", "chr_diabetes")):
+    chronic_struct_parts: List[str] = []
+    if answers.chronic_categories:
+        for cat in answers.chronic_categories:
+            if cat.strip().lower() not in ("no diagnosed chronic conditions", "not sure / haven't been evaluated"):
+                chronic_struct_parts.append(cat)
+    if answers.chronic_condition_details:
+        for cat_detail in answers.chronic_condition_details.values():
+            if isinstance(cat_detail, dict):
+                chronic_struct_parts.extend(str(v) for v in cat_detail.values() if v)
+    chr_dis = f"{answers.chronic_diseases} {answers.user_text_chronic_diseases or ''} {' '.join(chronic_struct_parts)}".lower()
+    if any(s in chr_dis for s in ("диабет", "diabetes", "chr_diabetes", "blood sugar")):
         system_folders["endocrine"]["primary_defect_db"] = "History of diabetes mellitus"
         system_folders["cvs"]["macroangiopathy_accelerated_atherosclerosis"] = "Accelerated atherosclerosis (diabetic macroangiopathy)"
         system_folders["kidneys"]["diabetic_nephropathy_hyperfiltration"] = "Risk of diabetic nephropathy / hyperfiltration"
-    if any(s in chr_dis for s in ("давлен", "гипертенз", "сердце", "heart", "hypertension", "chr_heart")):
+    if any(s in chr_dis for s in ("давлен", "гипертенз", "сердце", "heart", "hypertension", "chr_heart", "blood pressure")):
         system_folders["cvs"]["chronic_cvs_pathology"] = "Arterial hypertension / Chronic cardiovascular pathology"
-    if any(s in chr_dis for s in ("астма", "аллерг", "asthma", "allergy", "chr_asthma")):
+    if any(s in chr_dis for s in ("астма", "аллерг", "asthma", "allergy", "chr_asthma", "respiratory")):
         system_folders["respiratory"]["bronchial_hyperreactivity"] = "Bronchial hyperreactivity"
         system_folders["immune"]["th2_atopic_shift_ige"] = "Atopic immune formula shift (Th2-profile)"
         system_folders["immune"]["th2_atopic_shif_ige"] = "Atopic immune formula shift (Th2-profile)"
-    if any(s in chr_dis for s in ("сустав", "спина", "позвоночник", "bones", "joints", "spine", "chr_bones")):
+    if any(s in chr_dis for s in ("сустав", "спина", "позвоночник", "bones", "joints", "spine", "chr_bones", "musculoskeletal")):
         system_folders["musculoskeletal"]["chronic_degradation_inflammation"] = "Chronic degenerative-inflammatory musculoskeletal lesion"
-    if any(s in chr_dis for s in ("невролог", "эпилепси", "neuro", "epilepsy", "chr_neuro")):
+    if any(s in chr_dis for s in ("невролог", "эпилепси", "neuro", "epilepsy", "chr_neuro", "migraine")):
         system_folders["nervous"]["chronic_cns_pns_pathology"] = "Organic or functional CNS/PNS pathology"
-    if any(s in chr_dis for s in ("chr_gi", "гастрит", "язв", "gastritis", "ulcer")):
+    if any(s in chr_dis for s in ("chr_gi", "гастрит", "язв", "gastritis", "ulcer", "stomach", "bowel", "liver", "digestive")):
         system_folders["gi_tract"]["chronic_gi_pathology"] = "Chronic GI pathology recorded"
 
     # 11. Oncology (immune)
@@ -261,22 +348,26 @@ def build_anamnesis_m1_context_from_answers(
         system_folders["immune"]["antitumor_surveillance_deficit"] = "Increased oncological alertness"
 
     # 12. Recent Illness (immune, respiratory, gi_tract, kidneys)
-    rec_ill = f"{answers.recent_illness} {answers.user_text_recent_illness or ''}".lower()
+    recent_events_str = " ".join(
+        e for e in (answers.recent_events or []) if e.strip().lower() not in ("none of the above", "none")
+    )
+    rec_ill = f"{answers.recent_illness} {answers.user_text_recent_illness or ''} {recent_events_str}".lower()
     if not any(s in rec_ill for s in ("ill_ok", "healthy", "здоров")):
         system_folders["immune"]["postviral_exhaustion_formula_shift"] = "Post-viral asthenia syndrome / leukogram shift"
         system_folders["respiratory"]["residual_lung_markers"] = "Residual lung tissue changes"
-        if any(s in rec_ill for s in ("отравление", "кишечная", "poison", "ill_poison")):
+        if any(s in rec_ill for s in ("отравление", "кишечная", "poison", "ill_poison", "gastrointestinal infection")):
             system_folders["gi_tract"]["mucosal_barrier_destruction_malabsorption"] = "Destruction of the small intestine mucosal barrier"
             system_folders["kidneys"]["prerenal_dehydration_risk"] = True
 
     # 13. Critical Infections (gi_tract, immune, respiratory, nervous, cvs, kidneys)
-    infections = f"{answers.critical_infections} {answers.user_text_critical_infections or ''}".lower()
+    diagnosed_inf_str = " ".join(answers.infectious_diagnosed or [])
+    infections = f"{answers.critical_infections} {answers.user_text_critical_infections or ''} {diagnosed_inf_str}".lower()
     if any(s in infections for s in ("гепатит", "hepatitis", "safe_hep")):
         system_folders["gi_tract"]["hepatocyte_cytolysis_fibrosis"] = "Chronic viral hepatitis (risk of liver fibrosis)"
         system_folders["immune"]["chronic_viral_persistence_hep"] = "Prolonged viral persistence"
     if any(s in infections for s in ("вич", "hiv", "safe_hiv")):
         system_folders["immune"]["cd4_destruction_immunodeficiency"] = "HIV-positive status (risk of T-cell deficiency)"
-    if any(s in infections for s in ("туберкулез", "tbc", "safe_tub")):
+    if any(s in infections for s in ("туберкулез", "tuberculosis", "tbc", "safe_tub")):
         system_folders["respiratory"]["tbc_lung_lesions"] = "History of specific pulmonary tuberculosis"
         system_folders["immune"]["specific_cellular_response"] = "Activation of specific cellular response"
     if any(s in infections for s in ("сифилис", "syphilis", "safe_siph")):
@@ -286,18 +377,37 @@ def build_anamnesis_m1_context_from_answers(
         system_folders["kidneys"]["membranous_nephropathy_immune_complex"] = True
 
     # 14. Heredity Risks (cvs, immune, endocrine, nervous)
-    heredity = f"{answers.heredity_risks} {answers.user_text_heredity_risks or ''}".lower()
-    if any(s in heredity for s in ("инфаркт", "инсульт", "heart", "stroke", "her_heart")):
+    serialized_family_history_details: Optional[Dict[str, Dict[str, Any]]] = None
+    fh_struct_parts: List[str] = []
+    if answers.family_history_details:
+        serialized_family_history_details = {}
+        for rel, detail in answers.family_history_details.items():
+            dumped = (
+                detail.model_dump(exclude_none=True)
+                if hasattr(detail, "model_dump")
+                else dict(detail)
+            )
+            serialized_family_history_details[rel] = dumped
+            fh_struct_parts.extend(dumped.get("conditions") or [])
+            if dumped.get("details"):
+                fh_struct_parts.append(str(dumped["details"]))
+    heredity = f"{answers.heredity_risks} {answers.user_text_heredity_risks or ''} {' '.join(fh_struct_parts)}".lower()
+    if any(s in heredity for s in ("инфаркт", "инсульт", "heart", "stroke", "her_heart", "vascular")):
         system_folders["cvs"]["genetic_dyslipidemia_atherosclerosis"] = "Burdened family history of CVD (early myocardial infarctions/strokes)"
     if any(s in heredity for s in ("онко", "рак", "cancer", "onco", "her_onco")):
         system_folders["immune"]["genetic_tumor_surveillance_weakness"] = "Family oncological history"
     if any(s in heredity for s in ("диабет", "diab", "her_diab")):
         system_folders["endocrine"]["polygenic_diabetes_predisposition"] = "Polygenic predisposition to carbohydrate metabolism disorders"
-    if any(s in heredity for s in ("альцгеймер", "деменци", "alzheimer", "dementia", "her_brain")):
+    if any(s in heredity for s in ("альцгеймер", "деменци", "alzheimer", "dementia", "her_brain", "neurological")):
         system_folders["nervous"]["tau_amyloidosis_genetic_risk"] = "Genetic risk of early neurodegeneration"
 
     # 15. Medications (endocrine, cvs, gi_tract, kidneys)
-    meds = f"{answers.medications} {answers.user_text_medications or ''}".lower()
+    med_struct_parts: List[str] = []
+    if answers.medication_details:
+        for med_cat_detail in answers.medication_details.values():
+            if isinstance(med_cat_detail, dict):
+                med_struct_parts.extend(str(v) for v in med_cat_detail.values() if v)
+    meds = f"{answers.medications} {answers.user_text_medications or ''} {' '.join(med_struct_parts)}".lower()
     if any(s in meds for s in ("кок", "гормон", "horm", "med_horm")):
         system_folders["endocrine"]["exogenous_hormonal_background"] = "Exogenous steroid intake / hormone therapy"
         system_folders["cvs"]["estrogen_hypercoagulation_thrombosis_risk"] = "Estrogen-induced hypercoagulability (risk of thrombosis)"
@@ -335,7 +445,10 @@ def build_anamnesis_m1_context_from_answers(
         "critical_infections": answers.critical_infections,
         "heredity_risks": answers.heredity_risks,
         "medications": answers.medications,
-        # Stage 1: New fields
+        # Stage 1: Biological profile, Weight dynamics, Nicotine, Alcohol & Substances (Cards 1–5)
+        "age_confirmed_unusual": answers.age_confirmed_unusual,
+        "height_confirmed_unusual": answers.height_confirmed_unusual,
+        "weight_confirmed_unusual": answers.weight_confirmed_unusual,
         "pregnancy_status": answers.pregnancy_status,
         "pregnancy_trimester": answers.pregnancy_trimester,
         "pregnancy_weeks": answers.pregnancy_weeks,
@@ -351,10 +464,53 @@ def build_anamnesis_m1_context_from_answers(
         "alcohol_types": answers.alcohol_types,
         "alcohol_volumes": answers.alcohol_volumes,
         "alcohol_comment": answers.alcohol_comment,
-        "user_text_alcohol": answers.user_text_alcohol,
         "substance_types": answers.substance_types,
         "substance_last_use": answers.substance_last_use,
         "substance_notes": answers.substance_notes,
+        # Stage 2: Sleep & Recovery, Diet & Eating Habits, Drinks & Hydration (Cards 6–8)
+        "sleep_duration": answers.sleep_duration,
+        "sleep_symptoms": answers.sleep_symptoms,
+        "sleep_schedule": answers.sleep_schedule,
+        "sleep_schedule_notes": answers.sleep_schedule_notes,
+        "diet_custom_details": answers.diet_custom_details,
+        "diet_meals_per_day": answers.diet_meals_per_day,
+        "diet_snacks_per_day": answers.diet_snacks_per_day,
+        "diet_staples": answers.diet_staples,
+        "diet_occasional_foods": answers.diet_occasional_foods,
+        "diet_food_frequencies": answers.diet_food_frequencies,
+        "diet_excluded_foods_text": answers.diet_excluded_foods_text,
+        "diet_day_description": answers.diet_day_description,
+        "drinks_total_volume": answers.drinks_total_volume,
+        "drinks_types": answers.drinks_types,
+        "drinks_coffee_types": answers.drinks_coffee_types,
+        "drinks_coffee_frequency": answers.drinks_coffee_frequency,
+        "drinks_caffeine_frequency": answers.drinks_caffeine_frequency,
+        "drinks_day_description": answers.drinks_day_description,
+        # Stage 3: GI Health, Work & Daily Routine, Physical Activity (Cards 9–11)
+        "gi_symptoms": answers.gi_symptoms,
+        "gi_symptom_details": answers.gi_symptom_details,
+        "work_occupation": answers.work_occupation,
+        "work_stress": answers.work_stress,
+        "activity_days_per_week": answers.activity_days_per_week,
+        "activity_duration_minutes": answers.activity_duration_minutes,
+        "activity_types": answers.activity_types,
+        "activity_other_details": answers.activity_other_details,
+        # Stage 4: Chronic Conditions, Recent Health Events, Infectious History (Cards 12–14)
+        "chronic_categories": answers.chronic_categories,
+        "chronic_condition_details": answers.chronic_condition_details,
+        "recent_events": answers.recent_events,
+        "recent_event_details": answers.recent_event_details,
+        "infectious_history_status": answers.infectious_history_status,
+        "infectious_diagnosed": answers.infectious_diagnosed,
+        "infectious_tested_negative": answers.infectious_tested_negative,
+        "infectious_last_tested": answers.infectious_last_tested,
+        # Stage 5: Family History & Heredity, Medications & Supplements (Cards 15–16)
+        "family_history_status": answers.family_history_status,
+        "family_history_relatives": answers.family_history_relatives,
+        "family_history_details": serialized_family_history_details,
+        "medications_status": answers.medications_status,
+        "medication_categories": answers.medication_categories,
+        "medication_details": answers.medication_details,
     }
     user_texts = {
         k: v

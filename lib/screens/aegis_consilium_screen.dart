@@ -136,7 +136,20 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
 
       _cascadeStatus = status;
 
-      if (!status.hasActiveCycle) {
+      final statusPatient = status.patientId.trim();
+      if (statusPatient.isNotEmpty && statusPatient != patientId) {
+        setState(() {
+          _state = ConsiliumScreenState.error;
+          _statusExplanation =
+              "Patient session mismatch while checking medical cycle status.";
+        });
+        return;
+      }
+
+      final String? activeCycleId = status.activeCycleId?.trim();
+      if (!status.hasActiveCycle ||
+          activeCycleId == null ||
+          activeCycleId.isEmpty) {
         setState(() {
           _state = ConsiliumScreenState.contextMissing;
           _statusExplanation = "No active clinical cycle found for patient.";
@@ -144,17 +157,29 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         return;
       }
 
+      if (vault.isNeoReassessment &&
+          vault.neoPreviousCycleId != null &&
+          vault.neoPreviousCycleId!.isNotEmpty &&
+          activeCycleId == vault.neoPreviousCycleId) {
+        setState(() {
+          _state = ConsiliumScreenState.error;
+          _statusExplanation =
+              "Stale previous cycle status detected during Neo reassessment.";
+        });
+        return;
+      }
+
       if (status.isPrimaryConsiliumCompleted) {
         // Recover reports if not yet in vault
-        if (!vault.isConsiliumCompleted && status.activeCycleId != null) {
+        if (!vault.isConsiliumCompleted) {
           try {
-            final reports = await apiClient.getClientReports(cycleId: status.activeCycleId!);
+            final reports = await apiClient.getClientReports(cycleId: activeCycleId);
             if (mounted &&
                 _requestEpoch == epoch &&
                 auth.confirmedAttributionPatientId == patientId &&
                 vault.sessionEpoch == initialVaultEpoch) {
               final bool saved = await vault.recordClientReports(
-                cycleId: status.activeCycleId!,
+                cycleId: activeCycleId,
                 reports: reports,
                 expectedPatientId: patientId,
               );
@@ -234,6 +259,84 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
     }
   }
 
+  Future<bool> _tryRecoverConsiliumAfterTransientError({
+    required AegisApiClient apiClient,
+    required VaultService vault,
+    required AuthSessionManager auth,
+    required int epoch,
+    required int initialVaultEpoch,
+    required String patientId,
+    required String requestCycleId,
+    required bool isNeoAttempt,
+  }) async {
+    bool isFenceIntact() =>
+        mounted &&
+        _requestEpoch == epoch &&
+        auth.confirmedAttributionPatientId == patientId &&
+        vault.sessionEpoch == initialVaultEpoch;
+
+    if (!isFenceIntact()) return false;
+
+    final recoveryStatus = await apiClient.getCascadeStatus();
+    if (!isFenceIntact()) return false;
+
+    final statusPatient = recoveryStatus.patientId.trim();
+    if (statusPatient.isNotEmpty && statusPatient != patientId) {
+      return false;
+    }
+    if (!recoveryStatus.hasActiveCycle ||
+        recoveryStatus.activeCycleId?.trim() != requestCycleId) {
+      return false;
+    }
+
+    if (recoveryStatus.isPrimaryConsiliumCompleted) {
+      final reports = await apiClient.getClientReports(cycleId: requestCycleId);
+      if (!isFenceIntact()) return false;
+      final bool saved = await vault.recordClientReports(
+        cycleId: requestCycleId,
+        reports: reports,
+        expectedPatientId: patientId,
+      );
+      if (!isFenceIntact() || !saved) return false;
+      if (isNeoAttempt || recoveryStatus.isNeoReassessment) {
+        vault.setNeedsNeoWelcome(true);
+      }
+      _stableIdempotencyKey = null;
+      _activeConsiliumCycleId = null;
+      _navigateToAtlas();
+      return true;
+    }
+
+    if (recoveryStatus.isNeoReassessment &&
+        recoveryStatus.reassessmentStatus == 'prepared') {
+      final activation = await apiClient.activateNeoConsilium(
+        cycleId: requestCycleId,
+        idempotencyKey: 'neo_act_$requestCycleId',
+      );
+      if (!isFenceIntact()) return false;
+      final actCycle = activation.cycleId.trim();
+      if (!activation.success ||
+          (actCycle.isNotEmpty && actCycle != requestCycleId)) {
+        return false;
+      }
+      final reports = await apiClient.getClientReports(cycleId: requestCycleId);
+      if (!isFenceIntact()) return false;
+      final bool saved = await vault.recordClientReports(
+        cycleId: requestCycleId,
+        reports: reports,
+        expectedPatientId: patientId,
+      );
+      if (!isFenceIntact() || !saved) return false;
+      vault.setNeedsNeoWelcome(true);
+      _stableIdempotencyKey = null;
+      _activeConsiliumCycleId = null;
+      _navigateToAtlas();
+      return true;
+    }
+
+    return false;
+  }
+
   /// Explicitly runs Primary Consilium on user action.
   /// Strictly prevents double-tapping and uses idempotency headers.
   Future<void> _runConsilium() async {
@@ -267,24 +370,53 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
     final vault = _resolveVaultService();
     final int initialVaultEpoch = vault.sessionEpoch;
     String? requestCycleId;
+    bool isNeoAttempt = vault.isNeoReassessment;
+
+    bool isFenceIntact() =>
+        mounted &&
+        _requestEpoch == epoch &&
+        auth.confirmedAttributionPatientId == patientId &&
+        vault.sessionEpoch == initialVaultEpoch;
 
     try {
       // 1. Verify server status before executing or retrying
       final status = await apiClient.getCascadeStatus();
 
-      if (!mounted ||
-          _requestEpoch != epoch ||
-          auth.confirmedAttributionPatientId != patientId ||
-          vault.sessionEpoch != initialVaultEpoch) {
+      if (!isFenceIntact()) {
         return;
       }
 
       _cascadeStatus = status;
 
-      if (!status.hasActiveCycle) {
+      final statusPatient = status.patientId.trim();
+      if (statusPatient.isNotEmpty && statusPatient != patientId) {
+        setState(() {
+          _state = ConsiliumScreenState.error;
+          _statusExplanation =
+              "Patient session mismatch while verifying consilium status.";
+        });
+        return;
+      }
+
+      final String? activeCycleId = status.activeCycleId?.trim();
+      if (!status.hasActiveCycle ||
+          activeCycleId == null ||
+          activeCycleId.isEmpty) {
         setState(() {
           _state = ConsiliumScreenState.contextMissing;
           _statusExplanation = "No active clinical cycle found for patient.";
+        });
+        return;
+      }
+
+      if (vault.isNeoReassessment &&
+          vault.neoPreviousCycleId != null &&
+          vault.neoPreviousCycleId!.isNotEmpty &&
+          activeCycleId == vault.neoPreviousCycleId) {
+        setState(() {
+          _state = ConsiliumScreenState.error;
+          _statusExplanation =
+              "Stale previous cycle status detected during Neo reassessment.";
         });
         return;
       }
@@ -299,17 +431,15 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         return;
       }
 
-      final String cycleId = status.activeCycleId!;
+      final String cycleId = activeCycleId;
       requestCycleId = cycleId;
+      isNeoAttempt = status.isNeoReassessment || vault.isNeoReassessment;
 
       // If already completed on server (e.g. following previous timeout), recover via GET without POST
       if (status.isPrimaryConsiliumCompleted) {
         final reports = await apiClient.getClientReports(cycleId: cycleId);
 
-        if (!mounted ||
-            _requestEpoch != epoch ||
-            auth.confirmedAttributionPatientId != patientId ||
-            vault.sessionEpoch != initialVaultEpoch) {
+        if (!isFenceIntact()) {
           return;
         }
 
@@ -319,10 +449,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
           expectedPatientId: patientId,
         );
 
-        if (!mounted ||
-            _requestEpoch != epoch ||
-            auth.confirmedAttributionPatientId != patientId ||
-            vault.sessionEpoch != initialVaultEpoch) {
+        if (!isFenceIntact()) {
           return;
         }
 
@@ -341,29 +468,45 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         return;
       }
 
-      // If Neo is already prepared, activate directly without repeating 10 models
+      // Branch A: If Neo is already prepared, activate directly without repeating 10 models
       if (status.isNeoReassessment && status.reassessmentStatus == 'prepared') {
         setState(() {
           _statusExplanation = "Activating prepared Neo Consilium and publishing new clinical strategy...";
         });
-        await apiClient.activateNeoConsilium(
+        final activation = await apiClient.activateNeoConsilium(
           cycleId: cycleId,
           idempotencyKey: 'neo_act_$cycleId',
         );
 
-        if (!mounted ||
-            _requestEpoch != epoch ||
-            auth.confirmedAttributionPatientId != patientId ||
-            vault.sessionEpoch != initialVaultEpoch) {
+        if (!isFenceIntact()) {
+          return;
+        }
+
+        final actCycle = activation.cycleId.trim();
+        if (!activation.success ||
+            (actCycle.isNotEmpty && actCycle != cycleId)) {
+          setState(() {
+            _state = ConsiliumScreenState.error;
+            _statusExplanation =
+                "Neo consilium activation was not confirmed by the server.";
+          });
           return;
         }
 
         final reports = await apiClient.getClientReports(cycleId: cycleId);
+        if (!isFenceIntact()) {
+          return;
+        }
+
         final bool saved = await vault.recordClientReports(
           cycleId: cycleId,
           reports: reports,
           expectedPatientId: patientId,
         );
+        if (!isFenceIntact()) {
+          return;
+        }
+
         if (!saved) {
           setState(() {
             _state = ConsiliumScreenState.error;
@@ -378,7 +521,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         return;
       }
 
-      // 2. Stable idempotency key for this medical cycle across retries
+      // Branch B: Stable idempotency key for this medical cycle across retries
       if (_activeConsiliumCycleId != cycleId || _stableIdempotencyKey == null) {
         _activeConsiliumCycleId = cycleId;
         _stableIdempotencyKey = 'run_primary_$cycleId';
@@ -393,31 +536,79 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
       );
 
       // Epoch & attribution fence check after network hop
-      if (!mounted ||
-          _requestEpoch != epoch ||
-          auth.confirmedAttributionPatientId != patientId ||
-          vault.sessionEpoch != initialVaultEpoch) {
+      if (!isFenceIntact()) {
         return;
       }
 
-      // If Neo mode, atomically activate prepared consilium before publishing to client
-      if (response.isNeoReassessment || status.isNeoReassessment) {
+      if (response.cycleId.trim() != cycleId) {
         setState(() {
-          _statusExplanation = "Activating reassessment and publishing new clinical strategy...";
+          _state = ConsiliumScreenState.error;
+          _statusExplanation =
+              "Cycle mismatch in Primary Consilium response; activation aborted.";
         });
-        await apiClient.activateNeoConsilium(
-          cycleId: response.cycleId,
-          idempotencyKey: 'neo_act_${response.cycleId}',
-        );
+        return;
+      }
 
-        if (!mounted ||
-            _requestEpoch != epoch ||
-            auth.confirmedAttributionPatientId != patientId ||
-            vault.sessionEpoch != initialVaultEpoch) {
+      // If Neo mode, confirm server reached `prepared` before atomically activating
+      final bool isNeoCycle =
+          response.isNeoReassessment || status.isNeoReassessment;
+      if (isNeoCycle) {
+        final postRunStatus = await apiClient.getCascadeStatus();
+        if (!isFenceIntact()) {
+          return;
+        }
+        final postPatient = postRunStatus.patientId.trim();
+        if ((postPatient.isNotEmpty && postPatient != patientId) ||
+            !postRunStatus.hasActiveCycle ||
+            postRunStatus.activeCycleId?.trim() != cycleId) {
+          setState(() {
+            _state = ConsiliumScreenState.error;
+            _statusExplanation =
+                "Unable to verify Neo reassessment status for activation.";
+          });
           return;
         }
 
-        vault.setNeedsNeoWelcome(true);
+        final bool alreadyActivated =
+            postRunStatus.isPrimaryConsiliumCompleted ||
+            postRunStatus.reassessmentStatus == 'activated';
+        final bool isPrepared =
+            postRunStatus.isNeoReassessment &&
+            postRunStatus.reassessmentStatus == 'prepared';
+
+        if (!alreadyActivated && !isPrepared) {
+          setState(() {
+            _state = ConsiliumScreenState.error;
+            _statusExplanation =
+                "Neo consilium is not prepared for activation (status: ${postRunStatus.reassessmentStatus ?? 'unknown'}).";
+          });
+          return;
+        }
+
+        if (!alreadyActivated) {
+          setState(() {
+            _statusExplanation = "Activating reassessment and publishing new clinical strategy...";
+          });
+          final activation = await apiClient.activateNeoConsilium(
+            cycleId: response.cycleId,
+            idempotencyKey: 'neo_act_${response.cycleId}',
+          );
+
+          if (!isFenceIntact()) {
+            return;
+          }
+
+          final actCycle = activation.cycleId.trim();
+          if (!activation.success ||
+              (actCycle.isNotEmpty && actCycle != cycleId)) {
+            setState(() {
+              _state = ConsiliumScreenState.error;
+              _statusExplanation =
+                  "Neo consilium activation was not confirmed by the server.";
+            });
+            return;
+          }
+        }
       }
 
       final allReports = <ClientModelReportResponse>[
@@ -432,10 +623,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
       );
 
       // Epoch & attribution fence check after vault persistence
-      if (!mounted ||
-          _requestEpoch != epoch ||
-          auth.confirmedAttributionPatientId != patientId ||
-          vault.sessionEpoch != initialVaultEpoch) {
+      if (!isFenceIntact()) {
         return;
       }
 
@@ -447,13 +635,17 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         return;
       }
 
+      if (isNeoCycle) {
+        vault.setNeedsNeoWelcome(true);
+      }
+
       _stableIdempotencyKey = null;
       _activeConsiliumCycleId = null;
 
       // Consilium successfully executed and persisted — navigate to Atlas
       _navigateToAtlas();
     } on AegisConflictException catch (e) {
-      if (!mounted || _requestEpoch != epoch || auth.confirmedAttributionPatientId != patientId) {
+      if (!isFenceIntact()) {
         return;
       }
 
@@ -480,7 +672,7 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
         });
       }
     } on AegisInsufficientScopeException catch (e) {
-      if (mounted && _requestEpoch == epoch && auth.confirmedAttributionPatientId == patientId) {
+      if (isFenceIntact()) {
         setState(() {
           _state = ConsiliumScreenState.error;
           _statusExplanation = "Access denied: session lacks required scope (${e.requiredScope ?? 'cascade:run'}).";
@@ -489,45 +681,22 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
     } on AegisNetworkException catch (e) {
       // In case of network drop / socket timeout after server accepted request, check server status first
       try {
-        if (mounted &&
-            _requestEpoch == epoch &&
-            auth.confirmedAttributionPatientId == patientId &&
-            vault.sessionEpoch == initialVaultEpoch &&
-            requestCycleId != null) {
-          final recoveryStatus = await apiClient.getCascadeStatus();
-          if (mounted &&
-              _requestEpoch == epoch &&
-              auth.confirmedAttributionPatientId == patientId &&
-              vault.sessionEpoch == initialVaultEpoch &&
-              recoveryStatus.isPrimaryConsiliumCompleted &&
-              recoveryStatus.activeCycleId == requestCycleId) {
-            final reports = await apiClient.getClientReports(cycleId: requestCycleId);
-            if (mounted &&
-                _requestEpoch == epoch &&
-                auth.confirmedAttributionPatientId == patientId &&
-                vault.sessionEpoch == initialVaultEpoch) {
-              final bool saved = await vault.recordClientReports(
-                cycleId: requestCycleId,
-                reports: reports,
-                expectedPatientId: patientId,
-              );
-              if (mounted &&
-                  _requestEpoch == epoch &&
-                  auth.confirmedAttributionPatientId == patientId &&
-                  vault.sessionEpoch == initialVaultEpoch) {
-                if (saved) {
-                  _stableIdempotencyKey = null;
-                  _activeConsiliumCycleId = null;
-                  _navigateToAtlas();
-                  return;
-                }
-              }
-            }
-          }
+        if (requestCycleId != null) {
+          final recovered = await _tryRecoverConsiliumAfterTransientError(
+            apiClient: apiClient,
+            vault: vault,
+            auth: auth,
+            epoch: epoch,
+            initialVaultEpoch: initialVaultEpoch,
+            patientId: patientId,
+            requestCycleId: requestCycleId,
+            isNeoAttempt: isNeoAttempt,
+          );
+          if (recovered) return;
         }
       } catch (_) {}
 
-      if (mounted && _requestEpoch == epoch && auth.confirmedAttributionPatientId == patientId) {
+      if (isFenceIntact()) {
         setState(() {
           _state = ConsiliumScreenState.error;
           _statusExplanation = "Network connection failed: ${e.message}. Vault data preserved.";
@@ -536,59 +705,36 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
     } on AegisTimeoutException catch (_) {
       // In case of timeout after server accepted request, check server status first
       try {
-        if (mounted &&
-            _requestEpoch == epoch &&
-            auth.confirmedAttributionPatientId == patientId &&
-            vault.sessionEpoch == initialVaultEpoch &&
-            requestCycleId != null) {
-          final recoveryStatus = await apiClient.getCascadeStatus();
-          if (mounted &&
-              _requestEpoch == epoch &&
-              auth.confirmedAttributionPatientId == patientId &&
-              vault.sessionEpoch == initialVaultEpoch &&
-              recoveryStatus.isPrimaryConsiliumCompleted &&
-              recoveryStatus.activeCycleId == requestCycleId) {
-            final reports = await apiClient.getClientReports(cycleId: requestCycleId);
-            if (mounted &&
-                _requestEpoch == epoch &&
-                auth.confirmedAttributionPatientId == patientId &&
-                vault.sessionEpoch == initialVaultEpoch) {
-              final bool saved = await vault.recordClientReports(
-                cycleId: requestCycleId,
-                reports: reports,
-                expectedPatientId: patientId,
-              );
-              if (mounted &&
-                  _requestEpoch == epoch &&
-                  auth.confirmedAttributionPatientId == patientId &&
-                  vault.sessionEpoch == initialVaultEpoch) {
-                if (saved) {
-                  _stableIdempotencyKey = null;
-                  _activeConsiliumCycleId = null;
-                  _navigateToAtlas();
-                  return;
-                }
-              }
-            }
-          }
+        if (requestCycleId != null) {
+          final recovered = await _tryRecoverConsiliumAfterTransientError(
+            apiClient: apiClient,
+            vault: vault,
+            auth: auth,
+            epoch: epoch,
+            initialVaultEpoch: initialVaultEpoch,
+            patientId: patientId,
+            requestCycleId: requestCycleId,
+            isNeoAttempt: isNeoAttempt,
+          );
+          if (recovered) return;
         }
       } catch (_) {}
 
-      if (mounted && _requestEpoch == epoch && auth.confirmedAttributionPatientId == patientId) {
+      if (isFenceIntact()) {
         setState(() {
           _state = ConsiliumScreenState.error;
           _statusExplanation = "Consilium execution timed out. Existing data preserved.";
         });
       }
     } on AegisApiException catch (e) {
-      if (mounted && _requestEpoch == epoch && auth.confirmedAttributionPatientId == patientId) {
+      if (isFenceIntact()) {
         setState(() {
           _state = ConsiliumScreenState.error;
           _statusExplanation = e.message;
         });
       }
     } catch (e) {
-      if (mounted && _requestEpoch == epoch && auth.confirmedAttributionPatientId == patientId) {
+      if (isFenceIntact()) {
         setState(() {
           _state = ConsiliumScreenState.error;
           _statusExplanation = "Unexpected error: $e";
@@ -598,7 +744,16 @@ class _AegisConsiliumScreenState extends State<AegisConsiliumScreen> {
   }
 
   void _navigateToAtlas() {
-    if (!mounted || widget.managedByRootGate) {
+    if (!mounted) {
+      return;
+    }
+    if (widget.managedByRootGate) {
+      if (_state != ConsiliumScreenState.alreadyCompleted) {
+        setState(() {
+          _state = ConsiliumScreenState.alreadyCompleted;
+          _statusExplanation = "Primary Consilium completed.";
+        });
+      }
       return;
     }
     Navigator.pushReplacement(

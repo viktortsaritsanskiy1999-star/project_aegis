@@ -3,8 +3,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
-import 'package:aegis_health/services/athena_trigger_service.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -52,13 +50,8 @@ void main() {
     expect(vitalsService.workoutStartTime!.difference(alertTime).inSeconds, 0);
 
     // 4. User confirms physical activity
-    final athenaTrigger = AthenaTriggerService();
-    final cascadeController = AegisCascadeController(vaultService: vaultService);
-
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: athenaTrigger,
-      cascadeController: cascadeController,
     );
 
     expect(vitalsService.currentState, AlertState.workoutActive);

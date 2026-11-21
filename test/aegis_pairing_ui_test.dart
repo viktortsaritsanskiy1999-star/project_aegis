@@ -1360,7 +1360,7 @@ void main() {
           isRelease: false,
           isAndroidOverride: true,
         ),
-        equals('http://10.0.2.2:8000'),
+        equals('http://10.0.2.2:8080'),
       );
       expect(
         AegisApiClient.resolveDefaultBaseUrl(
@@ -1368,7 +1368,7 @@ void main() {
           isRelease: false,
           isAndroidOverride: false,
         ),
-        equals('http://127.0.0.1:8000'),
+        equals('http://127.0.0.1:8080'),
       );
     });
   });

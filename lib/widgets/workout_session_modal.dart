@@ -1,26 +1,40 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/api/aegis_api_client.dart';
 import '../services/sync/vitals_sync_queue.dart';
 import '../services/vitals_monitor_service.dart';
+import '../services/vault_service.dart';
 import '../services/health_data_provider.dart';
 import '../services/time_service.dart';
 import 'debug_time_panel.dart';
+import 'emergency_medical_modal.dart';
 
 /// Non-dismissible full-screen workout tracking modal.
-/// Blocks the whole application UI while keeping DebugTimePanel accessible for testing.
+/// Debug simulation controls and DebugTimePanel are strictly restricted to debug mode.
 class WorkoutSessionModal extends StatefulWidget {
-  const WorkoutSessionModal({super.key});
+  @visibleForTesting
+  final bool? debugToolsEnabledOverride;
 
-  static Future<void> show(BuildContext context) {
+  const WorkoutSessionModal({
+    super.key,
+    this.debugToolsEnabledOverride,
+  });
+
+  static Future<void> show(
+    BuildContext context, {
+    bool? debugToolsEnabledOverride,
+  }) {
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       isDismissible: false,
       enableDrag: false,
       backgroundColor: Colors.transparent,
-      builder: (_) => const WorkoutSessionModal(),
+      builder: (_) => WorkoutSessionModal(
+        debugToolsEnabledOverride: debugToolsEnabledOverride,
+      ),
     );
   }
 
@@ -30,9 +44,54 @@ class WorkoutSessionModal extends StatefulWidget {
 
 class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
   final TextEditingController _customPulseController = TextEditingController();
+  VitalsMonitorService? _vitalsService;
+  int? _boundEpoch;
+  bool _isClosingOnSwitch = false;
+  bool _isEmergencyShown = false;
+
+  bool get _isDebugToolsEnabled =>
+      kDebugMode && (widget.debugToolsEnabledOverride ?? true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final service = Provider.of<VitalsMonitorService>(context, listen: false);
+    if (!identical(_vitalsService, service)) {
+      _vitalsService?.removeListener(_onVitalsChanged);
+      _vitalsService = service;
+      _boundEpoch ??= service.sessionEpoch;
+      _vitalsService!.addListener(_onVitalsChanged);
+    }
+  }
+
+  void _onVitalsChanged() {
+    final service = _vitalsService;
+    if (!mounted || service == null || _isClosingOnSwitch) return;
+    if (_boundEpoch != null && service.sessionEpoch != _boundEpoch) {
+      _isClosingOnSwitch = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
+      });
+      return;
+    }
+    if (service.pendingEmergencyTrigger && !_isEmergencyShown) {
+      _isEmergencyShown = true;
+      service.acknowledgePendingEmergencyTrigger();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && (_boundEpoch == null || service.sessionEpoch == _boundEpoch)) {
+          EmergencyMedicalModal.show(context).whenComplete(() {
+            _isEmergencyShown = false;
+          });
+        }
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _vitalsService?.removeListener(_onVitalsChanged);
     _customPulseController.dispose();
     super.dispose();
   }
@@ -60,6 +119,9 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
     final elapsed = timeService.now.difference(workoutStart);
     final currentPulse = vitalsService.currentPulse;
     final pulseLog = vitalsService.workoutPulseLog;
+    final pendingMode2 = vitalsService.pendingMode2ResponseOperation;
+    final isServerConfirmed = vitalsService.isWorkoutServerConfirmed;
+    final isSimulatedWorkout = vitalsService.isCurrentWorkoutSimulated;
 
     return PopScope(
       canPop: false, // Prevents Android hardware / gesture back navigation
@@ -110,16 +172,109 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                 const SizedBox(height: 12),
 
                 // Main instruction text
-                const Text(
-                  "Хорошо, тренировка зафиксирована!",
+                Text(
+                  isSimulatedWorkout
+                      ? "Тестовая тренировка (локальный режим)"
+                      : (isServerConfirmed
+                          ? "Хорошо, тренировка подтверждена сервером!"
+                          : "Тренировка записывается локально"),
                   textAlign: TextAlign.center,
-                  style: TextStyle(
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
                 const SizedBox(height: 6),
+                if (isSimulatedWorkout) ...[
+                  Center(
+                    child: Container(
+                      key: const Key('workout_simulated_badge'),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      margin: const EdgeInsets.only(bottom: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.5)),
+                      ),
+                      child: const Text(
+                        "SIMULATED MEASUREMENT",
+                        style: TextStyle(
+                          color: Colors.amberAccent,
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Container(
+                    key: const Key('workout_simulated_local_only_banner'),
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.4)),
+                    ),
+                    child: const Text(
+                      "Локальный тест (симуляция): клинический Mode 2 AI и отправка workout-finish на сервер отключены.",
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.amberAccent, fontSize: 12),
+                    ),
+                  ),
+                ],
+                if (!isServerConfirmed && !isSimulatedWorkout) ...[
+                  Container(
+                    key: const Key('workout_server_sync_pending_banner'),
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.45)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.sync_problem_rounded, color: Colors.amberAccent, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            vitalsService.isSubmittingMode2Response
+                                ? "Подтверждение тренировки на сервере..."
+                                : (pendingMode2?.lastError ??
+                                    "Ожидает подтверждения сервером. Локальная запись пульса сохраняется."),
+                            style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+                          ),
+                        ),
+                        if (pendingMode2 != null &&
+                            pendingMode2.isRetryable &&
+                            !vitalsService.isSubmittingMode2Response)
+                          TextButton(
+                            key: const Key('workout_retry_mode2_btn'),
+                            onPressed: () {
+                              final apiClient =
+                                  Provider.of<AegisApiClient?>(context, listen: false);
+                              final syncQueue =
+                                  Provider.of<VitalsSyncQueue?>(context, listen: false);
+                              unawaited(vitalsService.retryPendingMode2Response(
+                                apiClient: apiClient,
+                                syncQueue: syncQueue,
+                              ));
+                            },
+                            child: const Text(
+                              "RETRY",
+                              style: TextStyle(
+                                color: Colors.amberAccent,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 const Text(
                   "Скрипт фиксирует пульс поминутно. Как закончишь — нажми кнопку «Тренировка завершена». Весь остальной интерфейс заблокирован для чистоты записи.",
                   textAlign: TextAlign.center,
@@ -216,111 +371,122 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 10),
-                              const Text(
-                                "🧪 Быстрый тест пульса для симуляции:",
-                                style: TextStyle(color: Colors.white60, fontSize: 11),
-                              ),
-                              const SizedBox(height: 6),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 6,
-                                children: [
-                                  _buildPulseChip(context, vitalsService, 135),
-                                  _buildPulseChip(context, vitalsService, 142),
-                                  _buildPulseChip(context, vitalsService, 150),
-                                  _buildPulseChip(context, vitalsService, 85),
-                                  _buildPulseChip(context, vitalsService, 0, isDanger: true),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: SizedBox(
-                                      height: 38,
-                                      child: TextField(
-                                        controller: _customPulseController,
-                                        keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white, fontSize: 13),
-                                        decoration: InputDecoration(
-                                          hintText: "Задать свой пульс...",
-                                          hintStyle: const TextStyle(color: Colors.white38, fontSize: 12),
-                                          filled: true,
-                                          fillColor: Colors.black26,
-                                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                          border: OutlineInputBorder(
-                                            borderRadius: BorderRadius.circular(8),
-                                            borderSide: const BorderSide(color: Colors.white24),
+                              if (_isDebugToolsEnabled) ...[
+                                const SizedBox(height: 10),
+                                const Text(
+                                  "🧪 Быстрый тест пульса для симуляции:",
+                                  key: Key('workout_debug_pulse_sim_section'),
+                                  style: TextStyle(color: Colors.white60, fontSize: 11),
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    _buildPulseChip(context, vitalsService, 135),
+                                    _buildPulseChip(context, vitalsService, 142),
+                                    _buildPulseChip(context, vitalsService, 150),
+                                    _buildPulseChip(context, vitalsService, 85),
+                                    _buildPulseChip(context, vitalsService, 0, isDanger: true),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: SizedBox(
+                                        height: 38,
+                                        child: TextField(
+                                          key: const Key('workout_debug_custom_pulse_input'),
+                                          controller: _customPulseController,
+                                          keyboardType: TextInputType.number,
+                                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                                          decoration: InputDecoration(
+                                            hintText: "Задать свой пульс...",
+                                            hintStyle: const TextStyle(color: Colors.white38, fontSize: 12),
+                                            filled: true,
+                                            fillColor: Colors.black26,
+                                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                            border: OutlineInputBorder(
+                                              borderRadius: BorderRadius.circular(8),
+                                              borderSide: const BorderSide(color: Colors.white24),
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  SizedBox(
-                                    height: 38,
-                                    child: ElevatedButton(
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: Colors.cyanAccent.withValues(alpha: 0.2),
-                                        foregroundColor: Colors.cyanAccent,
-                                        side: const BorderSide(color: Colors.cyanAccent),
-                                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                                      ),
-                                      onPressed: () {
-                                        final val = int.tryParse(_customPulseController.text.trim());
-                                        if (val != null) {
-                                          final healthProvider = Provider.of<HealthDataProvider?>(context, listen: false);
-                                          if (healthProvider != null) {
-                                            healthProvider.dispatchManualInput(pulse: val, isSimulated: true);
-                                          } else {
-                                            vitalsService.onNewPulseRead(val, source: 'manual_input', isSimulated: true);
+                                    const SizedBox(width: 8),
+                                    SizedBox(
+                                      height: 38,
+                                      child: ElevatedButton(
+                                        key: const Key('workout_debug_custom_pulse_ok_btn'),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: Colors.cyanAccent.withValues(alpha: 0.2),
+                                          foregroundColor: Colors.cyanAccent,
+                                          side: const BorderSide(color: Colors.cyanAccent),
+                                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                                        ),
+                                        onPressed: () {
+                                          if (!_isDebugToolsEnabled) return;
+                                          final val = int.tryParse(_customPulseController.text.trim());
+                                          if (val != null) {
+                                            final healthProvider = Provider.of<HealthDataProvider?>(context, listen: false);
+                                            if (healthProvider != null) {
+                                              healthProvider.dispatchManualInput(pulse: val, isSimulated: true);
+                                            } else {
+                                              vitalsService.onNewPulseRead(val, source: 'manual_input', isSimulated: true);
+                                            }
+                                            _customPulseController.clear();
                                           }
-                                          _customPulseController.clear();
-                                        }
-                                      },
-                                      child: const Text("OK", style: TextStyle(fontWeight: FontWeight.bold)),
+                                        },
+                                        child: const Text("OK", style: TextStyle(fontWeight: FontWeight.bold)),
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
+                                  ],
+                                ),
+                              ],
                             ],
                           ),
                         ),
                         const SizedBox(height: 12),
 
-                        // Embedded Virtual Time Panel (DebugTimePanel) for testing
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF161B22),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.4)),
-                          ),
-                          child: const Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(Icons.access_time_rounded, color: Colors.cyanAccent, size: 16),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    "СИМУЛЯЦИЯ ВИРТУАЛЬНОГО ВРЕМЕНИ (ДЛЯ ТЕСТОВ)",
-                                    style: TextStyle(
-                                      color: Colors.cyanAccent,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                      letterSpacing: 1,
+                        // Embedded Virtual Time Panel (DebugTimePanel) strictly in debug mode
+                        if (_isDebugToolsEnabled) ...[
+                          Container(
+                            key: const Key('workout_debug_time_panel_container'),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF161B22),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.4)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Row(
+                                  children: [
+                                    Icon(Icons.access_time_rounded, color: Colors.cyanAccent, size: 16),
+                                    SizedBox(width: 6),
+                                    Text(
+                                      "СИМУЛЯЦИЯ ВИРТУАЛЬНОГО ВРЕМЕНИ (ДЛЯ ТЕСТОВ)",
+                                      style: TextStyle(
+                                        color: Colors.cyanAccent,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        letterSpacing: 1,
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                              SizedBox(height: 10),
-                              DebugTimePanel(),
-                            ],
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                DebugTimePanel(
+                                  debugToolsEnabledOverride: widget.debugToolsEnabledOverride,
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 12),
+                          const SizedBox(height: 12),
+                        ],
 
                         // Minute-by-minute pulse log
                         Container(
@@ -415,26 +581,42 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                       elevation: 0,
                     ),
                     onPressed: () {
+                      if (_boundEpoch != null && vitalsService.sessionEpoch != _boundEpoch) {
+                        if (Navigator.of(context).canPop()) {
+                          Navigator.of(context).pop();
+                        }
+                        return;
+                      }
                       final sessionId = vitalsService.currentSessionId;
+                      final ownerPatientId = vitalsService.activePatientId;
+                      final ownerCycleId = vitalsService.activeCycleId;
+                      final vaultService = Provider.of<VaultService?>(context, listen: false);
                       final healthProvider = Provider.of<HealthDataProvider?>(context, listen: false);
                       final syncQueue = Provider.of<VitalsSyncQueue?>(context, listen: false) ?? healthProvider?.syncQueue;
                       final apiClient = Provider.of<AegisApiClient?>(context, listen: false);
+                      final bool wasSimulatedWorkout = vitalsService.isCurrentWorkoutSimulated ||
+                          (sessionId != null && (vaultService?.isWorkoutSessionSimulated(sessionId) ?? false));
 
                       vitalsService.finishWorkout();
 
-                      // Non-blocking, resilient offline-first notification to server
-                      if (syncQueue != null) {
-                        unawaited(syncQueue.notifyWorkoutFinished(
-                          sessionId: sessionId,
-                          apiClient: apiClient,
-                        ));
-                      } else if (apiClient != null) {
-                        final cycleId = healthProvider?.syncQueue?.activeCycleId;
-                        if (cycleId != null) {
-                          unawaited(apiClient.postWorkoutFinish(
-                            cycleId: cycleId,
+                      // C3-C1.2: Simulated / test local workouts MUST NOT dispatch clinical server workout-finish
+                      if (!wasSimulatedWorkout) {
+                        // Non-blocking, resilient offline-first notification to server
+                        if (syncQueue != null) {
+                          unawaited(syncQueue.notifyWorkoutFinished(
+                            cycleId: syncQueue.activeCycleId ?? ownerCycleId,
                             sessionId: sessionId,
-                          ).catchError((_) => <String, dynamic>{}));
+                            patientId: syncQueue.activePatientId ?? ownerPatientId,
+                            apiClient: apiClient,
+                          ));
+                        } else if (apiClient != null) {
+                          final cycleId = healthProvider?.syncQueue?.activeCycleId ?? ownerCycleId;
+                          if (cycleId != null) {
+                            unawaited(apiClient.postWorkoutFinish(
+                              cycleId: cycleId,
+                              sessionId: sessionId,
+                            ).catchError((_) => <String, dynamic>{}));
+                          }
                         }
                       }
 
@@ -467,7 +649,9 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
 
   Widget _buildPulseChip(BuildContext context, VitalsMonitorService service, int bpm, {bool isDanger = false}) {
     return InkWell(
+      key: Key('workout_debug_pulse_chip_$bpm'),
       onTap: () {
+        if (!_isDebugToolsEnabled) return;
         final healthProvider = Provider.of<HealthDataProvider?>(context, listen: false);
         if (healthProvider != null) {
           healthProvider.dispatchTestChip(pulse: bpm);

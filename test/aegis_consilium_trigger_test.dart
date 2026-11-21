@@ -11,7 +11,6 @@ import 'package:provider/provider.dart';
 
 import 'package:aegis_health/main.dart';
 import 'package:aegis_health/screens/aegis_consilium_screen.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
@@ -150,10 +149,6 @@ Widget _buildConsiliumTestApp({
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
-      ChangeNotifierProxyProvider<VaultService, AegisCascadeController>(
-        create: (context) => AegisCascadeController(vaultService: vaultService),
-        update: (context, vault, prev) => prev ?? AegisCascadeController(vaultService: vault),
-      ),
       ChangeNotifierProvider<VitalsSyncQueue>(
         create: (context) => VitalsSyncQueue(
           apiClient: apiClient,
@@ -194,10 +189,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
-      ChangeNotifierProxyProvider<VaultService, AegisCascadeController>(
-        create: (context) => AegisCascadeController(vaultService: vaultService),
-        update: (context, vault, prev) => prev ?? AegisCascadeController(vaultService: vault),
-      ),
       ChangeNotifierProvider<VitalsSyncQueue>(
         create: (context) => VitalsSyncQueue(
           apiClient: apiClient,
@@ -1611,7 +1602,7 @@ void main() {
 
       final mockClient = MockClient((request) async {
         if (request.url.path == '/api/v1/client/cascade/status') {
-          final isPat1 = request.headers['Authorization']?.contains('pat_001') ?? true;
+          final isPat1 = authManagerRef.confirmedAttributionPatientId == 'pat_001';
           return http.Response(
             json.encode({
               'patient_id': isPat1 ? 'pat_001' : 'pat_002',
@@ -1699,7 +1690,7 @@ void main() {
 
       final mockClient = MockClient((request) async {
         if (request.url.path == '/api/v1/client/cascade/status') {
-          final isPat1 = request.headers['Authorization']?.contains('pat_001') ?? true;
+          final isPat1 = authManagerRef.confirmedAttributionPatientId == 'pat_001';
           return http.Response(
             json.encode({
               'patient_id': isPat1 ? 'pat_001' : 'pat_002',

@@ -4,8 +4,6 @@ import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vault_storage_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/services/time_service.dart';
-import 'package:aegis_health/services/athena_trigger_service.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -43,8 +41,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     final sessions = vaultService.getWorkoutSessions();
@@ -66,8 +62,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     final sessionId = vitalsService.currentSessionId!;
@@ -97,8 +91,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
     vitalsService.finishWorkout();
 
@@ -124,8 +116,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
     vitalsService.onNewPulseRead(145);
     vitalsService.finishWorkout();
@@ -155,8 +145,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
     final session1Id = vitalsService.currentSessionId!;
     vitalsService.finishWorkout();
@@ -173,8 +161,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     final allSessions = vaultService.getWorkoutSessions();
@@ -194,8 +180,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     final sessionId = vitalsService.currentSessionId!;
@@ -223,8 +207,6 @@ void main() {
 
     await vitalsService.handleUserActivityResponse(
       isActivity: true,
-      athenaTriggerService: AthenaTriggerService(),
-      cascadeController: AegisCascadeController(vaultService: vaultService),
     );
 
     // Provide test chip reading (simulated)

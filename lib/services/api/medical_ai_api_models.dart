@@ -490,6 +490,8 @@ class AnamnesisIntakeClientResponse {
   final String status;
   final int intakeVersion;
   final String createdAtUtc;
+  final String? payloadHash;
+  final bool idempotentReplay;
   final String privacyNotice;
 
   const AnamnesisIntakeClientResponse({
@@ -497,6 +499,8 @@ class AnamnesisIntakeClientResponse {
     this.status = 'processed',
     required this.intakeVersion,
     required this.createdAtUtc,
+    this.payloadHash,
+    this.idempotentReplay = false,
     this.privacyNotice =
         'Anamnesis processed in strict blind mode; raw answers stored securely under server_only privacy level.',
   });
@@ -505,8 +509,10 @@ class AnamnesisIntakeClientResponse {
     return AnamnesisIntakeClientResponse(
       cycleId: json['cycle_id'] as String? ?? '',
       status: json['status'] as String? ?? 'processed',
-      intakeVersion: json['intake_version'] as int? ?? 1,
+      intakeVersion: (json['intake_version'] as num?)?.toInt() ?? 1,
       createdAtUtc: json['created_at_utc'] as String? ?? '',
+      payloadHash: json['payload_hash'] as String?,
+      idempotentReplay: json['idempotent_replay'] == true,
       privacyNotice: json['privacy_notice'] as String? ?? '',
     );
   }
@@ -516,6 +522,8 @@ class AnamnesisIntakeClientResponse {
     'status': status,
     'intake_version': intakeVersion,
     'created_at_utc': createdAtUtc,
+    if (payloadHash != null) 'payload_hash': payloadHash,
+    'idempotent_replay': idempotentReplay,
     'privacy_notice': privacyNotice,
   };
 }
@@ -597,10 +605,35 @@ class ClientCascadeStatusResponse {
   final String? activeRoutineQuestionText;
   final int routineQuestionRemindersCount;
   final bool canSendRoutineReminder;
+  final String? latestCuratorMessageId;
   final bool hasActiveReferral;
   final ClientReferralStatus referralStatus;
   final bool isNeoReassessment;
   final String? reassessmentStatus;
+  final String? activeCycleStatus;
+  final bool isM1InFlight;
+  final int? preparatoryAnamnesisVersion;
+  final String? preparatoryAnamnesisPayloadHash;
+  final String? inFlightM1PayloadHash;
+  final String? m1LeaseExpiresAtUtc;
+  final bool isEcgInFlight;
+  final int? preparatoryEcgVersion;
+  final String? preparatoryEcgReportId;
+  final String? preparatoryEcgImageHash;
+  final String? preparatoryEcgIdempotencyKey;
+  final String? inFlightEcgImageHash;
+  final String? inFlightEcgIdempotencyKey;
+  final String? ecgLeaseExpiresAtUtc;
+  final bool isLabOcrInFlight;
+  final int? preparatoryLabsVersion;
+  final String? preparatoryLabsReportId;
+  final String? preparatoryLabsOperationId;
+  final String? preparatoryLabsDocumentFingerprint;
+  final String? preparatoryLabsIdempotencyKey;
+  final String? inFlightLabOcrOperationId;
+  final String? inFlightLabOcrDocumentFingerprint;
+  final String? inFlightLabOcrIdempotencyKey;
+  final String? labOcrLeaseExpiresAtUtc;
 
   const ClientCascadeStatusResponse({
     required this.patientId,
@@ -624,10 +657,35 @@ class ClientCascadeStatusResponse {
     this.activeRoutineQuestionText,
     this.routineQuestionRemindersCount = 0,
     this.canSendRoutineReminder = false,
+    this.latestCuratorMessageId,
     this.hasActiveReferral = false,
     this.referralStatus = const ClientReferralStatus(),
     this.isNeoReassessment = false,
     this.reassessmentStatus,
+    this.activeCycleStatus,
+    this.isM1InFlight = false,
+    this.preparatoryAnamnesisVersion,
+    this.preparatoryAnamnesisPayloadHash,
+    this.inFlightM1PayloadHash,
+    this.m1LeaseExpiresAtUtc,
+    this.isEcgInFlight = false,
+    this.preparatoryEcgVersion,
+    this.preparatoryEcgReportId,
+    this.preparatoryEcgImageHash,
+    this.preparatoryEcgIdempotencyKey,
+    this.inFlightEcgImageHash,
+    this.inFlightEcgIdempotencyKey,
+    this.ecgLeaseExpiresAtUtc,
+    this.isLabOcrInFlight = false,
+    this.preparatoryLabsVersion,
+    this.preparatoryLabsReportId,
+    this.preparatoryLabsOperationId,
+    this.preparatoryLabsDocumentFingerprint,
+    this.preparatoryLabsIdempotencyKey,
+    this.inFlightLabOcrOperationId,
+    this.inFlightLabOcrDocumentFingerprint,
+    this.inFlightLabOcrIdempotencyKey,
+    this.labOcrLeaseExpiresAtUtc,
   });
 
   factory ClientCascadeStatusResponse.fromJson(Map<String, dynamic> json) {
@@ -653,12 +711,51 @@ class ClientCascadeStatusResponse {
       activeRoutineQuestionText: json['active_routine_question_text'] as String?,
       routineQuestionRemindersCount: (json['routine_question_reminders_count'] as num?)?.toInt() ?? 0,
       canSendRoutineReminder: json['can_send_routine_reminder'] == true,
+      latestCuratorMessageId: (() {
+        final raw = json['latest_curator_message_id']?.toString().trim();
+        return (raw != null && raw.isNotEmpty) ? raw : null;
+      })(),
       hasActiveReferral: json['has_active_referral'] == true,
       referralStatus: json['referral_status'] is Map
           ? ClientReferralStatus.fromJson(Map<String, dynamic>.from(json['referral_status'] as Map))
           : const ClientReferralStatus(),
       isNeoReassessment: json['is_neo_reassessment'] == true,
       reassessmentStatus: json['reassessment_status'] as String?,
+      activeCycleStatus: json['active_cycle_status'] as String?,
+      isM1InFlight: json['is_m1_in_flight'] == true,
+      preparatoryAnamnesisVersion:
+          (json['preparatory_anamnesis_version'] as num?)?.toInt(),
+      preparatoryAnamnesisPayloadHash:
+          json['preparatory_anamnesis_payload_hash'] as String?,
+      inFlightM1PayloadHash: json['in_flight_m1_payload_hash'] as String?,
+      m1LeaseExpiresAtUtc: json['m1_lease_expires_at_utc'] as String?,
+      isEcgInFlight: json['is_ecg_in_flight'] == true,
+      preparatoryEcgVersion: (json['preparatory_ecg_version'] as num?)?.toInt(),
+      preparatoryEcgReportId: json['preparatory_ecg_report_id'] as String?,
+      preparatoryEcgImageHash: json['preparatory_ecg_image_hash'] as String?,
+      preparatoryEcgIdempotencyKey:
+          json['preparatory_ecg_idempotency_key'] as String?,
+      inFlightEcgImageHash: json['in_flight_ecg_image_hash'] as String?,
+      inFlightEcgIdempotencyKey:
+          json['in_flight_ecg_idempotency_key'] as String?,
+      ecgLeaseExpiresAtUtc: json['ecg_lease_expires_at_utc'] as String?,
+      isLabOcrInFlight: json['is_lab_ocr_in_flight'] == true,
+      preparatoryLabsVersion:
+          (json['preparatory_labs_version'] as num?)?.toInt(),
+      preparatoryLabsReportId: json['preparatory_labs_report_id'] as String?,
+      preparatoryLabsOperationId:
+          json['preparatory_labs_operation_id'] as String?,
+      preparatoryLabsDocumentFingerprint:
+          json['preparatory_labs_document_fingerprint'] as String?,
+      preparatoryLabsIdempotencyKey:
+          json['preparatory_labs_idempotency_key'] as String?,
+      inFlightLabOcrOperationId:
+          json['in_flight_lab_ocr_operation_id'] as String?,
+      inFlightLabOcrDocumentFingerprint:
+          json['in_flight_lab_ocr_document_fingerprint'] as String?,
+      inFlightLabOcrIdempotencyKey:
+          json['in_flight_lab_ocr_idempotency_key'] as String?,
+      labOcrLeaseExpiresAtUtc: json['lab_ocr_lease_expires_at_utc'] as String?,
     );
   }
 
@@ -684,10 +781,58 @@ class ClientCascadeStatusResponse {
     if (activeRoutineQuestionText != null) 'active_routine_question_text': activeRoutineQuestionText,
     'routine_question_reminders_count': routineQuestionRemindersCount,
     'can_send_routine_reminder': canSendRoutineReminder,
+    if (latestCuratorMessageId != null)
+      'latest_curator_message_id': latestCuratorMessageId,
     'has_active_referral': hasActiveReferral,
     'referral_status': referralStatus.toJson(),
     'is_neo_reassessment': isNeoReassessment,
     if (reassessmentStatus != null) 'reassessment_status': reassessmentStatus,
+    if (activeCycleStatus != null) 'active_cycle_status': activeCycleStatus,
+    'is_m1_in_flight': isM1InFlight,
+    if (preparatoryAnamnesisVersion != null)
+      'preparatory_anamnesis_version': preparatoryAnamnesisVersion,
+    if (preparatoryAnamnesisPayloadHash != null)
+      'preparatory_anamnesis_payload_hash': preparatoryAnamnesisPayloadHash,
+    if (inFlightM1PayloadHash != null)
+      'in_flight_m1_payload_hash': inFlightM1PayloadHash,
+    if (m1LeaseExpiresAtUtc != null)
+      'm1_lease_expires_at_utc': m1LeaseExpiresAtUtc,
+    'is_ecg_in_flight': isEcgInFlight,
+    if (preparatoryEcgVersion != null)
+      'preparatory_ecg_version': preparatoryEcgVersion,
+    if (preparatoryEcgReportId != null)
+      'preparatory_ecg_report_id': preparatoryEcgReportId,
+    if (preparatoryEcgImageHash != null)
+      'preparatory_ecg_image_hash': preparatoryEcgImageHash,
+    if (preparatoryEcgIdempotencyKey != null)
+      'preparatory_ecg_idempotency_key': preparatoryEcgIdempotencyKey,
+    if (inFlightEcgImageHash != null)
+      'in_flight_ecg_image_hash': inFlightEcgImageHash,
+    if (inFlightEcgIdempotencyKey != null)
+      'in_flight_ecg_idempotency_key': inFlightEcgIdempotencyKey,
+    if (ecgLeaseExpiresAtUtc != null)
+      'ecg_lease_expires_at_utc': ecgLeaseExpiresAtUtc,
+    'is_lab_ocr_in_flight': isLabOcrInFlight,
+    if (preparatoryLabsVersion != null)
+      'preparatory_labs_version': preparatoryLabsVersion,
+    if (preparatoryLabsReportId != null)
+      'preparatory_labs_report_id': preparatoryLabsReportId,
+    if (preparatoryLabsOperationId != null)
+      'preparatory_labs_operation_id': preparatoryLabsOperationId,
+    if (preparatoryLabsDocumentFingerprint != null)
+      'preparatory_labs_document_fingerprint':
+          preparatoryLabsDocumentFingerprint,
+    if (preparatoryLabsIdempotencyKey != null)
+      'preparatory_labs_idempotency_key': preparatoryLabsIdempotencyKey,
+    if (inFlightLabOcrOperationId != null)
+      'in_flight_lab_ocr_operation_id': inFlightLabOcrOperationId,
+    if (inFlightLabOcrDocumentFingerprint != null)
+      'in_flight_lab_ocr_document_fingerprint':
+          inFlightLabOcrDocumentFingerprint,
+    if (inFlightLabOcrIdempotencyKey != null)
+      'in_flight_lab_ocr_idempotency_key': inFlightLabOcrIdempotencyKey,
+    if (labOcrLeaseExpiresAtUtc != null)
+      'lab_ocr_lease_expires_at_utc': labOcrLeaseExpiresAtUtc,
   };
 }
 
@@ -740,6 +885,7 @@ class LabObservationEntry {
   final bool isRecognitionAmbiguous;
   final String recordedAt;
   final String? studyId;
+  final bool isUserCorrected;
 
   const LabObservationEntry({
     required this.observationId,
@@ -761,6 +907,7 @@ class LabObservationEntry {
     this.isRecognitionAmbiguous = false,
     required this.recordedAt,
     this.studyId,
+    this.isUserCorrected = false,
   });
 
   factory LabObservationEntry.fromJson(Map<String, dynamic> json) {
@@ -788,6 +935,7 @@ class LabObservationEntry {
       isRecognitionAmbiguous: json['is_recognition_ambiguous'] == true,
       recordedAt: json['recorded_at'] as String? ?? '',
       studyId: json['study_id'] as String?,
+      isUserCorrected: json['is_user_corrected'] == true,
     );
   }
 
@@ -813,14 +961,94 @@ class LabObservationEntry {
     'is_recognition_ambiguous': isRecognitionAmbiguous,
     'recorded_at': recordedAt,
     if (studyId != null) 'study_id': studyId,
+    'is_user_corrected': isUserCorrected,
+  };
+}
+
+/// Per-document / per-page summary returned by Lab Vision OCR intake and recovery endpoints.
+/// Matches backend `LabDocumentStatusSummary` schema. Never contains raw file paths or raw filenames.
+@immutable
+class LabDocumentStatusSummary {
+  final String documentId;
+  final String fileSha256;
+  final String? documentFingerprint;
+  final String mimeType;
+  final String status;
+  final bool hasError;
+  final String? errorMessage;
+  final int extractedMarkersCount;
+  final int confirmedMarkersCount;
+  final int requiresVerificationCount;
+  final bool isDuplicate;
+  final String? duplicateOfDocumentId;
+  final String? ocrReportId;
+  final String? operationId;
+
+  const LabDocumentStatusSummary({
+    required this.documentId,
+    required this.fileSha256,
+    this.documentFingerprint,
+    this.mimeType = 'image/jpeg',
+    required this.status,
+    this.hasError = false,
+    this.errorMessage,
+    this.extractedMarkersCount = 0,
+    this.confirmedMarkersCount = 0,
+    this.requiresVerificationCount = 0,
+    this.isDuplicate = false,
+    this.duplicateOfDocumentId,
+    this.ocrReportId,
+    this.operationId,
+  });
+
+  factory LabDocumentStatusSummary.fromJson(Map<String, dynamic> json) {
+    return LabDocumentStatusSummary(
+      documentId: json['document_id']?.toString() ?? '',
+      fileSha256: json['file_sha256']?.toString() ?? '',
+      documentFingerprint: json['document_fingerprint']?.toString(),
+      mimeType: json['mime_type']?.toString() ?? 'image/jpeg',
+      status: json['status']?.toString() ?? 'processed',
+      hasError: json['has_error'] == true ||
+          (json['status']?.toString().toLowerCase() == 'error'),
+      errorMessage: json['error_message']?.toString(),
+      extractedMarkersCount:
+          (json['extracted_markers_count'] as num?)?.toInt() ?? 0,
+      confirmedMarkersCount:
+          (json['confirmed_markers_count'] as num?)?.toInt() ?? 0,
+      requiresVerificationCount:
+          (json['requires_verification_count'] as num?)?.toInt() ?? 0,
+      isDuplicate: json['is_duplicate'] == true,
+      duplicateOfDocumentId: json['duplicate_of_document_id']?.toString(),
+      ocrReportId: json['ocr_report_id']?.toString(),
+      operationId: json['operation_id']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'document_id': documentId,
+    'file_sha256': fileSha256,
+    if (documentFingerprint != null) 'document_fingerprint': documentFingerprint,
+    'mime_type': mimeType,
+    'status': status,
+    'has_error': hasError,
+    if (errorMessage != null) 'error_message': errorMessage,
+    'extracted_markers_count': extractedMarkersCount,
+    'confirmed_markers_count': confirmedMarkersCount,
+    'requires_verification_count': requiresVerificationCount,
+    'is_duplicate': isDuplicate,
+    if (duplicateOfDocumentId != null)
+      'duplicate_of_document_id': duplicateOfDocumentId,
+    if (ocrReportId != null) 'ocr_report_id': ocrReportId,
+    if (operationId != null) 'operation_id': operationId,
   };
 }
 
 /// Authoritative laboratory ledger state and unreviewed changes indicator.
-/// Matches backend LabLedgerStateResponse schema.
+/// Matches backend LabLedgerStateResponse schema (including C2-D3.2 operation-level recovery).
 @immutable
 class LabLedgerStateResponse {
   final String cycleId;
+  final String? patientId;
   final int ledgerVersion;
   final int lastEvaluatedLedgerVersion;
   final bool hasUnreviewedLabChanges;
@@ -830,9 +1058,31 @@ class LabLedgerStateResponse {
   final String safetyNotice;
   final Map<String, LabObservationEntry> activeMarkers;
   final List<LabObservationEntry> observationsHistory;
+  final bool isLabOcrInFlight;
+  final String? inFlightLabOcrOperationId;
+  final String? inFlightLabOcrDocumentFingerprint;
+  final String? inFlightLabOcrIdempotencyKey;
+  final String? labOcrLeaseExpiresAtUtc;
+  final String? latestOcrOperationId;
+  final String? latestOcrReportId;
+  final String? latestOcrDocumentFingerprint;
+  final String? latestOcrOperationSignature;
+  final String? latestOcrIdempotencyKey;
+  final String? latestOcrStatus;
+  final bool latestOcrHasPartialErrors;
+  final int latestOcrExtractedCount;
+  final int latestOcrConfirmedCount;
+  final int latestOcrRequiresVerificationCount;
+  final VisionOcrDocumentMetadata? latestOcrDocumentMetadata;
+  final List<VisionOcrMarkerItem> latestOcrConfirmedMarkers;
+  final List<VisionOcrMarkerItem> latestOcrUnconfirmedMarkers;
+  final List<VisionOcrMarkerItem> latestOcrMarkers;
+  final bool matchedOcrOperationFound;
+  final List<LabDocumentStatusSummary> documents;
 
   const LabLedgerStateResponse({
     required this.cycleId,
+    this.patientId,
     required this.ledgerVersion,
     required this.lastEvaluatedLedgerVersion,
     required this.hasUnreviewedLabChanges,
@@ -842,6 +1092,27 @@ class LabLedgerStateResponse {
     required this.safetyNotice,
     this.activeMarkers = const {},
     this.observationsHistory = const [],
+    this.isLabOcrInFlight = false,
+    this.inFlightLabOcrOperationId,
+    this.inFlightLabOcrDocumentFingerprint,
+    this.inFlightLabOcrIdempotencyKey,
+    this.labOcrLeaseExpiresAtUtc,
+    this.latestOcrOperationId,
+    this.latestOcrReportId,
+    this.latestOcrDocumentFingerprint,
+    this.latestOcrOperationSignature,
+    this.latestOcrIdempotencyKey,
+    this.latestOcrStatus,
+    this.latestOcrHasPartialErrors = false,
+    this.latestOcrExtractedCount = 0,
+    this.latestOcrConfirmedCount = 0,
+    this.latestOcrRequiresVerificationCount = 0,
+    this.latestOcrDocumentMetadata,
+    this.latestOcrConfirmedMarkers = const [],
+    this.latestOcrUnconfirmedMarkers = const [],
+    this.latestOcrMarkers = const [],
+    this.matchedOcrOperationFound = false,
+    this.documents = const [],
   });
 
   factory LabLedgerStateResponse.fromJson(Map<String, dynamic> json) {
@@ -866,10 +1137,35 @@ class LabLedgerStateResponse {
       }
     }
 
+    List<VisionOcrMarkerItem> parseMarkerList(dynamic raw) {
+      if (raw is! List) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => VisionOcrMarkerItem.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+    }
+
+    final docsList = <LabDocumentStatusSummary>[];
+    if (json['documents'] is List) {
+      for (final item in json['documents'] as List) {
+        if (item is Map) {
+          docsList.add(
+            LabDocumentStatusSummary.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final confirmedOcr = parseMarkerList(json['latest_ocr_confirmed_markers']);
+    final unconfirmedOcr = parseMarkerList(json['latest_ocr_unconfirmed_markers']);
+    final allOcrMarkers = parseMarkerList(json['latest_ocr_markers']);
+
     return LabLedgerStateResponse(
       cycleId: json['cycle_id'] as String? ?? '',
-      ledgerVersion: json['ledger_version'] as int? ?? 0,
-      lastEvaluatedLedgerVersion: json['last_evaluated_ledger_version'] as int? ?? 0,
+      patientId: json['patient_id'] as String?,
+      ledgerVersion: (json['ledger_version'] as num?)?.toInt() ?? 0,
+      lastEvaluatedLedgerVersion:
+          (json['last_evaluated_ledger_version'] as num?)?.toInt() ?? 0,
       hasUnreviewedLabChanges: json['has_unreviewed_lab_changes'] == true,
       evaluationStatus: json['evaluation_status'] as String? ?? '',
       evaluationNotice: json['evaluation_notice'] as String? ?? '',
@@ -877,11 +1173,50 @@ class LabLedgerStateResponse {
       safetyNotice: json['safety_notice'] as String? ?? '',
       activeMarkers: activeMap,
       observationsHistory: historyList,
+      isLabOcrInFlight: json['is_lab_ocr_in_flight'] == true,
+      inFlightLabOcrOperationId:
+          json['in_flight_lab_ocr_operation_id'] as String?,
+      inFlightLabOcrDocumentFingerprint:
+          json['in_flight_lab_ocr_document_fingerprint'] as String?,
+      inFlightLabOcrIdempotencyKey:
+          json['in_flight_lab_ocr_idempotency_key'] as String?,
+      labOcrLeaseExpiresAtUtc: json['lab_ocr_lease_expires_at_utc'] as String?,
+      latestOcrOperationId: json['latest_ocr_operation_id'] as String?,
+      latestOcrReportId: json['latest_ocr_report_id'] as String?,
+      latestOcrDocumentFingerprint:
+          json['latest_ocr_document_fingerprint'] as String?,
+      latestOcrOperationSignature:
+          json['latest_ocr_operation_signature'] as String?,
+      latestOcrIdempotencyKey: json['latest_ocr_idempotency_key'] as String?,
+      latestOcrStatus: json['latest_ocr_status'] as String?,
+      latestOcrHasPartialErrors: json['latest_ocr_has_partial_errors'] == true,
+      latestOcrExtractedCount:
+          (json['latest_ocr_extracted_count'] as num?)?.toInt() ??
+              allOcrMarkers.length,
+      latestOcrConfirmedCount:
+          (json['latest_ocr_confirmed_count'] as num?)?.toInt() ??
+              confirmedOcr.length,
+      latestOcrRequiresVerificationCount:
+          (json['latest_ocr_requires_verification_count'] as num?)?.toInt() ??
+              unconfirmedOcr.length,
+      latestOcrDocumentMetadata: json['latest_ocr_document_metadata'] is Map
+          ? VisionOcrDocumentMetadata.fromJson(
+              Map<String, dynamic>.from(
+                json['latest_ocr_document_metadata'] as Map,
+              ),
+            )
+          : null,
+      latestOcrConfirmedMarkers: confirmedOcr,
+      latestOcrUnconfirmedMarkers: unconfirmedOcr,
+      latestOcrMarkers: allOcrMarkers,
+      matchedOcrOperationFound: json['matched_ocr_operation_found'] == true,
+      documents: docsList,
     );
   }
 
   Map<String, dynamic> toJson() => {
     'cycle_id': cycleId,
+    if (patientId != null) 'patient_id': patientId,
     'ledger_version': ledgerVersion,
     'last_evaluated_ledger_version': lastEvaluatedLedgerVersion,
     'has_unreviewed_lab_changes': hasUnreviewedLabChanges,
@@ -891,6 +1226,39 @@ class LabLedgerStateResponse {
     'safety_notice': safetyNotice,
     'active_markers': activeMarkers.map((k, v) => MapEntry(k, v.toJson())),
     'observations_history': observationsHistory.map((v) => v.toJson()).toList(),
+    'is_lab_ocr_in_flight': isLabOcrInFlight,
+    if (inFlightLabOcrOperationId != null)
+      'in_flight_lab_ocr_operation_id': inFlightLabOcrOperationId,
+    if (inFlightLabOcrDocumentFingerprint != null)
+      'in_flight_lab_ocr_document_fingerprint':
+          inFlightLabOcrDocumentFingerprint,
+    if (inFlightLabOcrIdempotencyKey != null)
+      'in_flight_lab_ocr_idempotency_key': inFlightLabOcrIdempotencyKey,
+    if (labOcrLeaseExpiresAtUtc != null)
+      'lab_ocr_lease_expires_at_utc': labOcrLeaseExpiresAtUtc,
+    if (latestOcrOperationId != null)
+      'latest_ocr_operation_id': latestOcrOperationId,
+    if (latestOcrReportId != null) 'latest_ocr_report_id': latestOcrReportId,
+    if (latestOcrDocumentFingerprint != null)
+      'latest_ocr_document_fingerprint': latestOcrDocumentFingerprint,
+    if (latestOcrOperationSignature != null)
+      'latest_ocr_operation_signature': latestOcrOperationSignature,
+    if (latestOcrIdempotencyKey != null)
+      'latest_ocr_idempotency_key': latestOcrIdempotencyKey,
+    if (latestOcrStatus != null) 'latest_ocr_status': latestOcrStatus,
+    'latest_ocr_has_partial_errors': latestOcrHasPartialErrors,
+    'latest_ocr_extracted_count': latestOcrExtractedCount,
+    'latest_ocr_confirmed_count': latestOcrConfirmedCount,
+    'latest_ocr_requires_verification_count': latestOcrRequiresVerificationCount,
+    if (latestOcrDocumentMetadata != null)
+      'latest_ocr_document_metadata': latestOcrDocumentMetadata!.toJson(),
+    'latest_ocr_confirmed_markers':
+        latestOcrConfirmedMarkers.map((m) => m.toJson()).toList(),
+    'latest_ocr_unconfirmed_markers':
+        latestOcrUnconfirmedMarkers.map((m) => m.toJson()).toList(),
+    'latest_ocr_markers': latestOcrMarkers.map((m) => m.toJson()).toList(),
+    'matched_ocr_operation_found': matchedOcrOperationFound,
+    'documents': documents.map((d) => d.toJson()).toList(),
   };
 }
 
@@ -1405,18 +1773,22 @@ class AthenaChatResponse {
 /// Matches backend AthenaChatMessageItem schema.
 @immutable
 class AthenaChatMessageItem {
+  final String? messageId;
   final String sender; // 'user' or 'curator'
   final String text;
   final String timestamp;
 
   const AthenaChatMessageItem({
+    this.messageId,
     required this.sender,
     required this.text,
     required this.timestamp,
   });
 
   factory AthenaChatMessageItem.fromJson(Map<String, dynamic> json) {
+    final rawId = json['message_id']?.toString().trim();
     return AthenaChatMessageItem(
+      messageId: (rawId != null && rawId.isNotEmpty) ? rawId : null,
       sender: json['sender'] as String? ?? '',
       text: json['text'] as String? ?? '',
       timestamp: json['timestamp'] as String? ?? '',
@@ -1424,6 +1796,7 @@ class AthenaChatMessageItem {
   }
 
   Map<String, dynamic> toJson() => {
+    if (messageId != null && messageId!.isNotEmpty) 'message_id': messageId,
     'sender': sender,
     'text': text,
     'timestamp': timestamp,
@@ -1468,6 +1841,16 @@ class AthenaChatHistoryResponse {
 /// Represents a laboratory document page/file prepared for upload.
 @immutable
 class LabUploadFileItem {
+  static const List<String> supportedExtensions = [
+    'pdf',
+    'jpg',
+    'jpeg',
+    'png',
+    'webp',
+    'heic',
+    'heif',
+  ];
+
   final String filename;
   final List<int> bytes;
   final String mimeType;
@@ -1478,7 +1861,31 @@ class LabUploadFileItem {
     String? mimeType,
   }) : mimeType = mimeType ?? resolveMimeType(filename, bytes);
 
+  bool get isPdf => mimeType == 'application/pdf';
+
+  static bool hasPdfMagicBytes(List<int> bytes) {
+    return bytes.length >= 4 &&
+        bytes[0] == 0x25 && // '%'
+        bytes[1] == 0x50 && // 'P'
+        bytes[2] == 0x44 && // 'D'
+        bytes[3] == 0x46;   // 'F'
+  }
+
+  static bool isSupportedExtension(String filename) {
+    final lower = filename.toLowerCase().trim();
+    return lower.endsWith('.pdf') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic') ||
+        lower.endsWith('.heif');
+  }
+
   static String resolveMimeType(String filename, List<int> bytes) {
+    if (hasPdfMagicBytes(bytes)) {
+      return 'application/pdf';
+    }
     if (bytes.length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
       return 'image/jpeg';
     }
@@ -1497,22 +1904,24 @@ class LabUploadFileItem {
       return 'image/heic';
     }
     final lower = filename.toLowerCase();
+    if (lower.endsWith('.pdf')) return 'application/pdf';
     if (lower.endsWith('.png')) return 'image/png';
     if (lower.endsWith('.webp')) return 'image/webp';
     if (lower.endsWith('.heic') || lower.endsWith('.heif')) return 'image/heic';
-    return 'image/jpeg';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    return 'application/octet-stream';
   }
 
   static bool isSupportedFormat(String filename, List<int> bytes) {
-    final lower = filename.toLowerCase();
-    final hasValidExt = lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.png') ||
-        lower.endsWith('.webp') ||
-        lower.endsWith('.heic') ||
-        lower.endsWith('.heif');
-    if (!hasValidExt) return false;
+    if (!isSupportedExtension(filename)) return false;
     if (bytes.isEmpty) return false;
+    final lower = filename.toLowerCase().trim();
+    if (lower.endsWith('.pdf')) {
+      // Strictly validate real %PDF magic bytes so corrupted or forged PDFs are rejected.
+      return hasPdfMagicBytes(bytes);
+    }
+    // Reject PDF bytes disguised under an image extension.
+    if (hasPdfMagicBytes(bytes)) return false;
     final mime = resolveMimeType(filename, bytes);
     return mime == 'image/jpeg' ||
         mime == 'image/png' ||
@@ -1522,8 +1931,13 @@ class LabUploadFileItem {
 
   static Future<LabUploadFileItem> fromXFile(XFile file) async {
     final fileBytes = await file.readAsBytes();
+    final resolvedName = file.name.isNotEmpty
+        ? file.name
+        : (file.path.isNotEmpty
+            ? file.path.split(RegExp(r'[\\/]')).last
+            : (hasPdfMagicBytes(fileBytes) ? 'document.pdf' : 'page.jpg'));
     return LabUploadFileItem(
-      filename: file.name.isNotEmpty ? file.name : (file.path.isNotEmpty ? file.path.split(RegExp(r'[\\/]')).last : 'page.jpg'),
+      filename: resolvedName,
       bytes: fileBytes,
     );
   }
@@ -1646,33 +2060,63 @@ class VisionOcrMarkerItem {
 }
 
 /// Safe client confirmation response after Vision OCR processing and ledger synchronization.
+/// Matches server `LabVisionIntakeClientResponse` schema (C2-D3.2).
 @immutable
 class LabVisionIntakeClientResponse {
   final String cycleId;
+  final String? patientId;
+  final String? operationId;
+  final String? reportId;
+  final String? documentFingerprint;
+  final String? operationSignature;
+  final String? idempotencyKey;
+  final bool idempotentReplay;
+  final bool isInFlight;
   final String status;
+  final bool hasPartialErrors;
+  final int processedDocumentsCount;
+  final int failedDocumentsCount;
   final int ledgerVersion;
   final int extractedCount;
+  final int confirmedCount;
   final int requiresVerificationCount;
   final VisionOcrDocumentMetadata? documentMetadata;
   final List<VisionOcrMarkerItem> markers;
   final List<VisionOcrMarkerItem> confirmedMarkers;
   final List<VisionOcrMarkerItem> unconfirmedMarkers;
+  final List<LabDocumentStatusSummary> documents;
   final bool hasUnreviewedLabChanges;
   final String? privacyNotice;
 
   const LabVisionIntakeClientResponse({
     required this.cycleId,
+    this.patientId,
+    this.operationId,
+    this.reportId,
+    this.documentFingerprint,
+    this.operationSignature,
+    this.idempotencyKey,
+    this.idempotentReplay = false,
+    this.isInFlight = false,
     this.status = 'processed',
+    this.hasPartialErrors = false,
+    this.processedDocumentsCount = 0,
+    this.failedDocumentsCount = 0,
     required this.ledgerVersion,
     required this.extractedCount,
+    int? confirmedCount,
     this.requiresVerificationCount = 0,
     this.documentMetadata,
     this.markers = const [],
     this.confirmedMarkers = const [],
     this.unconfirmedMarkers = const [],
+    this.documents = const [],
     this.hasUnreviewedLabChanges = true,
     this.privacyNotice,
-  });
+  }) : confirmedCount = confirmedCount ?? confirmedMarkers.length;
+
+  bool get isPartialSuccess =>
+      status == 'partial_success' || hasPartialErrors || failedDocumentsCount > 0;
 
   factory LabVisionIntakeClientResponse.fromJson(Map<String, dynamic> json) {
     final markersList = <VisionOcrMarkerItem>[];
@@ -1702,18 +2146,53 @@ class LabVisionIntakeClientResponse {
       }
     }
 
+    final docsList = <LabDocumentStatusSummary>[];
+    if (json['documents'] is List) {
+      for (final item in json['documents'] as List) {
+        if (item is Map) {
+          docsList.add(LabDocumentStatusSummary.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+
+    final int failedDocs = (json['failed_documents_count'] as num?)?.toInt() ??
+        docsList.where((d) => d.hasError).length;
+    final int processedDocs =
+        (json['processed_documents_count'] as num?)?.toInt() ??
+            docsList.where((d) => !d.hasError).length;
+    final String parsedStatus = json['status'] as String? ?? 'processed';
+
     return LabVisionIntakeClientResponse(
       cycleId: json['cycle_id'] as String? ?? '',
-      status: json['status'] as String? ?? 'processed',
-      ledgerVersion: json['ledger_version'] as int? ?? 0,
-      extractedCount: json['extracted_count'] as int? ?? markersList.length,
-      requiresVerificationCount: json['requires_verification_count'] as int? ?? unconfirmedList.length,
+      patientId: json['patient_id'] as String?,
+      operationId: json['operation_id'] as String?,
+      reportId: json['report_id'] as String?,
+      documentFingerprint: json['document_fingerprint'] as String?,
+      operationSignature: json['operation_signature'] as String?,
+      idempotencyKey: json['idempotency_key'] as String?,
+      idempotentReplay: json['idempotent_replay'] == true,
+      isInFlight: json['is_in_flight'] == true,
+      status: parsedStatus,
+      hasPartialErrors: json['has_partial_errors'] == true ||
+          parsedStatus == 'partial_success' ||
+          failedDocs > 0,
+      processedDocumentsCount: processedDocs,
+      failedDocumentsCount: failedDocs,
+      ledgerVersion: (json['ledger_version'] as num?)?.toInt() ?? 0,
+      extractedCount:
+          (json['extracted_count'] as num?)?.toInt() ?? markersList.length,
+      confirmedCount:
+          (json['confirmed_count'] as num?)?.toInt() ?? confirmedList.length,
+      requiresVerificationCount:
+          (json['requires_verification_count'] as num?)?.toInt() ??
+              unconfirmedList.length,
       documentMetadata: json['document_metadata'] != null
           ? VisionOcrDocumentMetadata.fromJson(Map<String, dynamic>.from(json['document_metadata'] as Map))
           : null,
       markers: markersList,
       confirmedMarkers: confirmedList,
       unconfirmedMarkers: unconfirmedList,
+      documents: docsList,
       hasUnreviewedLabChanges: json['has_unreviewed_lab_changes'] != false,
       privacyNotice: json['privacy_notice'] as String?,
     );
@@ -1721,14 +2200,27 @@ class LabVisionIntakeClientResponse {
 
   Map<String, dynamic> toJson() => {
     'cycle_id': cycleId,
+    if (patientId != null) 'patient_id': patientId,
+    if (operationId != null) 'operation_id': operationId,
+    if (reportId != null) 'report_id': reportId,
+    if (documentFingerprint != null) 'document_fingerprint': documentFingerprint,
+    if (operationSignature != null) 'operation_signature': operationSignature,
+    if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
+    'idempotent_replay': idempotentReplay,
+    'is_in_flight': isInFlight,
     'status': status,
+    'has_partial_errors': hasPartialErrors,
+    'processed_documents_count': processedDocumentsCount,
+    'failed_documents_count': failedDocumentsCount,
     'ledger_version': ledgerVersion,
     'extracted_count': extractedCount,
+    'confirmed_count': confirmedCount,
     'requires_verification_count': requiresVerificationCount,
     if (documentMetadata != null) 'document_metadata': documentMetadata!.toJson(),
     'markers': markers.map((m) => m.toJson()).toList(),
     'confirmed_markers': confirmedMarkers.map((m) => m.toJson()).toList(),
     'unconfirmed_markers': unconfirmedMarkers.map((m) => m.toJson()).toList(),
+    'documents': documents.map((d) => d.toJson()).toList(),
     'has_unreviewed_lab_changes': hasUnreviewedLabChanges,
     if (privacyNotice != null) 'privacy_notice': privacyNotice,
   };
@@ -1801,25 +2293,37 @@ class EcgUploadFileItem {
 }
 
 /// Safe client-facing confirmation of electrocardiogram Vision processing.
-/// Matches server `EcgVisionIntakeClientResponse` schema:
+/// Matches server `EcgVisionIntakeClientResponse` schema (C2-D3.1):
 /// Never exposes raw Gemini JSON, internal agent reasoning, or raw tracing images.
 class EcgVisionIntakeClientResponse {
   final String cycleId;
+  final String? patientId;
+  final String? reportId;
   final String status;
   final int intakeVersion;
   final String recordingType;
   final String recordingQuality;
   final String createdAtUtc;
+  final String? imageHash;
+  final String? idempotencyKey;
+  final bool idempotentReplay;
+  final bool isInFlight;
   final bool primaryConsiliumConcluded;
   final String privacyNotice;
 
   const EcgVisionIntakeClientResponse({
     required this.cycleId,
+    this.patientId,
+    this.reportId,
     this.status = 'processed',
     required this.intakeVersion,
     required this.recordingType,
     required this.recordingQuality,
     required this.createdAtUtc,
+    this.imageHash,
+    this.idempotencyKey,
+    this.idempotentReplay = false,
+    this.isInFlight = false,
     this.primaryConsiliumConcluded = false,
     required this.privacyNotice,
   });
@@ -1827,11 +2331,17 @@ class EcgVisionIntakeClientResponse {
   factory EcgVisionIntakeClientResponse.fromJson(Map<String, dynamic> json) {
     return EcgVisionIntakeClientResponse(
       cycleId: json['cycle_id'] as String? ?? '',
+      patientId: json['patient_id'] as String?,
+      reportId: json['report_id'] as String?,
       status: json['status'] as String? ?? 'processed',
       intakeVersion: (json['intake_version'] as num?)?.toInt() ?? 1,
       recordingType: json['recording_type'] as String? ?? 'unknown',
       recordingQuality: json['recording_quality'] as String? ?? 'moderate',
       createdAtUtc: json['created_at_utc'] as String? ?? '',
+      imageHash: json['image_hash'] as String?,
+      idempotencyKey: json['idempotency_key'] as String?,
+      idempotentReplay: json['idempotent_replay'] == true,
+      isInFlight: json['is_in_flight'] == true,
       primaryConsiliumConcluded: json['primary_consilium_concluded'] == true,
       privacyNotice: json['privacy_notice'] as String? ?? '',
     );
@@ -1839,11 +2349,17 @@ class EcgVisionIntakeClientResponse {
 
   Map<String, dynamic> toJson() => {
     'cycle_id': cycleId,
+    if (patientId != null) 'patient_id': patientId,
+    if (reportId != null) 'report_id': reportId,
     'status': status,
     'intake_version': intakeVersion,
     'recording_type': recordingType,
     'recording_quality': recordingQuality,
     'created_at_utc': createdAtUtc,
+    if (imageHash != null) 'image_hash': imageHash,
+    if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
+    'idempotent_replay': idempotentReplay,
+    'is_in_flight': isInFlight,
     'primary_consilium_concluded': primaryConsiliumConcluded,
     'privacy_notice': privacyNotice,
   };
@@ -1885,6 +2401,9 @@ class EcgVisionIntakeClientResponse {
 /// Represents an historical ECG record in Vault persistence.
 class EcgRecordEntry {
   final int version;
+  final String? reportId;
+  final String? imageHash;
+  final String? idempotencyKey;
   final String recordingType;
   final String recordingQuality;
   final String createdAtUtc;
@@ -1894,6 +2413,9 @@ class EcgRecordEntry {
 
   const EcgRecordEntry({
     required this.version,
+    this.reportId,
+    this.imageHash,
+    this.idempotencyKey,
     required this.recordingType,
     required this.recordingQuality,
     required this.createdAtUtc,
@@ -1909,6 +2431,9 @@ class EcgRecordEntry {
   }) =>
       EcgRecordEntry(
         version: response.intakeVersion,
+        reportId: response.reportId,
+        imageHash: response.imageHash,
+        idempotencyKey: response.idempotencyKey,
         recordingType: response.recordingType,
         recordingQuality: response.recordingQuality,
         createdAtUtc: response.createdAtUtc,
@@ -1919,6 +2444,9 @@ class EcgRecordEntry {
 
   factory EcgRecordEntry.fromJson(Map<String, dynamic> json) => EcgRecordEntry(
     version: (json['version'] as num?)?.toInt() ?? 1,
+    reportId: json['report_id'] as String?,
+    imageHash: json['image_hash'] as String?,
+    idempotencyKey: json['idempotency_key'] as String?,
     recordingType: json['recording_type'] as String? ?? 'unknown',
     recordingQuality: json['recording_quality'] as String? ?? 'moderate',
     createdAtUtc: json['created_at_utc'] as String? ?? '',
@@ -1929,6 +2457,9 @@ class EcgRecordEntry {
 
   Map<String, dynamic> toJson() => {
     'version': version,
+    if (reportId != null) 'report_id': reportId,
+    if (imageHash != null) 'image_hash': imageHash,
+    if (idempotencyKey != null) 'idempotency_key': idempotencyKey,
     'recording_type': recordingType,
     'recording_quality': recordingQuality,
     'created_at_utc': createdAtUtc,
@@ -2197,6 +2728,7 @@ class StartNeoReassessmentResponse {
   final String status;
   final String reassessmentStatus;
   final bool isPendingReassessment;
+  final int draftVersion;
   final String createdAtUtc;
   final String message;
 
@@ -2207,6 +2739,7 @@ class StartNeoReassessmentResponse {
     required this.status,
     required this.reassessmentStatus,
     required this.isPendingReassessment,
+    this.draftVersion = 0,
     required this.createdAtUtc,
     required this.message,
   });
@@ -2219,6 +2752,7 @@ class StartNeoReassessmentResponse {
       status: json['status'] as String? ?? 'pending_reassessment',
       reassessmentStatus: json['reassessment_status'] as String? ?? 'pending_reassessment',
       isPendingReassessment: json['is_pending_reassessment'] as bool? ?? true,
+      draftVersion: (json['draft_version'] as num?)?.toInt() ?? 0,
       createdAtUtc: json['created_at_utc'] as String? ?? '',
       message: json['message'] as String? ?? '',
     );
@@ -2231,6 +2765,7 @@ class StartNeoReassessmentResponse {
     'status': status,
     'reassessment_status': reassessmentStatus,
     'is_pending_reassessment': isPendingReassessment,
+    'draft_version': draftVersion,
     'created_at_utc': createdAtUtc,
     'message': message,
   };
@@ -2395,4 +2930,161 @@ class AnamnesisDraftConflictException extends AegisConflictException {
     required this.serverAnswers,
     this.updatedAtUtc,
   });
+}
+
+/// Client-safe scheduling & pending OCR status returned by
+/// `GET /api/v1/client/cascade/labs/scheduling-status` (including C2-D3.2 operation-level recovery).
+class LabSchedulingStatusResponse {
+  final String cycleId;
+  final String? patientId;
+  final bool hasPendingTask;
+  final bool isReadyForRevision;
+  final String? debounceUntilUtc;
+  final String? cooldownUntilUtc;
+  final String? effectiveReadyAtUtc;
+  final bool hasPendingOcr;
+  final int accumulatedChangesCount;
+  final int unreadDocumentsCount;
+  final String evaluationStatus;
+  final String readinessReason;
+  final bool isLabOcrInFlight;
+  final String? inFlightLabOcrOperationId;
+  final String? inFlightLabOcrDocumentFingerprint;
+  final String? inFlightLabOcrIdempotencyKey;
+  final String? labOcrLeaseExpiresAtUtc;
+  final String? latestOcrOperationId;
+  final String? latestOcrReportId;
+  final String? latestOcrDocumentFingerprint;
+  final String? latestOcrOperationSignature;
+  final String? latestOcrIdempotencyKey;
+  final String? latestOcrStatus;
+  final bool latestOcrHasPartialErrors;
+  final int latestOcrExtractedCount;
+  final int latestOcrConfirmedCount;
+  final int latestOcrRequiresVerificationCount;
+  final VisionOcrDocumentMetadata? latestOcrDocumentMetadata;
+  final List<VisionOcrMarkerItem> latestOcrConfirmedMarkers;
+  final List<VisionOcrMarkerItem> latestOcrUnconfirmedMarkers;
+  final List<VisionOcrMarkerItem> latestOcrMarkers;
+  final bool matchedOcrOperationFound;
+  final List<LabDocumentStatusSummary> documents;
+
+  const LabSchedulingStatusResponse({
+    required this.cycleId,
+    this.patientId,
+    required this.hasPendingTask,
+    required this.isReadyForRevision,
+    this.debounceUntilUtc,
+    this.cooldownUntilUtc,
+    this.effectiveReadyAtUtc,
+    required this.hasPendingOcr,
+    required this.accumulatedChangesCount,
+    required this.unreadDocumentsCount,
+    required this.evaluationStatus,
+    required this.readinessReason,
+    this.isLabOcrInFlight = false,
+    this.inFlightLabOcrOperationId,
+    this.inFlightLabOcrDocumentFingerprint,
+    this.inFlightLabOcrIdempotencyKey,
+    this.labOcrLeaseExpiresAtUtc,
+    this.latestOcrOperationId,
+    this.latestOcrReportId,
+    this.latestOcrDocumentFingerprint,
+    this.latestOcrOperationSignature,
+    this.latestOcrIdempotencyKey,
+    this.latestOcrStatus,
+    this.latestOcrHasPartialErrors = false,
+    this.latestOcrExtractedCount = 0,
+    this.latestOcrConfirmedCount = 0,
+    this.latestOcrRequiresVerificationCount = 0,
+    this.latestOcrDocumentMetadata,
+    this.latestOcrConfirmedMarkers = const [],
+    this.latestOcrUnconfirmedMarkers = const [],
+    this.latestOcrMarkers = const [],
+    this.matchedOcrOperationFound = false,
+    this.documents = const [],
+  });
+
+  factory LabSchedulingStatusResponse.fromJson(Map<String, dynamic> json) {
+    List<VisionOcrMarkerItem> parseMarkerList(dynamic raw) {
+      if (raw is! List) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => VisionOcrMarkerItem.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+    }
+
+    final docsList = <LabDocumentStatusSummary>[];
+    if (json['documents'] is List) {
+      for (final item in json['documents'] as List) {
+        if (item is Map) {
+          docsList.add(
+            LabDocumentStatusSummary.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final confirmedOcr = parseMarkerList(json['latest_ocr_confirmed_markers']);
+    final unconfirmedOcr = parseMarkerList(json['latest_ocr_unconfirmed_markers']);
+    final allOcrMarkers = parseMarkerList(json['latest_ocr_markers']);
+
+    return LabSchedulingStatusResponse(
+      cycleId: (json['cycle_id'] ?? '').toString(),
+      patientId: json['patient_id']?.toString(),
+      hasPendingTask: json['has_pending_task'] == true,
+      isReadyForRevision: json['is_ready_for_revision'] == true,
+      debounceUntilUtc: json['debounce_until_utc']?.toString(),
+      cooldownUntilUtc: json['cooldown_until_utc']?.toString(),
+      effectiveReadyAtUtc: json['effective_ready_at_utc']?.toString(),
+      hasPendingOcr: json['has_pending_ocr'] == true ||
+          json['is_lab_ocr_in_flight'] == true,
+      accumulatedChangesCount:
+          (json['accumulated_changes_count'] as num?)?.toInt() ?? 0,
+      unreadDocumentsCount:
+          (json['unread_documents_count'] as num?)?.toInt() ?? 0,
+      evaluationStatus: (json['evaluation_status'] ?? '').toString(),
+      readinessReason: (json['readiness_reason'] ?? '').toString(),
+      isLabOcrInFlight: json['is_lab_ocr_in_flight'] == true,
+      inFlightLabOcrOperationId:
+          json['in_flight_lab_ocr_operation_id']?.toString(),
+      inFlightLabOcrDocumentFingerprint:
+          json['in_flight_lab_ocr_document_fingerprint']?.toString(),
+      inFlightLabOcrIdempotencyKey:
+          json['in_flight_lab_ocr_idempotency_key']?.toString(),
+      labOcrLeaseExpiresAtUtc:
+          json['lab_ocr_lease_expires_at_utc']?.toString(),
+      latestOcrOperationId: json['latest_ocr_operation_id']?.toString(),
+      latestOcrReportId: json['latest_ocr_report_id']?.toString(),
+      latestOcrDocumentFingerprint:
+          json['latest_ocr_document_fingerprint']?.toString(),
+      latestOcrOperationSignature:
+          json['latest_ocr_operation_signature']?.toString(),
+      latestOcrIdempotencyKey:
+          json['latest_ocr_idempotency_key']?.toString(),
+      latestOcrStatus: json['latest_ocr_status']?.toString(),
+      latestOcrHasPartialErrors: json['latest_ocr_has_partial_errors'] == true,
+      latestOcrExtractedCount:
+          (json['latest_ocr_extracted_count'] as num?)?.toInt() ??
+              allOcrMarkers.length,
+      latestOcrConfirmedCount:
+          (json['latest_ocr_confirmed_count'] as num?)?.toInt() ??
+              confirmedOcr.length,
+      latestOcrRequiresVerificationCount:
+          (json['latest_ocr_requires_verification_count'] as num?)?.toInt() ??
+              unconfirmedOcr.length,
+      latestOcrDocumentMetadata: json['latest_ocr_document_metadata'] is Map
+          ? VisionOcrDocumentMetadata.fromJson(
+              Map<String, dynamic>.from(
+                json['latest_ocr_document_metadata'] as Map,
+              ),
+            )
+          : null,
+      latestOcrConfirmedMarkers: confirmedOcr,
+      latestOcrUnconfirmedMarkers: unconfirmedOcr,
+      latestOcrMarkers: allOcrMarkers,
+      matchedOcrOperationFound: json['matched_ocr_operation_found'] == true,
+      documents: docsList,
+    );
+  }
 }

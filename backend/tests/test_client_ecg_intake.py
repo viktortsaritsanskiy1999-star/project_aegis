@@ -641,7 +641,8 @@ def test_09_client_ecg_intake_alias_and_files_field(client_with_mock_gateway):
 
 @pytest.mark.anyio
 async def test_10_client_ecg_intake_concurrent_duplicate_upload(client_with_mock_gateway):
-    """10. Concurrency: concurrent identical uploads serialize cleanly, invoke Gemini once, and return 200."""
+    """10. Concurrency: under C2-D3.1 cross-process SQLite lease, concurrent identical uploads invoke Gemini once,
+    return 200 to the winner and 409 ecg_in_flight while in-flight, and 200 idempotent_replay on retry."""
     client, recorded_calls = client_with_mock_gateway(delay_seconds=0.05)
     token = _build_test_device_jwt(patient_id="patient_concurrent", device_id="dev_concurrent")
     token_other = _build_test_device_jwt(patient_id="patient_other_ecg", device_id="dev_other_ecg")
@@ -667,30 +668,37 @@ async def test_10_client_ecg_intake_concurrent_duplicate_upload(client_with_mock
 
         resp1, resp2, resp_other = await asyncio.gather(req1, req2, req_other)
 
-    assert resp1.status_code == 200, resp1.text
-    assert resp2.status_code == 200, resp2.text
-    assert resp_other.status_code == 200, resp_other.text
+        # Replay after completion returns 200 with idempotent_replay=True and 0 extra Gemini calls
+        resp_replay = await ac.post(
+            "/api/v1/client/cascade/intake/ecg",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": ("concurrent_strip_2.jpg", io.BytesIO(jpeg_bytes), "image/jpeg")},
+        )
 
-    d1 = resp1.json()
-    d2 = resp2.json()
+    assert {resp1.status_code, resp2.status_code} == {200, 409}
+    assert resp_other.status_code == 200, resp_other.text
+    assert resp_replay.status_code == 200, resp_replay.text
+
+    winner_resp = resp1 if resp1.status_code == 200 else resp2
+    conflict_resp = resp2 if resp1.status_code == 200 else resp1
+    d1 = winner_resp.json()
+    d_conflict = conflict_resp.json()
+    d_replay = resp_replay.json()
     d_other = resp_other.json()
 
-    # Patient concurrent invariants:
-    # 1. Both concurrent requests resolve to the same cycle
-    assert d1["cycle_id"] == d2["cycle_id"]
-    # 2. Both report intake_version = 1 (no duplicate increment)
+    assert d_conflict["detail"]["code"] == "ecg_in_flight"
+    assert d_conflict["detail"]["same_image"] is True
+    assert d1["cycle_id"] == d_replay["cycle_id"]
     assert d1["intake_version"] == 1
-    assert d2["intake_version"] == 1
+    assert d_replay["intake_version"] == 1
+    assert d_replay["idempotent_replay"] is True
     assert d1["status"] == "processed"
-    assert d2["status"] == "processed"
 
     # Patient other invariants:
-    # 3. Patient other cycle is completely isolated from patient concurrent
     assert d_other["cycle_id"] != d1["cycle_id"]
     assert d_other["intake_version"] == 1
 
-    # 4. Total Gemini calls: exactly 1 for patient concurrent + 1 for patient other = 2 total
-    # (patient concurrent's duplicate upload was safely deduped without invoking Gemini a second time)
+    # Total Gemini calls: strictly 1 for patient concurrent + 1 for patient other = 2 total
     assert len(recorded_calls) == 2
 
 
@@ -749,11 +757,17 @@ def test_12_client_ecg_post_and_get_contract_alignment_and_uncertainty_preservat
     # Invariant: Contract alignment - POST and GET return identical schema keys and values
     expected_keys = {
         "cycle_id",
+        "patient_id",
+        "report_id",
         "status",
         "intake_version",
         "recording_type",
         "recording_quality",
         "created_at_utc",
+        "image_hash",
+        "idempotency_key",
+        "idempotent_replay",
+        "is_in_flight",
         "primary_consilium_concluded",
         "privacy_notice",
     }

@@ -1,7 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+
+from app.schemas.health import HealthDataSource
 
 
 class Mode2WorkoutContext(str, Enum):
@@ -40,6 +42,9 @@ class Mode2UserStatement(BaseModel):
     timestamp_utc: str
     is_workout_confirmation: Optional[bool] = None
     symptoms: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    source: Optional[str] = Field(default=None, max_length=32)
+    is_simulated: Optional[bool] = None
 
 
 class Mode2AthenaEvent(BaseModel):
@@ -74,7 +79,7 @@ class Mode2EpisodeRecord(BaseModel):
     baseline_pulse: int = Field(..., ge=20, le=250)
     trigger_pulse: int = Field(..., ge=20, le=300)
     trigger_spo2: Optional[int] = Field(default=None, ge=50, le=100)
-    trigger_source: str = "watch_sensor"
+    trigger_source: str = "unknown"
     trigger_reason: str = Field(..., min_length=1)
 
     # Aggregated Vitals Metrics
@@ -100,16 +105,73 @@ class Mode2EpisodeRecord(BaseModel):
     last_notified_spo2: Optional[int] = None
     initial_two_minute_update_sent: bool = False
     consecutive_normal_readings: int = 0
+    _idempotent_replay: bool = PrivateAttr(default=False)
 
 
 class Mode2WorkoutResponseRequest(BaseModel):
     """Client request to clarify physical activity / workout during Mode 2."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    cycle_id: str = Field(..., min_length=3, max_length=64)
+    cycle_id: Optional[str] = Field(
+        default=None,
+        min_length=3,
+        max_length=64,
+        description="Target medical cycle ID (optional when authenticated via patient DeviceSession; verified against session ownership)",
+    )
     is_workout: bool
     user_message: Optional[str] = Field(default=None, max_length=2000)
     symptoms: Optional[str] = Field(default=None, max_length=2000)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    session_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Optional workout session identifier to bind to the episode and WorkoutSession",
+    )
+    trigger_pulse: Optional[int] = Field(
+        default=None,
+        ge=20,
+        le=300,
+        description="Measured trigger pulse in bpm (technical equipment range 20-300)",
+    )
+    baseline_pulse: Optional[int] = Field(
+        default=None,
+        ge=20,
+        le=250,
+        description="Optional client resting baseline pulse in bpm (server DB resting baseline takes precedence when available)",
+    )
+    spo2: Optional[int] = Field(
+        default=None,
+        ge=50,
+        le=100,
+        description="Optional blood oxygen saturation percentage (technical range 50-100)",
+    )
+    measured_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional UTC timestamp when the triggering vitals were measured",
+    )
+    source: Optional[HealthDataSource] = Field(
+        default=None,
+        description=(
+            "Optional origin of the triggering measurement: watch_sensor, manual_input, "
+            "test_chip, simulated, unknown. Omitted source defaults to 'unknown' unless "
+            "matched to an existing verified DB measurement; never fabricated as 'watch_sensor'."
+        ),
+    )
+    is_simulated: Optional[bool] = Field(
+        default=None,
+        description="Optional flag indicating whether the triggering measurement is simulated or synthetic test data.",
+    )
+
+    @field_validator("measured_at", mode="after")
+    @classmethod
+    def validate_measured_at_sanity(cls, dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        target_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        if target_dt.year < 1970 or target_dt.year > 2100:
+            raise ValueError(f"measured_at year {target_dt.year} is outside acceptable range (1970-2100).")
+        return target_dt
 
 
 class Mode2WorkoutFinishRequest(BaseModel):
@@ -132,6 +194,7 @@ class Mode2EpisodeSummaryResponse(BaseModel):
     closed_at_utc: Optional[str] = None
     baseline_pulse: int
     trigger_pulse: int
+    trigger_source: Optional[str] = None
     min_pulse: int
     max_pulse: int
     latest_pulse: int
@@ -141,3 +204,5 @@ class Mode2EpisodeSummaryResponse(BaseModel):
     events_count: int
     user_statements_count: int
     last_athena_reply: Optional[str] = None
+    emergency_trigger: bool = False
+    idempotent_replay: bool = False

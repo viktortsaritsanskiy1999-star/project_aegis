@@ -177,12 +177,55 @@ class AnamnesisDraftAnswers(BaseModel):
         return self.model_dump(exclude_none=True)
 
 
+def normalize_canonical_json_value(value: Any) -> Any:
+    """
+    Recursively normalizes a JSON-serializable structure for deterministic hashing:
+    - Dicts: drops entries where value is None, converts keys to str, normalizes values.
+    - Lists/Tuples: preserves order, normalizes elements.
+    - Floats: converts integral floats (e.g. 180.0) to int (180) so numeric representations match.
+    """
+    if isinstance(value, dict):
+        return {
+            str(k): normalize_canonical_json_value(v)
+            for k, v in value.items()
+            if v is not None
+        }
+    if isinstance(value, (list, tuple)):
+        return [normalize_canonical_json_value(item) for item in value]
+    if isinstance(value, float) and not isinstance(value, bool) and value.is_integer():
+        return int(value)
+    return value
+
+
 def compute_canonical_draft_hash(answers_dict: Dict[str, Any], last_completed_card: int) -> str:
+    normalized_answers = normalize_canonical_json_value(answers_dict or {})
     canonical = json.dumps(
         {
-            "last_completed_card": last_completed_card,
-            "answers": answers_dict,
+            "last_completed_card": int(last_completed_card),
+            "answers": normalized_answers,
         },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_canonical_m1_payload_hash(answers: Any) -> str:
+    """
+    Computes the authoritative server-side SHA-256 payload_hash for an Anamnesis M1 submission.
+    Accepts either a validated `AnamnesisQuestionnaireAnswers` instance or a raw answers dict.
+    Normalizes nested structures, strips None values, and sorts keys deterministically.
+    """
+    if hasattr(answers, "model_dump"):
+        raw_dict = answers.model_dump(exclude_none=True)
+    elif isinstance(answers, dict):
+        raw_dict = dict(answers)
+    else:
+        raw_dict = {}
+    normalized = normalize_canonical_json_value(raw_dict)
+    canonical = json.dumps(
+        normalized,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

@@ -56,6 +56,18 @@ class VitalsAlertContext {
   // Personal thresholds from the Chief Doctor that triggered the detection
   final VitalsThresholds thresholds;
 
+  // Measurement provenance (preserved strictly from the triggering reading)
+  final String source; // 'watch_sensor', 'manual_input', 'test_chip', 'simulated', 'unknown'
+  final bool isSimulated;
+  final int? spo2; // Strictly null when not present in the triggering reading
+
+  /// True when the triggering reading is explicitly simulated or originates from
+  /// a synthetic source (`test_chip`, `simulated`), including contradictory provenance.
+  bool get isProvenanceSimulated {
+    final norm = source.trim().toLowerCase();
+    return isSimulated || norm == 'test_chip' || norm == 'simulated';
+  }
+
   // Primary user status
   bool? isPhysicalActivity; // true - active, false - no
   String? userStatusDescription; // "All good", "Aura/strange sensations", "Malaise"
@@ -70,6 +82,9 @@ class VitalsAlertContext {
     required this.currentPulse,
     required this.pulseHistoryLast5Min,
     required this.thresholds,
+    this.source = 'watch_sensor',
+    this.isSimulated = false,
+    this.spo2,
     this.isPhysicalActivity,
     this.userStatusDescription,
     this.painLocation,
@@ -80,9 +95,12 @@ class VitalsAlertContext {
   Map<String, dynamic> toJson() => {
     "event_type": "PULSE_SPIKE_DETECTED",
     "timestamp": timestamp.toIso8601String(),
+    "source": source,
+    "is_simulated": isSimulated,
     "vitals": {
       "baseline_bpm": baselinePulse,
       "peak_bpm": currentPulse,
+      if (spo2 != null) "spo2": spo2,
       "trend_5min": pulseHistoryLast5Min,
     },
     "active_thresholds": thresholds.toJson(),
@@ -101,6 +119,9 @@ class VitalsAlertContext {
     int? currentPulse,
     List<int>? pulseHistoryLast5Min,
     VitalsThresholds? thresholds,
+    String? source,
+    bool? isSimulated,
+    int? spo2,
     bool? isPhysicalActivity,
     String? userStatusDescription,
     String? painLocation,
@@ -113,6 +134,9 @@ class VitalsAlertContext {
       pulseHistoryLast5Min:
       pulseHistoryLast5Min ?? List.from(this.pulseHistoryLast5Min),
       thresholds: thresholds ?? this.thresholds,
+      source: source ?? this.source,
+      isSimulated: isSimulated ?? this.isSimulated,
+      spo2: spo2 ?? this.spo2,
       isPhysicalActivity: isPhysicalActivity ?? this.isPhysicalActivity,
       userStatusDescription:
       userStatusDescription ?? this.userStatusDescription,

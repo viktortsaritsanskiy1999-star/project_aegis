@@ -19,8 +19,6 @@ import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/services/time_service.dart';
-import 'package:aegis_health/services/athena_trigger_service.dart';
-import 'package:aegis_health/services/aegis_cascade_controller.dart';
 import 'package:aegis_health/main.dart';
 
 class TestSharedPreferencesStore extends SharedPreferencesStorePlatform {
@@ -557,12 +555,8 @@ void main() {
       vitalsService.onNewPulseRead(70);
       vitalsService.onNewPulseRead(72);
       vitalsService.onNewPulseRead(135);
-      final athenaTrigger = AthenaTriggerService();
-      final cascadeController = AegisCascadeController(vaultService: vaultService);
       await vitalsService.handleUserActivityResponse(
         isActivity: true,
-        athenaTriggerService: athenaTrigger,
-        cascadeController: cascadeController,
       );
 
       expect(vitalsService.currentState, equals(AlertState.workoutActive));

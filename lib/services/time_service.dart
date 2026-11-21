@@ -15,7 +15,9 @@ class TimeService extends ChangeNotifier {
   Duration get currentOffset => _offset;
 
   /// Rewind time forward (e.g., fastForward(Duration(hours: 24)))
+  /// Strictly restricted to debug builds; no-op in release mode.
   void fastForward(Duration duration) {
+    if (!kDebugMode) return;
     _offset += duration;
     notifyListeners();
   }
