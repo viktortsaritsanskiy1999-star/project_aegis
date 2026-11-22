@@ -3138,6 +3138,10 @@ class VaultService extends ChangeNotifier {
     return value;
   }
 
+  static const Set<String> _draftNavigationOnlyKeys = {
+    'anamnesis_last_page',
+  };
+
   /// Computes a canonical SHA-256 digest matching backend `compute_canonical_draft_hash`.
   static String computeCanonicalDraftHash(
     Map<String, dynamic> answers,
@@ -3147,6 +3151,24 @@ class VaultService extends ChangeNotifier {
       ..['answers'] = _canonicalizeJsonValue(answers)
       ..['last_completed_card'] = lastCompletedCard;
     return sha256Hex(json.encode(canonical));
+  }
+
+  /// Computes a canonical SHA-256 digest of medical draft answers only,
+  /// excluding ephemeral UI navigation state (`anamnesis_last_page`), so local
+  /// BACK/FORWARD navigation without medical answer edits never raises a false
+  /// draft conflict on app restart or server reconciliation.
+  static String computeCanonicalDraftMedicalAnswersHash(
+    Map<String, dynamic> answers,
+  ) {
+    final medicalOnly = <String, dynamic>{};
+    answers.forEach((key, value) {
+      if (!_allowedDraftAnswerKeys.contains(key)) return;
+      if (_draftNavigationOnlyKeys.contains(key)) return;
+      if (value == null) return;
+      if (value is String && value.trim().isEmpty) return;
+      medicalOnly[key] = value;
+    });
+    return sha256Hex(json.encode(_canonicalizeM1Value(medicalOnly)));
   }
 
   static dynamic _canonicalizeM1Value(dynamic value) {
@@ -3378,7 +3400,12 @@ class VaultService extends ChangeNotifier {
       return;
     }
 
-    if (localHash == serverHash) {
+    final String localMedicalHash =
+        computeCanonicalDraftMedicalAnswersHash(localPayload);
+    final String serverMedicalHash =
+        computeCanonicalDraftMedicalAnswersHash(serverDraft.answers);
+
+    if (localHash == serverHash || localMedicalHash == serverMedicalHash) {
       _draftServerVersion = serverDraft.draftVersion;
       _draftClientSequence = _draftClientSequence < serverDraft.clientSequence
           ? serverDraft.clientSequence
@@ -3386,7 +3413,7 @@ class VaultService extends ChangeNotifier {
       _draftConfirmedCard = _draftConfirmedCard < serverDraft.lastCompletedCard
           ? serverDraft.lastCompletedCard
           : _draftConfirmedCard;
-      _draftLastSyncedHash = localHash;
+      _draftLastSyncedHash = serverHash;
       _draftPendingHash = null;
       _draftHasConflict = false;
       await _persist();
@@ -3518,14 +3545,34 @@ class VaultService extends ChangeNotifier {
           if (_draftClientSequence == targetSeq &&
               response.payloadHash != null &&
               response.payloadHash != targetHash) {
-            _setDraftConflict(
-              serverVersion: response.draftVersion,
-              serverSequence: response.clientSequence,
-              serverCard: response.lastCompletedCard,
-              serverHash: response.payloadHash!,
-              serverAnswers: response.answers,
-              updatedAtUtc: response.updatedAtUtc,
-            );
+            final bool medicalAnswersEqual =
+                computeCanonicalDraftMedicalAnswersHash(payload) ==
+                    computeCanonicalDraftMedicalAnswersHash(response.answers);
+            if (!medicalAnswersEqual) {
+              _setDraftConflict(
+                serverVersion: response.draftVersion,
+                serverSequence: response.clientSequence,
+                serverCard: response.lastCompletedCard,
+                serverHash: response.payloadHash!,
+                serverAnswers: response.answers,
+                updatedAtUtc: response.updatedAtUtc,
+              );
+            } else {
+              _draftServerVersion = response.draftVersion;
+              _draftClientSequence =
+                  _draftClientSequence < response.clientSequence
+                      ? response.clientSequence
+                      : _draftClientSequence;
+              _draftConfirmedCard =
+                  _draftConfirmedCard < response.lastCompletedCard
+                      ? response.lastCompletedCard
+                      : _draftConfirmedCard;
+              _draftLastSyncedHash = response.payloadHash;
+              _draftPendingHash = null;
+              _draftHasConflict = false;
+              await _persist();
+              notifyListeners();
+            }
           } else {
             _draftServerVersion = response.draftVersion;
           }
@@ -3554,6 +3601,26 @@ class VaultService extends ChangeNotifier {
         }
         if (conflict.reason == 'already_finalized') {
           _draftLastSyncError = conflict.message;
+          break;
+        }
+        final bool medicalAnswersEqual =
+            computeCanonicalDraftMedicalAnswersHash(payload) ==
+                computeCanonicalDraftMedicalAnswersHash(conflict.serverAnswers);
+        if (medicalAnswersEqual) {
+          _draftServerVersion = conflict.serverDraftVersion;
+          _draftClientSequence =
+              _draftClientSequence < conflict.serverClientSequence
+                  ? conflict.serverClientSequence
+                  : _draftClientSequence;
+          _draftConfirmedCard =
+              _draftConfirmedCard < conflict.serverLastCompletedCard
+                  ? conflict.serverLastCompletedCard
+                  : _draftConfirmedCard;
+          _draftLastSyncedHash = conflict.serverPayloadHash;
+          _draftPendingHash = null;
+          _draftHasConflict = false;
+          await _persist();
+          notifyListeners();
           break;
         }
         _setDraftConflict(

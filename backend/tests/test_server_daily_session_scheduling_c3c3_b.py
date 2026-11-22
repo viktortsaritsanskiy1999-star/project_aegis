@@ -1377,16 +1377,16 @@ async def test_n_o_p_week1_to_week2_boundary_missing_plan_safety_and_daily_journ
 async def test_r_disabled_feature_flag_preserves_default_behavior(tmp_path: Path):
     """
     Covers Section 8 Test R:
-    - `settings.enable_server_daily_questions` is False by default.
-    - `settings.enable_weekly_plan` is False by default.
-    - When `enable_server_daily_questions=False`, worker does not schedule `DAILY_PLANNED_QUESTION`
+    - C3-E.H activates settings.enable_server_daily_questions=True, settings.enable_weekly_plan=True,
+      and settings.enable_automatic_weekly=True while keeping unrelated medical flags False.
+    - When worker has `enable_server_daily_questions=False`, worker does not schedule `DAILY_PLANNED_QUESTION`
       even on Day 2 after Day 1 question is answered.
     """
-    assert settings.enable_server_daily_questions is False
-    assert settings.enable_weekly_plan is False
+    assert settings.enable_server_daily_questions is True
+    assert settings.enable_weekly_plan is True
     assert settings.enable_daily_journal is False
     assert settings.enable_wellness_daily is False
-    assert settings.enable_automatic_weekly is False
+    assert settings.enable_automatic_weekly is True
 
     db_file = tmp_path / "test_r.db"
     engine, SessionFactory = _create_file_db(db_file)

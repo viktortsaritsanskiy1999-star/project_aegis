@@ -2370,6 +2370,8 @@ class AthenaChatService:
         plan_svc = AthenaWeeklyPlanService(
             db=self.db, gateway=self.gateway, now_provider=self.now_provider
         )
+        if plan_svc.get_active_weekly_plan(cycle_id) is None:
+            return
         elapsed_seconds = (as_of - anchor_dt).total_seconds()
         k = int(elapsed_seconds // 86400)
         window_start_utc = anchor_dt + timedelta(days=max(0, k))

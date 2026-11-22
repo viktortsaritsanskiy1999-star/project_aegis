@@ -718,13 +718,9 @@ class AtlasScreen extends StatefulWidget {
   @visibleForTesting
   final bool? debugToolsEnabledOverride;
 
-  @visibleForTesting
-  final bool? serverOwnedAthenaDailyQuestionsOverride;
-
   const AtlasScreen({
     super.key,
     this.debugToolsEnabledOverride,
-    this.serverOwnedAthenaDailyQuestionsOverride,
   });
 
   @override
@@ -770,9 +766,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    _athenaTriggerService = AthenaTriggerService(
-      serverOwnedDailyQuestions: widget.serverOwnedAthenaDailyQuestionsOverride,
-    );
+    _athenaTriggerService = AthenaTriggerService();
     WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {

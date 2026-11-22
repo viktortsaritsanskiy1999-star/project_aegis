@@ -243,13 +243,13 @@ class Settings(BaseSettings):
         default="https://generativelanguage.googleapis.com/v1beta",
         alias="AEGIS_GEMINI_BASE_URL",
     )
-    # Stage 1 & Stage A2.2 automation flags (disabled by default in production)
+    # Stage 1 & Stage A2.2 automation flags (C3-E.H: autonomous Athena weekly plan & server daily questions enabled)
     enable_weekly_plan: bool = Field(
-        default=False,
+        default=True,
         alias="AEGIS_ENABLE_WEEKLY_PLAN",
     )
     enable_server_daily_questions: bool = Field(
-        default=False,
+        default=True,
         alias="AEGIS_ENABLE_SERVER_DAILY_QUESTIONS",
     )
     enable_daily_journal: bool = Field(
@@ -261,9 +261,9 @@ class Settings(BaseSettings):
         default=False,
         alias="AEGIS_ENABLE_WELLNESS_DAILY",
     )
-    # Stage 4 Automatic Weekly Consilium automation flag (disabled by default in production)
+    # Stage 4 Automatic Weekly Consilium automation flag (C3-E.H: autonomous weekly consilium enabled)
     enable_automatic_weekly: bool = Field(
-        default=False,
+        default=True,
         alias="AEGIS_ENABLE_AUTOMATIC_WEEKLY",
     )
     # Stage 5.1 Mode 2 Vitals Monitoring automation flag (disabled by default in production)

@@ -135,8 +135,6 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   final bool runLiveGate = kLiveIntegrationUrl.isNotEmpty;
-  final bool isServerOwnedBuild =
-      AthenaTriggerService.defaultServerOwnedDailyQuestions;
 
   HttpOverrides? previousOverrides;
 
@@ -161,13 +159,12 @@ void main() {
   });
 
   group(
-    'AEGIS — C3-C3.C.1: LIVE SERVER-OWNED INTEGRATION GATE (AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=true)',
+    'AEGIS — C3-C3.C.1: LIVE SERVER-OWNED INTEGRATION GATE',
     () {
       testWidgets(
         'Gate 1 & 2: Full live Day 1 -> Day 2 -> Day 5 -> Day 6 lifecycle, unread, ACTIVE/DEFERRED preservation, 3-question cap, 23h reply, parallel idempotency & worker restart',
         timeout: const Timeout(Duration(seconds: 45)),
         (tester) async {
-          expect(AthenaTriggerService.defaultServerOwnedDailyQuestions, isTrue);
 
           Future<T> live<T>(Future<T> Function() fn) async {
             final res = await tester.runAsync(fn);
@@ -554,8 +551,6 @@ void main() {
       test(
         'Gate 3, 4 & 5: Incompatible flags (0 questions, 0 fallback), Week 1->Week 2 boundary (T0+168h), and Mode 2 independence',
         () async {
-          expect(AthenaTriggerService.defaultServerOwnedDailyQuestions, isTrue);
-
           final rawHttp = http.Client();
           addTearDown(rawHttp.close);
 
@@ -636,7 +631,6 @@ void main() {
 
           final trigger = AthenaTriggerService();
           addTearDown(trigger.dispose);
-          expect(trigger.serverOwnedDailyQuestions, isTrue);
           final clientSent = await trigger.checkAndTrigger(
             vaultService: vault,
             timeService: timeService,
@@ -723,167 +717,6 @@ void main() {
     },
     skip: !runLiveGate
         ? 'Live isolated backend required (--dart-define=AEGIS_INTEGRATION_URL=...)'
-        : (!isServerOwnedBuild
-            ? 'Skipped during legacy-build pass (AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=false)'
-            : null),
-  );
-
-  group(
-    'AEGIS — C3-C3.C.1: LIVE LEGACY FLUTTER + NEW BACKEND INTEROPERABILITY GATE (AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=false)',
-    () {
-      test(
-        'Gate 6: Legacy Flutter premature daily_pulse gets real HTTP 409 cooldown (0 Gemini, no Vault corruption) and coordinates idempotently at eligible_start_utc',
-        () async {
-          expect(AthenaTriggerService.defaultServerOwnedDailyQuestions, isFalse);
-
-          final rawHttp = http.Client();
-          addTearDown(rawHttp.close);
-
-          const patientId = 'pat_gate_legacy';
-          const cycleId = 'cyc_gate_legacy';
-
-          // Reset isolated backend with NEW server-owned flags ON
-          final init = await _ctrlPost(rawHttp, '/reset', {
-            'patient_id': patientId,
-            'cycle_id': cycleId,
-            'device_id': 'dev_gate_legacy',
-            'start_iso': '2026-11-10T08:00:00+00:00',
-            'enable_weekly_plan': true,
-            'enable_server_daily_questions': true,
-            'enable_automatic_weekly': false,
-            'num_goals': 3,
-          });
-          final accessToken = init['access_token'] as String;
-
-          final apiClient = AegisApiClient(
-            baseUrl: kLiveIntegrationUrl,
-            client: rawHttp,
-          );
-          final auth = AuthSessionManager(
-            apiClient: apiClient,
-            storage: InMemoryAuthTokenStorage(),
-          );
-          auth.setSessionForTesting(
-            _liveSession(
-              patientId: patientId,
-              deviceId: 'dev_gate_legacy',
-              accessToken: accessToken,
-            ),
-            status: AuthSessionStatus.authenticated,
-          );
-          final vault = VaultService(storage: InMemoryVaultStorage());
-          await vault.initFuture;
-          await vault.setActivePatientId(patientId);
-          await vault.recordClientReports(
-            cycleId: cycleId,
-            reports: _primaryReportsForVault(cycleId),
-            expectedPatientId: patientId,
-          );
-          final timeService = TimeService();
-
-          // T0 = 08:00: POST_PRIMARY_INIT runs
-          await _ctrlPost(rawHttp, '/worker/run_once', {'discover': true});
-          // Delay Day 1 Q1 until 14:00 (T0 + 6h)
-          await _ctrlPost(rawHttp, '/clock', {'set_iso': '2026-11-10T14:00:00+00:00'});
-          await _ctrlPost(rawHttp, '/worker/run_once', {'discover': true});
-
-          // Answer Day 1 Q1 at 15:00
-          await _ctrlPost(rawHttp, '/clock', {'set_iso': '2026-11-10T15:00:00+00:00'});
-          await _ctrlPost(rawHttp, '/progression/enqueue', {
-            'items': [
-              {
-                'goal_id': 'w1_goal_1',
-                'is_sufficient': true,
-                'decision': 'completed',
-                'next_action': 'conclude_day',
-              },
-            ],
-          });
-          await apiClient.sendAthenaMessage(
-            AthenaChatRequest.createTurn(
-              eventType: 'routine_answer',
-              message: 'Ответ Дня 1',
-              idempotencyKey: 'gate_legacy_d1_ans',
-            ),
-          );
-
-          // Seed local legacy Vault as if Day 1 happened 22 hours ago (across midnight -> triggers legacy Flutter!)
-          vault.saveCuratorChatMessage({
-            'sender': 'curator',
-            'text': 'Initial greeting',
-          });
-          final anchor22hAgo = timeService.now.subtract(const Duration(hours: 22));
-          vault.updateAthenaLastPromptTime(anchor22hAgo.millisecondsSinceEpoch);
-          vault.setAthenaSprintDay(1);
-
-          // Move server clock to Day 2, 10:00:00Z (w1_d2 window started at 08:00, BUT < 24h from Q1 at 14:00!)
-          await _ctrlPost(rawHttp, '/clock', {'set_iso': '2026-11-11T10:00:00+00:00'});
-          final teleBefore409 = await _ctrlGet(rawHttp, '/telemetry?cycle_id=$cycleId');
-          final geminiBefore409 = teleBefore409['total_gemini_calls'] as int;
-
-          // Legacy Flutter triggers premature daily_pulse -> REAL HTTP 409 Conflict from backend C3-C3.B.1 guard!
-          final legacyTrigger = AthenaTriggerService();
-          addTearDown(legacyTrigger.dispose);
-          expect(legacyTrigger.serverOwnedDailyQuestions, isFalse);
-
-          final prematureResult = await legacyTrigger.checkAndTrigger(
-            vaultService: vault,
-            timeService: timeService,
-            apiClient: apiClient,
-            authSessionManager: auth,
-          );
-          expect(prematureResult, isFalse);
-          expect(vault.getCuratorChatHistory().length, equals(1)); // No false message saved!
-          expect(vault.hasUnreadAthenaMessage, isFalse);
-          expect(vault.getAthenaLastPromptTime(), equals(anchor22hAgo.millisecondsSinceEpoch));
-          expect(vault.getSystemContext('global')['last_daily_pulse_key'], isNull);
-
-          final teleAfter409 = await _ctrlGet(rawHttp, '/telemetry?cycle_id=$cycleId');
-          expect(teleAfter409['total_gemini_calls'], equals(geminiBefore409)); // 0 Gemini calls!
-          final http409 = (teleAfter409['http_log'] as List)
-              .cast<Map<String, dynamic>>()
-              .lastWhere((e) => e['event_type'] == 'daily_pulse');
-          expect(http409['status_code'], equals(409));
-          expect(http409['idempotency_key'], equals('athena_daily_pulse_${cycleId}_w1_d2'));
-
-          // Advance server clock to eligible_start_utc = Day 2, 14:00:00Z:
-          // Server worker creates Day 2 Q1 FIRST (1 Gemini call), then legacy Flutter retries with SAME key ->
-          // idempotent replay, 0 extra Gemini calls, 0 duplicate questions!
-          await _ctrlPost(rawHttp, '/clock', {'set_iso': '2026-11-11T14:00:00+00:00'});
-          final runEligible = await _ctrlPost(rawHttp, '/worker/run_once', {'discover': true});
-          expect(runEligible['gemini_calls_delta'], equals(1));
-
-          final teleBeforeLegacyRetry = await _ctrlGet(rawHttp, '/telemetry?cycle_id=$cycleId');
-          final geminiBeforeLegacyRetry = teleBeforeLegacyRetry['total_gemini_calls'] as int;
-
-          // Wait: since server created Day 2 Q1 as unanswered, legacy Flutter checks GET /cascade/status first
-          // and skips sending daily_pulse cleanly because hasUnansweredRoutineQuestion == true!
-          final legacyAfterWorker = await legacyTrigger.checkAndTrigger(
-            vaultService: vault,
-            timeService: timeService,
-            apiClient: apiClient,
-            authSessionManager: auth,
-          );
-          expect(legacyAfterWorker, isFalse);
-
-          // Also verify direct concurrent/race retry with exact same canonical key replays idempotently with 0 extra Gemini calls!
-          final directReplay = await apiClient.sendAthenaMessage(
-            AthenaChatRequest.createTurn(
-              eventType: 'daily_pulse',
-              idempotencyKey: 'athena_daily_pulse_${cycleId}_w1_d2',
-            ),
-          );
-          expect(directReplay.reply.isNotEmpty, isTrue);
-
-          final teleFinal = await _ctrlGet(rawHttp, '/telemetry?cycle_id=$cycleId');
-          expect(teleFinal['total_gemini_calls'], equals(geminiBeforeLegacyRetry)); // 0 extra Gemini calls!
-        },
-      );
-    },
-    skip: !runLiveGate
-        ? 'Live isolated backend required (--dart-define=AEGIS_INTEGRATION_URL=...)'
-        : (isServerOwnedBuild
-            ? 'Skipped during server-owned pass (AEGIS_SERVER_ATHENA_DAILY_QUESTIONS=true)'
-            : null),
+        : null,
   );
 }

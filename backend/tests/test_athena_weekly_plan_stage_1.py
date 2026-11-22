@@ -706,11 +706,11 @@ async def test_10_goal_status_progression_and_active_goal_selection(tmp_path: Pa
 async def test_11_config_flag_disabled_by_default(tmp_path: Path):
     """
     Verifies Section 1 configuration safety:
-    - Default settings have enable_weekly_plan=False and enable_daily_journal=False.
-    - Default ClinicalAutomationWorker does not generate weekly plan or schedule
-      first_planned_question for existing flows without explicit authorization.
+    - C3-E.H activates settings.enable_weekly_plan=True while keeping enable_daily_journal=False.
+    - Explicit worker rollback/default parameter (enable_weekly_plan=False) does not generate
+      weekly plan or schedule first_planned_question without explicit authorization.
     """
-    assert settings.enable_weekly_plan is False
+    assert settings.enable_weekly_plan is True
     assert settings.enable_daily_journal is False
 
     db_file = tmp_path / "test_s1_11.db"

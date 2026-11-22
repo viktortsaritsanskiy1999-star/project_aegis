@@ -794,10 +794,11 @@ async def test_early_completion_avoids_filler_questions(test_setup):
     clock = test_setup["clock"]
     plan_svc = AthenaWeeklyPlanService(db=s, now_provider=clock.now)
 
-    # Mark all goals completed
+    # Mark all goals completed and advance clock to Day 4 (sprint_day=4)
     for g in test_setup["goals"]:
         plan_svc.mark_goal_completed(cid, g.goal_id, notes="Early completed in previous days")
     assert plan_svc.are_all_goals_completed(cid) is True
+    clock.advance(days=3)
 
     recorded_prompt = []
 

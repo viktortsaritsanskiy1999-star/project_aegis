@@ -1571,84 +1571,9 @@ class ClinicalAutomationService:
                         if q1_job is not None:
                             discovered.append(q1_job)
 
-            # Discover server-scheduled daily question session for Days 2-7 and Week 2+ (C3-C3.B)
-            if self.enable_server_daily_questions and self.enable_weekly_plan:
-                sched = self.evaluate_daily_session_schedule(
-                    cycle.cycle_id, as_of=self._now_utc()
-                )
-                if sched.get("eligible") is True:
-                    avail_dt = self._parse_iso_utc(sched.get("eligible_start_utc")) or self._now_utc()
-                    dq_job = self.enqueue_daily_planned_question(
-                        cycle_id=cycle.cycle_id,
-                        patient_id=cycle.patient_id,
-                        calendar_week=int(sched["calendar_week"]),
-                        calendar_day=int(sched["calendar_day"]),
-                        available_at_utc=avail_dt,
-                    )
-                    if dq_job is not None:
-                        discovered.append(dq_job)
-
-            # Discover completed observation days requiring daily journal closure
-            if should_discover_dj:
-                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
-                if anchor_dt is not None:
-                    candidate_pairs: Set[Tuple[int, int]] = set()
-
-                    # 1. Nominal completed 24h windows
-                    completed_windows = self.journal_service.get_completed_daily_windows(
-                        cycle.cycle_id, as_of=self._now_utc()
-                    )
-                    for w, d, _, _ in completed_windows:
-                        candidate_pairs.add((w, d))
-
-                    # 2. Days with existing Wellness reports (READY or NO_DATA)
-                    if self.wellness_service is not None:
-                        wellness_reports = self.wellness_service.list_wellness_reports(cycle.cycle_id)
-                        for w_rep in wellness_reports:
-                            candidate_pairs.add((w_rep.calendar_week, w_rep.calendar_day))
-
-                    for w, d in sorted(candidate_pairs):
-                        existing_journal = self.journal_service.get_daily_journal(
-                            cycle.cycle_id, w, d
-                        )
-                        needs_closure = existing_journal is None or (
-                            not existing_journal.athena_clinical_assessment.is_available
-                            and self.journal_service.has_substantive_daily_evidence(
-                                existing_journal
-                            )
-                        )
-                        if needs_closure:
-                            dj_job = self.enqueue_daily_journal_closure(
-                                cycle_id=cycle.cycle_id,
-                                patient_id=cycle.patient_id,
-                                calendar_week=w,
-                                calendar_day=d,
-                            )
-                            if dj_job is not None:
-                                discovered.append(dj_job)
-
-            # Discover pending daily wellness analysis if enabled
-            if self.enable_wellness_daily:
-                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
-                if anchor_dt is not None:
-                    pending_wellness = self.wellness_service.get_pending_wellness_windows(
-                        cycle.cycle_id, as_of=self._now_utc()
-                    )
-                    for w, d, trig in pending_wellness:
-                        existing_wellness = self.wellness_service.get_daily_wellness_report(
-                            cycle.cycle_id, w, d
-                        )
-                        if existing_wellness is None:
-                            w_job = self.enqueue_wellness_daily(
-                                cycle_id=cycle.cycle_id,
-                                patient_id=cycle.patient_id,
-                                calendar_week=w,
-                                calendar_day=d,
-                                trigger=trig,
-                            )
-                            if w_job is not None:
-                                discovered.append(w_job)
             # Discover automatic weekly consilium (Steps A, B, C) if enabled
+            # Runs before daily question discovery so due weekly boundary jobs (A -> B -> C)
+            # are enqueued and prioritized before Week N+1 Day 1 daily questions.
             if self.enable_automatic_weekly:
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
                 if anchor_dt is not None:
@@ -1739,6 +1664,86 @@ class ClinicalAutomationService:
                                     n += 1
                                     if n > 52:
                                         break
+
+            # Discover server-scheduled daily question session for Days 2-7 and Week 2+ (C3-C3.B / C3-E.H)
+            if self.enable_server_daily_questions and self.enable_weekly_plan:
+                now_for_daily = self._now_utc()
+                if not self._has_due_weekly_consilium_job(cycle.cycle_id, now_for_daily):
+                    sched = self.evaluate_daily_session_schedule(
+                        cycle.cycle_id, as_of=now_for_daily
+                    )
+                    if sched.get("eligible") is True:
+                        avail_dt = self._parse_iso_utc(sched.get("eligible_start_utc")) or now_for_daily
+                        dq_job = self.enqueue_daily_planned_question(
+                            cycle_id=cycle.cycle_id,
+                            patient_id=cycle.patient_id,
+                            calendar_week=int(sched["calendar_week"]),
+                            calendar_day=int(sched["calendar_day"]),
+                            available_at_utc=avail_dt,
+                        )
+                        if dq_job is not None:
+                            discovered.append(dq_job)
+
+            # Discover completed observation days requiring daily journal closure
+            if should_discover_dj:
+                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
+                if anchor_dt is not None:
+                    candidate_pairs: Set[Tuple[int, int]] = set()
+
+                    # 1. Nominal completed 24h windows
+                    completed_windows = self.journal_service.get_completed_daily_windows(
+                        cycle.cycle_id, as_of=self._now_utc()
+                    )
+                    for w, d, _, _ in completed_windows:
+                        candidate_pairs.add((w, d))
+
+                    # 2. Days with existing Wellness reports (READY or NO_DATA)
+                    if self.wellness_service is not None:
+                        wellness_reports = self.wellness_service.list_wellness_reports(cycle.cycle_id)
+                        for w_rep in wellness_reports:
+                            candidate_pairs.add((w_rep.calendar_week, w_rep.calendar_day))
+
+                    for w, d in sorted(candidate_pairs):
+                        existing_journal = self.journal_service.get_daily_journal(
+                            cycle.cycle_id, w, d
+                        )
+                        needs_closure = existing_journal is None or (
+                            not existing_journal.athena_clinical_assessment.is_available
+                            and self.journal_service.has_substantive_daily_evidence(
+                                existing_journal
+                            )
+                        )
+                        if needs_closure:
+                            dj_job = self.enqueue_daily_journal_closure(
+                                cycle_id=cycle.cycle_id,
+                                patient_id=cycle.patient_id,
+                                calendar_week=w,
+                                calendar_day=d,
+                            )
+                            if dj_job is not None:
+                                discovered.append(dj_job)
+
+            # Discover pending daily wellness analysis if enabled
+            if self.enable_wellness_daily:
+                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
+                if anchor_dt is not None:
+                    pending_wellness = self.wellness_service.get_pending_wellness_windows(
+                        cycle.cycle_id, as_of=self._now_utc()
+                    )
+                    for w, d, trig in pending_wellness:
+                        existing_wellness = self.wellness_service.get_daily_wellness_report(
+                            cycle.cycle_id, w, d
+                        )
+                        if existing_wellness is None:
+                            w_job = self.enqueue_wellness_daily(
+                                cycle_id=cycle.cycle_id,
+                                patient_id=cycle.patient_id,
+                                calendar_week=w,
+                                calendar_day=d,
+                                trigger=trig,
+                            )
+                            if w_job is not None:
+                                discovered.append(w_job)
 
             # Stage 8A.2: Discover unfinished Referral Document Generation (Flash -> Pro) for active cycles
             if self.weekly_service.needs_referral_document_generation(cycle.cycle_id):
@@ -2344,7 +2349,6 @@ class ClinicalAutomationService:
             return {
                 "reused_existing": True,
                 "question_id": active_q.get("question_id"),
-                "question_text": active_q.get("question_text"),
             }
 
         try:
@@ -2880,7 +2884,6 @@ class ClinicalAutomationService:
         return {
             "message_id": chat_resp.message_id,
             "sprint_number": week_num,
-            "reply": chat_resp.reply,
             "created_at_utc": chat_resp.created_at,
         }
 
@@ -2935,7 +2938,6 @@ class ClinicalAutomationService:
             "baseline_ledger_version": rev_record.baseline_ledger_version,
             "status": "completed",
             "completed_at_utc": rev_record.completed_at_utc,
-            "summary": rev_record.summary,
         }
 
     async def _execute_referral_document_generation(

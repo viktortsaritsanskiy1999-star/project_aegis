@@ -568,6 +568,7 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
     app.state.gateway_factory = lambda: mock_gw
     app.state.now_provider = clock.now
     app.state.enable_weekly_plan = True
+    app.state.enable_server_daily_questions = False
     app.state.enable_daily_journal = True
     app.state.enable_wellness_daily = True
     app.state.enable_automatic_weekly = True

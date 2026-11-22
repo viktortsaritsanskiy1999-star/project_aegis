@@ -11,7 +11,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:aegis_health/screens/curator_chat_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
-import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
@@ -1231,72 +1230,6 @@ void main() {
       _triggerRealSpike(h.vitalsService, spikeTime: DateTime.utc(2026, 11, 19, 13, 25, 0));
       expect(h.vitalsService.currentState, AlertState.waitingUserResponse);
       expect(mode2Calls, 0);
-    });
-
-    test('V. Existing AthenaTriggerService daily_pulse scheduler remains intact and untouched by C3-C1', () async {
-      final hitPaths = <String>[];
-      final h = await _buildTestHarness(
-        handler: (request) async {
-          hitPaths.add(request.url.path);
-          if (request.url.path == '/api/v1/client/cascade/status') {
-            return http.Response(
-              json.encode({
-                'patient_id': 'patient_A',
-                'device_id': 'dev_c3c1_01',
-                'has_active_cycle': true,
-                'active_cycle_id': 'cycle_A',
-                'is_primary_consilium_completed': true,
-                'weekly_sprint_number': 1,
-                'current_calendar_week': 1,
-                'current_calendar_day': 2,
-                'is_weekly_consilium_completed': false,
-              }),
-              200,
-            );
-          }
-          if (request.url.path == '/api/v1/client/chat/athena') {
-            final body = json.decode(request.body) as Map<String, dynamic>;
-            expect(body['event_type'], 'daily_pulse');
-            return http.Response(
-              json.encode({
-                'cycle_id': 'cycle_A',
-                'patient_id': 'patient_A',
-                'reply': 'Good morning! How is your energy level today?',
-                'emergency_trigger': false,
-              }),
-              200,
-            );
-          }
-          return http.Response('{}', 200);
-        },
-      );
-      addTearDown(() {
-        h.vitalsService.dispose();
-        h.vaultService.dispose();
-        h.authManager.dispose();
-        h.apiClient.close();
-      });
-
-      // Ensure Vault has a consilium cycle, initial greeting anchor, and last prompt was > 24h ago
-      h.vaultService.saveCuratorChatMessage({
-        'sender': 'curator',
-        'text': 'Welcome to Aegis!',
-      });
-      h.vaultService.updateAthenaLastPromptTime(
-        h.timeService.now.subtract(const Duration(hours: 25)).millisecondsSinceEpoch,
-      );
-
-      final triggerService = AthenaTriggerService();
-      final sent = await triggerService.checkAndTrigger(
-        vaultService: h.vaultService,
-        timeService: h.timeService,
-        apiClient: h.apiClient,
-        authSessionManager: h.authManager,
-      );
-
-      expect(sent, isTrue);
-      expect(hitPaths, contains('/api/v1/client/chat/athena'));
-      expect(h.vaultService.hasUnreadAthenaMessage, isTrue);
     });
 
     testWidgets('W (UI pending banner). Offline real workout displays pending sync banner with RETRY and confirms on retry', (tester) async {

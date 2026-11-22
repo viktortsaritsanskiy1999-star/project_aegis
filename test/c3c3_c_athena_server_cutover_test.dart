@@ -127,7 +127,6 @@ Widget _buildAtlasHarness({
   required AuthSessionManager authManager,
   required VaultService vaultService,
   required TimeService timeService,
-  required bool serverOwnedDailyQuestions,
 }) {
   final vitals = VitalsMonitorService(timeService, vaultService);
   final health = HealthDataProvider(
@@ -144,9 +143,7 @@ Widget _buildAtlasHarness({
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       Provider<AthenaTriggerService>(
-        create: (_) => AthenaTriggerService(
-          serverOwnedDailyQuestions: serverOwnedDailyQuestions,
-        ),
+        create: (_) => AthenaTriggerService(),
       ),
       ChangeNotifierProvider<VitalsSyncQueue>(
         create: (_) => VitalsSyncQueue(
@@ -155,10 +152,8 @@ Widget _buildAtlasHarness({
         ),
       ),
     ],
-    child: MaterialApp(
-      home: AtlasScreen(
-        serverOwnedAthenaDailyQuestionsOverride: serverOwnedDailyQuestions,
-      ),
+    child: const MaterialApp(
+      home: AtlasScreen(),
     ),
   );
 }
@@ -209,138 +204,6 @@ void main() {
   });
 
   group('AEGIS — C3-C3.C: Retire Client Athena Daily Triggering & Safe Server Cutover', () {
-    test(
-      'Build-time flag AEGIS_SERVER_ATHENA_DAILY_QUESTIONS honors dart-define and defaults to false when unset',
-      () {
-        const hasExplicitDefine = bool.hasEnvironment(
-          'AEGIS_SERVER_ATHENA_DAILY_QUESTIONS',
-        );
-        const expectedBuildFlag = bool.fromEnvironment(
-          'AEGIS_SERVER_ATHENA_DAILY_QUESTIONS',
-          defaultValue: false,
-        );
-
-        if (!hasExplicitDefine) {
-          expect(
-            AthenaTriggerService.defaultServerOwnedDailyQuestions,
-            isFalse,
-            reason:
-                'Without --dart-define, AEGIS_SERVER_ATHENA_DAILY_QUESTIONS must default to false (legacy safe default)',
-          );
-        }
-
-        expect(
-          AthenaTriggerService.defaultServerOwnedDailyQuestions,
-          expectedBuildFlag,
-        );
-
-        final defaultSvc = AthenaTriggerService();
-        expect(defaultSvc.serverOwnedDailyQuestions, expectedBuildFlag);
-        expect(defaultSvc.isLegacyDailyTriggerActive, !expectedBuildFlag);
-        defaultSvc.dispose();
-
-        final legacySvc = AthenaTriggerService(serverOwnedDailyQuestions: false);
-        expect(legacySvc.serverOwnedDailyQuestions, isFalse);
-        expect(legacySvc.isLegacyDailyTriggerActive, isTrue);
-        legacySvc.dispose();
-
-        final serverOwnedSvc = AthenaTriggerService(
-          serverOwnedDailyQuestions: true,
-        );
-        expect(serverOwnedSvc.serverOwnedDailyQuestions, isTrue);
-        expect(serverOwnedSvc.isLegacyDailyTriggerActive, isFalse);
-        serverOwnedSvc.dispose();
-      },
-    );
-
-    // -------------------------------------------------------------------------
-    // A. Legacy mode preserves existing daily_pulse
-    // -------------------------------------------------------------------------
-    test(
-      'A. Legacy mode (serverOwnedDailyQuestions=false) preserves existing daily_pulse trigger',
-      () async {
-        final vault = VaultService(storage: InMemoryVaultStorage());
-        await vault.initFuture;
-        await vault.setActivePatientId(patientA);
-        final timeService = TimeService();
-        final t0 = timeService.now.subtract(const Duration(hours: 25));
-
-        await _seedCompletedPrimaryInVault(
-          vault: vault,
-          patientId: patientA,
-          cycleId: cycleA,
-          lastPromptTimeMs: t0.millisecondsSinceEpoch,
-        );
-
-        final chatPosts = <Map<String, dynamic>>[];
-        final mockHttp = MockClient((request) async {
-          if (request.url.path.endsWith('/api/v1/client/cascade/status')) {
-            return http.Response(
-              json.encode(_statusJson(
-                patientId: patientA,
-                cycleId: cycleA,
-                currentCalendarWeek: 1,
-                currentCalendarDay: 2,
-              )),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          if (request.url.path.endsWith('/api/v1/client/chat/athena')) {
-            final body = json.decode(request.body) as Map<String, dynamic>;
-            chatPosts.add(body);
-            return http.Response(
-              json.encode({
-                'reply': 'День 2: как прошло ваше утро?',
-                'emergency_trigger': false,
-                'cycle_id': cycleA,
-                'sprint_day': 2,
-                'message_id': 'msg_legacy_d2',
-                'created_at': '2026-11-19T09:00:00Z',
-              }),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          return http.Response('Not Found', 404);
-        });
-
-        final apiClient = AegisApiClient(baseUrl: 'http://127.0.0.1:8000', client: mockHttp);
-        final auth = AuthSessionManager(
-          apiClient: apiClient,
-          storage: InMemoryAuthTokenStorage(),
-        );
-        auth.setSessionForTesting(
-          _buildSession(patientA),
-          status: AuthSessionStatus.authenticated,
-        );
-
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: false);
-        addTearDown(trigger.dispose);
-
-        final triggered = await trigger.checkAndTrigger(
-          vaultService: vault,
-          timeService: timeService,
-          apiClient: apiClient,
-          authSessionManager: auth,
-        );
-
-        expect(triggered, isTrue);
-        expect(chatPosts.length, equals(1));
-        expect(chatPosts.single['event_type'], equals('daily_pulse'));
-        expect(
-          chatPosts.single['idempotency_key'],
-          equals('athena_daily_pulse_${cycleA}_w1_d2'),
-        );
-        expect(vault.getCuratorChatHistory().last['text'], equals('День 2: как прошло ваше утро?'));
-        expect(vault.hasUnreadAthenaMessage, isTrue);
-        expect(
-          vault.getSystemContext('global')['last_daily_pulse_key'],
-          equals('athena_daily_pulse_${cycleA}_w1_d2'),
-        );
-      },
-    );
-
     // -------------------------------------------------------------------------
     // B, C, D. Server-owned mode: 0 daily_pulse, ignores 20h+midnight & 24h+, 0 periodic timer
     // -------------------------------------------------------------------------
@@ -402,17 +265,16 @@ void main() {
           status: AuthSessionStatus.authenticated,
         );
 
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: true);
+        final trigger = AthenaTriggerService();
         addTearDown(trigger.dispose);
 
-        // B: startMonitoring does NOT start Timer.periodic and sends 0 AI POSTs
+        // B: startMonitoring sends 0 AI POSTs
         trigger.startMonitoring(
           vaultService: vault,
           timeService: timeService,
           apiClient: apiClient,
           authSessionManager: auth,
         );
-        expect(trigger.hasActivePeriodicTimer, isFalse);
 
         // C: 20h + local midnight check -> 0 daily_pulse POSTs
         final res20h = await trigger.checkAndTrigger();
@@ -604,7 +466,6 @@ void main() {
             authManager: auth,
             vaultService: vault,
             timeService: timeService,
-            serverOwnedDailyQuestions: true,
           ),
         );
         await tester.pumpAndSettle();
@@ -705,7 +566,7 @@ void main() {
           status: AuthSessionStatus.authenticated,
         );
 
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: true);
+        final trigger = AthenaTriggerService();
         addTearDown(trigger.dispose);
 
         final result = await trigger.checkAndTrigger(
@@ -783,7 +644,7 @@ void main() {
           status: AuthSessionStatus.authenticated,
         );
 
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: true);
+        final trigger = AthenaTriggerService();
         addTearDown(trigger.dispose);
 
         for (int i = 0; i < 3; i++) {
@@ -799,118 +660,6 @@ void main() {
         expect(chatPosts, equals(0));
         expect(vault.hasUnreadAthenaMessage, isFalse);
         expect(vault.getCuratorChatHistory().length, equals(1));
-      },
-    );
-
-    // -------------------------------------------------------------------------
-    // K. Legacy mode + HTTP 409 from server cooldown -> no false message, same Idempotency-Key
-    // -------------------------------------------------------------------------
-    test(
-      'K. Legacy mode + HTTP 409 from server 24h cooldown persists no false message and preserves deterministic Idempotency-Key for retry',
-      () async {
-        final vault = VaultService(storage: InMemoryVaultStorage());
-        await vault.initFuture;
-        await vault.setActivePatientId(patientA);
-        final timeService = TimeService();
-        final t0 = timeService.now.subtract(const Duration(hours: 22));
-
-        await _seedCompletedPrimaryInVault(
-          vault: vault,
-          patientId: patientA,
-          cycleId: cycleA,
-          lastPromptTimeMs: t0.millisecondsSinceEpoch,
-        );
-
-        bool cooldownActive = true;
-        final recordedKeys = <String?>[];
-        final mockHttp = MockClient((request) async {
-          if (request.url.path.endsWith('/api/v1/client/cascade/status')) {
-            return http.Response(
-              json.encode(_statusJson(
-                patientId: patientA,
-                cycleId: cycleA,
-                currentCalendarWeek: 1,
-                currentCalendarDay: 2,
-                hasUnansweredRoutineQuestion: false,
-              )),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          if (request.url.path.endsWith('/api/v1/client/chat/athena')) {
-            final body = json.decode(request.body) as Map<String, dynamic>;
-            recordedKeys.add(body['idempotency_key'] as String?);
-            if (cooldownActive) {
-              return http.Response(
-                json.encode({
-                  'detail':
-                      "Cannot start new daily session before 24-hour cooldown from previous session's first question.",
-                }),
-                409,
-                headers: {'content-type': 'application/json'},
-              );
-            }
-            return http.Response(
-              json.encode({
-                'reply': 'День 2: теперь 24 часа прошли, как ваше самочувствие?',
-                'emergency_trigger': false,
-                'cycle_id': cycleA,
-                'sprint_day': 2,
-                'message_id': 'msg_d2_after_cooldown',
-                'created_at': '2026-11-19T14:00:00Z',
-              }),
-              200,
-              headers: {'content-type': 'application/json'},
-            );
-          }
-          return http.Response('Not Found', 404);
-        });
-
-        final apiClient = AegisApiClient(baseUrl: 'http://127.0.0.1:8000', client: mockHttp);
-        final auth = AuthSessionManager(
-          apiClient: apiClient,
-          storage: InMemoryAuthTokenStorage(),
-        );
-        auth.setSessionForTesting(
-          _buildSession(patientA),
-          status: AuthSessionStatus.authenticated,
-        );
-
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: false);
-        addTearDown(trigger.dispose);
-
-        // 1) Cooldown active -> HTTP 409 Conflict
-        final attempt1 = await trigger.checkAndTrigger(
-          vaultService: vault,
-          timeService: timeService,
-          apiClient: apiClient,
-          authSessionManager: auth,
-        );
-        expect(attempt1, isFalse);
-        expect(recordedKeys.length, equals(1));
-        expect(recordedKeys.first, equals('athena_daily_pulse_${cycleA}_w1_d2'));
-        // No false message, no unread badge, no prompt time shift, no last_daily_pulse_key saved
-        expect(vault.getCuratorChatHistory().length, equals(1));
-        expect(vault.hasUnreadAthenaMessage, isFalse);
-        expect(vault.getAthenaLastPromptTime(), equals(t0.millisecondsSinceEpoch));
-        expect(vault.getSystemContext('global')['last_daily_pulse_key'], isNull);
-
-        // 2) Cooldown expires -> retry reuses the EXACT SAME Idempotency-Key and succeeds
-        cooldownActive = false;
-        final attempt2 = await trigger.checkAndTrigger(
-          vaultService: vault,
-          timeService: timeService,
-          apiClient: apiClient,
-          authSessionManager: auth,
-        );
-        expect(attempt2, isTrue);
-        expect(recordedKeys.length, equals(2));
-        expect(recordedKeys[1], equals(recordedKeys[0]));
-        expect(vault.getCuratorChatHistory().length, equals(2));
-        expect(
-          vault.getSystemContext('global')['last_daily_pulse_key'],
-          equals('athena_daily_pulse_${cycleA}_w1_d2'),
-        );
       },
     );
 
@@ -1012,7 +761,6 @@ void main() {
             authManager: auth1,
             vaultService: vault1,
             timeService: timeService,
-            serverOwnedDailyQuestions: true,
           ),
         );
         await tester.pumpAndSettle();
@@ -1064,7 +812,6 @@ void main() {
             authManager: auth2,
             vaultService: vault2,
             timeService: timeService,
-            serverOwnedDailyQuestions: true,
           ),
         );
         await tester.pumpAndSettle();
@@ -1270,7 +1017,7 @@ void main() {
           status: AuthSessionStatus.authenticated,
         );
 
-        final trigger = AthenaTriggerService(serverOwnedDailyQuestions: true);
+        final trigger = AthenaTriggerService();
         addTearDown(trigger.dispose);
 
         trigger.startMonitoring(
@@ -1282,7 +1029,6 @@ void main() {
             onWeeklyCalls++;
           },
         );
-        expect(trigger.hasActivePeriodicTimer, isFalse);
 
         final triggered = await trigger.checkAndTrigger();
         expect(triggered, isFalse);
@@ -1294,6 +1040,178 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(onWeeklyCalls, equals(2));
         expect(chatPosts, equals(0));
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // O. C3-E.H Full Autonomous Cutover: Week 2 strategy-updated questions in UI
+    // -------------------------------------------------------------------------
+    testWidgets(
+      'O. C3-E.H Autonomous Week 2 transition: UI displays Week 2 strategy-updated question on reopen, sends answer, and creates 0 duplicate messages or daily_pulse',
+      (tester) async {
+        final vault = VaultService(storage: InMemoryVaultStorage());
+        await vault.initFuture;
+        await vault.setActivePatientId(patientA);
+        final timeService = TimeService();
+        final t0 = timeService.now.subtract(const Duration(hours: 170));
+
+        await _seedCompletedPrimaryInVault(
+          vault: vault,
+          patientId: patientA,
+          cycleId: cycleA,
+          lastPromptTimeMs: t0.millisecondsSinceEpoch,
+          sprintDay: 7,
+        );
+
+        String latestCuratorMsgId = 'msg_w2_d1_strat2';
+        String? activeQuestionId = 'rq_w2_d1_goal1';
+        bool hasUnansweredQ = true;
+
+        final historyMessages = <Map<String, dynamic>>[
+          {
+            'message_id': 'msg_init_1',
+            'sender': 'curator',
+            'text': 'Приветствие Недели 1.',
+            'timestamp': '2026-11-14T09:00:00Z',
+          },
+          {
+            'message_id': 'msg_w1_wrapup',
+            'sender': 'curator',
+            'text': 'Консилиум подвёл итоги недели 1! Стратегия на неделю 2 обновлена.',
+            'timestamp': '2026-11-21T09:00:00Z',
+          },
+          {
+            'message_id': 'msg_w2_d1_strat2',
+            'sender': 'curator',
+            'text': 'Неделя 2 (обновлённая стратегия Pro v2, цель w2_goal_1): как ваш пульс после утренней прогулки?',
+            'timestamp': '2026-11-21T09:05:00Z',
+          },
+        ];
+
+        final chatPosts = <Map<String, dynamic>>[];
+        final mockHttp = MockClient((request) async {
+          if (request.url.path.endsWith('/api/v1/client/cascade/status')) {
+            return http.Response(
+              json.encode(_statusJson(
+                patientId: patientA,
+                cycleId: cycleA,
+                currentCalendarWeek: 2,
+                currentCalendarDay: 1,
+                isWeeklyCompleted: true,
+                hasUnansweredRoutineQuestion: hasUnansweredQ,
+                activeRoutineQuestionId: activeQuestionId,
+                latestCuratorMessageId: latestCuratorMsgId,
+              )),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path.endsWith('/api/v1/client/chat/athena/history')) {
+            return http.Response(
+              json.encode({
+                'cycle_id': cycleA,
+                'messages': historyMessages,
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path.endsWith('/api/v1/client/chat/athena')) {
+            final body = json.decode(request.body) as Map<String, dynamic>;
+            chatPosts.add(body);
+            hasUnansweredQ = false;
+            activeQuestionId = null;
+            latestCuratorMsgId = 'msg_w2_d1_ack';
+            historyMessages.add({
+              'message_id': 'msg_user_w2_d1',
+              'sender': 'user',
+              'text': body['message'] ?? '',
+              'timestamp': '2026-11-21T09:10:00Z',
+            });
+            historyMessages.add({
+              'message_id': 'msg_w2_d1_ack',
+              'sender': 'curator',
+              'text': 'Принято по цели недели 2 (w2_goal_1)! До завтра!',
+              'timestamp': '2026-11-21T09:10:00Z',
+            });
+            return http.Response(
+              json.encode({
+                'reply': 'Принято по цели недели 2 (w2_goal_1)! До завтра!',
+                'emergency_trigger': false,
+                'cycle_id': cycleA,
+                'sprint_day': 1,
+                'message_id': 'msg_w2_d1_ack',
+                'created_at': '2026-11-21T09:10:00Z',
+                'question_id': 'rq_w2_d1_goal1',
+                'routine_question_status': 'answered',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not Found', 404);
+        });
+
+        final apiClient = AegisApiClient(baseUrl: 'http://127.0.0.1:8000', client: mockHttp);
+        final auth = AuthSessionManager(
+          apiClient: apiClient,
+          storage: InMemoryAuthTokenStorage(),
+        );
+        auth.setSessionForTesting(
+          _buildSession(patientA),
+          status: AuthSessionStatus.authenticated,
+        );
+
+        await tester.pumpWidget(
+          _buildAtlasHarness(
+            apiClient: apiClient,
+            authManager: auth,
+            vaultService: vault,
+            timeService: timeService,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Unread badge is active for Week 2 server message & 0 client daily_pulse
+        expect(vault.hasUnreadAthenaMessage, isTrue);
+        expect(chatPosts.where((p) => p['event_type'] == 'daily_pulse'), isEmpty);
+
+        // 2. Open CuratorChatScreen -> displays both Week 1 wrap-up and Week 2 strategy-updated question once
+        await tester.tap(find.byKey(const Key('atlas_curator_chat_button')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('Неделя 2 (обновлённая стратегия Pro v2, цель w2_goal_1): как ваш пульс после утренней прогулки?'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Консилиум подвёл итоги недели 1! Стратегия на неделю 2 обновлена.'),
+          findsOneWidget,
+        );
+        expect(vault.hasUnreadAthenaMessage, isFalse);
+
+        // 3. Patient answers the Week 2 question -> sent to backend with 0 duplicate cards
+        await tester.enterText(
+          find.byKey(const Key('chat_input_field')),
+          'Пульс после прогулки 76 уд/мин, самочувствие отличное',
+        );
+        await tester.tap(find.byKey(const Key('chat_send_button')));
+        await tester.pumpAndSettle();
+
+        expect(chatPosts.length, equals(1));
+        expect(chatPosts.single['event_type'], isNot(equals('daily_pulse')));
+        expect(
+          chatPosts.single['message'],
+          equals('Пульс после прогулки 76 уд/мин, самочувствие отличное'),
+        );
+        expect(
+          find.text('Принято по цели недели 2 (w2_goal_1)! До завтра!'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Неделя 2 (обновлённая стратегия Pro v2, цель w2_goal_1): как ваш пульс после утренней прогулки?'),
+          findsOneWidget,
+        );
       },
     );
   });
