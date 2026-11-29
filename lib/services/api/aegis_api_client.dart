@@ -272,6 +272,11 @@ class AegisApiClient {
     String? idempotencyKey;
     String? inFlightIdempotencyKey;
     String? expiresAtUtc;
+    String? chatId;
+    bool? weeklyRolloverPending;
+    String? weeklyRolloverStatus;
+    int? rolloverFromWeek;
+    int? rolloverToWeek;
     Duration? retryAfter = _extractRetryAfter(response.headers);
     String message = safeDetail;
 
@@ -299,6 +304,18 @@ class AegisApiClient {
             message = sanitizeLogMessage(rawMsg);
           }
           cycleId = structured['cycle_id']?.toString().trim();
+          chatId = structured['chat_id']?.toString().trim();
+          if (structured['weekly_rollover_pending'] is bool) {
+            weeklyRolloverPending = structured['weekly_rollover_pending'] as bool;
+          }
+          weeklyRolloverStatus =
+              structured['weekly_rollover_status']?.toString().trim();
+          if (structured['rollover_from_week'] is num) {
+            rolloverFromWeek = (structured['rollover_from_week'] as num).toInt();
+          }
+          if (structured['rollover_to_week'] is num) {
+            rolloverToWeek = (structured['rollover_to_week'] as num).toInt();
+          }
           if (structured['same_payload'] is bool) {
             samePayload = structured['same_payload'] as bool;
           }
@@ -310,6 +327,8 @@ class AegisApiClient {
           }
           if (structured['same_idempotency_key'] is bool) {
             sameIdempotencyKey = structured['same_idempotency_key'] as bool;
+          } else if (structured['same_key'] is bool) {
+            sameIdempotencyKey = structured['same_key'] as bool;
           }
           payloadHash = structured['payload_hash']?.toString().trim();
           inFlightPayloadHash =
@@ -379,6 +398,12 @@ class AegisApiClient {
         errorCode = 'athena_chat_idempotency_conflict';
       } else if (lower.contains('athena_chat_lease_lost')) {
         errorCode = 'athena_chat_lease_lost';
+      } else if (lower.contains('athena_chat_archived_read_only') ||
+          lower.contains('archived (read-only)')) {
+        errorCode = 'athena_chat_archived_read_only';
+      } else if (lower.contains('athena_weekly_rollover_pending') ||
+          lower.contains('weekly transition from week')) {
+        errorCode = 'athena_weekly_rollover_pending';
       } else if (lower.contains('idempotency_key_payload_mismatch')) {
         errorCode = 'idempotency_key_payload_mismatch';
       } else if (lower.contains('invalid_idempotency_key')) {
@@ -412,6 +437,11 @@ class AegisApiClient {
       inFlightIdempotencyKey: inFlightIdempotencyKey,
       retryAfter: retryAfter,
       expiresAtUtc: expiresAtUtc,
+      chatId: chatId,
+      weeklyRolloverPending: weeklyRolloverPending,
+      weeklyRolloverStatus: weeklyRolloverStatus,
+      rolloverFromWeek: rolloverFromWeek,
+      rolloverToWeek: rolloverToWeek,
     );
   }
 
@@ -1779,10 +1809,54 @@ class AegisApiClient {
     }
   }
 
-  /// Retrieve sanitized dialogue history for Athena curator (`GET /api/v1/client/chat/athena/history`).
+  /// List weekly and emergency Athena chat threads and rollover state (`GET /api/v1/client/chat/athena/threads`).
   /// Requires `chat:read` scope.
-  Future<AthenaChatHistoryResponse> getAthenaHistory({String? accessToken}) async {
-    final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/history');
+  Future<AthenaChatThreadListResponse> getAthenaChatThreads({
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/threads');
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AthenaChatThreadListResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Athena chat threads request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Retrieve sanitized dialogue history for Athena curator (`GET /api/v1/client/chat/athena/history`).
+  /// Optionally filters by [chatId] (`?chat_id=...`).
+  /// Requires `chat:read` scope.
+  Future<AthenaChatHistoryResponse> getAthenaHistory({
+    String? chatId,
+    String? accessToken,
+  }) async {
+    final cleanChatId = chatId?.trim();
+    final baseUri = Uri.parse('$baseUrl/api/v1/client/chat/athena/history');
+    final uri = (cleanChatId != null && cleanChatId.isNotEmpty)
+        ? baseUri.replace(queryParameters: {'chat_id': cleanChatId})
+        : baseUri;
     final requestTimeout = crudTimeout;
     try {
       final response = await _sendWithAuthRetry(
@@ -1802,6 +1876,127 @@ class AegisApiClient {
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
       throw AegisTimeoutException('Athena history request timed out after ${_formatTimeoutLabel(requestTimeout)}');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Retrieve authoritative server daily regular message quota status (`GET /api/v1/client/chat/athena/quota`).
+  /// Requires `chat:read` scope.
+  Future<AthenaDailyQuotaStatusResponse> getAthenaDailyQuota({
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/quota');
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AthenaDailyQuotaStatusResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Athena daily quota request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Manual SOS confirmation and emergency Athena session initiation (`POST /api/v1/client/chat/athena/emergency/sos`).
+  /// Requires `chat:write` scope.
+  Future<AthenaManualSosResponse> initiateAthenaManualSos(
+    AthenaManualSosRequest request, {
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/emergency/sos');
+    final payloadJson = json.encode(request.toJson());
+    final requestTimeout = chatTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log(
+            'POST $uri (confirmed: ${request.confirmed}, action: ${request.action}, idempotencyKey: ${request.idempotencyKey})',
+          );
+          return await _client
+              .post(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AthenaManualSosResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Athena Manual SOS request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Explicitly close an active Athena emergency episode and archive its emergency chat
+  /// (`POST /api/v1/client/chat/athena/emergency/close`).
+  /// Requires `chat:write` scope.
+  Future<AthenaEmergencyEpisodeCloseResponse> closeAthenaEmergencyEpisode(
+    AthenaEmergencyEpisodeCloseRequest request, {
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/chat/athena/emergency/close');
+    final payloadJson = json.encode(request.toJson());
+    final requestTimeout = chatTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log(
+            'POST $uri (episodeId: ${request.episodeId}, chatId: ${request.chatId}, initiator: ${request.closureInitiator})',
+          );
+          return await _client
+              .post(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return AthenaEmergencyEpisodeCloseResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Athena emergency episode close timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');

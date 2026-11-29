@@ -198,6 +198,8 @@ class PendingM1Submission {
 class PendingAthenaChatMessage {
   final String patientId;
   final String? cycleId;
+  final String? chatId;
+  final String? episodeId;
   final String clientMessageId;
   final String idempotencyKey;
   final String createdAtUtc;
@@ -215,6 +217,8 @@ class PendingAthenaChatMessage {
   const PendingAthenaChatMessage({
     required this.patientId,
     this.cycleId,
+    this.chatId,
+    this.episodeId,
     required this.clientMessageId,
     required this.idempotencyKey,
     required this.createdAtUtc,
@@ -226,6 +230,8 @@ class PendingAthenaChatMessage {
 
   PendingAthenaChatMessage copyWith({
     String? cycleId,
+    String? chatId,
+    String? episodeId,
     String? state,
     String? lastError,
     bool clearLastError = false,
@@ -235,6 +241,8 @@ class PendingAthenaChatMessage {
     return PendingAthenaChatMessage(
       patientId: patientId,
       cycleId: cycleId ?? this.cycleId,
+      chatId: chatId ?? this.chatId,
+      episodeId: episodeId ?? this.episodeId,
       clientMessageId: clientMessageId,
       idempotencyKey: idempotencyKey,
       createdAtUtc: createdAtUtc,
@@ -248,6 +256,8 @@ class PendingAthenaChatMessage {
   Map<String, dynamic> toJson() => {
     'patient_id': patientId,
     if (cycleId != null && cycleId!.isNotEmpty) 'cycle_id': cycleId,
+    if (chatId != null && chatId!.isNotEmpty) 'chat_id': chatId,
+    if (episodeId != null && episodeId!.isNotEmpty) 'episode_id': episodeId,
     'client_message_id': clientMessageId,
     'idempotency_key': idempotencyKey,
     'created_at_utc': createdAtUtc,
@@ -270,6 +280,8 @@ class PendingAthenaChatMessage {
       return null;
     }
     final rawCycle = jsonMap['cycle_id']?.toString().trim();
+    final rawChatId = jsonMap['chat_id']?.toString().trim();
+    final rawEpisodeId = jsonMap['episode_id']?.toString().trim();
     final rawState = jsonMap['state']?.toString().trim();
     final normalizedState =
         (rawState == null || rawState.isEmpty || rawState == 'sending')
@@ -278,6 +290,11 @@ class PendingAthenaChatMessage {
     return PendingAthenaChatMessage(
       patientId: patId,
       cycleId: (rawCycle != null && rawCycle.isNotEmpty) ? rawCycle : null,
+      chatId: (rawChatId != null && rawChatId.isNotEmpty) ? rawChatId : null,
+      episodeId:
+          (rawEpisodeId != null && rawEpisodeId.isNotEmpty)
+              ? rawEpisodeId
+              : null,
       clientMessageId: msgId,
       idempotencyKey: idemKey,
       createdAtUtc: jsonMap['created_at_utc']?.toString() ?? '',
@@ -1072,6 +1089,14 @@ class VaultService extends ChangeNotifier {
 
   // Storage for Curator chat history
   final List<Map<String, String>> _curatorChatHistory = [];
+  final Map<String, List<Map<String, String>>> _curatorChatHistoryByThreadId = {};
+  final List<AthenaChatThreadRecord> _athenaChatThreads = [];
+  String? _selectedAthenaChatId;
+  String? _activeWeeklyChatId;
+  String? _activeEmergencyChatId;
+  bool _weeklyRolloverPending = false;
+  String _weeklyRolloverStatus = 'idle';
+  AthenaDailyQuotaStatusResponse? _athenaDailyQuotaStatus;
   PendingAthenaChatMessage? _pendingAthenaChatMessage;
   PendingWeeklyOperation? _pendingWeeklyOperation;
   PendingEcgOperation? _pendingEcgOperation;
@@ -1333,6 +1358,12 @@ class VaultService extends ChangeNotifier {
     if (status.isNeoReassessment && !status.isPrimaryConsiliumCompleted) {
       final global = _systemFolders['global'] ??= <String, dynamic>{};
       if (!_isNeoReassessment || _consiliumCycleId != cycleId) {
+        if (_consiliumCycleId != null && _consiliumCycleId != cycleId) {
+          _archiveAndResetAthenaStateForCycleSwitch(
+            previousCycleId: _consiliumCycleId,
+            newCycleId: cycleId,
+          );
+        }
         _isNeoReassessment = true;
         _consiliumCycleId = cycleId;
         _isConsiliumCompleted = false;
@@ -1741,6 +1772,14 @@ class VaultService extends ChangeNotifier {
     _latestKnownCuratorMessageId = null;
     _latestKnownCuratorMessageCycleId = null;
     _curatorChatHistory.clear();
+    _curatorChatHistoryByThreadId.clear();
+    _athenaChatThreads.clear();
+    _selectedAthenaChatId = null;
+    _activeWeeklyChatId = null;
+    _activeEmergencyChatId = null;
+    _weeklyRolloverPending = false;
+    _weeklyRolloverStatus = 'idle';
+    _athenaDailyQuotaStatus = null;
     _pendingAthenaChatMessage = null;
     _pendingWeeklyOperation = null;
     _pendingEcgOperation = null;
@@ -2046,6 +2085,50 @@ class VaultService extends ChangeNotifier {
         }
       }
     }
+    _curatorChatHistoryByThreadId.clear();
+    if (loadedData['curator_chat_history_by_thread'] is Map) {
+      final rawByThread = loadedData['curator_chat_history_by_thread'] as Map;
+      rawByThread.forEach((k, v) {
+        final threadKey = k?.toString().trim() ?? '';
+        if (threadKey.isNotEmpty && v is List) {
+          _curatorChatHistoryByThreadId[threadKey] = v
+              .whereType<Map>()
+              .map((m) => Map<String, String>.from(m))
+              .toList();
+        }
+      });
+    }
+    _athenaChatThreads.clear();
+    if (loadedData['athena_chat_threads'] is List) {
+      for (final item in loadedData['athena_chat_threads'] as List) {
+        if (item is Map) {
+          try {
+            _athenaChatThreads.add(
+              AthenaChatThreadRecord.fromJson(Map<String, dynamic>.from(item)),
+            );
+          } catch (_) {}
+        }
+      }
+    }
+    _selectedAthenaChatId = loadedData['selected_athena_chat_id'] as String?;
+    _activeWeeklyChatId = loadedData['active_weekly_chat_id'] as String?;
+    _activeEmergencyChatId = loadedData['active_emergency_chat_id'] as String?;
+    _weeklyRolloverPending = loadedData['weekly_rollover_pending'] == true;
+    _weeklyRolloverStatus =
+        loadedData['weekly_rollover_status'] as String? ?? 'idle';
+    if (loadedData['athena_daily_quota_status'] is Map) {
+      try {
+        _athenaDailyQuotaStatus = AthenaDailyQuotaStatusResponse.fromJson(
+          Map<String, dynamic>.from(
+            loadedData['athena_daily_quota_status'] as Map,
+          ),
+        );
+      } catch (_) {
+        _athenaDailyQuotaStatus = null;
+      }
+    } else {
+      _athenaDailyQuotaStatus = null;
+    }
     if (loadedData['pending_athena_chat_message'] is Map) {
       final parsedPendingChat = PendingAthenaChatMessage.fromJson(
         loadedData['pending_athena_chat_message'] as Map,
@@ -2349,6 +2432,23 @@ class VaultService extends ChangeNotifier {
         'seen_curator_message_ids_by_cycle': _seenCuratorMessageIdsHistoryByCycle
             .map((k, v) => MapEntry(k, List<String>.from(v))),
       'curator_chat_history': _curatorChatHistory,
+      if (_curatorChatHistoryByThreadId.isNotEmpty)
+        'curator_chat_history_by_thread': _curatorChatHistoryByThreadId.map(
+          (k, v) => MapEntry(k, List<Map<String, String>>.from(v)),
+        ),
+      if (_athenaChatThreads.isNotEmpty)
+        'athena_chat_threads':
+            _athenaChatThreads.map((t) => t.toJson()).toList(),
+      if (_selectedAthenaChatId != null)
+        'selected_athena_chat_id': _selectedAthenaChatId,
+      if (_activeWeeklyChatId != null)
+        'active_weekly_chat_id': _activeWeeklyChatId,
+      if (_activeEmergencyChatId != null)
+        'active_emergency_chat_id': _activeEmergencyChatId,
+      'weekly_rollover_pending': _weeklyRolloverPending,
+      'weekly_rollover_status': _weeklyRolloverStatus,
+      if (_athenaDailyQuotaStatus != null)
+        'athena_daily_quota_status': _athenaDailyQuotaStatus!.toJson(),
       if (_pendingAthenaChatMessage != null)
         'pending_athena_chat_message': _pendingAthenaChatMessage!.toJson(),
       if (_pendingWeeklyOperation != null)
@@ -6294,8 +6394,13 @@ class VaultService extends ChangeNotifier {
       };
     }
 
-    // Isolate active weekly state on cycle switch (Cycle 1 -> Neo Cycle 2) so previous cycle weekly reports never leak
+    // Isolate active weekly state & Athena thread/quota state on cycle switch (Cycle 1 -> Neo Cycle 2)
+    // so previous cycle weekly reports and chat threads never leak.
     if (isSwitchingCycle) {
+      _archiveAndResetAthenaStateForCycleSwitch(
+        previousCycleId: _consiliumCycleId,
+        newCycleId: cycleId,
+      );
       if (_activeWeeklySprintId != null && _activeWeeklyOverallReport != null) {
         _weeklyConsiliumHistory[_activeWeeklySprintId!] = {
           'cycle_id': _consiliumCycleId,
@@ -6489,6 +6594,10 @@ class VaultService extends ChangeNotifier {
     }
 
     if (isSwitchingCycle) {
+      _archiveAndResetAthenaStateForCycleSwitch(
+        previousCycleId: _consiliumCycleId,
+        newCycleId: cycleId,
+      );
       if (_activeWeeklySprintId != null && _activeWeeklyOverallReport != null) {
         _weeklyConsiliumHistory[_activeWeeklySprintId!] = {
           'cycle_id': _consiliumCycleId,
@@ -6557,6 +6666,68 @@ class VaultService extends ChangeNotifier {
       notifyListeners();
       return false;
     }
+  }
+
+  void _archiveAndResetAthenaStateForCycleSwitch({
+    required String? previousCycleId,
+    required String newCycleId,
+  }) {
+    final prevCycle = previousCycleId?.trim() ?? '';
+    final normalizedNewCycle = newCycleId.trim();
+    if (prevCycle.isNotEmpty && prevCycle != normalizedNewCycle) {
+      if (_curatorChatHistory.isNotEmpty) {
+        _archivedChatHistoryByCycle[prevCycle] = List.from(_curatorChatHistory);
+      } else if (_activeWeeklyChatId != null &&
+          _curatorChatHistoryByThreadId[_activeWeeklyChatId!]?.isNotEmpty ==
+              true) {
+        _archivedChatHistoryByCycle[prevCycle] = List.from(
+          _curatorChatHistoryByThreadId[_activeWeeklyChatId!]!,
+        );
+      }
+    }
+    _curatorChatHistory.clear();
+    _curatorChatHistoryByThreadId.clear();
+    _athenaChatThreads.clear();
+    _selectedAthenaChatId = null;
+    _activeWeeklyChatId = null;
+    _activeEmergencyChatId = null;
+    _weeklyRolloverPending = false;
+    _weeklyRolloverStatus = 'idle';
+    _athenaDailyQuotaStatus = null;
+    if (_pendingAthenaChatMessage != null &&
+        _pendingAthenaChatMessage!.cycleId != normalizedNewCycle) {
+      _pendingAthenaChatMessage = null;
+    }
+    _athenaClinicalLogs.clear();
+    _hasLocalUnreadAthenaMessage = false;
+    _hasUnreadRoutineQuestion = false;
+    _hasUnreadCuratorMessage = false;
+    _latestKnownActiveRoutineQuestionId = null;
+    _latestKnownRoutineQuestionCycleId = null;
+    _latestKnownCuratorMessageId = null;
+    _latestKnownCuratorMessageCycleId = null;
+    if (normalizedNewCycle.isNotEmpty) {
+      _seenRoutineQuestionIdByCycle.remove(normalizedNewCycle);
+      _seenRoutineQuestionIdsHistoryByCycle.remove(normalizedNewCycle);
+      _seenCuratorMessageIdByCycle.remove(normalizedNewCycle);
+      _seenCuratorMessageIdsHistoryByCycle.remove(normalizedNewCycle);
+    }
+  }
+
+  /// Convenience alias for [prepareForNeoReassessment] that transitions Vault
+  /// to a new Neo Cycle (`newCycleId`) while archiving the active previous cycle.
+  Future<bool> transitionToNeoCycle(
+    String newCycleId, {
+    String? previousCycleId,
+    int? serverDraftVersion,
+    String? expectedPatientId,
+  }) {
+    return prepareForNeoReassessment(
+      newCycleId: newCycleId,
+      previousCycleId: previousCycleId ?? (_consiliumCycleId ?? ''),
+      serverDraftVersion: serverDraftVersion,
+      expectedPatientId: expectedPatientId,
+    );
   }
 
   /// Safely transitions Vault to Neo reassessment for a new cycle:
@@ -6654,23 +6825,11 @@ class VaultService extends ChangeNotifier {
       };
     }
 
-    // 2. Archive previous cycle's curator chat
-    if (prevCycle.isNotEmpty && _curatorChatHistory.isNotEmpty) {
-      _archivedChatHistoryByCycle[prevCycle] = List.from(_curatorChatHistory);
-    }
-    _curatorChatHistory.clear();
-    _athenaClinicalLogs.clear();
-    _hasLocalUnreadAthenaMessage = false;
-    _hasUnreadRoutineQuestion = false;
-    _hasUnreadCuratorMessage = false;
-    _latestKnownActiveRoutineQuestionId = null;
-    _latestKnownRoutineQuestionCycleId = null;
-    _latestKnownCuratorMessageId = null;
-    _latestKnownCuratorMessageCycleId = null;
-    _seenRoutineQuestionIdByCycle.remove(normalizedNewCycle);
-    _seenRoutineQuestionIdsHistoryByCycle.remove(normalizedNewCycle);
-    _seenCuratorMessageIdByCycle.remove(normalizedNewCycle);
-    _seenCuratorMessageIdsHistoryByCycle.remove(normalizedNewCycle);
+    // 2. Archive previous cycle's curator chat and reset all cycle-scoped Athena thread/quota state
+    _archiveAndResetAthenaStateForCycleSwitch(
+      previousCycleId: prevCycle,
+      newCycleId: normalizedNewCycle,
+    );
 
     // 3. Reset active consilium state
     _isConsiliumCompleted = false;
@@ -7565,7 +7724,211 @@ class VaultService extends ChangeNotifier {
   // CURATOR CHAT METHODS
   // ==========================================
 
-  List<Map<String, String>> getCuratorChatHistory() {
+  List<AthenaChatThreadRecord> get athenaChatThreads =>
+      List.unmodifiable(_athenaChatThreads);
+
+  String? get selectedAthenaChatId => _selectedAthenaChatId;
+
+  String? get activeWeeklyChatId => _activeWeeklyChatId;
+
+  String? get activeEmergencyChatId => _activeEmergencyChatId;
+
+  bool get weeklyRolloverPending => _weeklyRolloverPending;
+
+  String get weeklyRolloverStatus => _weeklyRolloverStatus;
+
+  AthenaDailyQuotaStatusResponse? get athenaDailyQuotaStatus =>
+      _athenaDailyQuotaStatus;
+
+  AthenaChatThreadRecord? getAthenaChatThreadById(String? chatId) {
+    final normalized = chatId?.trim();
+    if (normalized == null || normalized.isEmpty) return null;
+    for (final thread in _athenaChatThreads) {
+      if (thread.chatId == normalized) {
+        return thread;
+      }
+    }
+    return null;
+  }
+
+  bool _doesLegacyHistoryMatchThread(String normalizedChatId) {
+    if (_curatorChatHistory.isEmpty) return false;
+    final bool allExplicitlyMatch = _curatorChatHistory.every(
+      (m) => m['chat_id']?.trim() == normalizedChatId,
+    );
+    if (allExplicitlyMatch) return true;
+    final bool anyHasDifferentChatId = _curatorChatHistory.any((m) {
+      final cid = m['chat_id']?.trim();
+      return cid != null && cid.isNotEmpty && cid != normalizedChatId;
+    });
+    if (anyHasDifferentChatId) return false;
+    // Legacy un-tagged messages (no chat_id) can only match when per-thread map is empty
+    // and normalizedChatId is the initial/default active weekly thread.
+    return _curatorChatHistoryByThreadId.isEmpty &&
+        (_selectedAthenaChatId == null ||
+            _selectedAthenaChatId == normalizedChatId ||
+            _activeWeeklyChatId == normalizedChatId);
+  }
+
+  void setSelectedAthenaChatId(
+    String? chatId, {
+    String? expectedPatientId,
+  }) {
+    if (expectedPatientId != null &&
+        expectedPatientId.trim().isNotEmpty &&
+        _activePatientId != null &&
+        _activePatientId != expectedPatientId.trim()) {
+      return;
+    }
+    final normalized =
+        (chatId != null && chatId.trim().isNotEmpty) ? chatId.trim() : null;
+    final prevSelected = _selectedAthenaChatId;
+    if (prevSelected != null &&
+        prevSelected.isNotEmpty &&
+        prevSelected != normalized &&
+        !_curatorChatHistoryByThreadId.containsKey(prevSelected) &&
+        _curatorChatHistory.isNotEmpty &&
+        _doesLegacyHistoryMatchThread(prevSelected)) {
+      _curatorChatHistoryByThreadId[prevSelected] = _curatorChatHistory
+          .map((m) => Map<String, String>.from(m))
+          .toList();
+    }
+
+    _selectedAthenaChatId = normalized;
+    if (normalized != null) {
+      if (_curatorChatHistoryByThreadId.containsKey(normalized)) {
+        _curatorChatHistory
+          ..clear()
+          ..addAll(
+            _curatorChatHistoryByThreadId[normalized]!
+                .map((m) => Map<String, String>.from(m)),
+          );
+      } else if (!_doesLegacyHistoryMatchThread(normalized)) {
+        _curatorChatHistory.clear();
+      }
+    }
+    _persist();
+    notifyListeners();
+  }
+
+  void updateAthenaDailyQuotaStatus(
+    AthenaDailyQuotaStatusResponse quotaStatus, {
+    String? expectedPatientId,
+  }) {
+    if (expectedPatientId != null &&
+        expectedPatientId.trim().isNotEmpty &&
+        _activePatientId != null &&
+        _activePatientId != expectedPatientId.trim()) {
+      return;
+    }
+    _athenaDailyQuotaStatus = quotaStatus;
+    _persist();
+    notifyListeners();
+  }
+
+  void syncAthenaChatThreads({
+    required List<AthenaChatThreadRecord> threads,
+    String? cycleId,
+    String? activeWeeklyChatId,
+    String? activeEmergencyChatId,
+    bool? weeklyRolloverPending,
+    String? weeklyRolloverStatus,
+    AthenaDailyQuotaStatusResponse? quotaStatus,
+    String? selectedChatId,
+    String? expectedPatientId,
+  }) {
+    if (expectedPatientId != null &&
+        expectedPatientId.trim().isNotEmpty &&
+        _activePatientId != null &&
+        _activePatientId != expectedPatientId.trim()) {
+      debugPrint(
+        '[VaultService] Patient attribution mismatch when syncing Athena chat threads. Discarding.',
+      );
+      return;
+    }
+    final String? incomingCycleId =
+        (cycleId != null && cycleId.trim().isNotEmpty)
+            ? cycleId.trim()
+            : (threads.isNotEmpty && threads.first.cycleId.trim().isNotEmpty
+                ? threads.first.cycleId.trim()
+                : (quotaStatus != null && quotaStatus.cycleId.trim().isNotEmpty
+                    ? quotaStatus.cycleId.trim()
+                    : null));
+
+    if (incomingCycleId != null &&
+        _athenaChatThreads.isNotEmpty &&
+        _athenaChatThreads.first.cycleId.trim().isNotEmpty &&
+        _athenaChatThreads.first.cycleId.trim() != incomingCycleId) {
+      _curatorChatHistory.clear();
+      _curatorChatHistoryByThreadId.clear();
+      _athenaChatThreads.clear();
+      _selectedAthenaChatId = null;
+      _activeWeeklyChatId = null;
+      _activeEmergencyChatId = null;
+    }
+
+    if (threads.isNotEmpty) {
+      _athenaChatThreads
+        ..clear()
+        ..addAll(threads);
+    }
+    if (activeWeeklyChatId != null && activeWeeklyChatId.trim().isNotEmpty) {
+      _activeWeeklyChatId = activeWeeklyChatId.trim();
+    }
+    if (activeEmergencyChatId != null) {
+      _activeEmergencyChatId = activeEmergencyChatId.trim().isNotEmpty
+          ? activeEmergencyChatId.trim()
+          : null;
+    }
+    if (weeklyRolloverPending != null) {
+      _weeklyRolloverPending = weeklyRolloverPending;
+    }
+    if (weeklyRolloverStatus != null && weeklyRolloverStatus.trim().isNotEmpty) {
+      _weeklyRolloverStatus = weeklyRolloverStatus.trim();
+    }
+    if (quotaStatus != null) {
+      _athenaDailyQuotaStatus = quotaStatus;
+    }
+    if (selectedChatId != null && selectedChatId.trim().isNotEmpty) {
+      final target = selectedChatId.trim();
+      final bool isForeignThread = _athenaChatThreads.isNotEmpty &&
+          _athenaChatThreads.every((t) => t.chatId != target);
+      if (!isForeignThread) {
+        _selectedAthenaChatId = target;
+      } else if (_activeWeeklyChatId != null) {
+        _selectedAthenaChatId = _activeWeeklyChatId;
+      }
+    } else if (_selectedAthenaChatId != null &&
+        _athenaChatThreads.isNotEmpty &&
+        _athenaChatThreads.every((t) => t.chatId != _selectedAthenaChatId)) {
+      _selectedAthenaChatId =
+          _activeWeeklyChatId ?? _athenaChatThreads.first.chatId;
+    } else if (_selectedAthenaChatId == null && _activeWeeklyChatId != null) {
+      _selectedAthenaChatId = _activeWeeklyChatId;
+    }
+    _persist();
+    notifyListeners();
+  }
+
+  List<Map<String, String>> getCuratorChatHistory({String? chatId}) {
+    final normalizedChatId =
+        (chatId != null && chatId.trim().isNotEmpty) ? chatId.trim() : null;
+    if (normalizedChatId != null) {
+      final threadList = _curatorChatHistoryByThreadId[normalizedChatId];
+      if (threadList != null) {
+        return List.unmodifiable(threadList);
+      }
+      if (_doesLegacyHistoryMatchThread(normalizedChatId)) {
+        return List.unmodifiable(_curatorChatHistory);
+      }
+      return const <Map<String, String>>[];
+    }
+    if (_selectedAthenaChatId != null &&
+        _curatorChatHistoryByThreadId.containsKey(_selectedAthenaChatId!)) {
+      return List.unmodifiable(
+        _curatorChatHistoryByThreadId[_selectedAthenaChatId!]!,
+      );
+    }
     return List.unmodifiable(_curatorChatHistory);
   }
 
@@ -7579,10 +7942,11 @@ class VaultService extends ChangeNotifier {
       );
 
   /// Resolves the active pending Athena Chat message scoped strictly to
-  /// [expectedPatientId] and [cycleId]. Never leaks messages across patients or cycles.
+  /// [expectedPatientId], [cycleId], and optional [chatId]. Never leaks messages across patients, cycles, or threads.
   PendingAthenaChatMessage? getPendingAthenaChatMessageForCycle({
     String? expectedPatientId,
     String? cycleId,
+    String? chatId,
   }) {
     final pending = _pendingAthenaChatMessage;
     if (pending == null) return null;
@@ -7611,6 +7975,17 @@ class VaultService extends ChangeNotifier {
       return null;
     }
 
+    final pendingChatId = pending.chatId?.trim();
+    final targetChatId =
+        (chatId != null && chatId.trim().isNotEmpty) ? chatId.trim() : null;
+    if (pendingChatId != null &&
+        pendingChatId.isNotEmpty &&
+        targetChatId != null &&
+        targetChatId.isNotEmpty &&
+        pendingChatId != targetChatId) {
+      return null;
+    }
+
     // Verify the referenced message text still exists in this cycle's encrypted history
     // (automatically isolates archived Cycle 1 messages when Neo Cycle 2 starts).
     final linkedText = resolvePendingAthenaMessageText(pending);
@@ -7622,12 +7997,32 @@ class VaultService extends ChangeNotifier {
   }
 
   /// Resolves the original user message text for [pending] from the encrypted
-  /// `_curatorChatHistory` by stable [PendingAthenaChatMessage.clientMessageId].
+  /// `_curatorChatHistory` or per-thread history by stable [PendingAthenaChatMessage.clientMessageId].
   String? resolvePendingAthenaMessageText(PendingAthenaChatMessage pending) {
     for (int i = _curatorChatHistory.length - 1; i >= 0; i--) {
       final msg = _curatorChatHistory[i];
       if (msg['client_message_id'] == pending.clientMessageId) {
         return msg['text'];
+      }
+    }
+    final pendingChatId = pending.chatId?.trim();
+    if (pendingChatId != null && pendingChatId.isNotEmpty) {
+      final threadList = _curatorChatHistoryByThreadId[pendingChatId];
+      if (threadList != null) {
+        for (int i = threadList.length - 1; i >= 0; i--) {
+          final msg = threadList[i];
+          if (msg['client_message_id'] == pending.clientMessageId) {
+            return msg['text'];
+          }
+        }
+      }
+    }
+    for (final threadList in _curatorChatHistoryByThreadId.values) {
+      for (int i = threadList.length - 1; i >= 0; i--) {
+        final msg = threadList[i];
+        if (msg['client_message_id'] == pending.clientMessageId) {
+          return msg['text'];
+        }
       }
     }
     return null;
@@ -7640,6 +8035,8 @@ class VaultService extends ChangeNotifier {
   Future<PendingAthenaChatMessage?> beginPendingAthenaChatMessage({
     required String patientId,
     String? cycleId,
+    String? chatId,
+    String? episodeId,
     required String text,
     String? idempotencyKey,
     String? clientMessageId,
@@ -7662,6 +8059,17 @@ class VaultService extends ChangeNotifier {
             : (_consiliumCycleId != null && _consiliumCycleId!.trim().isNotEmpty
                 ? _consiliumCycleId!.trim()
                 : null);
+    final String? resolvedChatId =
+        (chatId != null && chatId.trim().isNotEmpty)
+            ? chatId.trim()
+            : (_selectedAthenaChatId != null &&
+                    _selectedAthenaChatId!.trim().isNotEmpty
+                ? _selectedAthenaChatId!.trim()
+                : null);
+    final String? resolvedEpisodeId =
+        (episodeId != null && episodeId.trim().isNotEmpty)
+            ? episodeId.trim()
+            : null;
 
     final String msgId =
         (clientMessageId != null && clientMessageId.trim().isNotEmpty)
@@ -7676,6 +8084,8 @@ class VaultService extends ChangeNotifier {
     final pending = PendingAthenaChatMessage(
       patientId: cleanPatientId,
       cycleId: resolvedCycle,
+      chatId: resolvedChatId,
+      episodeId: resolvedEpisodeId,
       clientMessageId: msgId,
       idempotencyKey: idemKey,
       createdAtUtc: nowIso,
@@ -7684,12 +8094,26 @@ class VaultService extends ChangeNotifier {
       retryCount: 0,
     );
 
-    _curatorChatHistory.add({
+    final pendingBubble = <String, String>{
       'sender': 'user',
       'text': cleanText,
       'client_message_id': msgId,
       'delivery_status': 'pending',
-    });
+      'chat_id': ?resolvedChatId,
+      'episode_id': ?resolvedEpisodeId,
+    };
+    if (resolvedChatId != null) {
+      final threadList = _curatorChatHistoryByThreadId.putIfAbsent(
+        resolvedChatId,
+        () => <Map<String, String>>[],
+      );
+      threadList.add(Map<String, String>.from(pendingBubble));
+    }
+    if (resolvedChatId == null ||
+        _selectedAthenaChatId == null ||
+        resolvedChatId == _selectedAthenaChatId) {
+      _curatorChatHistory.add(Map<String, String>.from(pendingBubble));
+    }
     _pendingAthenaChatMessage = pending;
 
     if (_isDisposed || _sessionEpoch != capturedEpoch) {
@@ -7722,6 +8146,8 @@ class VaultService extends ChangeNotifier {
     String? lastError,
     bool clearLastError = false,
     String? cycleId,
+    String? chatId,
+    String? episodeId,
     bool incrementRetryCount = false,
   }) async {
     if (_isDisposed) return false;
@@ -7743,9 +8169,23 @@ class VaultService extends ChangeNotifier {
                 cycleId.trim().isNotEmpty
             ? cycleId.trim()
             : current.cycleId;
+    final String? effectiveChatId =
+        (current.chatId == null || current.chatId!.isEmpty) &&
+                chatId != null &&
+                chatId.trim().isNotEmpty
+            ? chatId.trim()
+            : current.chatId;
+    final String? effectiveEpisodeId =
+        (current.episodeId == null || current.episodeId!.isEmpty) &&
+                episodeId != null &&
+                episodeId.trim().isNotEmpty
+            ? episodeId.trim()
+            : current.episodeId;
 
     _pendingAthenaChatMessage = current.copyWith(
       cycleId: effectiveCycle,
+      chatId: effectiveChatId,
+      episodeId: effectiveEpisodeId,
       state: state,
       lastError: lastError,
       clearLastError: clearLastError,
@@ -7773,6 +8213,64 @@ class VaultService extends ChangeNotifier {
     }
   }
 
+  void _applyCompletedTurnToMessageList(
+    List<Map<String, String>> targetList, {
+    required String clientMessageId,
+    required String replyText,
+    String? serverMessageId,
+    String? chatId,
+    String? episodeId,
+  }) {
+    final int pendingIdx =
+        targetList.lastIndexWhere((m) => m['client_message_id'] == clientMessageId);
+
+    if (pendingIdx >= 0) {
+      final pendingText = targetList[pendingIdx]['text'] ?? '';
+
+      // If GET /history already synced [user(pendingText), curator(replyText)] right before
+      // our re-attached pending bubble (e.g. server committed before timeout, then user tapped RETRY
+      // and received an idempotent replay), remove the temporary pending bubble instead of duplicating.
+      final bool alreadySyncedFromServerHistory =
+          pendingIdx >= 2 &&
+          targetList[pendingIdx - 2]['sender'] == 'user' &&
+          targetList[pendingIdx - 2]['text'] == pendingText &&
+          targetList[pendingIdx - 1]['sender'] == 'curator' &&
+          targetList[pendingIdx - 1]['text'] == replyText;
+
+      if (alreadySyncedFromServerHistory) {
+        targetList.removeAt(pendingIdx);
+      } else {
+        final updatedUser = Map<String, String>.from(targetList[pendingIdx]);
+        updatedUser['delivery_status'] = 'sent';
+        if (chatId != null && chatId.trim().isNotEmpty) {
+          updatedUser['chat_id'] = chatId.trim();
+        }
+        targetList[pendingIdx] = updatedUser;
+        targetList.add({
+          'sender': 'curator',
+          'text': replyText,
+          if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
+            'message_id': serverMessageId.trim(),
+          if (chatId != null && chatId.trim().isNotEmpty)
+            'chat_id': chatId.trim(),
+          if (episodeId != null && episodeId.trim().isNotEmpty)
+            'episode_id': episodeId.trim(),
+        });
+      }
+    } else {
+      targetList.add({
+        'sender': 'curator',
+        'text': replyText,
+        if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
+          'message_id': serverMessageId.trim(),
+        if (chatId != null && chatId.trim().isNotEmpty)
+          'chat_id': chatId.trim(),
+        if (episodeId != null && episodeId.trim().isNotEmpty)
+          'episode_id': episodeId.trim(),
+      });
+    }
+  }
+
   /// Finalizes a confirmed Athena Chat turn ONLY after server confirmation (HTTP 200)
   /// and durable local persistence. Deduplicates cleanly if server history already
   /// contained the committed turn before an idempotent retry replay.
@@ -7782,6 +8280,8 @@ class VaultService extends ChangeNotifier {
     required String replyText,
     String? serverMessageId,
     String? cycleId,
+    String? chatId,
+    String? episodeId,
     int? lastPromptTimeMs,
   }) async {
     if (_isDisposed) return false;
@@ -7813,43 +8313,51 @@ class VaultService extends ChangeNotifier {
     }
 
     final int capturedEpoch = _sessionEpoch;
+    final String? resolvedChatId =
+        (chatId != null && chatId.trim().isNotEmpty)
+            ? chatId.trim()
+            : current.chatId;
+    final String? resolvedEpisodeId =
+        (episodeId != null && episodeId.trim().isNotEmpty)
+            ? episodeId.trim()
+            : current.episodeId;
 
-    final int pendingIdx = _curatorChatHistory
-        .lastIndexWhere((m) => m['client_message_id'] == clientMessageId);
+    if (resolvedChatId != null && resolvedChatId.isNotEmpty) {
+      final threadList = _curatorChatHistoryByThreadId.putIfAbsent(
+        resolvedChatId,
+        () => <Map<String, String>>[],
+      );
+      _applyCompletedTurnToMessageList(
+        threadList,
+        clientMessageId: clientMessageId,
+        replyText: replyText,
+        serverMessageId: serverMessageId,
+        chatId: resolvedChatId,
+        episodeId: resolvedEpisodeId,
+      );
+    }
 
-    if (pendingIdx >= 0) {
-      final pendingText = _curatorChatHistory[pendingIdx]['text'] ?? '';
-
-      // If GET /history already synced [user(pendingText), curator(replyText)] right before
-      // our re-attached pending bubble (e.g. server committed before timeout, then user tapped RETRY
-      // and received an idempotent replay), remove the temporary pending bubble instead of duplicating.
-      final bool alreadySyncedFromServerHistory =
-          pendingIdx >= 2 &&
-          _curatorChatHistory[pendingIdx - 2]['sender'] == 'user' &&
-          _curatorChatHistory[pendingIdx - 2]['text'] == pendingText &&
-          _curatorChatHistory[pendingIdx - 1]['sender'] == 'curator' &&
-          _curatorChatHistory[pendingIdx - 1]['text'] == replyText;
-
-      if (alreadySyncedFromServerHistory) {
-        _curatorChatHistory.removeAt(pendingIdx);
+    if (resolvedChatId == null ||
+        _selectedAthenaChatId == null ||
+        resolvedChatId == _selectedAthenaChatId) {
+      if (resolvedChatId != null &&
+          _curatorChatHistoryByThreadId.containsKey(resolvedChatId)) {
+        _curatorChatHistory
+          ..clear()
+          ..addAll(
+            _curatorChatHistoryByThreadId[resolvedChatId]!
+                .map((m) => Map<String, String>.from(m)),
+          );
       } else {
-        final updatedUser = Map<String, String>.from(_curatorChatHistory[pendingIdx]);
-        updatedUser['delivery_status'] = 'sent';
-        _curatorChatHistory[pendingIdx] = updatedUser;
-        _curatorChatHistory.add({
-          'sender': 'curator',
-          'text': replyText,
-          if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
-            'message_id': serverMessageId.trim(),
-        });
+        _applyCompletedTurnToMessageList(
+          _curatorChatHistory,
+          clientMessageId: clientMessageId,
+          replyText: replyText,
+          serverMessageId: serverMessageId,
+          chatId: resolvedChatId,
+          episodeId: resolvedEpisodeId,
+        );
       }
-    } else {
-      _curatorChatHistory.add({
-        'sender': 'curator',
-        'text': replyText,
-        if (serverMessageId != null && serverMessageId.trim().isNotEmpty)
-          'message_id': serverMessageId.trim(),
-      });
     }
 
     if (lastPromptTimeMs != null) {
@@ -7892,8 +8400,69 @@ class VaultService extends ChangeNotifier {
     }
   }
 
-  void saveCuratorChatMessage(Map<String, String> message) {
-    _curatorChatHistory.add(message);
+  /// Discards an unaccepted pending Athena Chat message (for example when the server
+  /// rejects a message with `409 athena_chat_archived_read_only` or `quota_exceeded == true`).
+  Future<bool> discardPendingAthenaChatMessage({
+    required String clientMessageId,
+    required String expectedPatientId,
+    String? chatId,
+  }) async {
+    if (_isDisposed) return false;
+    final cleanPatientId = expectedPatientId.trim();
+    if (_activePatientId != null && _activePatientId != cleanPatientId) {
+      return false;
+    }
+    final current = _pendingAthenaChatMessage;
+    final String? resolvedChatId =
+        (chatId != null && chatId.trim().isNotEmpty)
+            ? chatId.trim()
+            : current?.chatId;
+
+    _curatorChatHistory.removeWhere(
+      (m) => m['client_message_id'] == clientMessageId,
+    );
+    if (resolvedChatId != null && resolvedChatId.isNotEmpty) {
+      _curatorChatHistoryByThreadId[resolvedChatId]?.removeWhere(
+        (m) => m['client_message_id'] == clientMessageId,
+      );
+    }
+    for (final list in _curatorChatHistoryByThreadId.values) {
+      list.removeWhere((m) => m['client_message_id'] == clientMessageId);
+    }
+    if (current != null && current.clientMessageId == clientMessageId) {
+      _pendingAthenaChatMessage = null;
+    }
+    await _persist();
+    notifyListeners();
+    return true;
+  }
+
+  void saveCuratorChatMessage(
+    Map<String, String> message, {
+    String? chatId,
+  }) {
+    final normalizedChatId =
+        (chatId != null && chatId.trim().isNotEmpty)
+            ? chatId.trim()
+            : (message['chat_id']?.trim().isNotEmpty == true
+                ? message['chat_id']!.trim()
+                : _selectedAthenaChatId);
+    final taggedMessage = <String, String>{
+      ...message,
+      'chat_id': ?normalizedChatId,
+    };
+    if (normalizedChatId != null && normalizedChatId.isNotEmpty) {
+      final threadList = _curatorChatHistoryByThreadId.putIfAbsent(
+        normalizedChatId,
+        () => <Map<String, String>>[],
+      );
+      threadList.add(Map<String, String>.from(taggedMessage));
+    }
+    if (normalizedChatId == null ||
+        _selectedAthenaChatId == null ||
+        normalizedChatId == _selectedAthenaChatId) {
+      _curatorChatHistory.add(Map<String, String>.from(taggedMessage));
+    }
     _persist();
     notifyListeners();
   }
@@ -7905,14 +8474,25 @@ class VaultService extends ChangeNotifier {
   bool syncCuratorChatHistory(
     List<Map<String, String>> history, {
     String? cycleId,
+    String? chatId,
     String? expectedPatientId,
   }) {
     if (expectedPatientId != null && _activePatientId != expectedPatientId) {
       debugPrint('[VaultService] Patient attribution mismatch when syncing curator chat history. Discarding.');
       return false;
     }
-    // If incoming history is empty, only preserve local history if it belongs to the same cycle
-    if (history.isEmpty && _curatorChatHistory.isNotEmpty) {
+    final normalizedChatId =
+        (chatId != null && chatId.trim().isNotEmpty) ? chatId.trim() : null;
+    final List<Map<String, String>> existingThreadHistory =
+        normalizedChatId != null
+            ? (_curatorChatHistoryByThreadId[normalizedChatId] ??
+                (_doesLegacyHistoryMatchThread(normalizedChatId)
+                    ? _curatorChatHistory
+                    : const <Map<String, String>>[]))
+            : _curatorChatHistory;
+
+    // If incoming history is empty, only preserve local history if it belongs to the same cycle and thread
+    if (history.isEmpty && existingThreadHistory.isNotEmpty) {
       final isSameCycle = cycleId == null || _consiliumCycleId == null || cycleId == _consiliumCycleId;
       if (isSameCycle) {
         debugPrint('[VaultService] Incoming history is empty while local vault has history. Preserving local history.');
@@ -7920,27 +8500,54 @@ class VaultService extends ChangeNotifier {
       }
     }
 
-    // Preserve active pending user message entry for this patient & cycle so GET /history
+    // Preserve active pending user message entry for this patient, cycle, & thread so GET /history
     // never silently drops an unconfirmed local pending operation.
     Map<String, String>? preservedPendingBubble;
     final activePending = getPendingAthenaChatMessageForCycle(
       expectedPatientId: expectedPatientId ?? _activePatientId,
       cycleId: cycleId,
+      chatId: normalizedChatId,
     );
     if (activePending != null) {
-      final idx = _curatorChatHistory.lastIndexWhere(
+      final idx = existingThreadHistory.lastIndexWhere(
         (m) => m['client_message_id'] == activePending.clientMessageId,
       );
       if (idx >= 0) {
-        preservedPendingBubble = Map<String, String>.from(_curatorChatHistory[idx]);
+        preservedPendingBubble = Map<String, String>.from(existingThreadHistory[idx]);
         preservedPendingBubble['delivery_status'] = 'pending';
+      } else {
+        final fallbackIdx = _curatorChatHistory.lastIndexWhere(
+          (m) => m['client_message_id'] == activePending.clientMessageId,
+        );
+        if (fallbackIdx >= 0) {
+          preservedPendingBubble =
+              Map<String, String>.from(_curatorChatHistory[fallbackIdx]);
+          preservedPendingBubble['delivery_status'] = 'pending';
+        }
       }
     }
 
-    _curatorChatHistory.clear();
-    _curatorChatHistory.addAll(history);
-    if (preservedPendingBubble != null) {
-      _curatorChatHistory.add(preservedPendingBubble);
+    final merged = <Map<String, String>>[
+      for (final item in history)
+        <String, String>{
+          ...item,
+          if (normalizedChatId != null &&
+              (item['chat_id'] == null || item['chat_id']!.trim().isEmpty))
+            'chat_id': normalizedChatId,
+        },
+      ?preservedPendingBubble,
+    ];
+
+    if (normalizedChatId != null) {
+      _curatorChatHistoryByThreadId[normalizedChatId] =
+          merged.map((m) => Map<String, String>.from(m)).toList();
+    }
+    if (normalizedChatId == null ||
+        _selectedAthenaChatId == null ||
+        normalizedChatId == _selectedAthenaChatId) {
+      _curatorChatHistory
+        ..clear()
+        ..addAll(merged.map((m) => Map<String, String>.from(m)));
     }
     _persist();
     notifyListeners();

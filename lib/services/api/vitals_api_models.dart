@@ -93,6 +93,11 @@ class AegisConflictException extends AegisApiException {
   final String? inFlightIdempotencyKey;
   final Duration? retryAfter;
   final String? expiresAtUtc;
+  final String? chatId;
+  final bool? weeklyRolloverPending;
+  final String? weeklyRolloverStatus;
+  final int? rolloverFromWeek;
+  final int? rolloverToWeek;
 
   const AegisConflictException(
     super.message, {
@@ -120,6 +125,11 @@ class AegisConflictException extends AegisApiException {
     this.inFlightIdempotencyKey,
     this.retryAfter,
     this.expiresAtUtc,
+    this.chatId,
+    this.weeklyRolloverPending,
+    this.weeklyRolloverStatus,
+    this.rolloverFromWeek,
+    this.rolloverToWeek,
   });
 
   bool get isM1InFlight => errorCode == 'm1_in_flight';
@@ -141,6 +151,13 @@ class AegisConflictException extends AegisApiException {
       errorCode == 'athena_chat_idempotency_conflict';
 
   bool get isAthenaChatLeaseLost => errorCode == 'athena_chat_lease_lost';
+
+  bool get isAthenaChatArchivedReadOnly =>
+      errorCode == 'athena_chat_archived_read_only';
+
+  bool get isAthenaWeeklyRolloverPending =>
+      errorCode == 'athena_weekly_rollover_pending' ||
+      weeklyRolloverPending == true;
 
   bool get isIdempotencyKeyPayloadMismatch =>
       errorCode == 'idempotency_key_payload_mismatch' ||

@@ -1600,6 +1600,12 @@ class AthenaChatRequest {
   final int? sprintDay;
   final int? sprintNumber;
   final String idempotencyKey;
+  final String? chatId;
+  final String? episodeId;
+  final String? triggerKind;
+  final String? timezone;
+  final String? questionId;
+  final String? goalId;
 
   const AthenaChatRequest({
     this.message,
@@ -1608,6 +1614,12 @@ class AthenaChatRequest {
     this.sprintDay,
     this.sprintNumber,
     required this.idempotencyKey,
+    this.chatId,
+    this.episodeId,
+    this.triggerKind,
+    this.timezone,
+    this.questionId,
+    this.goalId,
   }) : assert(idempotencyKey.length > 0, 'idempotencyKey must be non-empty');
 
   /// Creates a new logical chat turn with an explicitly minted or supplied [idempotencyKey].
@@ -1619,6 +1631,12 @@ class AthenaChatRequest {
     int? sprintDay,
     int? sprintNumber,
     String? idempotencyKey,
+    String? chatId,
+    String? episodeId,
+    String? triggerKind,
+    String? timezone,
+    String? questionId,
+    String? goalId,
   }) {
     return AthenaChatRequest(
       message: message,
@@ -1627,6 +1645,12 @@ class AthenaChatRequest {
       sprintDay: sprintDay,
       sprintNumber: sprintNumber,
       idempotencyKey: idempotencyKey ?? generateUuidV4(),
+      chatId: chatId,
+      episodeId: episodeId,
+      triggerKind: triggerKind,
+      timezone: timezone,
+      questionId: questionId,
+      goalId: goalId,
     );
   }
 
@@ -1663,6 +1687,12 @@ class AthenaChatRequest {
     int? sprintDay,
     int? sprintNumber,
     String? idempotencyKey,
+    String? chatId,
+    String? episodeId,
+    String? triggerKind,
+    String? timezone,
+    String? questionId,
+    String? goalId,
   }) {
     return AthenaChatRequest(
       message: message ?? this.message,
@@ -1671,6 +1701,12 @@ class AthenaChatRequest {
       sprintDay: sprintDay ?? this.sprintDay,
       sprintNumber: sprintNumber ?? this.sprintNumber,
       idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      chatId: chatId ?? this.chatId,
+      episodeId: episodeId ?? this.episodeId,
+      triggerKind: triggerKind ?? this.triggerKind,
+      timezone: timezone ?? this.timezone,
+      questionId: questionId ?? this.questionId,
+      goalId: goalId ?? this.goalId,
     );
   }
 
@@ -1692,6 +1728,12 @@ class AthenaChatRequest {
       sprintDay: json['sprint_day'] as int?,
       sprintNumber: (json['sprint_number'] as num?)?.toInt(),
       idempotencyKey: rawKey.trim(),
+      chatId: json['chat_id'] as String?,
+      episodeId: json['episode_id'] as String?,
+      triggerKind: json['trigger_kind'] as String?,
+      timezone: json['timezone'] as String?,
+      questionId: json['question_id'] as String?,
+      goalId: json['goal_id'] as String?,
     );
   }
 
@@ -1704,8 +1746,334 @@ class AthenaChatRequest {
     if (vitalsAlert != null) map['vitals_alert'] = vitalsAlert!.toJson();
     if (sprintDay != null) map['sprint_day'] = sprintDay;
     if (sprintNumber != null) map['sprint_number'] = sprintNumber;
+    if (chatId != null && chatId!.trim().isNotEmpty) {
+      map['chat_id'] = chatId!.trim();
+    }
+    if (episodeId != null && episodeId!.trim().isNotEmpty) {
+      map['episode_id'] = episodeId!.trim();
+    }
+    if (triggerKind != null && triggerKind!.trim().isNotEmpty) {
+      map['trigger_kind'] = triggerKind!.trim();
+    }
+    if (timezone != null && timezone!.trim().isNotEmpty) {
+      map['timezone'] = timezone!.trim();
+    }
+    if (questionId != null && questionId!.trim().isNotEmpty) {
+      map['question_id'] = questionId!.trim();
+    }
+    if (goalId != null && goalId!.trim().isNotEmpty) {
+      map['goal_id'] = goalId!.trim();
+    }
     return map;
   }
+}
+
+/// Server-authoritative Athena chat thread contract (Weekly Chat or Emergency Chat).
+/// Matches backend `AthenaChatThreadRecord` schema.
+@immutable
+class AthenaChatThreadRecord {
+  final String chatId;
+  final String chatType; // 'weekly' | 'emergency'
+  final String title;
+  final String cycleId;
+  final String? patientId;
+  final int? weekNumber;
+  final String? episodeId;
+  final String status; // 'active' | 'archived_read_only'
+  final String createdAtUtc;
+  final String? archivedAtUtc;
+  final String? lastMessageAtUtc;
+
+  const AthenaChatThreadRecord({
+    required this.chatId,
+    this.chatType = 'weekly',
+    required this.title,
+    required this.cycleId,
+    this.patientId,
+    this.weekNumber,
+    this.episodeId,
+    this.status = 'active',
+    required this.createdAtUtc,
+    this.archivedAtUtc,
+    this.lastMessageAtUtc,
+  });
+
+  bool get isWeekly => chatType.trim().toLowerCase() == 'weekly';
+  bool get isEmergency => chatType.trim().toLowerCase() == 'emergency';
+  bool get isActive => status.trim().toLowerCase() == 'active';
+  bool get isArchivedReadOnly =>
+      status.trim().toLowerCase() == 'archived_read_only';
+
+  AthenaChatThreadRecord copyWith({
+    String? chatId,
+    String? chatType,
+    String? title,
+    String? cycleId,
+    String? patientId,
+    int? weekNumber,
+    String? episodeId,
+    String? status,
+    String? createdAtUtc,
+    String? archivedAtUtc,
+    String? lastMessageAtUtc,
+  }) {
+    return AthenaChatThreadRecord(
+      chatId: chatId ?? this.chatId,
+      chatType: chatType ?? this.chatType,
+      title: title ?? this.title,
+      cycleId: cycleId ?? this.cycleId,
+      patientId: patientId ?? this.patientId,
+      weekNumber: weekNumber ?? this.weekNumber,
+      episodeId: episodeId ?? this.episodeId,
+      status: status ?? this.status,
+      createdAtUtc: createdAtUtc ?? this.createdAtUtc,
+      archivedAtUtc: archivedAtUtc ?? this.archivedAtUtc,
+      lastMessageAtUtc: lastMessageAtUtc ?? this.lastMessageAtUtc,
+    );
+  }
+
+  factory AthenaChatThreadRecord.fromJson(Map<String, dynamic> json) {
+    return AthenaChatThreadRecord(
+      chatId: json['chat_id'] as String? ?? '',
+      chatType: json['chat_type'] as String? ?? 'weekly',
+      title: json['title'] as String? ?? '',
+      cycleId: json['cycle_id'] as String? ?? '',
+      patientId: json['patient_id'] as String?,
+      weekNumber: (json['week_number'] as num?)?.toInt(),
+      episodeId: json['episode_id'] as String?,
+      status: json['status'] as String? ?? 'active',
+      createdAtUtc: json['created_at_utc'] as String? ?? '',
+      archivedAtUtc: json['archived_at_utc'] as String?,
+      lastMessageAtUtc: json['last_message_at_utc'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'chat_id': chatId,
+    'chat_type': chatType,
+    'title': title,
+    'cycle_id': cycleId,
+    if (patientId != null) 'patient_id': patientId,
+    if (weekNumber != null) 'week_number': weekNumber,
+    if (episodeId != null) 'episode_id': episodeId,
+    'status': status,
+    'created_at_utc': createdAtUtc,
+    if (archivedAtUtc != null) 'archived_at_utc': archivedAtUtc,
+    if (lastMessageAtUtc != null) 'last_message_at_utc': lastMessageAtUtc,
+  };
+}
+
+/// Server-authoritative 5-second emergency transition contract.
+/// Matches backend `AthenaEmergencyTransitionContract` schema.
+@immutable
+class AthenaEmergencyTransitionContract {
+  final bool emergencyTransitionRequired;
+  final String targetChatId;
+  final String episodeId;
+  final int delaySeconds;
+  final String sourceChatId;
+  final String transferMessageId;
+  final String? userMessageId;
+  final String? clinicalLogReportId;
+  final String triggerKind;
+  final String? transitionReason;
+  final String? immediateEmergencyGuidance;
+
+  const AthenaEmergencyTransitionContract({
+    this.emergencyTransitionRequired = true,
+    required this.targetChatId,
+    required this.episodeId,
+    this.delaySeconds = 5,
+    required this.sourceChatId,
+    required this.transferMessageId,
+    this.userMessageId,
+    this.clinicalLogReportId,
+    this.triggerKind = 'conversational_emergency',
+    this.transitionReason,
+    this.immediateEmergencyGuidance,
+  });
+
+  factory AthenaEmergencyTransitionContract.fromJson(
+    Map<String, dynamic> json,
+  ) {
+    return AthenaEmergencyTransitionContract(
+      emergencyTransitionRequired:
+          json['emergency_transition_required'] != false,
+      targetChatId: json['target_chat_id'] as String? ?? '',
+      episodeId: json['episode_id'] as String? ?? '',
+      delaySeconds: (json['delay_seconds'] as num?)?.toInt() ?? 5,
+      sourceChatId: json['source_chat_id'] as String? ?? '',
+      transferMessageId: json['transfer_message_id'] as String? ?? '',
+      userMessageId: json['user_message_id'] as String?,
+      clinicalLogReportId: json['clinical_log_report_id'] as String?,
+      triggerKind:
+          json['trigger_kind'] as String? ?? 'conversational_emergency',
+      transitionReason: json['transition_reason'] as String?,
+      immediateEmergencyGuidance:
+          json['immediate_emergency_guidance'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'emergency_transition_required': emergencyTransitionRequired,
+    'target_chat_id': targetChatId,
+    'episode_id': episodeId,
+    'delay_seconds': delaySeconds,
+    'source_chat_id': sourceChatId,
+    'transfer_message_id': transferMessageId,
+    if (userMessageId != null) 'user_message_id': userMessageId,
+    if (clinicalLogReportId != null)
+      'clinical_log_report_id': clinicalLogReportId,
+    'trigger_kind': triggerKind,
+    if (transitionReason != null) 'transition_reason': transitionReason,
+    if (immediateEmergencyGuidance != null)
+      'immediate_emergency_guidance': immediateEmergencyGuidance,
+  };
+}
+
+/// Authoritative server-side daily regular message quota state (`5/day` per local IANA date).
+/// Matches backend `AthenaDailyQuotaStatusResponse` schema.
+@immutable
+class AthenaDailyQuotaStatusResponse {
+  final String cycleId;
+  final String? patientId;
+  final int dailyMessageLimit;
+  final int dailyMessagesUsed;
+  final int dailyMessagesRemaining;
+  final String quotaLocalDate;
+  final String quotaTimezone;
+  final String quotaResetsAtUtc;
+  final int used;
+  final int limit;
+  final int remaining;
+  final String quotaDate;
+  final String timezone;
+  final String resetsAtUtc;
+  final bool quotaExceeded;
+  final bool freeFirstAnswerAvailable;
+  final bool freeFirstAnswerAvailableToday;
+  final bool freeFirstAnswerUsedToday;
+  final String? activeFirstQuestionId;
+  final String? activeFirstGoalId;
+  final String? pendingFirstQuestionId;
+  final String? pendingFirstGoalId;
+  final String? activeEmergencyChatId;
+  final String? activeEpisodeId;
+  final bool sosAvailable;
+
+  const AthenaDailyQuotaStatusResponse({
+    required this.cycleId,
+    this.patientId,
+    this.dailyMessageLimit = 5,
+    this.dailyMessagesUsed = 0,
+    this.dailyMessagesRemaining = 5,
+    this.quotaLocalDate = '',
+    this.quotaTimezone = 'UTC',
+    this.quotaResetsAtUtc = '',
+    int? used,
+    int? limit,
+    int? remaining,
+    String? quotaDate,
+    String? timezone,
+    String? resetsAtUtc,
+    this.quotaExceeded = false,
+    this.freeFirstAnswerAvailable = false,
+    this.freeFirstAnswerAvailableToday = false,
+    this.freeFirstAnswerUsedToday = false,
+    this.activeFirstQuestionId,
+    this.activeFirstGoalId,
+    this.pendingFirstQuestionId,
+    this.pendingFirstGoalId,
+    this.activeEmergencyChatId,
+    this.activeEpisodeId,
+    this.sosAvailable = true,
+  }) : used = used ?? dailyMessagesUsed,
+       limit = limit ?? dailyMessageLimit,
+       remaining = remaining ?? dailyMessagesRemaining,
+       quotaDate = quotaDate ?? quotaLocalDate,
+       timezone = timezone ?? quotaTimezone,
+       resetsAtUtc = resetsAtUtc ?? quotaResetsAtUtc;
+
+  factory AthenaDailyQuotaStatusResponse.fromJson(Map<String, dynamic> json) {
+    final limitVal =
+        (json['daily_message_limit'] as num?)?.toInt() ??
+        (json['limit'] as num?)?.toInt() ??
+        5;
+    final usedVal =
+        (json['daily_messages_used'] as num?)?.toInt() ??
+        (json['used'] as num?)?.toInt() ??
+        0;
+    final remVal =
+        (json['daily_messages_remaining'] as num?)?.toInt() ??
+        (json['remaining'] as num?)?.toInt() ??
+        (limitVal - usedVal).clamp(0, limitVal);
+    final localDateVal =
+        (json['quota_local_date'] ?? json['quota_date'] ?? '') as String;
+    final tzVal =
+        (json['quota_timezone'] ?? json['timezone'] ?? 'UTC') as String;
+    final resetsVal =
+        (json['quota_resets_at_utc'] ?? json['resets_at_utc'] ?? '') as String;
+
+    return AthenaDailyQuotaStatusResponse(
+      cycleId: json['cycle_id'] as String? ?? '',
+      patientId: json['patient_id'] as String?,
+      dailyMessageLimit: limitVal,
+      dailyMessagesUsed: usedVal,
+      dailyMessagesRemaining: remVal,
+      quotaLocalDate: localDateVal,
+      quotaTimezone: tzVal,
+      quotaResetsAtUtc: resetsVal,
+      used: (json['used'] as num?)?.toInt() ?? usedVal,
+      limit: (json['limit'] as num?)?.toInt() ?? limitVal,
+      remaining: (json['remaining'] as num?)?.toInt() ?? remVal,
+      quotaDate: json['quota_date'] as String? ?? localDateVal,
+      timezone: json['timezone'] as String? ?? tzVal,
+      resetsAtUtc: json['resets_at_utc'] as String? ?? resetsVal,
+      quotaExceeded: json['quota_exceeded'] == true || remVal <= 0,
+      freeFirstAnswerAvailable: json['free_first_answer_available'] == true,
+      freeFirstAnswerAvailableToday:
+          json['free_first_answer_available_today'] == true,
+      freeFirstAnswerUsedToday: json['free_first_answer_used_today'] == true,
+      activeFirstQuestionId: json['active_first_question_id'] as String?,
+      activeFirstGoalId: json['active_first_goal_id'] as String?,
+      pendingFirstQuestionId: json['pending_first_question_id'] as String?,
+      pendingFirstGoalId: json['pending_first_goal_id'] as String?,
+      activeEmergencyChatId: json['active_emergency_chat_id'] as String?,
+      activeEpisodeId: json['active_episode_id'] as String?,
+      sosAvailable: json['sos_available'] != false,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'cycle_id': cycleId,
+    if (patientId != null) 'patient_id': patientId,
+    'daily_message_limit': dailyMessageLimit,
+    'daily_messages_used': dailyMessagesUsed,
+    'daily_messages_remaining': dailyMessagesRemaining,
+    'quota_local_date': quotaLocalDate,
+    'quota_timezone': quotaTimezone,
+    'quota_resets_at_utc': quotaResetsAtUtc,
+    'used': used,
+    'limit': limit,
+    'remaining': remaining,
+    'quota_date': quotaDate,
+    'timezone': timezone,
+    'resets_at_utc': resetsAtUtc,
+    'quota_exceeded': quotaExceeded,
+    'free_first_answer_available': freeFirstAnswerAvailable,
+    'free_first_answer_available_today': freeFirstAnswerAvailableToday,
+    'free_first_answer_used_today': freeFirstAnswerUsedToday,
+    if (activeFirstQuestionId != null)
+      'active_first_question_id': activeFirstQuestionId,
+    if (activeFirstGoalId != null) 'active_first_goal_id': activeFirstGoalId,
+    if (pendingFirstQuestionId != null)
+      'pending_first_question_id': pendingFirstQuestionId,
+    if (pendingFirstGoalId != null) 'pending_first_goal_id': pendingFirstGoalId,
+    if (activeEmergencyChatId != null)
+      'active_emergency_chat_id': activeEmergencyChatId,
+    if (activeEpisodeId != null) 'active_episode_id': activeEpisodeId,
+    'sos_available': sosAvailable,
+  };
 }
 
 /// Sanitized response from Athena conversational turn.
@@ -1719,10 +2087,43 @@ class AthenaChatResponse {
   final int? sprintDay;
   final int? sprintNumber;
   final String messageId;
+  final String? userMessageId;
+  final String? chatId;
+  final String? chatType;
+  final String? episodeId;
+  final bool emergencyTransitionRequired;
+  final String? targetChatId;
+  final int? delaySeconds;
+  final String? sourceChatId;
+  final String? transferMessageId;
+  final AthenaEmergencyTransitionContract? emergencyTransition;
+  final String? clinicalTask;
+  final String? episodeStatus;
+  final String? episodeResolutionState;
   final String createdAt;
   final String? questionId;
   final String? routineQuestionStatus;
   final int? remindersCount;
+  // C5.4-C3-C Daily Message Quota, Free First Answer & Mixed-Intent Fields
+  final int dailyMessageLimit;
+  final int dailyMessagesUsed;
+  final int dailyMessagesRemaining;
+  final String? quotaLocalDate;
+  final String? quotaTimezone;
+  final String? quotaResetsAtUtc;
+  final int used;
+  final int limit;
+  final int remaining;
+  final String? quotaDate;
+  final String? timezone;
+  final String? resetsAtUtc;
+  final bool quotaExceeded;
+  final bool messageCounted;
+  final bool freeFirstAnswerApplied;
+  final List<String> messageIntents;
+  final String? relatedQuestionId;
+  final String? relatedGoalId;
+  final AthenaDailyQuotaStatusResponse? quotaStatus;
 
   const AthenaChatResponse({
     required this.reply,
@@ -1732,13 +2133,66 @@ class AthenaChatResponse {
     this.sprintDay,
     this.sprintNumber,
     required this.messageId,
+    this.userMessageId,
+    this.chatId,
+    this.chatType,
+    this.episodeId,
+    this.emergencyTransitionRequired = false,
+    this.targetChatId,
+    this.delaySeconds,
+    this.sourceChatId,
+    this.transferMessageId,
+    this.emergencyTransition,
+    this.clinicalTask,
+    this.episodeStatus,
+    this.episodeResolutionState,
     required this.createdAt,
     this.questionId,
     this.routineQuestionStatus,
     this.remindersCount,
-  });
+    this.dailyMessageLimit = 5,
+    this.dailyMessagesUsed = 0,
+    this.dailyMessagesRemaining = 5,
+    this.quotaLocalDate,
+    this.quotaTimezone,
+    this.quotaResetsAtUtc,
+    int? used,
+    int? limit,
+    int? remaining,
+    this.quotaDate,
+    this.timezone,
+    this.resetsAtUtc,
+    this.quotaExceeded = false,
+    this.messageCounted = false,
+    this.freeFirstAnswerApplied = false,
+    this.messageIntents = const [],
+    this.relatedQuestionId,
+    this.relatedGoalId,
+    this.quotaStatus,
+  }) : used = used ?? dailyMessagesUsed,
+       limit = limit ?? dailyMessageLimit,
+       remaining = remaining ?? dailyMessagesRemaining;
 
   factory AthenaChatResponse.fromJson(Map<String, dynamic> json) {
+    final limitVal =
+        (json['daily_message_limit'] as num?)?.toInt() ??
+        (json['limit'] as num?)?.toInt() ??
+        5;
+    final usedVal =
+        (json['daily_messages_used'] as num?)?.toInt() ??
+        (json['used'] as num?)?.toInt() ??
+        0;
+    final remVal =
+        (json['daily_messages_remaining'] as num?)?.toInt() ??
+        (json['remaining'] as num?)?.toInt() ??
+        (limitVal - usedVal).clamp(0, limitVal);
+    final intentsList = <String>[];
+    if (json['message_intents'] is List) {
+      for (final item in json['message_intents'] as List) {
+        if (item != null) intentsList.add(item.toString());
+      }
+    }
+
     return AthenaChatResponse(
       reply: json['reply'] as String? ?? '',
       emergencyTrigger: json['emergency_trigger'] == true,
@@ -1747,10 +2201,51 @@ class AthenaChatResponse {
       sprintDay: json['sprint_day'] as int?,
       sprintNumber: (json['sprint_number'] as num?)?.toInt(),
       messageId: json['message_id'] as String? ?? '',
+      userMessageId: json['user_message_id'] as String?,
+      chatId: json['chat_id'] as String?,
+      chatType: json['chat_type'] as String?,
+      episodeId: json['episode_id'] as String?,
+      emergencyTransitionRequired:
+          json['emergency_transition_required'] == true,
+      targetChatId: json['target_chat_id'] as String?,
+      delaySeconds: (json['delay_seconds'] as num?)?.toInt(),
+      sourceChatId: json['source_chat_id'] as String?,
+      transferMessageId: json['transfer_message_id'] as String?,
+      emergencyTransition: json['emergency_transition'] is Map
+          ? AthenaEmergencyTransitionContract.fromJson(
+              Map<String, dynamic>.from(json['emergency_transition'] as Map),
+            )
+          : null,
+      clinicalTask: json['clinical_task'] as String?,
+      episodeStatus: json['episode_status'] as String?,
+      episodeResolutionState: json['episode_resolution_state'] as String?,
       createdAt: json['created_at'] as String? ?? '',
       questionId: json['question_id'] as String?,
       routineQuestionStatus: json['routine_question_status'] as String?,
       remindersCount: (json['reminders_count'] as num?)?.toInt(),
+      dailyMessageLimit: limitVal,
+      dailyMessagesUsed: usedVal,
+      dailyMessagesRemaining: remVal,
+      quotaLocalDate: json['quota_local_date'] as String?,
+      quotaTimezone: json['quota_timezone'] as String?,
+      quotaResetsAtUtc: json['quota_resets_at_utc'] as String?,
+      used: (json['used'] as num?)?.toInt() ?? usedVal,
+      limit: (json['limit'] as num?)?.toInt() ?? limitVal,
+      remaining: (json['remaining'] as num?)?.toInt() ?? remVal,
+      quotaDate: json['quota_date'] as String?,
+      timezone: json['timezone'] as String?,
+      resetsAtUtc: json['resets_at_utc'] as String?,
+      quotaExceeded: json['quota_exceeded'] == true,
+      messageCounted: json['message_counted'] == true,
+      freeFirstAnswerApplied: json['free_first_answer_applied'] == true,
+      messageIntents: intentsList,
+      relatedQuestionId: json['related_question_id'] as String?,
+      relatedGoalId: json['related_goal_id'] as String?,
+      quotaStatus: json['quota_status'] is Map
+          ? AthenaDailyQuotaStatusResponse.fromJson(
+              Map<String, dynamic>.from(json['quota_status'] as Map),
+            )
+          : null,
     );
   }
 
@@ -1762,10 +2257,45 @@ class AthenaChatResponse {
     if (sprintDay != null) 'sprint_day': sprintDay,
     if (sprintNumber != null) 'sprint_number': sprintNumber,
     'message_id': messageId,
+    if (userMessageId != null) 'user_message_id': userMessageId,
+    if (chatId != null) 'chat_id': chatId,
+    if (chatType != null) 'chat_type': chatType,
+    if (episodeId != null) 'episode_id': episodeId,
+    'emergency_transition_required': emergencyTransitionRequired,
+    if (targetChatId != null) 'target_chat_id': targetChatId,
+    if (delaySeconds != null) 'delay_seconds': delaySeconds,
+    if (sourceChatId != null) 'source_chat_id': sourceChatId,
+    if (transferMessageId != null) 'transfer_message_id': transferMessageId,
+    if (emergencyTransition != null)
+      'emergency_transition': emergencyTransition!.toJson(),
+    if (clinicalTask != null) 'clinical_task': clinicalTask,
+    if (episodeStatus != null) 'episode_status': episodeStatus,
+    if (episodeResolutionState != null)
+      'episode_resolution_state': episodeResolutionState,
     'created_at': createdAt,
     if (questionId != null) 'question_id': questionId,
-    if (routineQuestionStatus != null) 'routine_question_status': routineQuestionStatus,
+    if (routineQuestionStatus != null)
+      'routine_question_status': routineQuestionStatus,
     if (remindersCount != null) 'reminders_count': remindersCount,
+    'daily_message_limit': dailyMessageLimit,
+    'daily_messages_used': dailyMessagesUsed,
+    'daily_messages_remaining': dailyMessagesRemaining,
+    if (quotaLocalDate != null) 'quota_local_date': quotaLocalDate,
+    if (quotaTimezone != null) 'quota_timezone': quotaTimezone,
+    if (quotaResetsAtUtc != null) 'quota_resets_at_utc': quotaResetsAtUtc,
+    'used': used,
+    'limit': limit,
+    'remaining': remaining,
+    if (quotaDate != null) 'quota_date': quotaDate,
+    if (timezone != null) 'timezone': timezone,
+    if (resetsAtUtc != null) 'resets_at_utc': resetsAtUtc,
+    'quota_exceeded': quotaExceeded,
+    'message_counted': messageCounted,
+    'free_first_answer_applied': freeFirstAnswerApplied,
+    'message_intents': messageIntents,
+    if (relatedQuestionId != null) 'related_question_id': relatedQuestionId,
+    if (relatedGoalId != null) 'related_goal_id': relatedGoalId,
+    if (quotaStatus != null) 'quota_status': quotaStatus!.toJson(),
   };
 }
 
@@ -1777,12 +2307,22 @@ class AthenaChatMessageItem {
   final String sender; // 'user' or 'curator'
   final String text;
   final String timestamp;
+  final String? chatId;
+  final String? chatType;
+  final int? weekNumber;
+  final int? calendarDay;
+  final String? episodeId;
 
   const AthenaChatMessageItem({
     this.messageId,
     required this.sender,
     required this.text,
     required this.timestamp,
+    this.chatId,
+    this.chatType,
+    this.weekNumber,
+    this.calendarDay,
+    this.episodeId,
   });
 
   factory AthenaChatMessageItem.fromJson(Map<String, dynamic> json) {
@@ -1792,6 +2332,11 @@ class AthenaChatMessageItem {
       sender: json['sender'] as String? ?? '',
       text: json['text'] as String? ?? '',
       timestamp: json['timestamp'] as String? ?? '',
+      chatId: json['chat_id'] as String?,
+      chatType: json['chat_type'] as String?,
+      weekNumber: (json['week_number'] as num?)?.toInt(),
+      calendarDay: (json['calendar_day'] as num?)?.toInt(),
+      episodeId: json['episode_id'] as String?,
     );
   }
 
@@ -1800,19 +2345,48 @@ class AthenaChatMessageItem {
     'sender': sender,
     'text': text,
     'timestamp': timestamp,
+    if (chatId != null) 'chat_id': chatId,
+    if (chatType != null) 'chat_type': chatType,
+    if (weekNumber != null) 'week_number': weekNumber,
+    if (calendarDay != null) 'calendar_day': calendarDay,
+    if (episodeId != null) 'episode_id': episodeId,
   };
 }
 
-/// Dialogue history of active cycle.
+/// Dialogue history of active cycle (or specific thread).
 /// Matches backend AthenaChatHistoryResponse schema.
 @immutable
 class AthenaChatHistoryResponse {
   final String cycleId;
   final List<AthenaChatMessageItem> messages;
+  final String? chatId;
+  final String? chatType;
+  final String? threadStatus;
+  final List<AthenaChatThreadRecord> threads;
+  final String? activeWeeklyChatId;
+  final int? activeWeeklyWeekNumber;
+  final String? activeEmergencyChatId;
+  final bool weeklyRolloverPending;
+  final String weeklyRolloverStatus;
+  final int? rolloverFromWeek;
+  final int? rolloverToWeek;
+  final AthenaDailyQuotaStatusResponse? quotaStatus;
 
   const AthenaChatHistoryResponse({
     required this.cycleId,
     this.messages = const [],
+    this.chatId,
+    this.chatType,
+    this.threadStatus,
+    this.threads = const [],
+    this.activeWeeklyChatId,
+    this.activeWeeklyWeekNumber,
+    this.activeEmergencyChatId,
+    this.weeklyRolloverPending = false,
+    this.weeklyRolloverStatus = 'idle',
+    this.rolloverFromWeek,
+    this.rolloverToWeek,
+    this.quotaStatus,
   });
 
   factory AthenaChatHistoryResponse.fromJson(Map<String, dynamic> json) {
@@ -1826,15 +2400,544 @@ class AthenaChatHistoryResponse {
         }
       }
     }
+    final threadsList = <AthenaChatThreadRecord>[];
+    if (json['threads'] is List) {
+      for (final item in json['threads'] as List) {
+        if (item is Map) {
+          threadsList.add(
+            AthenaChatThreadRecord.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
     return AthenaChatHistoryResponse(
       cycleId: json['cycle_id'] as String? ?? '',
       messages: list,
+      chatId: json['chat_id'] as String?,
+      chatType: json['chat_type'] as String?,
+      threadStatus: json['thread_status'] as String?,
+      threads: threadsList,
+      activeWeeklyChatId: json['active_weekly_chat_id'] as String?,
+      activeWeeklyWeekNumber:
+          (json['active_weekly_week_number'] as num?)?.toInt(),
+      activeEmergencyChatId: json['active_emergency_chat_id'] as String?,
+      weeklyRolloverPending: json['weekly_rollover_pending'] == true,
+      weeklyRolloverStatus:
+          json['weekly_rollover_status'] as String? ?? 'idle',
+      rolloverFromWeek: (json['rollover_from_week'] as num?)?.toInt(),
+      rolloverToWeek: (json['rollover_to_week'] as num?)?.toInt(),
+      quotaStatus: json['quota_status'] is Map
+          ? AthenaDailyQuotaStatusResponse.fromJson(
+              Map<String, dynamic>.from(json['quota_status'] as Map),
+            )
+          : null,
     );
   }
 
   Map<String, dynamic> toJson() => {
     'cycle_id': cycleId,
     'messages': messages.map((m) => m.toJson()).toList(),
+    if (chatId != null) 'chat_id': chatId,
+    if (chatType != null) 'chat_type': chatType,
+    if (threadStatus != null) 'thread_status': threadStatus,
+    'threads': threads.map((t) => t.toJson()).toList(),
+    if (activeWeeklyChatId != null)
+      'active_weekly_chat_id': activeWeeklyChatId,
+    if (activeWeeklyWeekNumber != null)
+      'active_weekly_week_number': activeWeeklyWeekNumber,
+    if (activeEmergencyChatId != null)
+      'active_emergency_chat_id': activeEmergencyChatId,
+    'weekly_rollover_pending': weeklyRolloverPending,
+    'weekly_rollover_status': weeklyRolloverStatus,
+    if (rolloverFromWeek != null) 'rollover_from_week': rolloverFromWeek,
+    if (rolloverToWeek != null) 'rollover_to_week': rolloverToWeek,
+    if (quotaStatus != null) 'quota_status': quotaStatus!.toJson(),
+  };
+}
+
+/// Authoritative list of weekly and emergency chat threads and rollover status for a cycle.
+/// Matches backend `AthenaChatThreadListResponse` (`GET /api/v1/client/chat/athena/threads`).
+@immutable
+class AthenaChatThreadListResponse {
+  final String cycleId;
+  final List<AthenaChatThreadRecord> threads;
+  final String? activeWeeklyChatId;
+  final int? activeWeeklyWeekNumber;
+  final String? activeEmergencyChatId;
+  final bool weeklyRolloverPending;
+  final String weeklyRolloverStatus;
+  final int? rolloverFromWeek;
+  final int? rolloverToWeek;
+  final AthenaDailyQuotaStatusResponse? quotaStatus;
+
+  const AthenaChatThreadListResponse({
+    required this.cycleId,
+    this.threads = const [],
+    this.activeWeeklyChatId,
+    this.activeWeeklyWeekNumber,
+    this.activeEmergencyChatId,
+    this.weeklyRolloverPending = false,
+    this.weeklyRolloverStatus = 'idle',
+    this.rolloverFromWeek,
+    this.rolloverToWeek,
+    this.quotaStatus,
+  });
+
+  factory AthenaChatThreadListResponse.fromJson(Map<String, dynamic> json) {
+    final threadsList = <AthenaChatThreadRecord>[];
+    if (json['threads'] is List) {
+      for (final item in json['threads'] as List) {
+        if (item is Map) {
+          threadsList.add(
+            AthenaChatThreadRecord.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+    return AthenaChatThreadListResponse(
+      cycleId: json['cycle_id'] as String? ?? '',
+      threads: threadsList,
+      activeWeeklyChatId: json['active_weekly_chat_id'] as String?,
+      activeWeeklyWeekNumber:
+          (json['active_weekly_week_number'] as num?)?.toInt(),
+      activeEmergencyChatId: json['active_emergency_chat_id'] as String?,
+      weeklyRolloverPending: json['weekly_rollover_pending'] == true,
+      weeklyRolloverStatus:
+          json['weekly_rollover_status'] as String? ?? 'idle',
+      rolloverFromWeek: (json['rollover_from_week'] as num?)?.toInt(),
+      rolloverToWeek: (json['rollover_to_week'] as num?)?.toInt(),
+      quotaStatus: json['quota_status'] is Map
+          ? AthenaDailyQuotaStatusResponse.fromJson(
+              Map<String, dynamic>.from(json['quota_status'] as Map),
+            )
+          : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'cycle_id': cycleId,
+    'threads': threads.map((t) => t.toJson()).toList(),
+    if (activeWeeklyChatId != null)
+      'active_weekly_chat_id': activeWeeklyChatId,
+    if (activeWeeklyWeekNumber != null)
+      'active_weekly_week_number': activeWeeklyWeekNumber,
+    if (activeEmergencyChatId != null)
+      'active_emergency_chat_id': activeEmergencyChatId,
+    'weekly_rollover_pending': weeklyRolloverPending,
+    'weekly_rollover_status': weeklyRolloverStatus,
+    if (rolloverFromWeek != null) 'rollover_from_week': rolloverFromWeek,
+    if (rolloverToWeek != null) 'rollover_to_week': rolloverToWeek,
+    if (quotaStatus != null) 'quota_status': quotaStatus!.toJson(),
+  };
+}
+
+/// Client request to initiate or cancel Manual SOS Emergency Chat (`POST /api/v1/client/chat/athena/emergency/sos`).
+/// Matches backend `AthenaManualSosRequest` schema.
+@immutable
+class AthenaManualSosRequest {
+  final String? action;
+  final bool confirmed;
+  final String? cycleId;
+  final String? initialMessage;
+  final String? idempotencyKey;
+
+  const AthenaManualSosRequest({
+    this.action,
+    this.confirmed = false,
+    this.cycleId,
+    this.initialMessage,
+    this.idempotencyKey,
+  });
+
+  factory AthenaManualSosRequest.confirm({
+    String action = 'I understand — Start Emergency Chat',
+    String? initialMessage,
+    String? idempotencyKey,
+    String? cycleId,
+  }) {
+    return AthenaManualSosRequest(
+      action: action,
+      confirmed: true,
+      cycleId: cycleId,
+      initialMessage: initialMessage,
+      idempotencyKey: idempotencyKey ?? AthenaChatRequest.generateUuidV4(),
+    );
+  }
+
+  factory AthenaManualSosRequest.cancel({
+    String action = 'Cancel',
+    String? cycleId,
+  }) {
+    return AthenaManualSosRequest(
+      action: action,
+      confirmed: false,
+      cycleId: cycleId,
+    );
+  }
+
+  factory AthenaManualSosRequest.fromJson(Map<String, dynamic> json) {
+    return AthenaManualSosRequest(
+      action: json['action'] as String?,
+      confirmed: json['confirmed'] == true,
+      cycleId: json['cycle_id'] as String?,
+      initialMessage: json['initial_message'] as String?,
+      idempotencyKey: json['idempotency_key'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    if (action != null && action!.trim().isNotEmpty) 'action': action!.trim(),
+    'confirmed': confirmed,
+    if (cycleId != null && cycleId!.trim().isNotEmpty)
+      'cycle_id': cycleId!.trim(),
+    if (initialMessage != null && initialMessage!.trim().isNotEmpty)
+      'initial_message': initialMessage!.trim(),
+    if (idempotencyKey != null && idempotencyKey!.trim().isNotEmpty)
+      'idempotency_key': idempotencyKey!.trim(),
+  };
+}
+
+/// Server response for Manual SOS confirmation or cancellation.
+/// Matches backend `AthenaManualSosResponse` schema.
+@immutable
+class AthenaManualSosResponse {
+  final String status;
+  final bool confirmed;
+  final bool started;
+  final bool cancelled;
+  final bool episodeCreated;
+  final bool geminiCalled;
+  final String cycleId;
+  final String? triggerKind;
+  final String? episodeId;
+  final String? targetChatId;
+  final String? chatId;
+  final String? emergencyChatId;
+  final String? chatType;
+  final String? threadStatus;
+  final String? episodeStatus;
+  final String? medicalResolutionStatus;
+  final String? closureReason;
+  final String? clinicalTask;
+  final String? reply;
+  final String? messageId;
+  final bool emergencyTrigger;
+  final bool redFlags;
+  final String? clinicalStatus;
+  final bool messageCounted;
+  final String confirmationTitle;
+  final String confirmationWarningText;
+  final String warningText;
+  final String confirmActionLabel;
+  final String cancelActionLabel;
+  final int dailyMessageLimit;
+  final int dailyMessagesUsed;
+  final int dailyMessagesRemaining;
+  final String? quotaLocalDate;
+  final String? quotaTimezone;
+  final String? quotaResetsAtUtc;
+  final String createdAt;
+  final AthenaDailyQuotaStatusResponse? quotaStatus;
+
+  const AthenaManualSosResponse({
+    this.status = 'started',
+    this.confirmed = false,
+    this.started = false,
+    this.cancelled = false,
+    this.episodeCreated = false,
+    this.geminiCalled = false,
+    required this.cycleId,
+    this.triggerKind = 'manual_sos',
+    this.episodeId,
+    this.targetChatId,
+    this.chatId,
+    this.emergencyChatId,
+    this.chatType,
+    this.threadStatus,
+    this.episodeStatus,
+    this.medicalResolutionStatus,
+    this.closureReason,
+    this.clinicalTask,
+    this.reply,
+    this.messageId,
+    this.emergencyTrigger = false,
+    this.redFlags = false,
+    this.clinicalStatus,
+    this.messageCounted = false,
+    this.confirmationTitle = 'Emergency Athena (SOS)',
+    this.confirmationWarningText = '',
+    this.warningText = '',
+    this.confirmActionLabel = 'I understand — Start Emergency Chat',
+    this.cancelActionLabel = 'Cancel',
+    this.dailyMessageLimit = 5,
+    this.dailyMessagesUsed = 0,
+    this.dailyMessagesRemaining = 5,
+    this.quotaLocalDate,
+    this.quotaTimezone,
+    this.quotaResetsAtUtc,
+    required this.createdAt,
+    this.quotaStatus,
+  });
+
+  String? get resolvedEmergencyChatId =>
+      (targetChatId != null && targetChatId!.trim().isNotEmpty)
+          ? targetChatId!.trim()
+          : ((emergencyChatId != null && emergencyChatId!.trim().isNotEmpty)
+              ? emergencyChatId!.trim()
+              : ((chatId != null && chatId!.trim().isNotEmpty)
+                  ? chatId!.trim()
+                  : null));
+
+  factory AthenaManualSosResponse.fromJson(Map<String, dynamic> json) {
+    return AthenaManualSosResponse(
+      status: json['status'] as String? ?? 'started',
+      confirmed: json['confirmed'] == true,
+      started: json['started'] == true,
+      cancelled: json['cancelled'] == true,
+      episodeCreated: json['episode_created'] == true,
+      geminiCalled: json['gemini_called'] == true,
+      cycleId: json['cycle_id'] as String? ?? '',
+      triggerKind: json['trigger_kind'] as String?,
+      episodeId: json['episode_id'] as String?,
+      targetChatId: json['target_chat_id'] as String?,
+      chatId: json['chat_id'] as String?,
+      emergencyChatId: json['emergency_chat_id'] as String?,
+      chatType: json['chat_type'] as String?,
+      threadStatus: json['thread_status'] as String?,
+      episodeStatus: json['episode_status'] as String?,
+      medicalResolutionStatus: json['medical_resolution_status'] as String?,
+      closureReason: json['closure_reason'] as String?,
+      clinicalTask: json['clinical_task'] as String?,
+      reply: json['reply'] as String?,
+      messageId: json['message_id'] as String?,
+      emergencyTrigger: json['emergency_trigger'] == true,
+      redFlags: json['red_flags'] == true,
+      clinicalStatus: json['clinical_status'] as String?,
+      messageCounted: json['message_counted'] == true,
+      confirmationTitle:
+          json['confirmation_title'] as String? ?? 'Emergency Athena (SOS)',
+      confirmationWarningText:
+          json['confirmation_warning_text'] as String? ?? '',
+      warningText: json['warning_text'] as String? ?? '',
+      confirmActionLabel:
+          json['confirm_action_label'] as String? ??
+          'I understand — Start Emergency Chat',
+      cancelActionLabel: json['cancel_action_label'] as String? ?? 'Cancel',
+      dailyMessageLimit:
+          (json['daily_message_limit'] as num?)?.toInt() ?? 5,
+      dailyMessagesUsed:
+          (json['daily_messages_used'] as num?)?.toInt() ?? 0,
+      dailyMessagesRemaining:
+          (json['daily_messages_remaining'] as num?)?.toInt() ?? 5,
+      quotaLocalDate: json['quota_local_date'] as String?,
+      quotaTimezone: json['quota_timezone'] as String?,
+      quotaResetsAtUtc: json['quota_resets_at_utc'] as String?,
+      createdAt: json['created_at'] as String? ?? '',
+      quotaStatus: json['quota_status'] is Map
+          ? AthenaDailyQuotaStatusResponse.fromJson(
+              Map<String, dynamic>.from(json['quota_status'] as Map),
+            )
+          : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'status': status,
+    'confirmed': confirmed,
+    'started': started,
+    'cancelled': cancelled,
+    'episode_created': episodeCreated,
+    'gemini_called': geminiCalled,
+    'cycle_id': cycleId,
+    if (triggerKind != null) 'trigger_kind': triggerKind,
+    if (episodeId != null) 'episode_id': episodeId,
+    if (targetChatId != null) 'target_chat_id': targetChatId,
+    if (chatId != null) 'chat_id': chatId,
+    if (emergencyChatId != null) 'emergency_chat_id': emergencyChatId,
+    if (chatType != null) 'chat_type': chatType,
+    if (threadStatus != null) 'thread_status': threadStatus,
+    if (episodeStatus != null) 'episode_status': episodeStatus,
+    if (medicalResolutionStatus != null)
+      'medical_resolution_status': medicalResolutionStatus,
+    if (closureReason != null) 'closure_reason': closureReason,
+    if (clinicalTask != null) 'clinical_task': clinicalTask,
+    if (reply != null) 'reply': reply,
+    if (messageId != null) 'message_id': messageId,
+    'emergency_trigger': emergencyTrigger,
+    'red_flags': redFlags,
+    if (clinicalStatus != null) 'clinical_status': clinicalStatus,
+    'message_counted': messageCounted,
+    'confirmation_title': confirmationTitle,
+    'confirmation_warning_text': confirmationWarningText,
+    'warning_text': warningText,
+    'confirm_action_label': confirmActionLabel,
+    'cancel_action_label': cancelActionLabel,
+    'daily_message_limit': dailyMessageLimit,
+    'daily_messages_used': dailyMessagesUsed,
+    'daily_messages_remaining': dailyMessagesRemaining,
+    if (quotaLocalDate != null) 'quota_local_date': quotaLocalDate,
+    if (quotaTimezone != null) 'quota_timezone': quotaTimezone,
+    if (quotaResetsAtUtc != null) 'quota_resets_at_utc': quotaResetsAtUtc,
+    'created_at': createdAt,
+    if (quotaStatus != null) 'quota_status': quotaStatus!.toJson(),
+  };
+}
+
+/// Explicit client request to close an active Athena emergency episode (`POST /api/v1/client/chat/athena/emergency/close`).
+/// Matches backend `AthenaEmergencyEpisodeCloseRequest` schema.
+@immutable
+class AthenaEmergencyEpisodeCloseRequest {
+  final String? episodeId;
+  final String? chatId;
+  final String closureInitiator;
+  final String closureReason;
+  final String? medicalResolutionStatus;
+  final String? patientMessage;
+  final bool? dangerSignsPersist;
+  final bool? dangerSignsAtClosure;
+  final String? idempotencyKey;
+
+  const AthenaEmergencyEpisodeCloseRequest({
+    this.episodeId,
+    this.chatId,
+    this.closureInitiator = 'patient',
+    this.closureReason = 'patient_initiated_exit',
+    this.medicalResolutionStatus,
+    this.patientMessage,
+    this.dangerSignsPersist,
+    this.dangerSignsAtClosure,
+    this.idempotencyKey,
+  });
+
+  factory AthenaEmergencyEpisodeCloseRequest.fromJson(
+    Map<String, dynamic> json,
+  ) {
+    return AthenaEmergencyEpisodeCloseRequest(
+      episodeId: json['episode_id'] as String?,
+      chatId: json['chat_id'] as String?,
+      closureInitiator: json['closure_initiator'] as String? ?? 'patient',
+      closureReason:
+          json['closure_reason'] as String? ?? 'patient_initiated_exit',
+      medicalResolutionStatus: json['medical_resolution_status'] as String?,
+      patientMessage: json['patient_message'] as String?,
+      dangerSignsPersist: json['danger_signs_persist'] as bool?,
+      dangerSignsAtClosure: json['danger_signs_at_closure'] as bool?,
+      idempotencyKey: json['idempotency_key'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    if (episodeId != null && episodeId!.trim().isNotEmpty)
+      'episode_id': episodeId!.trim(),
+    if (chatId != null && chatId!.trim().isNotEmpty)
+      'chat_id': chatId!.trim(),
+    'closure_initiator': closureInitiator,
+    'closure_reason': closureReason,
+    if (medicalResolutionStatus != null &&
+        medicalResolutionStatus!.trim().isNotEmpty)
+      'medical_resolution_status': medicalResolutionStatus!.trim(),
+    if (patientMessage != null && patientMessage!.trim().isNotEmpty)
+      'patient_message': patientMessage!.trim(),
+    if (dangerSignsPersist != null)
+      'danger_signs_persist': dangerSignsPersist,
+    if (dangerSignsAtClosure != null)
+      'danger_signs_at_closure': dangerSignsAtClosure,
+    if (idempotencyKey != null && idempotencyKey!.trim().isNotEmpty)
+      'idempotency_key': idempotencyKey!.trim(),
+  };
+}
+
+/// Sanitized server response after explicitly closing an emergency episode.
+/// Matches backend `AthenaEmergencyEpisodeCloseResponse` schema.
+@immutable
+class AthenaEmergencyEpisodeCloseResponse {
+  final String cycleId;
+  final String episodeId;
+  final String chatId;
+  final String? emergencyChatId;
+  final String threadStatus;
+  final String episodeStatus;
+  final String triggerKind;
+  final String closureReason;
+  final String closureInitiator;
+  final String medicalResolutionStatus;
+  final bool dangerSignsAtClosure;
+  final String? closingMessageId;
+  final String? closingWarningMessage;
+  final String? warningMessage;
+  final String? reply;
+  final String? activeWeeklyChatId;
+  final String closedAtUtc;
+
+  const AthenaEmergencyEpisodeCloseResponse({
+    required this.cycleId,
+    required this.episodeId,
+    required this.chatId,
+    this.emergencyChatId,
+    this.threadStatus = 'archived_read_only',
+    this.episodeStatus = 'closed',
+    this.triggerKind = 'conversational_emergency',
+    required this.closureReason,
+    required this.closureInitiator,
+    required this.medicalResolutionStatus,
+    this.dangerSignsAtClosure = false,
+    this.closingMessageId,
+    this.closingWarningMessage,
+    this.warningMessage,
+    this.reply,
+    this.activeWeeklyChatId,
+    required this.closedAtUtc,
+  });
+
+  factory AthenaEmergencyEpisodeCloseResponse.fromJson(
+    Map<String, dynamic> json,
+  ) {
+    return AthenaEmergencyEpisodeCloseResponse(
+      cycleId: json['cycle_id'] as String? ?? '',
+      episodeId: json['episode_id'] as String? ?? '',
+      chatId: json['chat_id'] as String? ?? '',
+      emergencyChatId: json['emergency_chat_id'] as String?,
+      threadStatus:
+          json['thread_status'] as String? ?? 'archived_read_only',
+      episodeStatus: json['episode_status'] as String? ?? 'closed',
+      triggerKind:
+          json['trigger_kind'] as String? ?? 'conversational_emergency',
+      closureReason:
+          json['closure_reason'] as String? ?? 'patient_initiated_exit',
+      closureInitiator: json['closure_initiator'] as String? ?? 'patient',
+      medicalResolutionStatus:
+          json['medical_resolution_status'] as String? ??
+          'patient_exited_unresolved',
+      dangerSignsAtClosure: json['danger_signs_at_closure'] == true,
+      closingMessageId: json['closing_message_id'] as String?,
+      closingWarningMessage: json['closing_warning_message'] as String?,
+      warningMessage: json['warning_message'] as String?,
+      reply: json['reply'] as String?,
+      activeWeeklyChatId: json['active_weekly_chat_id'] as String?,
+      closedAtUtc: json['closed_at_utc'] as String? ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'cycle_id': cycleId,
+    'episode_id': episodeId,
+    'chat_id': chatId,
+    if (emergencyChatId != null) 'emergency_chat_id': emergencyChatId,
+    'thread_status': threadStatus,
+    'episode_status': episodeStatus,
+    'trigger_kind': triggerKind,
+    'closure_reason': closureReason,
+    'closure_initiator': closureInitiator,
+    'medical_resolution_status': medicalResolutionStatus,
+    'danger_signs_at_closure': dangerSignsAtClosure,
+    if (closingMessageId != null) 'closing_message_id': closingMessageId,
+    if (closingWarningMessage != null)
+      'closing_warning_message': closingWarningMessage,
+    if (warningMessage != null) 'warning_message': warningMessage,
+    if (reply != null) 'reply': reply,
+    if (activeWeeklyChatId != null)
+      'active_weekly_chat_id': activeWeeklyChatId,
+    'closed_at_utc': closedAtUtc,
   };
 }
 
