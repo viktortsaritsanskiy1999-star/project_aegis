@@ -437,11 +437,11 @@ async def test_full_lab_revision_cascade_order_previous_context_and_pro_correcti
         report_date="2026-10-22",
     )
 
-    # Test 4: Strictly 10 calls in order: 8 Flash-Lite -> 1 Flash -> 1 Pro
+    # Test 4: Strictly 10 calls in order: 8 Flash-Lite -> 1 Deputy (gemini-4-neon) -> 1 Pro
     assert len(recorded_calls) == 10
     for idx in range(8):
         assert mock_gateway.flash_lite_model in recorded_calls[idx]["url_path"]
-    assert mock_gateway.flash_model in recorded_calls[8]["url_path"]
+    assert "gemini-4-neon" in recorded_calls[8]["url_path"]
     assert "flash-lite" not in recorded_calls[8]["url_path"]
     assert mock_gateway.pro_model in recorded_calls[9]["url_path"]
 

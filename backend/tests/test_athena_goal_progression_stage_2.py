@@ -664,19 +664,22 @@ async def test_daily_question_budget_max_3_questions(test_setup):
     chat_4 = AthenaChatService(db=s, gateway=_make_gateway(fourth_clarify_attempt), now_provider=clock.now)
     resp4 = await chat_4.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="Ответ 3"))
 
-    # Server INVARIANT: 4th question is blocked, goal is DEFERRED
+    # Server INVARIANT: 4th question is blocked; because goal_2 already had 2 questions asked
+    # (questions_asked_count == 2), an insufficient answer transitions goal_2 to UNRESOLVED
+    # even when the daily 3-question budget is simultaneously exhausted (C5.4-B2.1).
     assert plan_svc.get_daily_planned_questions_count(cid) == 3
     assert chat_4.get_active_routine_question(cid) is None  # No pending question!
 
     plan = plan_svc.get_active_weekly_plan(cid)
     g2 = next(g for g in plan.goals if g.goal_id == "goal_2")
-    assert g2.status == AthenaGoalStatus.DEFERRED
+    assert g2.status == AthenaGoalStatus.UNRESOLVED
+    assert g2.questions_asked_count == 2
 
     logs = plan_svc.list_plan_execution_logs(cid)
     last_log = logs[-1]
     assert last_log.goal_id == "goal_2"
-    assert last_log.goal_status == AthenaGoalStatus.DEFERRED
-    assert "Daily planned question limit (3) reached" in last_log.transition_reason
+    assert last_log.goal_status == AthenaGoalStatus.UNRESOLVED
+    assert "Maximum clarification attempts" in last_log.transition_reason
 
 
 @pytest.mark.anyio

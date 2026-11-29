@@ -1,11 +1,13 @@
 import asyncio
+import contextvars
 import json
 import logging
+import os
 import time
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Type, TypeVar
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 from app.config import settings
@@ -28,6 +30,155 @@ class GeminiModelRole(str, Enum):
     FLASH = "flash"
     PRO = "pro"
     VISION = "vision"
+
+
+class GeminiThinkingLevel(str, Enum):
+    """Supported qualitative thinking tiers for Gemini 3.5 and Gemini 4 models (v1beta)."""
+    MINIMAL = "minimal"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+
+
+class GeminiClinicalTask(str, Enum):
+    """
+    Fine-grained clinical task identifiers in Project Aegis (C5 Clinical Role Routing).
+    Allows independent assignment of Gemini models and thinking levels per clinical task
+    without modifying medical prompts, Pydantic schemas, or service business logic.
+    """
+    ORGAN_SPECIALIST = "organ_specialist"
+    LAB_OCR_STAGE1 = "lab_ocr_stage1"
+    ECG_VISION = "ecg_vision"
+    LAB_RECONCILER = "lab_reconciler"
+    ANAMNESIS_M1 = "anamnesis_m1"
+    DEPUTY_SYNTHESIS = "deputy_synthesis"
+    PRIMARY_DEPUTY = "primary_deputy"
+    NEO_DEPUTY = "neo_deputy"
+    WEEKLY_DEPUTY = "weekly_deputy"
+    LAB_REVISION_DEPUTY = "lab_revision_deputy"
+    REFERRAL_EXTRACTOR = "referral_extractor"
+    ATHENA_GREETING = "athena_greeting"
+    ATHENA_CHAT_TURN = "athena_chat_turn"
+    ATHENA_MODE2_ALERT = "athena_mode2_alert"
+    ATHENA_WEEKLY_PLAN = "athena_weekly_plan"
+    ATHENA_DAILY_JOURNAL = "athena_daily_journal"
+    WELLNESS_DAILY = "wellness_daily"
+    PRIMARY_CHIEF = "primary_chief"
+    NEO_CHIEF = "neo_chief"
+    LAB_REVISION_CHIEF = "lab_revision_chief"
+    WEEKLY_CHIEF = "weekly_chief"
+    REFERRAL_CHIEF = "referral_chief"
+
+
+_DEPUTY_CLINICAL_TASKS: Tuple[GeminiClinicalTask, ...] = (
+    GeminiClinicalTask.PRIMARY_DEPUTY,
+    GeminiClinicalTask.NEO_DEPUTY,
+    GeminiClinicalTask.WEEKLY_DEPUTY,
+    GeminiClinicalTask.LAB_REVISION_DEPUTY,
+)
+
+# Per-coroutine contextvar tracking the exact HTTP model ID resolved per clinical task,
+# preventing concurrent async tasks sharing a GeminiGateway instance from overwriting each other's attribution.
+_CTX_LAST_RESOLVED_MODELS_BY_TASK: contextvars.ContextVar[Optional[Dict[GeminiClinicalTask, str]]] = (
+    contextvars.ContextVar("aegis_ctx_last_resolved_models_by_task", default=None)
+)
+
+# Authoritative C5.3-C Task-to-Model Default Assignment Matrix
+C5_3C_DEFAULT_TASK_MODELS: Dict[GeminiClinicalTask, str] = {
+    GeminiClinicalTask.ORGAN_SPECIALIST: "gemini-3.5-flash-lite",
+    GeminiClinicalTask.LAB_OCR_STAGE1: "gemini-3.5-flash-lite",
+    GeminiClinicalTask.ANAMNESIS_M1: "gemini-4-hydrogen",
+    GeminiClinicalTask.ECG_VISION: "gemini-4-hydrogen",
+    GeminiClinicalTask.LAB_RECONCILER: "gemini-4-hydrogen",
+    GeminiClinicalTask.REFERRAL_EXTRACTOR: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_GREETING: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_CHAT_TURN: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_MODE2_ALERT: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_WEEKLY_PLAN: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_DAILY_JOURNAL: "gemini-4-hydrogen",
+    GeminiClinicalTask.WELLNESS_DAILY: "gemini-4-hydrogen",
+    GeminiClinicalTask.DEPUTY_SYNTHESIS: "gemini-4-neon",
+    GeminiClinicalTask.PRIMARY_DEPUTY: "gemini-4-neon",
+    GeminiClinicalTask.NEO_DEPUTY: "gemini-4-neon",
+    GeminiClinicalTask.WEEKLY_DEPUTY: "gemini-4-neon",
+    GeminiClinicalTask.LAB_REVISION_DEPUTY: "gemini-4-neon",
+    GeminiClinicalTask.PRIMARY_CHIEF: "gemini-4-argon",
+    GeminiClinicalTask.NEO_CHIEF: "gemini-4-argon",
+    GeminiClinicalTask.WEEKLY_CHIEF: "gemini-4-argon",
+    GeminiClinicalTask.LAB_REVISION_CHIEF: "gemini-4-argon",
+    GeminiClinicalTask.REFERRAL_CHIEF: "gemini-4-argon",
+}
+
+# Authoritative C5.3-D Task-to-Thinking-Level Default Assignment Matrix
+C5_3D_DEFAULT_TASK_THINKING_LEVELS: Dict[GeminiClinicalTask, str] = {
+    GeminiClinicalTask.ORGAN_SPECIALIST: "medium",
+    GeminiClinicalTask.LAB_OCR_STAGE1: "minimal",
+    GeminiClinicalTask.ANAMNESIS_M1: "low",
+    GeminiClinicalTask.ECG_VISION: "medium",
+    GeminiClinicalTask.LAB_RECONCILER: "medium",
+    GeminiClinicalTask.REFERRAL_EXTRACTOR: "medium",
+    GeminiClinicalTask.ATHENA_GREETING: "low",
+    GeminiClinicalTask.ATHENA_CHAT_TURN: "medium",
+    GeminiClinicalTask.ATHENA_MODE2_ALERT: "high",
+    GeminiClinicalTask.ATHENA_WEEKLY_PLAN: "medium",
+    GeminiClinicalTask.ATHENA_DAILY_JOURNAL: "medium",
+    GeminiClinicalTask.WELLNESS_DAILY: "low",
+    GeminiClinicalTask.DEPUTY_SYNTHESIS: "high",
+    GeminiClinicalTask.PRIMARY_DEPUTY: "high",
+    GeminiClinicalTask.NEO_DEPUTY: "high",
+    GeminiClinicalTask.WEEKLY_DEPUTY: "high",
+    GeminiClinicalTask.LAB_REVISION_DEPUTY: "high",
+    GeminiClinicalTask.PRIMARY_CHIEF: "high",
+    GeminiClinicalTask.NEO_CHIEF: "high",
+    GeminiClinicalTask.WEEKLY_CHIEF: "high",
+    GeminiClinicalTask.LAB_REVISION_CHIEF: "high",
+    GeminiClinicalTask.REFERRAL_CHIEF: "high",
+}
+
+
+# Supported thinking levels per official Gemini 3.5 / Gemini 4 model family
+MODEL_SUPPORTED_THINKING_LEVELS: Dict[str, Tuple[str, ...]] = {
+    "gemini-3.5-flash-lite": ("minimal", "low", "medium", "high"),
+    "gemini-3.8-flash": ("minimal", "low", "medium", "high"),
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-carbon": ("low", "medium", "high"),
+    "gemini-4-argon": ("low", "medium", "high"),
+}
+
+# Canonical C5 Candidate Matrix mapping clinical tasks -> (candidate_model, candidate_thinking_level)
+C5_CANDIDATE_ROUTING_MATRIX: Dict[GeminiClinicalTask, Tuple[str, str]] = {
+    # 1. 8 Organ Agents & Stage 1 Lab OCR -> gemini-3.5-flash-lite
+    GeminiClinicalTask.ORGAN_SPECIALIST: ("gemini-3.5-flash-lite", "minimal"),
+    GeminiClinicalTask.LAB_OCR_STAGE1: ("gemini-3.5-flash-lite", "minimal"),
+    # 2. ECG Vision & Stage 2 Lab Reconciler -> gemini-4-hydrogen
+    GeminiClinicalTask.ECG_VISION: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.LAB_RECONCILER: ("gemini-4-hydrogen", "medium"),
+    # 3. M1 Anamnesis, Deputies & Referral Extractor
+    GeminiClinicalTask.ANAMNESIS_M1: ("gemini-4-hydrogen", "low"),
+    GeminiClinicalTask.DEPUTY_SYNTHESIS: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.PRIMARY_DEPUTY: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.NEO_DEPUTY: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.WEEKLY_DEPUTY: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.LAB_REVISION_DEPUTY: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.REFERRAL_EXTRACTOR: ("gemini-4-hydrogen", "medium"),
+    # 4. Athena Chat, Weekly Plan, Mode 2, Daily Journal, Wellness -> gemini-4-hydrogen with task-specific thinking
+    GeminiClinicalTask.ATHENA_GREETING: ("gemini-4-hydrogen", "low"),
+    GeminiClinicalTask.ATHENA_CHAT_TURN: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.ATHENA_MODE2_ALERT: ("gemini-4-hydrogen", "high"),
+    GeminiClinicalTask.ATHENA_WEEKLY_PLAN: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.ATHENA_DAILY_JOURNAL: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.WELLNESS_DAILY: ("gemini-4-hydrogen", "low"),
+    # 5. Chief Pro in Primary, Neo & Lab Revision -> gemini-4-carbon
+    GeminiClinicalTask.PRIMARY_CHIEF: ("gemini-4-carbon", "high"),
+    GeminiClinicalTask.NEO_CHIEF: ("gemini-4-carbon", "high"),
+    GeminiClinicalTask.LAB_REVISION_CHIEF: ("gemini-4-carbon", "high"),
+    # 6. Weekly Consilium Chief -> gemini-4-neon
+    GeminiClinicalTask.WEEKLY_CHIEF: ("gemini-4-neon", "high"),
+    # 7. Referral Doctor Document Chief -> gemini-4-argon (or gemini-4-carbon via comparison selector)
+    GeminiClinicalTask.REFERRAL_CHIEF: ("gemini-4-argon", "high"),
+}
 
 
 class GeminiGatewayError(Exception):
@@ -94,12 +245,18 @@ class GeminiGateway:
         transport: Optional[httpx.AsyncBaseTransport] = None,
         sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
         audit_service: Optional[AuditTrailService] = None,
+        task_models: Optional[Dict[GeminiClinicalTask | str, str]] = None,
+        task_thinking_levels: Optional[Dict[GeminiClinicalTask | str, str]] = None,
     ) -> None:
         self._api_key = api_key if api_key is not None else settings.gemini_api_key
         self.flash_lite_model = flash_lite_model or settings.gemini_flash_lite_model
         self.flash_model = flash_model or settings.gemini_flash_model
         self.pro_model = pro_model or settings.gemini_pro_model
         self.vision_model = vision_model or getattr(settings, "gemini_vision_model", "gemini-3.8-flash")
+        self.task_models: Dict[GeminiClinicalTask, str] = self._init_task_models(task_models)
+        self.task_thinking_levels: Dict[GeminiClinicalTask, str] = self._init_task_thinking_levels(
+            task_thinking_levels
+        )
         self.timeout_seconds = (
             timeout_seconds if timeout_seconds is not None else settings.gemini_timeout_seconds
         )
@@ -122,6 +279,9 @@ class GeminiGateway:
         else:
             self.audit_service = None
         self.last_call_id: Optional[str] = None
+        self.last_resolved_model: Optional[str] = None
+        self.last_resolved_models_by_task: Dict[GeminiClinicalTask, str] = {}
+        self.last_call_ids_by_task: Dict[GeminiClinicalTask, str] = {}
         self.usage_records: List[Dict[str, Any]] = []
 
         if self.max_retries < 1:
@@ -150,6 +310,9 @@ class GeminiGateway:
         attempt: int = 1,
         total_attempts: int = 1,
         diagnostic_log: Optional[str] = None,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        thinking_level: Optional[GeminiThinkingLevel | str] = None,
+        contents: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Internal helper to dispatch audit record creation to AuditTrailService."""
         if not self.is_audit_enabled() or not self.audit_service:
@@ -170,7 +333,29 @@ class GeminiGateway:
         report_id = ctx.report_id if ctx else None
 
         role_str = model.value if isinstance(model, GeminiModelRole) else str(model)
-        resolved_name = self.resolve_model_name(model)
+        resolved_task, resolved_name, resolved_thinking = self.resolve_clinical_routing(
+            model,
+            clinical_task=clinical_task,
+            thinking_level=thinking_level,
+            schema_name=schema_name,
+            stage=stage,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            contents=contents,
+        )
+        thinking_cfg = self.build_thinking_config(resolved_name, resolved_thinking)
+        eff_thinking_str = (
+            thinking_cfg.get("thinkingLevel")
+            if isinstance(thinking_cfg, dict) and thinking_cfg.get("thinkingLevel")
+            else resolved_thinking
+        )
+        resolved_task_str = (
+            resolved_task.value
+            if isinstance(resolved_task, GeminiClinicalTask)
+            else (str(clinical_task) if clinical_task else None)
+        )
+        if isinstance(resolved_task, GeminiClinicalTask):
+            self.last_call_ids_by_task[resolved_task] = call_id
 
         record = AuditRecord(
             call_id=call_id,
@@ -180,6 +365,8 @@ class GeminiGateway:
             stage=stage,
             model_role=role_str,
             model_name=resolved_name,
+            clinical_task=resolved_task_str,
+            thinking_level=eff_thinking_str,
             system_instruction=system_instruction,
             prompt=prompt,
             input_context_summary=input_summary,
@@ -221,6 +408,587 @@ class GeminiGateway:
         if role == GeminiModelRole.VISION:
             return self.vision_model
         raise GeminiValidationError(f"Unsupported model role: {model_or_role}")
+
+    @staticmethod
+    def _init_task_models(
+        explicit_map: Optional[Dict[GeminiClinicalTask | str, str]] = None,
+    ) -> Dict[GeminiClinicalTask, str]:
+        """
+        Resolves task-specific model assignments according to the C5.3-C 4-tier precedence order:
+        1. Explicit constructor `task_models` (`explicit_map`, including `DEPUTY_SYNTHESIS` group key).
+        2. Task-specific Settings / environment override (`AEGIS_GEMINI_<TASK>_MODEL`).
+        3. Group Settings / environment fallback (`AEGIS_GEMINI_DEPUTY_MODEL` for the 4 Deputies,
+           `AEGIS_GEMINI_ATHENA_MODEL` for Athena tasks, `AEGIS_GEMINI_PRIMARY_CHIEF_MODEL` for Neo/LabRev Chief).
+        4. Authoritative C5.3-C default task matrix (`C5_3C_DEFAULT_TASK_MODELS`) / `settings`.
+        """
+        fields_set = getattr(settings, "model_fields_set", set()) or set()
+
+        def _get_override(attr_name: str, env_name: str) -> Optional[str]:
+            env_val = os.environ.get(env_name)
+            if isinstance(env_val, str) and env_val.strip():
+                return env_val.strip()
+            if attr_name in fields_set:
+                val = getattr(settings, attr_name, None)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return None
+
+        def _get_default(attr_name: str, task: GeminiClinicalTask) -> Optional[str]:
+            val = getattr(settings, attr_name, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            return C5_3C_DEFAULT_TASK_MODELS.get(task)
+
+        deputy_group_ovr = _get_override("gemini_deputy_model", "AEGIS_GEMINI_DEPUTY_MODEL")
+        athena_group_ovr = _get_override("gemini_athena_model", "AEGIS_GEMINI_ATHENA_MODEL")
+        primary_chief_ovr = _get_override("gemini_primary_chief_model", "AEGIS_GEMINI_PRIMARY_CHIEF_MODEL")
+
+        settings_map: Dict[GeminiClinicalTask, Optional[str]] = {
+            GeminiClinicalTask.ORGAN_SPECIALIST: (
+                _get_override("gemini_organ_specialist_model", "AEGIS_GEMINI_ORGAN_SPECIALIST_MODEL")
+                or _get_default("gemini_organ_specialist_model", GeminiClinicalTask.ORGAN_SPECIALIST)
+            ),
+            GeminiClinicalTask.LAB_OCR_STAGE1: (
+                _get_override("gemini_lab_ocr_stage1_model", "AEGIS_GEMINI_LAB_OCR_STAGE1_MODEL")
+                or _get_default("gemini_lab_ocr_stage1_model", GeminiClinicalTask.LAB_OCR_STAGE1)
+            ),
+            GeminiClinicalTask.ECG_VISION: (
+                _get_override("gemini_ecg_vision_model", "AEGIS_GEMINI_ECG_VISION_MODEL")
+                or _get_default("gemini_ecg_vision_model", GeminiClinicalTask.ECG_VISION)
+            ),
+            GeminiClinicalTask.LAB_RECONCILER: (
+                _get_override("gemini_lab_reconciler_model", "AEGIS_GEMINI_LAB_RECONCILER_MODEL")
+                or _get_default("gemini_lab_reconciler_model", GeminiClinicalTask.LAB_RECONCILER)
+            ),
+            GeminiClinicalTask.ANAMNESIS_M1: (
+                _get_override("gemini_anamnesis_m1_model", "AEGIS_GEMINI_ANAMNESIS_M1_MODEL")
+                or _get_default("gemini_anamnesis_m1_model", GeminiClinicalTask.ANAMNESIS_M1)
+            ),
+            GeminiClinicalTask.DEPUTY_SYNTHESIS: (
+                deputy_group_ovr
+                or _get_default("gemini_deputy_model", GeminiClinicalTask.DEPUTY_SYNTHESIS)
+            ),
+            GeminiClinicalTask.PRIMARY_DEPUTY: (
+                _get_override("gemini_primary_deputy_model", "AEGIS_GEMINI_PRIMARY_DEPUTY_MODEL")
+                or deputy_group_ovr
+                or _get_default("gemini_primary_deputy_model", GeminiClinicalTask.PRIMARY_DEPUTY)
+            ),
+            GeminiClinicalTask.NEO_DEPUTY: (
+                _get_override("gemini_neo_deputy_model", "AEGIS_GEMINI_NEO_DEPUTY_MODEL")
+                or deputy_group_ovr
+                or _get_default("gemini_neo_deputy_model", GeminiClinicalTask.NEO_DEPUTY)
+            ),
+            GeminiClinicalTask.WEEKLY_DEPUTY: (
+                _get_override("gemini_weekly_deputy_model", "AEGIS_GEMINI_WEEKLY_DEPUTY_MODEL")
+                or deputy_group_ovr
+                or _get_default("gemini_weekly_deputy_model", GeminiClinicalTask.WEEKLY_DEPUTY)
+            ),
+            GeminiClinicalTask.LAB_REVISION_DEPUTY: (
+                _get_override("gemini_lab_revision_deputy_model", "AEGIS_GEMINI_LAB_REVISION_DEPUTY_MODEL")
+                or deputy_group_ovr
+                or _get_default("gemini_lab_revision_deputy_model", GeminiClinicalTask.LAB_REVISION_DEPUTY)
+            ),
+            GeminiClinicalTask.REFERRAL_EXTRACTOR: (
+                _get_override("gemini_referral_extractor_model", "AEGIS_GEMINI_REFERRAL_EXTRACTOR_MODEL")
+                or _get_default("gemini_referral_extractor_model", GeminiClinicalTask.REFERRAL_EXTRACTOR)
+            ),
+            GeminiClinicalTask.ATHENA_GREETING: (
+                _get_override("gemini_athena_greeting_model", "AEGIS_GEMINI_ATHENA_GREETING_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_greeting_model", GeminiClinicalTask.ATHENA_GREETING)
+            ),
+            GeminiClinicalTask.ATHENA_CHAT_TURN: (
+                _get_override("gemini_athena_chat_model", "AEGIS_GEMINI_ATHENA_CHAT_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_chat_model", GeminiClinicalTask.ATHENA_CHAT_TURN)
+            ),
+            GeminiClinicalTask.ATHENA_MODE2_ALERT: (
+                _get_override("gemini_athena_mode2_model", "AEGIS_GEMINI_ATHENA_MODE2_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_mode2_model", GeminiClinicalTask.ATHENA_MODE2_ALERT)
+            ),
+            GeminiClinicalTask.ATHENA_WEEKLY_PLAN: (
+                _get_override("gemini_athena_plan_model", "AEGIS_GEMINI_ATHENA_PLAN_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_plan_model", GeminiClinicalTask.ATHENA_WEEKLY_PLAN)
+            ),
+            GeminiClinicalTask.ATHENA_DAILY_JOURNAL: (
+                _get_override("gemini_daily_journal_model", "AEGIS_GEMINI_DAILY_JOURNAL_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_daily_journal_model", GeminiClinicalTask.ATHENA_DAILY_JOURNAL)
+            ),
+            GeminiClinicalTask.WELLNESS_DAILY: (
+                _get_override("gemini_wellness_model", "AEGIS_GEMINI_WELLNESS_MODEL")
+                or _get_default("gemini_wellness_model", GeminiClinicalTask.WELLNESS_DAILY)
+            ),
+            GeminiClinicalTask.PRIMARY_CHIEF: (
+                primary_chief_ovr
+                or _get_default("gemini_primary_chief_model", GeminiClinicalTask.PRIMARY_CHIEF)
+            ),
+            GeminiClinicalTask.NEO_CHIEF: (
+                _get_override("gemini_neo_chief_model", "AEGIS_GEMINI_NEO_CHIEF_MODEL")
+                or primary_chief_ovr
+                or _get_default("gemini_neo_chief_model", GeminiClinicalTask.NEO_CHIEF)
+            ),
+            GeminiClinicalTask.LAB_REVISION_CHIEF: (
+                _get_override("gemini_lab_revision_chief_model", "AEGIS_GEMINI_LAB_REVISION_CHIEF_MODEL")
+                or primary_chief_ovr
+                or _get_default("gemini_lab_revision_chief_model", GeminiClinicalTask.LAB_REVISION_CHIEF)
+            ),
+            GeminiClinicalTask.WEEKLY_CHIEF: (
+                _get_override("gemini_weekly_chief_model", "AEGIS_GEMINI_WEEKLY_CHIEF_MODEL")
+                or _get_default("gemini_weekly_chief_model", GeminiClinicalTask.WEEKLY_CHIEF)
+            ),
+            GeminiClinicalTask.REFERRAL_CHIEF: (
+                _get_override("gemini_referral_chief_model", "AEGIS_GEMINI_REFERRAL_CHIEF_MODEL")
+                or _get_default("gemini_referral_chief_model", GeminiClinicalTask.REFERRAL_CHIEF)
+            ),
+        }
+        resolved: Dict[GeminiClinicalTask, str] = {}
+        for task, val in settings_map.items():
+            if isinstance(val, str) and val.strip():
+                resolved[task] = val.strip()
+        if explicit_map:
+            parsed_explicit: Dict[GeminiClinicalTask, str] = {}
+            for k, v in explicit_map.items():
+                if isinstance(v, str) and v.strip():
+                    task_enum = k if isinstance(k, GeminiClinicalTask) else GeminiClinicalTask(str(k).strip())
+                    parsed_explicit[task_enum] = v.strip()
+            # If caller explicitly passed DEPUTY_SYNTHESIS in task_models without individual Deputy keys,
+            # propagate it to the 4 Deputy tasks (never REFERRAL_EXTRACTOR).
+            if GeminiClinicalTask.DEPUTY_SYNTHESIS in parsed_explicit:
+                dep_val = parsed_explicit[GeminiClinicalTask.DEPUTY_SYNTHESIS]
+                for dep_task in _DEPUTY_CLINICAL_TASKS:
+                    if dep_task not in parsed_explicit:
+                        resolved[dep_task] = dep_val
+            resolved.update(parsed_explicit)
+        return resolved
+
+    @staticmethod
+    def _init_task_thinking_levels(
+        explicit_map: Optional[Dict[GeminiClinicalTask | str, str]] = None,
+    ) -> Dict[GeminiClinicalTask, str]:
+        """
+        Resolves task-specific thinking levels according to the C5.3-D 4-tier precedence order:
+        1. Explicit constructor `task_thinking_levels` (`explicit_map`, including `DEPUTY_SYNTHESIS` group key).
+        2. Task-specific Settings / environment override (`AEGIS_GEMINI_<TASK>_THINKING_LEVEL`).
+        3. Group Settings / environment fallback (`AEGIS_GEMINI_DEPUTY_THINKING_LEVEL` for the 4 Deputies,
+           `AEGIS_GEMINI_PRIMARY_CHIEF_THINKING_LEVEL` for Neo/LabRev Chief).
+        4. Authoritative C5.3-D default task thinking matrix (`C5_3D_DEFAULT_TASK_THINKING_LEVELS`) / `settings`.
+        """
+        fields_set = getattr(settings, "model_fields_set", set()) or set()
+
+        def _get_override(attr_name: str, env_name: str) -> Optional[str]:
+            env_val = os.environ.get(env_name)
+            if isinstance(env_val, str) and env_val.strip():
+                return env_val.strip().lower()
+            if attr_name in fields_set:
+                val = getattr(settings, attr_name, None)
+                if isinstance(val, str) and val.strip():
+                    return val.strip().lower()
+            return None
+
+        def _get_default(attr_name: str, task: GeminiClinicalTask) -> Optional[str]:
+            val = getattr(settings, attr_name, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+            return C5_3D_DEFAULT_TASK_THINKING_LEVELS.get(task)
+
+        deputy_group_ovr = _get_override("gemini_deputy_thinking_level", "AEGIS_GEMINI_DEPUTY_THINKING_LEVEL")
+        primary_chief_ovr = _get_override(
+            "gemini_primary_chief_thinking_level", "AEGIS_GEMINI_PRIMARY_CHIEF_THINKING_LEVEL"
+        )
+
+        settings_map: Dict[GeminiClinicalTask, Optional[str]] = {
+            GeminiClinicalTask.ORGAN_SPECIALIST: (
+                _get_override("gemini_organ_specialist_thinking_level", "AEGIS_GEMINI_ORGAN_SPECIALIST_THINKING_LEVEL")
+                or _get_default("gemini_organ_specialist_thinking_level", GeminiClinicalTask.ORGAN_SPECIALIST)
+            ),
+            GeminiClinicalTask.LAB_OCR_STAGE1: (
+                _get_override("gemini_lab_ocr_stage1_thinking_level", "AEGIS_GEMINI_LAB_OCR_STAGE1_THINKING_LEVEL")
+                or _get_default("gemini_lab_ocr_stage1_thinking_level", GeminiClinicalTask.LAB_OCR_STAGE1)
+            ),
+            GeminiClinicalTask.ECG_VISION: (
+                _get_override("gemini_ecg_vision_thinking_level", "AEGIS_GEMINI_ECG_VISION_THINKING_LEVEL")
+                or _get_default("gemini_ecg_vision_thinking_level", GeminiClinicalTask.ECG_VISION)
+            ),
+            GeminiClinicalTask.LAB_RECONCILER: (
+                _get_override("gemini_lab_reconciler_thinking_level", "AEGIS_GEMINI_LAB_RECONCILER_THINKING_LEVEL")
+                or _get_default("gemini_lab_reconciler_thinking_level", GeminiClinicalTask.LAB_RECONCILER)
+            ),
+            GeminiClinicalTask.ANAMNESIS_M1: (
+                _get_override("gemini_anamnesis_m1_thinking_level", "AEGIS_GEMINI_ANAMNESIS_M1_THINKING_LEVEL")
+                or _get_default("gemini_anamnesis_m1_thinking_level", GeminiClinicalTask.ANAMNESIS_M1)
+            ),
+            GeminiClinicalTask.DEPUTY_SYNTHESIS: (
+                deputy_group_ovr
+                or _get_default("gemini_deputy_thinking_level", GeminiClinicalTask.DEPUTY_SYNTHESIS)
+            ),
+            GeminiClinicalTask.PRIMARY_DEPUTY: (
+                _get_override("gemini_primary_deputy_thinking_level", "AEGIS_GEMINI_PRIMARY_DEPUTY_THINKING_LEVEL")
+                or deputy_group_ovr
+                or _get_default("gemini_primary_deputy_thinking_level", GeminiClinicalTask.PRIMARY_DEPUTY)
+            ),
+            GeminiClinicalTask.NEO_DEPUTY: (
+                _get_override("gemini_neo_deputy_thinking_level", "AEGIS_GEMINI_NEO_DEPUTY_THINKING_LEVEL")
+                or deputy_group_ovr
+                or _get_default("gemini_neo_deputy_thinking_level", GeminiClinicalTask.NEO_DEPUTY)
+            ),
+            GeminiClinicalTask.WEEKLY_DEPUTY: (
+                _get_override("gemini_weekly_deputy_thinking_level", "AEGIS_GEMINI_WEEKLY_DEPUTY_THINKING_LEVEL")
+                or deputy_group_ovr
+                or _get_default("gemini_weekly_deputy_thinking_level", GeminiClinicalTask.WEEKLY_DEPUTY)
+            ),
+            GeminiClinicalTask.LAB_REVISION_DEPUTY: (
+                _get_override(
+                    "gemini_lab_revision_deputy_thinking_level", "AEGIS_GEMINI_LAB_REVISION_DEPUTY_THINKING_LEVEL"
+                )
+                or deputy_group_ovr
+                or _get_default("gemini_lab_revision_deputy_thinking_level", GeminiClinicalTask.LAB_REVISION_DEPUTY)
+            ),
+            GeminiClinicalTask.REFERRAL_EXTRACTOR: (
+                _get_override(
+                    "gemini_referral_extractor_thinking_level", "AEGIS_GEMINI_REFERRAL_EXTRACTOR_THINKING_LEVEL"
+                )
+                or _get_default("gemini_referral_extractor_thinking_level", GeminiClinicalTask.REFERRAL_EXTRACTOR)
+            ),
+            GeminiClinicalTask.ATHENA_GREETING: (
+                _get_override("gemini_athena_greeting_thinking_level", "AEGIS_GEMINI_ATHENA_GREETING_THINKING_LEVEL")
+                or _get_default("gemini_athena_greeting_thinking_level", GeminiClinicalTask.ATHENA_GREETING)
+            ),
+            GeminiClinicalTask.ATHENA_CHAT_TURN: (
+                _get_override("gemini_athena_chat_thinking_level", "AEGIS_GEMINI_ATHENA_CHAT_THINKING_LEVEL")
+                or _get_default("gemini_athena_chat_thinking_level", GeminiClinicalTask.ATHENA_CHAT_TURN)
+            ),
+            GeminiClinicalTask.ATHENA_MODE2_ALERT: (
+                _get_override("gemini_athena_mode2_thinking_level", "AEGIS_GEMINI_ATHENA_MODE2_THINKING_LEVEL")
+                or _get_default("gemini_athena_mode2_thinking_level", GeminiClinicalTask.ATHENA_MODE2_ALERT)
+            ),
+            GeminiClinicalTask.ATHENA_WEEKLY_PLAN: (
+                _get_override("gemini_athena_plan_thinking_level", "AEGIS_GEMINI_ATHENA_PLAN_THINKING_LEVEL")
+                or _get_default("gemini_athena_plan_thinking_level", GeminiClinicalTask.ATHENA_WEEKLY_PLAN)
+            ),
+            GeminiClinicalTask.ATHENA_DAILY_JOURNAL: (
+                _get_override("gemini_daily_journal_thinking_level", "AEGIS_GEMINI_DAILY_JOURNAL_THINKING_LEVEL")
+                or _get_default("gemini_daily_journal_thinking_level", GeminiClinicalTask.ATHENA_DAILY_JOURNAL)
+            ),
+            GeminiClinicalTask.WELLNESS_DAILY: (
+                _get_override("gemini_wellness_thinking_level", "AEGIS_GEMINI_WELLNESS_THINKING_LEVEL")
+                or _get_default("gemini_wellness_thinking_level", GeminiClinicalTask.WELLNESS_DAILY)
+            ),
+            GeminiClinicalTask.PRIMARY_CHIEF: (
+                primary_chief_ovr
+                or _get_default("gemini_primary_chief_thinking_level", GeminiClinicalTask.PRIMARY_CHIEF)
+            ),
+            GeminiClinicalTask.NEO_CHIEF: (
+                _get_override("gemini_neo_chief_thinking_level", "AEGIS_GEMINI_NEO_CHIEF_THINKING_LEVEL")
+                or primary_chief_ovr
+                or _get_default("gemini_neo_chief_thinking_level", GeminiClinicalTask.NEO_CHIEF)
+            ),
+            GeminiClinicalTask.LAB_REVISION_CHIEF: (
+                _get_override(
+                    "gemini_lab_revision_chief_thinking_level", "AEGIS_GEMINI_LAB_REVISION_CHIEF_THINKING_LEVEL"
+                )
+                or primary_chief_ovr
+                or _get_default("gemini_lab_revision_chief_thinking_level", GeminiClinicalTask.LAB_REVISION_CHIEF)
+            ),
+            GeminiClinicalTask.WEEKLY_CHIEF: (
+                _get_override("gemini_weekly_chief_thinking_level", "AEGIS_GEMINI_WEEKLY_CHIEF_THINKING_LEVEL")
+                or _get_default("gemini_weekly_chief_thinking_level", GeminiClinicalTask.WEEKLY_CHIEF)
+            ),
+            GeminiClinicalTask.REFERRAL_CHIEF: (
+                _get_override("gemini_referral_chief_thinking_level", "AEGIS_GEMINI_REFERRAL_CHIEF_THINKING_LEVEL")
+                or _get_default("gemini_referral_chief_thinking_level", GeminiClinicalTask.REFERRAL_CHIEF)
+            ),
+        }
+        resolved: Dict[GeminiClinicalTask, str] = {}
+        for task, val in settings_map.items():
+            if isinstance(val, str) and val.strip():
+                resolved[task] = val.strip().lower()
+        if explicit_map:
+            parsed_explicit: Dict[GeminiClinicalTask, str] = {}
+            for k, v in explicit_map.items():
+                if isinstance(v, str) and v.strip():
+                    task_enum = k if isinstance(k, GeminiClinicalTask) else GeminiClinicalTask(str(k).strip())
+                    parsed_explicit[task_enum] = v.strip().lower()
+            if GeminiClinicalTask.DEPUTY_SYNTHESIS in parsed_explicit:
+                dep_val = parsed_explicit[GeminiClinicalTask.DEPUTY_SYNTHESIS]
+                for dep_task in _DEPUTY_CLINICAL_TASKS:
+                    if dep_task not in parsed_explicit:
+                        resolved[dep_task] = dep_val
+            resolved.update(parsed_explicit)
+        return resolved
+
+    @classmethod
+    def from_c5_candidate_matrix(
+        cls,
+        *,
+        referral_chief_model: str = "gemini-4-argon",
+        **kwargs: Any,
+    ) -> "GeminiGateway":
+        """
+        Builds a GeminiGateway configured with the full C5 Candidate Matrix and per-task thinking levels.
+        Allows switching Referral Doctor Document Chief between 'gemini-4-argon' and 'gemini-4-carbon'.
+        """
+        if referral_chief_model not in ("gemini-4-argon", "gemini-4-carbon"):
+            raise GeminiValidationError(
+                f"referral_chief_model must be 'gemini-4-argon' or 'gemini-4-carbon', got '{referral_chief_model}'."
+            )
+        task_models = {task: model for task, (model, _) in C5_CANDIDATE_ROUTING_MATRIX.items()}
+        task_models[GeminiClinicalTask.REFERRAL_CHIEF] = referral_chief_model
+        task_thinking = {task: level for task, (_, level) in C5_CANDIDATE_ROUTING_MATRIX.items()}
+        return cls(
+            flash_lite_model="gemini-3.5-flash-lite",
+            flash_model="gemini-4-hydrogen",
+            pro_model="gemini-4-carbon",
+            vision_model="gemini-4-hydrogen",
+            task_models=task_models,
+            task_thinking_levels=task_thinking,
+            **kwargs,
+        )
+
+    @staticmethod
+    def infer_clinical_task(
+        *,
+        model: GeminiModelRole | str,
+        schema_name: Optional[str] = None,
+        stage: Optional[str] = None,
+        prompt: Optional[str] = None,
+        system_instruction: Optional[str] = None,
+        contents: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[GeminiClinicalTask]:
+        """
+        Deterministically maps a GeminiGateway request to its GeminiClinicalTask
+        based on Pydantic response schema, audit stage, or Athena turn context.
+        """
+        sname = (schema_name or "").strip()
+        stg = (stage or "").strip().lower()
+
+        if sname in ("SystemAgentOutput", "NeoSystemAgentOutput"):
+            return GeminiClinicalTask.ORGAN_SPECIALIST
+        if sname == "VisionOcrPageExtraction":
+            return GeminiClinicalTask.LAB_OCR_STAGE1
+        if sname == "VisionEcgModelOutput" or stg == "preparatory_vision_ecg":
+            return GeminiClinicalTask.ECG_VISION
+        if sname in ("VisionOcrReconciliationOutput", "VisionOcrBatchReconciliationOutput"):
+            return GeminiClinicalTask.LAB_RECONCILER
+        if sname == "AnamnesisModelOutput" or stg == "preparatory_anamnesis_m1":
+            return GeminiClinicalTask.ANAMNESIS_M1
+        if sname == "FlashMasterOutput":
+            return GeminiClinicalTask.PRIMARY_DEPUTY
+        if sname == "NeoFlashMasterOutput":
+            return GeminiClinicalTask.NEO_DEPUTY
+        if sname == "WeeklyFlashMasterOutput":
+            return GeminiClinicalTask.WEEKLY_DEPUTY
+        if sname in ("LabRevisionFlashMasterOutput", "BackgroundLabRevisionDeputyOutput"):
+            return GeminiClinicalTask.LAB_REVISION_DEPUTY
+        if sname == "ReferralClinicalHistoryExtraction":
+            return GeminiClinicalTask.REFERRAL_EXTRACTOR
+        if sname == "AthenaWeeklyPlanRecord":
+            return GeminiClinicalTask.ATHENA_WEEKLY_PLAN
+        if sname in ("AthenaWeeklyWrapupOutput", "AthenaReferralReminderOutput"):
+            return GeminiClinicalTask.ATHENA_GREETING
+        if sname == "AthenaDailyAssessmentModelOutput":
+            return GeminiClinicalTask.ATHENA_DAILY_JOURNAL
+        if sname == "WellnessModelOutput":
+            return GeminiClinicalTask.WELLNESS_DAILY
+        if sname == "NeoProMasterOutput":
+            return GeminiClinicalTask.NEO_CHIEF
+        if sname == "BackgroundLabRevisionChiefOutput":
+            return GeminiClinicalTask.LAB_REVISION_CHIEF
+        if sname == "ProMasterOutput":
+            if "lab_revision" in stg or (prompt and "DETERMINISTIC LABORATORY DIFF" in prompt):
+                return GeminiClinicalTask.LAB_REVISION_CHIEF
+            return GeminiClinicalTask.PRIMARY_CHIEF
+        if sname == "WeeklyProMasterOutput":
+            return GeminiClinicalTask.WEEKLY_CHIEF
+        if sname == "ReferralDoctorDocumentOutput":
+            return GeminiClinicalTask.REFERRAL_CHIEF
+
+        # Fallback inference for text/plain Athena chat turns when explicit clinical_task is not passed.
+        # Inspects only the current turn prompt (never static system_instruction or arbitrary user message text).
+        turn_text = prompt or ""
+        if not turn_text and contents:
+            last_turn = contents[-1]
+            if isinstance(last_turn, dict):
+                for p in last_turn.get("parts") or []:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        turn_text += "\n" + p["text"]
+        upper_turn = turn_text.upper()
+        # Strip quoted patient message lines (`User replied: "..."` / `User sent ...: "..."`)
+        # so arbitrary patient words like "Mode 2" or "vitals alert" never spoof clinical task routing.
+        lines_without_patient_quote = [
+            ln
+            for ln in upper_turn.splitlines()
+            if not (
+                ln.strip().startswith("USER REPLIED")
+                or ln.strip().startswith("USER SENT AN OUT-OF-TURN")
+                or ln.strip().startswith("- PATIENT'S CURRENT")
+            )
+        ]
+        server_turn_directives = "\n".join(lines_without_patient_quote)
+        if (
+            "YOUR INSTRUCTION (MODE 2" in server_turn_directives
+            or "MODE 2 OPERATIONAL VITALS UPDATE" in server_turn_directives
+            or "MODE 2 VITALS ALERT" in server_turn_directives
+            or "HEART RATE SPIKE DETECTED" in server_turn_directives
+            or "WEARABLE BIOMETRIC ALERT" in server_turn_directives
+            or "WEARABLE BIOMETRIC EVENT" in server_turn_directives
+            or "SERVICE PULSE: VITALS ALERT" in server_turn_directives
+        ):
+            return GeminiClinicalTask.ATHENA_MODE2_ALERT
+        if (
+            "INITIAL INTRODUCTION (T0)" in server_turn_directives
+            or "NEO REASSESSMENT INTRODUCTION (T0)" in server_turn_directives
+            or "FIRST PLANNED QUESTION" in server_turn_directives
+            or "A NEW DAY HAS COME (ROUTINE MODE)" in server_turn_directives
+            or "ALL WEEKLY OBSERVATION GOALS COMPLETED" in server_turn_directives
+        ):
+            return GeminiClinicalTask.ATHENA_GREETING
+        upper_all = upper_turn + "\n" + (system_instruction or "").upper()
+        if "[CLINICAL_REPORT]" in upper_all or "[GOAL_PROGRESSION]" in upper_all or "ATHENA" in upper_all:
+            return GeminiClinicalTask.ATHENA_CHAT_TURN
+        return None
+
+    @staticmethod
+    def build_thinking_config(
+        resolved_model: str,
+        thinking_level: Optional[GeminiThinkingLevel | str],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Validates and builds `generationConfig.thinkingConfig` (`{"thinkingLevel": ...}`)
+        for Gemini 3.5 and Gemini 4 models. Never sends deprecated `thinkingBudget` to Gemini 4.
+        """
+        if thinking_level is None:
+            return None
+        clean_level = (
+            thinking_level.value
+            if isinstance(thinking_level, GeminiThinkingLevel)
+            else str(thinking_level).strip().lower()
+        )
+        if not clean_level:
+            return None
+        try:
+            level_enum = GeminiThinkingLevel(clean_level)
+        except ValueError as exc:
+            raise GeminiValidationError(
+                f"Unsupported thinking_level '{thinking_level}'. "
+                f"Allowed values: {[e.value for e in GeminiThinkingLevel]}."
+            ) from exc
+
+        supported = MODEL_SUPPORTED_THINKING_LEVELS.get(resolved_model)
+        if supported is not None and level_enum.value not in supported:
+            raise GeminiValidationError(
+                f"Model '{resolved_model}' does not support thinking_level='{level_enum.value}'. "
+                f"Supported levels for '{resolved_model}': {list(supported)}."
+            )
+        return {"thinkingLevel": level_enum.value.upper()}
+
+    def resolve_clinical_routing(
+        self,
+        model_or_role: GeminiModelRole | str,
+        *,
+        task: Optional[GeminiClinicalTask | str] = None,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        thinking_level: Optional[GeminiThinkingLevel | str] = None,
+        schema_name: Optional[str] = None,
+        stage: Optional[str] = None,
+        prompt: Optional[str] = None,
+        system_instruction: Optional[str] = None,
+        contents: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[Optional[GeminiClinicalTask], str, Optional[str]]:
+        """
+        Resolves `(clinical_task, target_model_id, target_thinking_level)` for a request:
+        - Explicit `clinical_task` (or `task`) is authoritative when provided.
+        - Explicit non-role model string takes precedence over task/role defaults.
+        - Task-specific model override in `self.task_models` takes precedence over base `GeminiModelRole`.
+        - For the 4 Deputy tasks (`PRIMARY_DEPUTY`, `NEO_DEPUTY`, `WEEKLY_DEPUTY`, `LAB_REVISION_DEPUTY`),
+          falls back to `GeminiClinicalTask.DEPUTY_SYNTHESIS` if present in `self.task_models`.
+          (`REFERRAL_EXTRACTOR` never falls back to `DEPUTY_SYNTHESIS`).
+        - Explicit `thinking_level` takes precedence over `self.task_thinking_levels`.
+        """
+        effective_task_arg = clinical_task if clinical_task is not None else task
+        resolved_task: Optional[GeminiClinicalTask] = None
+        if effective_task_arg is not None:
+            resolved_task = (
+                effective_task_arg
+                if isinstance(effective_task_arg, GeminiClinicalTask)
+                else GeminiClinicalTask(str(effective_task_arg).strip())
+            )
+        else:
+            resolved_task = self.infer_clinical_task(
+                model=model_or_role,
+                schema_name=schema_name,
+                stage=stage,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                contents=contents,
+            )
+
+        is_role = isinstance(model_or_role, GeminiModelRole)
+        if not is_role and isinstance(model_or_role, str):
+            try:
+                GeminiModelRole(model_or_role.strip())
+                is_role = True
+            except ValueError:
+                is_role = False
+
+        if is_role and resolved_task is not None:
+            if resolved_task in self.task_models:
+                target_model = self.task_models[resolved_task]
+            elif (
+                resolved_task in _DEPUTY_CLINICAL_TASKS
+                and GeminiClinicalTask.DEPUTY_SYNTHESIS in self.task_models
+            ):
+                target_model = self.task_models[GeminiClinicalTask.DEPUTY_SYNTHESIS]
+            else:
+                target_model = self.resolve_model_name(model_or_role)
+        else:
+            target_model = self.resolve_model_name(model_or_role)
+
+        eff_thinking: Optional[str] = None
+        if thinking_level is not None:
+            eff_thinking = (
+                thinking_level.value
+                if isinstance(thinking_level, GeminiThinkingLevel)
+                else str(thinking_level).strip().lower()
+            )
+        elif resolved_task is not None:
+            if resolved_task in self.task_thinking_levels:
+                eff_thinking = self.task_thinking_levels[resolved_task]
+            elif (
+                resolved_task in _DEPUTY_CLINICAL_TASKS
+                and GeminiClinicalTask.DEPUTY_SYNTHESIS in self.task_thinking_levels
+            ):
+                eff_thinking = self.task_thinking_levels[GeminiClinicalTask.DEPUTY_SYNTHESIS]
+
+        return resolved_task, target_model, eff_thinking
+
+    def get_effective_task_model(
+        self,
+        model_or_role: GeminiModelRole | str,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        *,
+        schema_name: Optional[str] = None,
+    ) -> str:
+        """
+        Returns the effective model ID used for `clinical_task` (or `schema_name`),
+        preferring the per-coroutine ContextVar record of the exact model ID sent over HTTP
+        (isolated from concurrent tasks sharing this gateway), then `self.last_resolved_models_by_task`,
+        and falling back to `resolve_clinical_routing()`.
+        """
+        resolved_task, routed_model, _ = self.resolve_clinical_routing(
+            model_or_role,
+            clinical_task=clinical_task,
+            schema_name=schema_name,
+        )
+        if resolved_task is not None:
+            ctx_map = _CTX_LAST_RESOLVED_MODELS_BY_TASK.get()
+            if ctx_map is not None and resolved_task in ctx_map:
+                return ctx_map[resolved_task]
+            if resolved_task in self.last_resolved_models_by_task:
+                return self.last_resolved_models_by_task[resolved_task]
+        return routed_model
 
     def _require_api_key(self) -> str:
         key = (self._api_key or "").strip()
@@ -336,7 +1104,13 @@ class GeminiGateway:
 
         text_chunks: list[str] = []
         for part in parts:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
+            if not isinstance(part, dict):
+                continue
+            # Skip internal reasoning/thought summary parts (`{"thought": True, "text": "..."}`)
+            # so thinking models never pollute structured JSON or patient-facing text.
+            if part.get("thought") is True:
+                continue
+            if isinstance(part.get("text"), str):
                 text_chunks.append(part["text"])
 
         combined = "".join(text_chunks).strip()
@@ -356,6 +1130,10 @@ class GeminiGateway:
         audit_context: Optional[AuditContext] = None,
         call_id: Optional[str] = None,
         _skip_audit_record: bool = False,
+        task: Optional[GeminiClinicalTask | str] = None,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        thinking_level: Optional[GeminiThinkingLevel | str] = None,
+        _schema_name: Optional[str] = None,
     ) -> str:
         """
         Executes a call to Gemini generateContent endpoint with bounded retries on transient 429/503/timeout.
@@ -389,15 +1167,31 @@ class GeminiGateway:
                 }
             ]
 
-        resolved_model = self.resolve_model_name(model)
+        active_ctx = audit_context or get_current_audit_context()
+        resolved_task, resolved_model, resolved_thinking = self.resolve_clinical_routing(
+            model,
+            task=task,
+            clinical_task=clinical_task,
+            thinking_level=thinking_level,
+            schema_name=_schema_name,
+            stage=active_ctx.stage if active_ctx else None,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            contents=request_contents,
+        )
+        thinking_cfg = self.build_thinking_config(resolved_model, resolved_thinking)
         url = f"{self.base_url}/models/{resolved_model}:generateContent"
+
+        gen_config: Dict[str, Any] = {
+            "responseMimeType": response_mime_type,
+            "maxOutputTokens": max_output_tokens,
+        }
+        if thinking_cfg is not None:
+            gen_config["thinkingConfig"] = thinking_cfg
 
         request_body: Dict[str, Any] = {
             "contents": request_contents,
-            "generationConfig": {
-                "responseMimeType": response_mime_type,
-                "maxOutputTokens": max_output_tokens,
-            },
+            "generationConfig": gen_config,
         }
         if system_instruction and system_instruction.strip():
             request_body["systemInstruction"] = {
@@ -458,6 +1252,7 @@ class GeminiGateway:
                             attempt=attempt,
                             total_attempts=self.max_retries,
                             diagnostic_log=f"Exhausted retries: {last_transient_error}",
+                            clinical_task=resolved_task,
                         )
                     raise last_transient_error from net_err
 
@@ -497,6 +1292,7 @@ class GeminiGateway:
                             attempt=attempt,
                             total_attempts=self.max_retries,
                             diagnostic_log=f"HTTP {response.status_code}: {classified_err}",
+                            clinical_task=resolved_task,
                         )
                     raise classified_err
 
@@ -521,12 +1317,21 @@ class GeminiGateway:
                             latency_ms=latency_ms,
                             attempt=attempt,
                             total_attempts=self.max_retries,
+                            clinical_task=resolved_task,
                         )
                     raise GeminiValidationError(
                         "Gemini API HTTP 200 response was not valid JSON."
                     ) from json_err
 
                 raw_text = self._extract_text_from_response_payload(payload)
+                self.last_resolved_model = resolved_model
+                if resolved_task is not None:
+                    self.last_resolved_models_by_task[resolved_task] = resolved_model
+                    self.last_call_ids_by_task[resolved_task] = call_id
+                    prev_ctx_map = _CTX_LAST_RESOLVED_MODELS_BY_TASK.get()
+                    new_ctx_map = dict(prev_ctx_map) if prev_ctx_map is not None else {}
+                    new_ctx_map[resolved_task] = resolved_model
+                    _CTX_LAST_RESOLVED_MODELS_BY_TASK.set(new_ctx_map)
                 latency_ms = (time.perf_counter() - start_time) * 1000.0
                 ctx = audit_context or get_current_audit_context()
 
@@ -538,9 +1343,13 @@ class GeminiGateway:
                 if usage_metadata:
                     p_tok = usage_metadata.get("promptTokenCount", 0)
                     c_tok = usage_metadata.get("candidatesTokenCount", 0)
+                    th_tok = usage_metadata.get("thoughtsTokenCount", 0)
                     tot_tok = usage_metadata.get("totalTokenCount", 0)
                     cached_tok = usage_metadata.get("cachedContentTokenCount", 0)
-                    diagnostic_info = f"[USAGE] prompt={p_tok}, candidates={c_tok}, total={tot_tok}, cached={cached_tok}, finish_reason={finish_reason}"
+                    diagnostic_info = (
+                        f"[USAGE] prompt={p_tok}, candidates={c_tok}, thoughts={th_tok}, "
+                        f"total={tot_tok}, cached={cached_tok}, finish_reason={finish_reason}"
+                    )
                     self._last_diagnostic_info = diagnostic_info
                     if not hasattr(self, "usage_records") or self.usage_records is None:
                         self.usage_records = []
@@ -548,8 +1357,11 @@ class GeminiGateway:
                         "call_id": call_id,
                         "model_role": model.value if isinstance(model, GeminiModelRole) else str(model),
                         "model_name": resolved_model,
+                        "task_key": resolved_task.value if resolved_task is not None else None,
+                        "thinking_level": resolved_thinking,
                         "prompt_tokens": p_tok,
                         "candidates_tokens": c_tok,
+                        "thoughts_tokens": th_tok,
                         "cached_tokens": cached_tok,
                         "total_tokens": tot_tok,
                         "finish_reason": finish_reason,
@@ -583,6 +1395,7 @@ class GeminiGateway:
                         attempt=attempt,
                         total_attempts=self.max_retries,
                         diagnostic_log=diagnostic_info,
+                        clinical_task=resolved_task,
                     )
                 return raw_text
 
@@ -607,6 +1420,7 @@ class GeminiGateway:
                 latency_ms=latency_ms,
                 attempt=self.max_retries,
                 total_attempts=self.max_retries,
+                clinical_task=resolved_task,
             )
         raise final_err
 
@@ -619,8 +1433,13 @@ class GeminiGateway:
         inline_images: Optional[List[Dict[str, str]]] = None,
         audit_context: Optional[AuditContext] = None,
         _skip_audit_record: bool = False,
+        task: Optional[GeminiClinicalTask | str] = None,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        thinking_level: Optional[GeminiThinkingLevel | str] = None,
+        _schema_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generates content and parses the response into a validated Python dictionary."""
+        eff_task = clinical_task if clinical_task is not None else task
         if not self.is_audit_enabled() or _skip_audit_record:
             raw_text = await self.generate_raw_text(
                 prompt=prompt,
@@ -631,6 +1450,10 @@ class GeminiGateway:
                 inline_images=inline_images,
                 audit_context=audit_context,
                 _skip_audit_record=True,
+                task=eff_task,
+                clinical_task=clinical_task,
+                thinking_level=thinking_level,
+                _schema_name=_schema_name,
             )
             return self.parse_json_object(raw_text)
 
@@ -650,6 +1473,10 @@ class GeminiGateway:
                 audit_context=audit_context,
                 call_id=call_id,
                 _skip_audit_record=True,
+                task=eff_task,
+                clinical_task=clinical_task,
+                thinking_level=thinking_level,
+                _schema_name=_schema_name,
             )
         except Exception as net_err:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
@@ -668,6 +1495,7 @@ class GeminiGateway:
                 validation_error=str(net_err),
                 latency_ms=latency_ms,
                 total_attempts=self.max_retries,
+                clinical_task=eff_task,
             )
             raise
 
@@ -689,6 +1517,7 @@ class GeminiGateway:
                 schema_name=None,
                 validation_error=str(json_err),
                 latency_ms=latency_ms,
+                clinical_task=eff_task,
             )
             raise json_err
 
@@ -707,6 +1536,7 @@ class GeminiGateway:
             validation_error=None,
             latency_ms=latency_ms,
             diagnostic_log=getattr(self, "_last_diagnostic_info", None),
+            clinical_task=eff_task,
         )
         return parsed
 
@@ -719,12 +1549,17 @@ class GeminiGateway:
         max_output_tokens: int = 16384,
         inline_images: Optional[List[Dict[str, str]]] = None,
         audit_context: Optional[AuditContext] = None,
+        task: Optional[GeminiClinicalTask | str] = None,
+        clinical_task: Optional[GeminiClinicalTask | str] = None,
+        thinking_level: Optional[GeminiThinkingLevel | str] = None,
     ) -> T:
         """
         Generates content, parses JSON strictly, and validates against a Pydantic BaseModel schema.
         Raises GeminiValidationError if the response does not conform to response_schema.
         Preserves raw text and schema validation errors for clinical auditability.
         """
+        eff_task = clinical_task if clinical_task is not None else task
+        schema_name = getattr(response_schema, "__name__", str(response_schema))
         if not self.is_audit_enabled():
             parsed_dict = await self.generate_json(
                 prompt=prompt,
@@ -733,6 +1568,10 @@ class GeminiGateway:
                 max_output_tokens=max_output_tokens,
                 inline_images=inline_images,
                 _skip_audit_record=True,
+                task=eff_task,
+                clinical_task=clinical_task,
+                thinking_level=thinking_level,
+                _schema_name=schema_name,
             )
             try:
                 return response_schema.model_validate(parsed_dict)
@@ -757,6 +1596,10 @@ class GeminiGateway:
                 audit_context=audit_context,
                 call_id=call_id,
                 _skip_audit_record=True,
+                task=eff_task,
+                clinical_task=clinical_task,
+                thinking_level=thinking_level,
+                _schema_name=schema_name,
             )
         except Exception as net_err:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
@@ -775,6 +1618,7 @@ class GeminiGateway:
                 validation_error=str(net_err),
                 latency_ms=latency_ms,
                 total_attempts=self.max_retries,
+                clinical_task=eff_task,
             )
             raise
 
@@ -796,6 +1640,7 @@ class GeminiGateway:
                 schema_name=response_schema.__name__,
                 validation_error=str(json_err),
                 latency_ms=latency_ms,
+                clinical_task=eff_task,
             )
             raise json_err
 
@@ -819,6 +1664,7 @@ class GeminiGateway:
                 schema_name=response_schema.__name__,
                 validation_error=val_msg,
                 latency_ms=latency_ms,
+                clinical_task=eff_task,
             )
             raise GeminiValidationError(val_msg) from val_err
 
@@ -837,6 +1683,7 @@ class GeminiGateway:
             validation_error=None,
             latency_ms=latency_ms,
             diagnostic_log=getattr(self, "_last_diagnostic_info", None),
+            clinical_task=eff_task,
         )
         return validated
 
@@ -878,3 +1725,45 @@ class GeminiGateway:
             response_schema=NeoProMasterOutput,
             model=GeminiModelRole.PRO,
         )
+
+
+def resolve_gateway_report_model(
+    gateway: Any,
+    role: GeminiModelRole | str,
+    clinical_task: Optional[GeminiClinicalTask | str] = None,
+    *,
+    schema_name: Optional[str] = None,
+) -> str:
+    """
+    Unified helper for resolving the exact model ID to store in `ModelReport.model`.
+    - For `GeminiGateway`, returns `get_effective_task_model(...)` (which prefers the exact
+      model ID sent over HTTP for `clinical_task`, or the task-routed model ID).
+    - Safely supports duck-typed test gateways that only define `resolve_model_name(...)`
+      or `.flash_model` / `.pro_model` / `.flash_lite_model` / `.vision_model`.
+    """
+    if hasattr(gateway, "get_effective_task_model") and callable(gateway.get_effective_task_model):
+        return gateway.get_effective_task_model(
+            role,
+            clinical_task=clinical_task,
+            schema_name=schema_name,
+        )
+    if hasattr(gateway, "resolve_clinical_routing") and callable(gateway.resolve_clinical_routing):
+        _, target_model, _ = gateway.resolve_clinical_routing(
+            role,
+            clinical_task=clinical_task,
+            schema_name=schema_name,
+        )
+        return target_model
+    if hasattr(gateway, "resolve_model_name") and callable(gateway.resolve_model_name):
+        return gateway.resolve_model_name(role)
+
+    role_enum = role if isinstance(role, GeminiModelRole) else GeminiModelRole(str(role).strip())
+    if role_enum == GeminiModelRole.FLASH_LITE:
+        return getattr(gateway, "flash_lite_model", settings.gemini_flash_lite_model)
+    if role_enum == GeminiModelRole.FLASH:
+        return getattr(gateway, "flash_model", settings.gemini_flash_model)
+    if role_enum == GeminiModelRole.PRO:
+        return getattr(gateway, "pro_model", settings.gemini_pro_model)
+    if role_enum == GeminiModelRole.VISION:
+        return getattr(gateway, "vision_model", getattr(settings, "gemini_vision_model", "gemini-3.8-flash"))
+    return str(role)

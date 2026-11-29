@@ -190,6 +190,189 @@ class Settings(BaseSettings):
         default="gemini-3.8-flash",
         alias="AEGIS_GEMINI_VISION_MODEL",
     )
+    # C5.3-C Clinical Role & Task-Specific Model Defaults
+    # Base GeminiModelRole defaults above (flash_lite, flash, pro, vision) remain unchanged.
+    gemini_organ_specialist_model: Optional[str] = Field(
+        default="gemini-3.5-flash-lite",
+        alias="AEGIS_GEMINI_ORGAN_SPECIALIST_MODEL",
+    )
+    gemini_lab_ocr_stage1_model: Optional[str] = Field(
+        default="gemini-3.5-flash-lite",
+        alias="AEGIS_GEMINI_LAB_OCR_STAGE1_MODEL",
+    )
+    gemini_ecg_vision_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ECG_VISION_MODEL",
+    )
+    gemini_lab_reconciler_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_LAB_RECONCILER_MODEL",
+    )
+    gemini_anamnesis_m1_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ANAMNESIS_M1_MODEL",
+    )
+    gemini_deputy_model: Optional[str] = Field(
+        default="gemini-4-neon",
+        alias="AEGIS_GEMINI_DEPUTY_MODEL",
+    )
+    gemini_primary_deputy_model: Optional[str] = Field(
+        default="gemini-4-neon",
+        alias="AEGIS_GEMINI_PRIMARY_DEPUTY_MODEL",
+    )
+    gemini_neo_deputy_model: Optional[str] = Field(
+        default="gemini-4-neon",
+        alias="AEGIS_GEMINI_NEO_DEPUTY_MODEL",
+    )
+    gemini_weekly_deputy_model: Optional[str] = Field(
+        default="gemini-4-neon",
+        alias="AEGIS_GEMINI_WEEKLY_DEPUTY_MODEL",
+    )
+    gemini_lab_revision_deputy_model: Optional[str] = Field(
+        default="gemini-4-neon",
+        alias="AEGIS_GEMINI_LAB_REVISION_DEPUTY_MODEL",
+    )
+    gemini_referral_extractor_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_REFERRAL_EXTRACTOR_MODEL",
+    )
+    gemini_athena_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ATHENA_MODEL",
+    )
+    gemini_athena_greeting_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ATHENA_GREETING_MODEL",
+    )
+    gemini_athena_chat_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ATHENA_CHAT_MODEL",
+    )
+    gemini_athena_mode2_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ATHENA_MODE2_MODEL",
+    )
+    gemini_athena_plan_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_ATHENA_PLAN_MODEL",
+    )
+    gemini_daily_journal_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_DAILY_JOURNAL_MODEL",
+    )
+    gemini_wellness_model: Optional[str] = Field(
+        default="gemini-4-hydrogen",
+        alias="AEGIS_GEMINI_WELLNESS_MODEL",
+    )
+    gemini_primary_chief_model: Optional[str] = Field(
+        default="gemini-4-argon",
+        alias="AEGIS_GEMINI_PRIMARY_CHIEF_MODEL",
+    )
+    gemini_neo_chief_model: Optional[str] = Field(
+        default="gemini-4-argon",
+        alias="AEGIS_GEMINI_NEO_CHIEF_MODEL",
+    )
+    gemini_lab_revision_chief_model: Optional[str] = Field(
+        default="gemini-4-argon",
+        alias="AEGIS_GEMINI_LAB_REVISION_CHIEF_MODEL",
+    )
+    gemini_weekly_chief_model: Optional[str] = Field(
+        default="gemini-4-argon",
+        alias="AEGIS_GEMINI_WEEKLY_CHIEF_MODEL",
+    )
+    gemini_referral_chief_model: Optional[str] = Field(
+        default="gemini-4-argon",
+        alias="AEGIS_GEMINI_REFERRAL_CHIEF_MODEL",
+    )
+    # C5.3-D Approved Per-Task Thinking Levels
+    gemini_organ_specialist_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_ORGAN_SPECIALIST_THINKING_LEVEL",
+    )
+    gemini_lab_ocr_stage1_thinking_level: Optional[str] = Field(
+        default="minimal",
+        alias="AEGIS_GEMINI_LAB_OCR_STAGE1_THINKING_LEVEL",
+    )
+    gemini_ecg_vision_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_ECG_VISION_THINKING_LEVEL",
+    )
+    gemini_lab_reconciler_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_LAB_RECONCILER_THINKING_LEVEL",
+    )
+    gemini_anamnesis_m1_thinking_level: Optional[str] = Field(
+        default="low",
+        alias="AEGIS_GEMINI_ANAMNESIS_M1_THINKING_LEVEL",
+    )
+    gemini_deputy_thinking_level: Optional[str] = Field(
+        default=None,
+        alias="AEGIS_GEMINI_DEPUTY_THINKING_LEVEL",
+    )
+    gemini_primary_deputy_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_PRIMARY_DEPUTY_THINKING_LEVEL",
+    )
+    gemini_neo_deputy_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_NEO_DEPUTY_THINKING_LEVEL",
+    )
+    gemini_weekly_deputy_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_WEEKLY_DEPUTY_THINKING_LEVEL",
+    )
+    gemini_lab_revision_deputy_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_LAB_REVISION_DEPUTY_THINKING_LEVEL",
+    )
+    gemini_referral_extractor_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_REFERRAL_EXTRACTOR_THINKING_LEVEL",
+    )
+    gemini_athena_greeting_thinking_level: Optional[str] = Field(
+        default="low",
+        alias="AEGIS_GEMINI_ATHENA_GREETING_THINKING_LEVEL",
+    )
+    gemini_athena_chat_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_ATHENA_CHAT_THINKING_LEVEL",
+    )
+    gemini_athena_mode2_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_ATHENA_MODE2_THINKING_LEVEL",
+    )
+    gemini_athena_plan_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_ATHENA_PLAN_THINKING_LEVEL",
+    )
+    gemini_daily_journal_thinking_level: Optional[str] = Field(
+        default="medium",
+        alias="AEGIS_GEMINI_DAILY_JOURNAL_THINKING_LEVEL",
+    )
+    gemini_wellness_thinking_level: Optional[str] = Field(
+        default="low",
+        alias="AEGIS_GEMINI_WELLNESS_THINKING_LEVEL",
+    )
+    gemini_primary_chief_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_PRIMARY_CHIEF_THINKING_LEVEL",
+    )
+    gemini_neo_chief_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_NEO_CHIEF_THINKING_LEVEL",
+    )
+    gemini_lab_revision_chief_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_LAB_REVISION_CHIEF_THINKING_LEVEL",
+    )
+    gemini_weekly_chief_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_WEEKLY_CHIEF_THINKING_LEVEL",
+    )
+    gemini_referral_chief_thinking_level: Optional[str] = Field(
+        default="high",
+        alias="AEGIS_GEMINI_REFERRAL_CHIEF_THINKING_LEVEL",
+    )
     # Laboratory Vision OCR v2 Cascade Configuration (Gemini 3.5 Flash-Lite + Gemini 3.8 Flash)
     lab_ocr_max_batch_size: int = Field(
         default=6,

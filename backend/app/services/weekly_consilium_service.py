@@ -32,6 +32,16 @@ from app.schemas.consilium import (
     WeeklySprintLifecycleState,
     validate_no_guaranteed_unchanged_claim,
 )
+from app.schemas.chat import (
+    AthenaChatThreadRecord,
+    AthenaChatThreadStatus,
+    AthenaChatThreadType,
+    AthenaHierarchyCategory,
+    AthenaHierarchyCategoryNode,
+    AthenaHierarchyRecordRef,
+    AthenaHierarchyTreeResponse,
+    AthenaHierarchyWeekNode,
+)
 from app.schemas.privacy import PrivacyLevel
 from app.schemas.reports import ClientModelReportResponse
 from app.services.consilium_prompts import (
@@ -40,7 +50,12 @@ from app.services.consilium_prompts import (
     build_athena_system_prompt,
     build_athena_referral_context_block,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.audit_trail_service import (
     AuditContext,
     set_current_audit_context,
@@ -68,6 +83,7 @@ class ConsiliumCycleInactiveError(ConsiliumError):
 
 ATHENA_CLINICAL_LOG_REPORT_TYPE = "athena_clinical_log"
 ATHENA_CHAT_HISTORY_REPORT_TYPE = "athena_chat_history"
+ATHENA_CHAT_THREADS_REPORT_TYPE = "athena_chat_threads"
 ATHENA_ACTIVE_STRATEGY_REPORT_TYPE = "athena_active_strategy"
 WEEKLY_DEPUTY_INTERNAL_REPORT_TYPE = "weekly_deputy_internal"
 WEEKLY_CHIEF_INTERNAL_REPORT_TYPE = "weekly_chief_physician_internal"
@@ -87,6 +103,18 @@ WEEKLY_SPRINT_HOURS: int = 168
 
 class ConsiliumSprintConflictError(ConsiliumConcurrencyConflictError):
     pass
+
+
+class AthenaChatArchivedError(ConsiliumError):
+    """
+    Raised when attempting to append a new message to an Athena chat thread
+    whose status is ARCHIVED_READ_ONLY.
+    """
+    def __init__(self, message: str, *, cycle_id: str, chat_id: str):
+        super().__init__(message)
+        self.cycle_id = cycle_id
+        self.chat_id = chat_id
+        self.status_code = 409
 
 
 class WeeklyConsiliumService:
@@ -576,7 +604,11 @@ class WeeklyConsiliumService:
             return self.report_repo.create_next_version(
                 cycle_id=cycle_id,
                 sprint_id=sprint_id,
-                model=self.gateway.flash_model,
+                model=resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.FLASH,
+                    GeminiClinicalTask.ATHENA_GREETING,
+                ),
                 report_type=ATHENA_SCHEDULE_ANCHOR_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
                 content={
@@ -1080,7 +1112,11 @@ class WeeklyConsiliumService:
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=latest.sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.WEEKLY_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated,
@@ -1227,7 +1263,11 @@ class WeeklyConsiliumService:
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=latest.sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.WEEKLY_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated,
@@ -1286,7 +1326,11 @@ class WeeklyConsiliumService:
         self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=latest.sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.WEEKLY_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated,
@@ -1327,7 +1371,11 @@ class WeeklyConsiliumService:
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=latest.sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.WEEKLY_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated,
@@ -1517,7 +1565,11 @@ class WeeklyConsiliumService:
             return self.report_repo.create_next_version(
                 cycle_id=cycle_id,
                 sprint_id=sprint_id,
-                model=self.gateway.pro_model,
+                model=resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.PRO,
+                    GeminiClinicalTask.WEEKLY_CHIEF,
+                ),
                 report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
                 content=updated_content,
@@ -1576,7 +1628,11 @@ class WeeklyConsiliumService:
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.WEEKLY_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=new_content,
@@ -1678,6 +1734,17 @@ class WeeklyConsiliumService:
         sprint_id: Optional[str] = None,
         event_type: Optional[str] = None,
         as_of: Optional[datetime] = None,
+        model_id: Optional[str] = None,
+        user_message_id: Optional[str] = None,
+        curator_message_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        chat_type: Optional[str] = None,
+        week_number: Optional[int] = None,
+        calendar_day: Optional[int] = None,
+        goal_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+        episode_id: Optional[str] = None,
+        audit_call_id: Optional[str] = None,
         commit: bool = True,
     ) -> ModelReport:
         """
@@ -1705,6 +1772,28 @@ class WeeklyConsiliumService:
         payload["sprint_id"] = resolved_sprint_id
         if event_type:
             payload["event_type"] = event_type
+        if user_message_id:
+            payload["user_message_id"] = user_message_id
+        if curator_message_id:
+            payload["curator_message_id"] = curator_message_id
+        if chat_id:
+            payload["chat_id"] = chat_id
+        if chat_type:
+            payload["chat_type"] = chat_type
+        if week_number is not None:
+            payload["week_number"] = int(week_number)
+        if calendar_day is not None:
+            payload["calendar_day"] = int(calendar_day)
+            if not payload.get("sprint_day"):
+                payload["sprint_day"] = int(calendar_day)
+        if goal_id:
+            payload["goal_id"] = goal_id
+        if question_id:
+            payload["question_id"] = question_id
+        if episode_id:
+            payload["episode_id"] = episode_id
+        if audit_call_id:
+            payload["audit_call_id"] = audit_call_id
 
         expected_ver: Optional[int] = None
         if not commit:
@@ -1715,10 +1804,15 @@ class WeeklyConsiliumService:
             )
             expected_ver = latest_ver + 1
 
+        eff_log_model = model_id or resolve_gateway_report_model(
+            self.gateway,
+            GeminiModelRole.FLASH,
+            GeminiClinicalTask.ATHENA_CHAT_TURN,
+        )
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=resolved_sprint_id,
-            model=self.gateway.flash_model,
+            model=eff_log_model,
             report_type=ATHENA_CLINICAL_LOG_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=payload,
@@ -2029,9 +2123,822 @@ class WeeklyConsiliumService:
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
         return f"msg_leg_{digest}"
 
+    @staticmethod
+    def build_weekly_chat_id(cycle_id: str, week_number: int = 1) -> str:
+        clean_cycle = cycle_id.strip()
+        eff_week = max(1, int(week_number or 1))
+        return f"chat_{clean_cycle}_w{eff_week}"[:128]
+
+    @staticmethod
+    def build_emergency_chat_id(cycle_id: str, episode_id: str) -> str:
+        clean_cycle = cycle_id.strip()
+        clean_ep = episode_id.strip()
+        return f"chat_{clean_cycle}_emg_{clean_ep}"[:128]
+
+    def _load_persisted_threads_map(self, cycle_id: str) -> Dict[str, AthenaChatThreadRecord]:
+        clean_cycle = cycle_id.strip()
+        reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=ATHENA_CHAT_THREADS_REPORT_TYPE,
+        )
+        threads_map: Dict[str, AthenaChatThreadRecord] = {}
+        if reports:
+            latest_content = reports[0].content or {}
+            raw_threads = latest_content.get("threads") or {}
+            if isinstance(raw_threads, dict):
+                for cid, t_dict in raw_threads.items():
+                    if isinstance(t_dict, dict):
+                        try:
+                            threads_map[str(cid)] = AthenaChatThreadRecord.model_validate(t_dict)
+                        except Exception:
+                            continue
+            elif isinstance(raw_threads, list):
+                for t_dict in raw_threads:
+                    if isinstance(t_dict, dict) and t_dict.get("chat_id"):
+                        try:
+                            rec = AthenaChatThreadRecord.model_validate(t_dict)
+                            threads_map[rec.chat_id] = rec
+                        except Exception:
+                            continue
+        return threads_map
+
+    def _save_persisted_threads_map(
+        self,
+        cycle_id: str,
+        threads_map: Dict[str, AthenaChatThreadRecord],
+        commit: bool = True,
+    ) -> ModelReport:
+        clean_cycle = cycle_id.strip()
+        serialized = {
+            cid: rec.model_dump() for cid, rec in sorted(threads_map.items())
+        }
+        return self.report_repo.create_next_version(
+            cycle_id=clean_cycle,
+            model="aegis-athena-thread-registry",
+            report_type=ATHENA_CHAT_THREADS_REPORT_TYPE,
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "agent_role": AegisAgentRole.ATHENA_CURATOR.value,
+                "cycle_id": clean_cycle,
+                "threads": serialized,
+            },
+            commit=commit,
+        )
+
+    def ensure_weekly_chat_thread(
+        self,
+        cycle_id: str,
+        week_number: int = 1,
+        patient_id: Optional[str] = None,
+        title: Optional[str] = None,
+        created_at_utc: Optional[str] = None,
+        archive: bool = False,
+        archived_at_utc: Optional[str] = None,
+        commit: bool = True,
+    ) -> AthenaChatThreadRecord:
+        clean_cycle = cycle_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        if not cycle:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{clean_cycle}' not found.")
+        eff_week = max(1, int(week_number or 1))
+        chat_id = self.build_weekly_chat_id(clean_cycle, eff_week)
+        now_iso = created_at_utc or self._now_utc().isoformat()
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        existing = threads_map.get(chat_id)
+        if existing is not None:
+            if archive and existing.status != AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                updated = existing.model_copy(
+                    update={
+                        "status": AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                        "archived_at_utc": archived_at_utc or self._now_utc().isoformat(),
+                    }
+                )
+                threads_map[chat_id] = updated
+                self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+                return updated
+            return existing
+
+        record = AthenaChatThreadRecord(
+            chat_id=chat_id,
+            chat_type=AthenaChatThreadType.WEEKLY,
+            title=title or f"Week {eff_week}",
+            cycle_id=clean_cycle,
+            patient_id=patient_id or cycle.patient_id,
+            week_number=eff_week,
+            episode_id=None,
+            status=(
+                AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                if archive
+                else AthenaChatThreadStatus.ACTIVE
+            ),
+            created_at_utc=now_iso,
+            archived_at_utc=(archived_at_utc or now_iso) if archive else None,
+        )
+        threads_map[chat_id] = record
+        self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+        return record
+
+    def ensure_emergency_chat_thread(
+        self,
+        cycle_id: str,
+        episode_id: str,
+        patient_id: Optional[str] = None,
+        week_number: int = 1,
+        title: Optional[str] = None,
+        created_at_utc: Optional[str] = None,
+        archive: bool = False,
+        archived_at_utc: Optional[str] = None,
+        commit: bool = True,
+    ) -> AthenaChatThreadRecord:
+        clean_cycle = cycle_id.strip()
+        clean_ep = episode_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        if not cycle:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{clean_cycle}' not found.")
+        eff_week = max(1, int(week_number or 1))
+        chat_id = self.build_emergency_chat_id(clean_cycle, clean_ep)
+        now_iso = created_at_utc or self._now_utc().isoformat()
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        existing = threads_map.get(chat_id)
+        if existing is not None:
+            if archive and existing.status != AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                updated = existing.model_copy(
+                    update={
+                        "status": AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                        "archived_at_utc": archived_at_utc or self._now_utc().isoformat(),
+                    }
+                )
+                threads_map[chat_id] = updated
+                self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+                return updated
+            return existing
+
+        record = AthenaChatThreadRecord(
+            chat_id=chat_id,
+            chat_type=AthenaChatThreadType.EMERGENCY,
+            title=title or f"Emergency ({clean_ep})",
+            cycle_id=clean_cycle,
+            patient_id=patient_id or cycle.patient_id,
+            week_number=eff_week,
+            episode_id=clean_ep,
+            status=(
+                AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                if archive
+                else AthenaChatThreadStatus.ACTIVE
+            ),
+            created_at_utc=now_iso,
+            archived_at_utc=(archived_at_utc or now_iso) if archive else None,
+        )
+        threads_map[chat_id] = record
+        self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+        return record
+
+    def archive_chat_thread(
+        self,
+        cycle_id: str,
+        chat_id: str,
+        archived_at_utc: Optional[str] = None,
+        commit: bool = True,
+    ) -> AthenaChatThreadRecord:
+        clean_cycle = cycle_id.strip()
+        clean_chat_id = chat_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        if not cycle:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{clean_cycle}' not found.")
+
+        now_iso = archived_at_utc or self._now_utc().isoformat()
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        existing = threads_map.get(clean_chat_id)
+        if existing is None:
+            # Resolve from canonical chat_id format if not yet explicitly persisted
+            emg_prefix = f"chat_{clean_cycle}_emg_"
+            wk_prefix = f"chat_{clean_cycle}_w"
+            if clean_chat_id.startswith(emg_prefix):
+                ep_id = clean_chat_id[len(emg_prefix):]
+                existing = AthenaChatThreadRecord(
+                    chat_id=clean_chat_id,
+                    chat_type=AthenaChatThreadType.EMERGENCY,
+                    title=f"Emergency ({ep_id})",
+                    cycle_id=clean_cycle,
+                    patient_id=cycle.patient_id,
+                    week_number=1,
+                    episode_id=ep_id,
+                    status=AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                    created_at_utc=now_iso,
+                    archived_at_utc=now_iso,
+                )
+            elif clean_chat_id.startswith(wk_prefix) and clean_chat_id[len(wk_prefix):].isdigit():
+                wk_num = int(clean_chat_id[len(wk_prefix):])
+                existing = AthenaChatThreadRecord(
+                    chat_id=clean_chat_id,
+                    chat_type=AthenaChatThreadType.WEEKLY,
+                    title=f"Week {wk_num}",
+                    cycle_id=clean_cycle,
+                    patient_id=cycle.patient_id,
+                    week_number=wk_num,
+                    episode_id=None,
+                    status=AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                    created_at_utc=now_iso,
+                    archived_at_utc=now_iso,
+                )
+            else:
+                raise ValueError(f"Unknown or non-server Athena chat thread '{clean_chat_id}'.")
+        else:
+            existing = existing.model_copy(
+                update={
+                    "status": AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                    "archived_at_utc": existing.archived_at_utc or now_iso,
+                }
+            )
+        threads_map[clean_chat_id] = existing
+        self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+        return existing
+
+    def get_chat_threads(self, cycle_id: str) -> List[AthenaChatThreadRecord]:
+        clean_cycle = cycle_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        pat_id = cycle.patient_id if cycle else None
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        messages, _ = self._get_athena_chat_history_with_version(clean_cycle)
+
+        for m in messages:
+            cid = str(m.get("chat_id") or self.build_weekly_chat_id(clean_cycle, 1))
+            ts = str(m.get("timestamp") or self._now_utc().isoformat())
+            wk = int(m.get("week_number") or 1)
+            ctype_str = str(m.get("chat_type") or ("emergency" if "_emg_" in cid else "weekly"))
+            ep_id = m.get("episode_id")
+            if cid not in threads_map:
+                threads_map[cid] = AthenaChatThreadRecord(
+                    chat_id=cid,
+                    chat_type=(
+                        AthenaChatThreadType.EMERGENCY
+                        if ctype_str == "emergency"
+                        else AthenaChatThreadType.WEEKLY
+                    ),
+                    title=f"Emergency ({ep_id})" if ctype_str == "emergency" and ep_id else f"Week {wk}",
+                    cycle_id=clean_cycle,
+                    patient_id=pat_id,
+                    week_number=wk,
+                    episode_id=str(ep_id) if ep_id else None,
+                    status=AthenaChatThreadStatus.ACTIVE,
+                    created_at_utc=ts,
+                    last_message_at_utc=ts,
+                )
+            else:
+                threads_map[cid] = threads_map[cid].model_copy(
+                    update={"last_message_at_utc": ts}
+                )
+
+        if not any(t.chat_type == AthenaChatThreadType.WEEKLY for t in threads_map.values()):
+            default_cid = self.build_weekly_chat_id(clean_cycle, 1)
+            now_iso = (
+                cycle.created_at.replace(tzinfo=timezone.utc).isoformat()
+                if (cycle and cycle.created_at)
+                else self._now_utc().isoformat()
+            )
+            threads_map[default_cid] = AthenaChatThreadRecord(
+                chat_id=default_cid,
+                chat_type=AthenaChatThreadType.WEEKLY,
+                title="Week 1",
+                cycle_id=clean_cycle,
+                patient_id=pat_id,
+                week_number=1,
+                episode_id=None,
+                status=AthenaChatThreadStatus.ACTIVE,
+                created_at_utc=now_iso,
+            )
+
+        return sorted(
+            threads_map.values(),
+            key=lambda t: (
+                int(t.week_number or 1),
+                0 if t.chat_type == AthenaChatThreadType.WEEKLY else 1,
+                t.created_at_utc,
+                t.chat_id,
+            ),
+        )
+
+    def has_weekly_wrapup_message(self, cycle_id: str, week_number: int) -> bool:
+        """
+        Verifies whether Daily Athena's weekly wrap-up message for `week_number` has been
+        persisted into `chat_{cycle_id}_w{week_number}` in `athena_chat_history`.
+        Week N can ONLY be archived to ARCHIVED_READ_ONLY after this returns True.
+        """
+        clean_cycle = cycle_id.strip()
+        eff_week = max(1, int(week_number or 1))
+        expected_chat_id = self.build_weekly_chat_id(clean_cycle, eff_week)
+        messages, _ = self._get_athena_chat_history_with_version(clean_cycle)
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if (
+                msg.get("event_type") == "weekly_wrapup"
+                and int(msg.get("week_number") or 0) == eff_week
+                and str(msg.get("chat_id") or "") == expected_chat_id
+            ):
+                return True
+        return False
+
+    def is_weekly_chat_rollover_completed(self, cycle_id: str, completed_week_number: int) -> bool:
+        """
+        Returns True if and only if for `completed_week_number` (Week N):
+        1. The weekly wrap-up message is persisted in `chat_{cycle_id}_w{N}`,
+        2. `chat_{cycle_id}_w{N}` is persisted in `athena_chat_threads` with status ARCHIVED_READ_ONLY,
+        3. `chat_{cycle_id}_w{N+1}` is persisted in `athena_chat_threads` (ACTIVE, or ARCHIVED_READ_ONLY if N+1 also completed).
+        """
+        clean_cycle = cycle_id.strip()
+        eff_week = max(1, int(completed_week_number or 1))
+        if not self.has_weekly_wrapup_message(clean_cycle, eff_week):
+            return False
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        old_cid = self.build_weekly_chat_id(clean_cycle, eff_week)
+        next_cid = self.build_weekly_chat_id(clean_cycle, eff_week + 1)
+        old_thread = threads_map.get(old_cid)
+        next_thread = threads_map.get(next_cid)
+        if old_thread is None or old_thread.status != AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+            return False
+        if next_thread is None:
+            return False
+        return True
+
+    def complete_weekly_chat_rollover(
+        self,
+        cycle_id: str,
+        completed_week_number: int,
+        archived_at_utc: Optional[str] = None,
+        commit: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Idempotently completes the weekly chat rollover from Week N (`completed_week_number`) to Week N+1:
+        1. Strictly verifies that the weekly wrap-up message for Week N is already persisted in `chat_{cycle_id}_w{N}`.
+        2. Transitions `chat_{cycle_id}_w{N}` to `ARCHIVED_READ_ONLY`.
+        3. Creates or confirms `chat_{cycle_id}_w{N+1}` as `ACTIVE` (unless Week N+1 has also already wrapped up).
+        4. Never closes or archives an active Emergency Chat (`chat_{cycle_id}_emg_{episode_id}`); if an active
+           Mode 2 episode spans the boundary, records `N+1` in its `touched_weeks` while preserving its single
+           `episode_id` and `emergency_chat_id`.
+        """
+        clean_cycle = cycle_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        if not cycle:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{clean_cycle}' not found.")
+        eff_week = max(1, int(completed_week_number or 1))
+        next_week = eff_week + 1
+
+        if not self.has_weekly_wrapup_message(clean_cycle, eff_week):
+            raise ConsiliumContextMissingError(
+                f"Cannot archive Week {eff_week} chat thread for cycle '{clean_cycle}' before "
+                f"the weekly wrap-up message is persisted in chat_{clean_cycle}_w{eff_week}."
+            )
+
+        now_iso = archived_at_utc or self._now_utc().isoformat()
+        threads_map = self._load_persisted_threads_map(clean_cycle)
+        prior_serialized = {cid: rec.model_dump() for cid, rec in sorted(threads_map.items())}
+        messages, _ = self._get_athena_chat_history_with_version(clean_cycle)
+
+        old_cid = self.build_weekly_chat_id(clean_cycle, eff_week)
+        next_cid = self.build_weekly_chat_id(clean_cycle, next_week)
+
+        old_msgs = [m for m in messages if m.get("chat_id") == old_cid]
+        old_first_ts = str(old_msgs[0].get("timestamp") or now_iso) if old_msgs else now_iso
+        old_last_ts = str(old_msgs[-1].get("timestamp") or now_iso) if old_msgs else now_iso
+
+        existing_old = threads_map.get(old_cid)
+        if existing_old is None:
+            archived_record = AthenaChatThreadRecord(
+                chat_id=old_cid,
+                chat_type=AthenaChatThreadType.WEEKLY,
+                title=f"Week {eff_week}",
+                cycle_id=clean_cycle,
+                patient_id=cycle.patient_id,
+                week_number=eff_week,
+                episode_id=None,
+                status=AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                created_at_utc=old_first_ts,
+                archived_at_utc=now_iso,
+                last_message_at_utc=old_last_ts,
+            )
+        else:
+            archived_record = existing_old.model_copy(
+                update={
+                    "status": AthenaChatThreadStatus.ARCHIVED_READ_ONLY,
+                    "archived_at_utc": existing_old.archived_at_utc or now_iso,
+                    "last_message_at_utc": old_last_ts or existing_old.last_message_at_utc,
+                }
+            )
+        threads_map[old_cid] = archived_record
+
+        existing_next = threads_map.get(next_cid)
+        next_already_wrapped = self.has_weekly_wrapup_message(clean_cycle, next_week)
+        if existing_next is None:
+            next_msgs = [m for m in messages if m.get("chat_id") == next_cid]
+            next_last_ts = str(next_msgs[-1].get("timestamp")) if next_msgs else None
+            next_record = AthenaChatThreadRecord(
+                chat_id=next_cid,
+                chat_type=AthenaChatThreadType.WEEKLY,
+                title=f"Week {next_week}",
+                cycle_id=clean_cycle,
+                patient_id=cycle.patient_id,
+                week_number=next_week,
+                episode_id=None,
+                status=(
+                    AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                    if next_already_wrapped
+                    else AthenaChatThreadStatus.ACTIVE
+                ),
+                created_at_utc=now_iso,
+                archived_at_utc=now_iso if next_already_wrapped else None,
+                last_message_at_utc=next_last_ts,
+            )
+        else:
+            next_record = existing_next
+        threads_map[next_cid] = next_record
+
+        # Ensure any active Mode 2 emergency thread remains ACTIVE across weekly boundaries
+        # and spans both Week N and Week N+1 in touched_weeks.
+        mode2_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type="athena_mode2_episode",
+        )
+        seen_ep_ids: set[str] = set()
+        for r in mode2_reports:
+            c = r.content or {}
+            ep_id = str(c.get("episode_id") or "").strip()
+            if not ep_id or ep_id in seen_ep_ids:
+                continue
+            seen_ep_ids.add(ep_id)
+            if c.get("status") == "active":
+                emg_cid = str(c.get("emergency_chat_id") or self.build_emergency_chat_id(clean_cycle, ep_id))
+                existing_emg = threads_map.get(emg_cid)
+                origin_wk = int(c.get("calendar_week") or eff_week)
+                if existing_emg is None:
+                    threads_map[emg_cid] = AthenaChatThreadRecord(
+                        chat_id=emg_cid,
+                        chat_type=AthenaChatThreadType.EMERGENCY,
+                        title=f"Emergency ({ep_id})",
+                        cycle_id=clean_cycle,
+                        patient_id=cycle.patient_id,
+                        week_number=origin_wk,
+                        episode_id=ep_id,
+                        status=AthenaChatThreadStatus.ACTIVE,
+                        created_at_utc=str(c.get("started_at_utc") or now_iso),
+                    )
+                elif existing_emg.status != AthenaChatThreadStatus.ACTIVE:
+                    threads_map[emg_cid] = existing_emg.model_copy(
+                        update={
+                            "status": AthenaChatThreadStatus.ACTIVE,
+                            "archived_at_utc": None,
+                        }
+                    )
+                raw_touched = list(c.get("touched_weeks") or [origin_wk])
+                if origin_wk <= eff_week and next_week not in raw_touched:
+                    updated_ep = dict(c)
+                    updated_ep["touched_weeks"] = sorted(
+                        list({int(w) for w in raw_touched if isinstance(w, int)} | {origin_wk, eff_week, next_week})
+                    )
+                    self.report_repo.create_next_version(
+                        cycle_id=clean_cycle,
+                        sprint_id=r.sprint_id,
+                        session_id=r.session_id,
+                        model=r.model,
+                        report_type="athena_mode2_episode",
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                        content=updated_ep,
+                        commit=commit,
+                    )
+
+        # Ensure sprint records reflect completed Week N and active Week N+1
+        old_sprint_id = f"sprint_{clean_cycle}_w{eff_week}"[:64]
+        next_sprint_id = f"sprint_{clean_cycle}_w{next_week}"[:64]
+        old_sprint = self.sprint_repo.get(old_sprint_id)
+        if old_sprint is not None and old_sprint.status != "completed":
+            old_sprint.status = "completed"
+            if commit:
+                self.db.commit()
+        if self.sprint_repo.get(next_sprint_id) is None:
+            self.sprint_repo.create(
+                sprint_id=next_sprint_id,
+                cycle_id=clean_cycle,
+                sprint_number=next_week,
+                status="completed" if next_already_wrapped else "active",
+                commit=commit,
+            )
+
+        new_serialized = {cid: rec.model_dump() for cid, rec in sorted(threads_map.items())}
+        if new_serialized != prior_serialized:
+            self._save_persisted_threads_map(clean_cycle, threads_map, commit=commit)
+
+        return {
+            "completed_week_number": eff_week,
+            "archived_chat_id": old_cid,
+            "archived_chat_status": archived_record.status.value,
+            "archived_at_utc": archived_record.archived_at_utc,
+            "next_active_week_number": next_week,
+            "next_active_chat_id": next_cid,
+            "next_active_chat_status": next_record.status.value,
+        }
+
+    def reconcile_weekly_chat_rollover(self, cycle_id: str, commit: bool = True) -> List[int]:
+        """
+        Recovers from any partial failure or interruption during weekly rollover:
+        - Case 1: Weekly wrap-up message for Week N was persisted in `chat_{cycle_id}_w{N}`,
+          but archival of `chat_{cycle_id}_w{N}` did not complete.
+        - Case 2: `chat_{cycle_id}_w{N}` was archived (after wrap-up),
+          but creation of `chat_{cycle_id}_w{N+1}` did not complete.
+        Idempotently completes archival and next-thread creation with 0 duplicate messages or threads.
+        """
+        clean_cycle = cycle_id.strip()
+        if not self.cycle_repo.get(clean_cycle):
+            return []
+
+        messages, _ = self._get_athena_chat_history_with_version(clean_cycle)
+        wrapup_weeks: set[int] = set()
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("event_type") == "weekly_wrapup":
+                wk = int(msg.get("week_number") or 1)
+                expected_cid = self.build_weekly_chat_id(clean_cycle, wk)
+                if str(msg.get("chat_id") or "") == expected_cid:
+                    wrapup_weeks.add(wk)
+
+        reconciled: List[int] = []
+        for wk in sorted(wrapup_weeks):
+            if not self.is_weekly_chat_rollover_completed(clean_cycle, wk):
+                self.complete_weekly_chat_rollover(
+                    clean_cycle,
+                    completed_week_number=wk,
+                    commit=commit,
+                )
+                reconciled.append(wk)
+        return reconciled
+
+    def get_weekly_rollover_state(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Computes the authoritative weekly chat thread & transition state for `cycle_id`:
+        - `active_weekly_chat_id` & `active_weekly_week_number`
+        - `active_emergency_chat_id`
+        - `weekly_rollover_pending`: True when a weekly boundary transition is in progress or interrupted
+        - `weekly_rollover_status`:
+            * 'idle'
+            * 'weekly_consilium_in_progress'
+            * 'awaiting_weekly_plan'
+            * 'awaiting_weekly_wrapup'
+            * 'awaiting_thread_archival'
+            * 'awaiting_next_thread_creation'
+        - `rollover_from_week` & `rollover_to_week`
+        """
+        clean_cycle = cycle_id.strip()
+        eff_now = as_of or self._now_utc()
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=timezone.utc)
+        else:
+            eff_now = eff_now.astimezone(timezone.utc)
+
+        persisted_threads = self._load_persisted_threads_map(clean_cycle)
+        all_threads = self.get_chat_threads(clean_cycle)
+        weekly_threads = [t for t in all_threads if t.chat_type == AthenaChatThreadType.WEEKLY]
+        active_weekly_threads = [
+            t for t in weekly_threads if t.status == AthenaChatThreadStatus.ACTIVE
+        ]
+
+        # Active Mode 2 emergency chat
+        active_emergency_chat_id: Optional[str] = None
+        mode2_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type="athena_mode2_episode",
+        )
+        seen_eps: set[str] = set()
+        for r in mode2_reports:
+            c = r.content or {}
+            ep_id = str(c.get("episode_id") or "").strip()
+            if not ep_id or ep_id in seen_eps:
+                continue
+            seen_eps.add(ep_id)
+            if c.get("status") == "active":
+                active_emergency_chat_id = str(
+                    c.get("emergency_chat_id") or self.build_emergency_chat_id(clean_cycle, ep_id)
+                )
+                break
+
+        # 1. Check interrupted post-wrapup states (wrap-up saved, archival or next thread missing)
+        messages, _ = self._get_athena_chat_history_with_version(clean_cycle)
+        wrapup_weeks = sorted(
+            {
+                int(m.get("week_number") or 1)
+                for m in messages
+                if isinstance(m, dict)
+                and m.get("event_type") == "weekly_wrapup"
+                and str(m.get("chat_id") or "") == self.build_weekly_chat_id(clean_cycle, int(m.get("week_number") or 1))
+            }
+        )
+        for wk in wrapup_weeks:
+            old_cid = self.build_weekly_chat_id(clean_cycle, wk)
+            next_cid = self.build_weekly_chat_id(clean_cycle, wk + 1)
+            old_t = persisted_threads.get(old_cid)
+            next_t = persisted_threads.get(next_cid)
+            if old_t is None or old_t.status != AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                return {
+                    "active_weekly_chat_id": None,
+                    "active_weekly_week_number": None,
+                    "active_emergency_chat_id": active_emergency_chat_id,
+                    "weekly_rollover_pending": True,
+                    "weekly_rollover_status": "awaiting_thread_archival",
+                    "rollover_from_week": wk,
+                    "rollover_to_week": wk + 1,
+                }
+            if next_t is None:
+                return {
+                    "active_weekly_chat_id": None,
+                    "active_weekly_week_number": None,
+                    "active_emergency_chat_id": active_emergency_chat_id,
+                    "weekly_rollover_pending": True,
+                    "weekly_rollover_status": "awaiting_next_thread_creation",
+                    "rollover_from_week": wk,
+                    "rollover_to_week": wk + 1,
+                }
+
+        # 2. Check if highest persisted weekly thread was archived without next weekly thread created
+        persisted_weekly = sorted(
+            [t for t in persisted_threads.values() if t.chat_type == AthenaChatThreadType.WEEKLY],
+            key=lambda t: int(t.week_number or 1),
+        )
+        if persisted_weekly and persisted_weekly[-1].status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+            last_wk = int(persisted_weekly[-1].week_number or 1)
+            next_cid = self.build_weekly_chat_id(clean_cycle, last_wk + 1)
+            if next_cid not in persisted_threads:
+                status_str = (
+                    "awaiting_next_thread_creation"
+                    if self.has_weekly_wrapup_message(clean_cycle, last_wk)
+                    else "awaiting_weekly_wrapup"
+                )
+                return {
+                    "active_weekly_chat_id": None,
+                    "active_weekly_week_number": None,
+                    "active_emergency_chat_id": active_emergency_chat_id,
+                    "weekly_rollover_pending": True,
+                    "weekly_rollover_status": status_str,
+                    "rollover_from_week": last_wk,
+                    "rollover_to_week": last_wk + 1,
+                }
+
+        auth_week, _, _ = self.get_authoritative_calendar_schedule(clean_cycle, as_of=eff_now)
+
+        # 3. Check if Weekly Consilium cross-process execution lease is actively held
+        active_lock = self._get_active_in_flight_lock(clean_cycle)
+        if active_lock is not None and (active_lock.content or {}).get("consilium_type", "weekly") == "weekly":
+            from_wk = max(1, (int(auth_week) - 1) if (auth_week and auth_week > 1) else 1)
+            while self.is_weekly_chat_rollover_completed(clean_cycle, from_wk):
+                from_wk += 1
+            return {
+                "active_weekly_chat_id": None,
+                "active_weekly_week_number": None,
+                "active_emergency_chat_id": active_emergency_chat_id,
+                "weekly_rollover_pending": True,
+                "weekly_rollover_status": "weekly_consilium_in_progress",
+                "rollover_from_week": from_wk,
+                "rollover_to_week": from_wk + 1,
+            }
+
+        # 4. Inspect weekly automation jobs & weekly plans when T0 boundary has elapsed (or job is running)
+        job_rows = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.cycle_id == clean_cycle)
+            .filter(ModelReport.model == "aegis-automation-scheduler")
+            .filter(ModelReport.report_type.like("auto_job_weekly_consilium_step_%"))
+            .populate_existing()
+            .all()
+        )
+        jobs_by_week: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        for row in job_rows:
+            c = row.content or {}
+            jtype = str(c.get("job_type") or "")
+            idem = str(c.get("idempotency_key") or "")
+            m_wk = re.search(r"_w(\d+)$", idem)
+            if not m_wk:
+                continue
+            wk = int(m_wk.group(1))
+            jobs_by_week.setdefault(wk, {})[jtype] = c
+
+        for wk in sorted(jobs_by_week.keys()):
+            if self.is_weekly_chat_rollover_completed(clean_cycle, wk):
+                continue
+            w_jobs = jobs_by_week[wk]
+            for jtype, st_label in (
+                ("weekly_consilium_step_a", "weekly_consilium_in_progress"),
+                ("weekly_consilium_step_b", "awaiting_weekly_plan"),
+                ("weekly_consilium_step_c", "awaiting_weekly_wrapup"),
+            ):
+                jc = w_jobs.get(jtype)
+                if jc and jc.get("status") == "running":
+                    return {
+                        "active_weekly_chat_id": None,
+                        "active_weekly_week_number": None,
+                        "active_emergency_chat_id": active_emergency_chat_id,
+                        "weekly_rollover_pending": True,
+                        "weekly_rollover_status": st_label,
+                        "rollover_from_week": wk,
+                        "rollover_to_week": wk + 1,
+                    }
+
+        if auth_week is not None and auth_week > 1:
+            plan_rows = self.report_repo.list_server_only(
+                cycle_id=clean_cycle,
+                report_type="athena_weekly_plan",
+            )
+            plan_weeks = {
+                int((r.content or {}).get("week_number") or 0)
+                for r in plan_rows
+                if (r.content or {}).get("status", "active") == "active"
+            }
+
+            wk = int(auth_week) - 1
+            next_cid = self.build_weekly_chat_id(clean_cycle, wk + 1)
+            has_next_week_messages = any(
+                isinstance(m, dict) and str(m.get("chat_id") or "") == next_cid
+                for m in messages
+            )
+            if (
+                not self.is_weekly_chat_rollover_completed(clean_cycle, wk)
+                and next_cid not in persisted_threads
+                and not has_next_week_messages
+            ):
+                w_jobs = jobs_by_week.get(wk, {})
+                has_any_weekly_job = bool(w_jobs)
+                step_a_done = self.is_weekly_consilium_completed(clean_cycle, wk) or (
+                    w_jobs.get("weekly_consilium_step_a", {}).get("status") == "completed"
+                )
+                step_b_done = ((wk + 1) in plan_weeks) or (
+                    w_jobs.get("weekly_consilium_step_b", {}).get("status") == "completed"
+                )
+                is_managed_rollover = (
+                    has_any_weekly_job
+                    or (wk in plan_weeks and (wk + 1) not in plan_weeks)
+                    or (step_a_done and (wk in plan_weeks or (wk + 1) in plan_weeks))
+                )
+                if is_managed_rollover:
+                    if not step_a_done:
+                        rollover_status = "weekly_consilium_in_progress"
+                    elif not step_b_done:
+                        rollover_status = "awaiting_weekly_plan"
+                    else:
+                        rollover_status = "awaiting_weekly_wrapup"
+                    return {
+                        "active_weekly_chat_id": None,
+                        "active_weekly_week_number": None,
+                        "active_emergency_chat_id": active_emergency_chat_id,
+                        "weekly_rollover_pending": True,
+                        "weekly_rollover_status": rollover_status,
+                        "rollover_from_week": wk,
+                        "rollover_to_week": wk + 1,
+                    }
+
+        # No pending rollover: resolve the current active weekly chat thread
+        if active_weekly_threads:
+            # Prefer lowest-numbered active weekly thread after all archived weeks
+            archived_weeks = {
+                int(t.week_number or 1)
+                for t in weekly_threads
+                if t.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+            }
+            max_archived = max(archived_weeks) if archived_weeks else 0
+            candidates_after_archived = [
+                t for t in active_weekly_threads if int(t.week_number or 1) > max_archived
+            ]
+            chosen = (
+                min(candidates_after_archived, key=lambda t: int(t.week_number or 1))
+                if candidates_after_archived
+                else active_weekly_threads[-1]
+            )
+            active_wk_num = int(chosen.week_number or 1)
+            active_wk_cid = chosen.chat_id
+        else:
+            active_wk_num = max(1, int(auth_week or 1))
+            active_wk_cid = self.build_weekly_chat_id(clean_cycle, active_wk_num)
+
+        return {
+            "active_weekly_chat_id": active_wk_cid,
+            "active_weekly_week_number": active_wk_num,
+            "active_emergency_chat_id": active_emergency_chat_id,
+            "weekly_rollover_pending": False,
+            "weekly_rollover_status": "idle",
+            "rollover_from_week": None,
+            "rollover_to_week": None,
+        }
+
+    def get_chat_thread(
+        self, cycle_id: str, chat_id: str
+    ) -> Optional[AthenaChatThreadRecord]:
+        clean_cid = chat_id.strip()
+        for t in self.get_chat_threads(cycle_id):
+            if t.chat_id == clean_cid:
+                return t
+        return None
+
     def _get_athena_chat_history_with_version(
         self, cycle_id: str
-    ) -> Tuple[List[Dict[str, str]], int]:
+    ) -> Tuple[List[Dict[str, Any]], int]:
         reports = self.report_repo.list_server_only(
             cycle_id=cycle_id,
             report_type=ATHENA_CHAT_HISTORY_REPORT_TYPE,
@@ -2042,12 +2949,25 @@ class WeeklyConsiliumService:
         anchor_report = reports[-1]
         anchor_report_id = str(anchor_report.report_id or cycle_id).strip()
         latest_version = int(latest_report.version or 0)
-        latest = latest_report.content or {}
-        messages = latest.get("messages")
-        if not isinstance(messages, list):
-            return [], latest_version
-        sanitized: List[Dict[str, str]] = []
-        for m in messages:
+
+        # Reconstruct full chronological message sequence in O(N) without O(N^2) copying:
+        # - Legacy rows (without storage_format == "delta_v2") stored full snapshots up to that row.
+        # - New rows (storage_format == "delta_v2") store only the delta message(s) appended in that version.
+        raw_messages: List[Dict[str, Any]] = []
+        for rep in reversed(reports):
+            rep_content = rep.content or {}
+            rep_msgs = rep_content.get("messages")
+            if not isinstance(rep_msgs, list):
+                continue
+            if rep_content.get("storage_format") == "delta_v2":
+                raw_messages.extend(rep_msgs)
+            else:
+                raw_messages = list(rep_msgs)
+
+        anchor_dt = self.find_schedule_anchor_timestamp(cycle_id)
+        default_weekly_chat_id = self.build_weekly_chat_id(cycle_id, 1)
+        sanitized: List[Dict[str, Any]] = []
+        for m in raw_messages:
             if not isinstance(m, dict) or not str(m.get("text", "")).strip():
                 continue
             msg_idx = len(sanitized)
@@ -2061,14 +2981,74 @@ class WeeklyConsiliumService:
                     message_index=msg_idx,
                     sender=sender_str,
                 )
-            sanitized.append(
-                {
-                    "message_id": clean_msg_id,
-                    "sender": sender_str,
-                    "text": str(m.get("text", "")),
-                    "timestamp": str(m.get("timestamp", "")),
-                }
+            raw_week = m.get("week_number")
+            raw_chat_id = m.get("chat_id")
+            inferred_day: Optional[int] = None
+            if raw_week is not None and str(raw_week).isdigit():
+                eff_week = max(1, int(raw_week))
+                week_attribution_source = "explicit"
+            elif raw_chat_id is not None and str(raw_chat_id).strip():
+                m_wk_chat = re.search(r"_w(\d+)$", str(raw_chat_id).strip())
+                if m_wk_chat:
+                    eff_week = max(1, int(m_wk_chat.group(1)))
+                    week_attribution_source = "explicit"
+                else:
+                    eff_week = 1
+                    week_attribution_source = "undetermined_legacy"
+            else:
+                msg_dt = self._parse_iso_datetime_utc(m.get("timestamp"))
+                if anchor_dt is not None and msg_dt is not None:
+                    if msg_dt < anchor_dt:
+                        eff_week = 1
+                        inferred_day = 1
+                    else:
+                        hours_elapsed = (msg_dt - anchor_dt).total_seconds() / 3600.0
+                        eff_week = max(1, int(hours_elapsed // WEEKLY_SPRINT_HOURS) + 1)
+                        inferred_day = min(
+                            7, max(1, int((hours_elapsed % WEEKLY_SPRINT_HOURS) // 24) + 1)
+                        )
+                    week_attribution_source = "inferred_from_t0_timestamp"
+                else:
+                    eff_week = 1
+                    week_attribution_source = "undetermined_legacy"
+            clean_chat_id = (
+                str(raw_chat_id).strip()
+                if (raw_chat_id is not None and str(raw_chat_id).strip())
+                else (
+                    self.build_weekly_chat_id(cycle_id, eff_week)
+                    if eff_week > 1
+                    else default_weekly_chat_id
+                )
             )
+            raw_chat_type = m.get("chat_type")
+            clean_chat_type = (
+                str(raw_chat_type).strip()
+                if (raw_chat_type is not None and str(raw_chat_type).strip())
+                else ("emergency" if "_emg_" in clean_chat_id else "weekly")
+            )
+            item_dict: Dict[str, Any] = {
+                "message_id": clean_msg_id,
+                "sender": sender_str,
+                "text": str(m.get("text", "")),
+                "timestamp": str(m.get("timestamp", "")),
+                "chat_id": clean_chat_id,
+                "chat_type": clean_chat_type,
+                "week_number": eff_week,
+                "week_attribution_source": week_attribution_source,
+            }
+            if m.get("calendar_day") is None and inferred_day is not None:
+                item_dict["calendar_day"] = inferred_day
+            for opt_key in (
+                "calendar_day",
+                "goal_id",
+                "question_id",
+                "episode_id",
+                "clinical_log_report_id",
+                "event_type",
+            ):
+                if m.get(opt_key) is not None:
+                    item_dict[opt_key] = m.get(opt_key)
+            sanitized.append(item_dict)
         return sanitized, latest_version
 
     def save_athena_chat_message(
@@ -2079,14 +3059,25 @@ class WeeklyConsiliumService:
         sprint_id: Optional[str] = None,
         timestamp: Optional[str] = None,
         message_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        chat_type: Optional[str] = None,
+        week_number: Optional[int] = None,
+        calendar_day: Optional[int] = None,
+        goal_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+        episode_id: Optional[str] = None,
+        clinical_log_report_id: Optional[str] = None,
+        event_type: Optional[str] = None,
         commit: bool = True,
         max_retries: int = 8,
     ) -> ModelReport:
         """
         Appends a chat turn ('user' or 'curator') to the server-side chat history for cycle_id
-        so that strategy updates across weekly sprints never lose conversation history.
+        using delta_v2 storage (O(1) storage per append, eliminating O(N^2) history duplication).
         Prevents lost updates under cross-process concurrency by binding each append to
-        expected_version = latest_version + 1 and re-reading the latest messages on retry.
+        expected_version = latest_version + 1 and re-reading the latest version on retry.
+        Rejects new messages targeting an ARCHIVED_READ_ONLY thread with AthenaChatArchivedError.
         """
         if not self.cycle_repo.get(cycle_id):
             raise ConsiliumCycleNotFoundError(f"Medical cycle '{cycle_id}' not found.")
@@ -2128,34 +3119,123 @@ class WeeklyConsiliumService:
                 resolved_sprint_id = self._resolve_or_create_sprint_id(
                     cycle_id, sprint_id, as_of=msg_ts, commit=commit
                 )
+                eff_week = week_number
+                if eff_week is None and resolved_sprint_id:
+                    m_wk = re.search(r"[_-]w(\d+)$", str(resolved_sprint_id))
+                    if m_wk:
+                        eff_week = int(m_wk.group(1))
+                if eff_week is None:
+                    auth_wk, auth_dy, _ = self.get_authoritative_calendar_schedule(
+                        cycle_id, as_of=msg_ts or self._now_utc()
+                    )
+                    eff_week = int(auth_wk or 1)
+                    if calendar_day is None and auth_dy is not None:
+                        calendar_day = int(auth_dy)
+                eff_week = max(1, int(eff_week or 1))
+
+                persisted_threads = self._load_persisted_threads_map(cycle_id)
+                explicit_chat_id = str(chat_id).strip() if (chat_id and str(chat_id).strip()) else None
+                if explicit_chat_id:
+                    resolved_chat_id = explicit_chat_id
+                elif episode_id and str(episode_id).strip():
+                    resolved_chat_id = self.build_emergency_chat_id(cycle_id, str(episode_id).strip())
+                else:
+                    candidate_cid = self.build_weekly_chat_id(cycle_id, eff_week)
+                    cand_thread = persisted_threads.get(candidate_cid)
+                    if (
+                        cand_thread is not None
+                        and cand_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                    ):
+                        active_wk_threads = sorted(
+                            [
+                                t
+                                for t in persisted_threads.values()
+                                if t.chat_type == AthenaChatThreadType.WEEKLY
+                                and t.status == AthenaChatThreadStatus.ACTIVE
+                            ],
+                            key=lambda t: int(t.week_number or 1),
+                        )
+                        if active_wk_threads:
+                            chosen_t = active_wk_threads[-1]
+                            resolved_chat_id = chosen_t.chat_id
+                            eff_week = int(chosen_t.week_number or eff_week)
+                        else:
+                            resolved_chat_id = candidate_cid
+                    else:
+                        resolved_chat_id = candidate_cid
+
+                resolved_chat_type = (
+                    str(chat_type).strip()
+                    if (chat_type and str(chat_type).strip())
+                    else ("emergency" if "_emg_" in resolved_chat_id else "weekly")
+                )
+
+                # Enforce read-only protection on ARCHIVED_READ_ONLY threads
+                target_thread = persisted_threads.get(resolved_chat_id)
+                if (
+                    target_thread is not None
+                    and target_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                ):
+                    raise AthenaChatArchivedError(
+                        f"Athena chat thread '{resolved_chat_id}' is archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=resolved_chat_id,
+                    )
+
                 existing_messages, latest_version = self._get_athena_chat_history_with_version(
                     cycle_id
                 )
                 expected_version = latest_version + 1
-                updated_messages = list(existing_messages)
-                updated_messages.append(
-                    {
-                        "message_id": clean_message_id,
-                        "sender": effective_sender,
-                        "text": clean_text,
-                        "timestamp": effective_timestamp,
-                    }
-                )
+                msg_entry: Dict[str, Any] = {
+                    "message_id": clean_message_id,
+                    "sender": effective_sender,
+                    "text": clean_text,
+                    "timestamp": effective_timestamp,
+                    "chat_id": resolved_chat_id,
+                    "chat_type": resolved_chat_type,
+                    "week_number": eff_week,
+                }
+                if calendar_day is not None:
+                    msg_entry["calendar_day"] = int(calendar_day)
+                if goal_id:
+                    msg_entry["goal_id"] = str(goal_id)
+                if question_id:
+                    msg_entry["question_id"] = str(question_id)
+                if episode_id:
+                    msg_entry["episode_id"] = str(episode_id)
+                if clinical_log_report_id:
+                    msg_entry["clinical_log_report_id"] = str(clinical_log_report_id)
+                if event_type:
+                    msg_entry["event_type"] = str(event_type)
 
+                eff_hist_model = model_id or resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.FLASH,
+                    GeminiClinicalTask.ATHENA_CHAT_TURN,
+                )
                 return self.report_repo.create_next_version(
                     cycle_id=cycle_id,
                     sprint_id=resolved_sprint_id,
-                    model=self.gateway.flash_model,
+                    model=eff_hist_model,
                     report_type=ATHENA_CHAT_HISTORY_REPORT_TYPE,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content={
                         "agent_role": AegisAgentRole.ATHENA_CURATOR.value,
-                        "messages": updated_messages,
+                        "storage_format": "delta_v2",
+                        "chat_id": resolved_chat_id,
+                        "chat_type": resolved_chat_type,
+                        "week_number": eff_week,
+                        "sequence_index": len(existing_messages) + 1,
+                        "messages": [msg_entry],
                     },
                     expected_version=expected_version,
                     max_retries=0,
                     commit=commit,
                 )
+            except AthenaChatArchivedError:
+                if commit:
+                    self.db.rollback()
+                raise
             except (ReportVersionConflictError, IntegrityError, OperationalError) as exc:
                 if commit:
                     self.db.rollback()
@@ -2175,8 +3255,13 @@ class WeeklyConsiliumService:
             f"Exhausted retries ({effective_retries}) appending Athena chat message for cycle '{cycle_id}'."
         )
 
-    def get_athena_chat_history(self, cycle_id: str) -> List[Dict[str, str]]:
+    def get_athena_chat_history(
+        self, cycle_id: str, chat_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         messages, _ = self._get_athena_chat_history_with_version(cycle_id)
+        if chat_id is not None and str(chat_id).strip():
+            target_cid = str(chat_id).strip()
+            return [m for m in messages if m.get("chat_id") == target_cid]
         return messages
 
     def get_latest_curator_message_id(self, cycle_id: str) -> Optional[str]:
@@ -3167,6 +4252,7 @@ class WeeklyConsiliumService:
                         model=GeminiModelRole.FLASH,
                     ),
                 )
+                weekly_deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 7. STAGE 2: Execute Weekly Chief Physician (Gemini Pro) with lease renewal
                 previous_strategy_context = (
@@ -3193,6 +4279,7 @@ class WeeklyConsiliumService:
                         model=GeminiModelRole.PRO,
                     ),
                 )
+                weekly_chief_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 8. Chief Physician Quality Gate (BEFORE any database writes)
                 if not pro_output.flash_quality_review.approved_for_publication:
@@ -3250,6 +4337,22 @@ class WeeklyConsiliumService:
                         commit=False,
                     )
 
+                    weekly_deputy_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.WEEKLY_DEPUTY,
+                    )
+                    weekly_chief_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.PRO,
+                        GeminiClinicalTask.WEEKLY_CHIEF,
+                    )
+                    primary_chief_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.PRO,
+                        GeminiClinicalTask.PRIMARY_CHIEF,
+                    )
+
                     # Seed v1 of athena_active_strategy from Primary Consilium if not yet seeded
                     if (
                         self.report_repo.get_latest_version_number(
@@ -3262,7 +4365,7 @@ class WeeklyConsiliumService:
                         self.report_repo.create_next_version(
                             cycle_id=cycle_id,
                             sprint_id=None,
-                            model=self.gateway.pro_model,
+                            model=primary_chief_model_id,
                             report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content={
@@ -3278,43 +4381,61 @@ class WeeklyConsiliumService:
                             commit=False,
                         )
 
+                    corrected_keys_set = set(
+                        pro_output.flash_quality_review.corrected_user_system_reports.keys()
+                    )
+
                     # Save server_only Weekly Deputy Flash report
+                    deputy_internal_content: Dict[str, Any] = {
+                        "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
+                        "consilium_stage": "weekly_consilium",
+                        "clinical_task": GeminiClinicalTask.WEEKLY_DEPUTY.value,
+                        "author_model": weekly_deputy_model_id,
+                        "sprint_id": resolved_sprint_id,
+                        "sprint_number": resolved_sprint_number,
+                        "weekly_deputy_analysis": flash_output.weekly_deputy_analysis,
+                        "draft_user_system_reports": draft_weekly_reports_dict,
+                    }
+                    if weekly_deputy_call_id:
+                        deputy_internal_content["audit_call_id"] = weekly_deputy_call_id
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         sprint_id=resolved_sprint_id,
-                        model=self.gateway.flash_model,
+                        model=weekly_deputy_model_id,
                         report_type=WEEKLY_DEPUTY_INTERNAL_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
-                            "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
-                            "sprint_id": resolved_sprint_id,
-                            "sprint_number": resolved_sprint_number,
-                            "weekly_deputy_analysis": flash_output.weekly_deputy_analysis,
-                            "draft_user_system_reports": draft_weekly_reports_dict,
-                        },
+                        content=deputy_internal_content,
                         commit=False,
                     )
 
                     # Save server_only Weekly Chief Physician Pro report
+                    chief_internal_content: Dict[str, Any] = {
+                        "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
+                        "consilium_stage": "weekly_consilium",
+                        "clinical_task": GeminiClinicalTask.WEEKLY_CHIEF.value,
+                        "author_model": weekly_chief_model_id,
+                        "reviewed_deputy_model": weekly_deputy_model_id,
+                        "corrected_system_keys": sorted(list(corrected_keys_set)),
+                        "sprint_id": resolved_sprint_id,
+                        "sprint_number": resolved_sprint_number,
+                        "updated_weekly_strategy": pro_output.updated_weekly_strategy,
+                        "strategy_status": pro_output.strategy_status,
+                        "flash_quality_review": pro_output.flash_quality_review.model_dump(),
+                        "referral_decision": (
+                            pro_output.referral_decision.model_dump()
+                            if pro_output.referral_decision is not None
+                            else None
+                        ),
+                    }
+                    if weekly_chief_call_id:
+                        chief_internal_content["audit_call_id"] = weekly_chief_call_id
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         sprint_id=resolved_sprint_id,
-                        model=self.gateway.pro_model,
+                        model=weekly_chief_model_id,
                         report_type=WEEKLY_CHIEF_INTERNAL_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
-                            "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
-                            "sprint_id": resolved_sprint_id,
-                            "sprint_number": resolved_sprint_number,
-                            "updated_weekly_strategy": pro_output.updated_weekly_strategy,
-                            "strategy_status": pro_output.strategy_status,
-                            "flash_quality_review": pro_output.flash_quality_review.model_dump(),
-                            "referral_decision": (
-                                pro_output.referral_decision.model_dump()
-                                if pro_output.referral_decision is not None
-                                else None
-                            ),
-                        },
+                        content=chief_internal_content,
                         commit=False,
                     )
 
@@ -3340,7 +4461,7 @@ class WeeklyConsiliumService:
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         sprint_id=resolved_sprint_id,
-                        model=self.gateway.pro_model,
+                        model=weekly_chief_model_id,
                         report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
@@ -3378,6 +4499,7 @@ class WeeklyConsiliumService:
 
                         verified_summary = final_system_updates[system_key]["summary"]
                         has_changes = bool(final_system_updates[system_key]["has_changes"])
+                        was_corrected = system_key in corrected_keys_set
                         new_dated_entry = {
                             "date": resolved_date,
                             "summary": verified_summary,
@@ -3388,7 +4510,7 @@ class WeeklyConsiliumService:
                         saved_sys_report = self.report_repo.create_next_version(
                             cycle_id=cycle_id,
                             sprint_id=resolved_sprint_id,
-                            model=self.gateway.flash_model,
+                            model=weekly_deputy_model_id,
                             report_type=sys_report_type,
                             privacy_level=PrivacyLevel.CLIENT_FACING,
                             content={
@@ -3397,6 +4519,16 @@ class WeeklyConsiliumService:
                                 "report_date": resolved_date,
                                 "system_key": system_key,
                                 "has_changes": has_changes,
+                                "metrics": {
+                                    "sprint_number": resolved_sprint_number,
+                                    "author_model": weekly_deputy_model_id,
+                                    "reviewed_by_model": weekly_chief_model_id,
+                                    "was_corrected_by_chief": bool(was_corrected),
+                                    "final_author_model": (
+                                        weekly_chief_model_id if was_corrected else weekly_deputy_model_id
+                                    ),
+                                    "consilium_stage": "weekly_consilium",
+                                },
                                 "entries": combined_entries,
                             },
                             commit=False,
@@ -3409,7 +4541,7 @@ class WeeklyConsiliumService:
                     saved_overall_report = self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         sprint_id=resolved_sprint_id,
-                        model=self.gateway.pro_model,
+                        model=weekly_chief_model_id,
                         report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE,
                         privacy_level=PrivacyLevel.CLIENT_FACING,
                         content={
@@ -3419,6 +4551,8 @@ class WeeklyConsiliumService:
                             "highlights": list(pro_output.weekly_overall_report.highlights),
                             "metrics": {
                                 "sprint_number": resolved_sprint_number,
+                                "author_model": weekly_chief_model_id,
+                                "consilium_stage": "weekly_consilium",
                             },
                         },
                         commit=False,
@@ -3479,3 +4613,550 @@ class WeeklyConsiliumService:
             finally:
                 reset_current_audit_context(audit_token)
                 self._release_cross_process_lease_safe(cycle_id, lease_owner_id)
+
+    # ==========================================================================
+    # 5. C5.4-C2-A: HIERARCHICAL ATHENA STORAGE PROJECTION
+    # Patient -> Clinical Cycle -> Athena -> Week N -> Category -> Records
+    # ==========================================================================
+
+    @staticmethod
+    def _extract_week_from_sprint_id(sprint_id: Optional[str], default_week: int = 1) -> int:
+        if sprint_id and isinstance(sprint_id, str):
+            m = re.search(r"[_-]w(\d+)$", sprint_id.strip())
+            if m:
+                return max(1, int(m.group(1)))
+        return max(1, int(default_week or 1))
+
+    def build_athena_hierarchy_tree(self, cycle_id: str) -> AthenaHierarchyTreeResponse:
+        """
+        Builds the authoritative server-side logical hierarchy of all Athena records for a cycle:
+        Patient -> Clinical Cycle -> Athena -> Week N -> Category -> Records.
+
+        Each Week N contains 5 canonical subsections:
+        1. Regular Chat (`regular_chat`)
+        2. Emergency (`emergency`) — including boundary-crossing episode references (`is_cross_week_reference=True`)
+           without duplicating the underlying medical report in SQLite.
+        3. Weekly Plan & Goals (`weekly_plan_and_goals`)
+        4. Daily Journals (`daily_journals`) — Day 1..Day 7 journals and linked daily Wellness reports.
+        5. Weekly Summary (`weekly_summary`) — Weekly Consilium results, approved client report references,
+           active strategy update, and Daily Athena's weekly summary message.
+        """
+        clean_cycle = cycle_id.strip()
+        cycle = self.cycle_repo.get(clean_cycle)
+        if not cycle:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{clean_cycle}' not found.")
+
+        patient_id = cycle.patient_id
+        anchor_dt = self.find_schedule_anchor_timestamp(clean_cycle)
+        all_reports = self.db.scalars(
+            select(ModelReport)
+            .where(ModelReport.cycle_id == clean_cycle)
+            .order_by(ModelReport.created_at.asc(), ModelReport.version.asc())
+        ).all()
+
+        threads_list = self.get_chat_threads(clean_cycle)
+        threads_by_id = {t.chat_id: t for t in threads_list}
+        chat_messages = self.get_athena_chat_history(clean_cycle)
+
+        # Discover all week numbers present in the cycle
+        discovered_weeks: set[int] = {1}
+        for s in self.sprint_repo.list_by_cycle(clean_cycle):
+            if s.sprint_number and s.sprint_number >= 1:
+                discovered_weeks.add(int(s.sprint_number))
+        for t in threads_list:
+            if t.week_number and t.week_number >= 1:
+                discovered_weeks.add(int(t.week_number))
+        for m in chat_messages:
+            wk = m.get("week_number")
+            if wk and int(wk) >= 1:
+                discovered_weeks.add(int(wk))
+        for r in all_reports:
+            c = r.content or {}
+            for wk_key in ("week_number", "calendar_week", "sprint_number"):
+                val = c.get(wk_key)
+                if isinstance(val, int) and val >= 1:
+                    discovered_weeks.add(val)
+            metrics = c.get("metrics") if isinstance(c.get("metrics"), dict) else {}
+            if isinstance(metrics.get("sprint_number"), int) and metrics["sprint_number"] >= 1:
+                discovered_weeks.add(int(metrics["sprint_number"]))
+            if r.sprint_id:
+                discovered_weeks.add(self._extract_week_from_sprint_id(r.sprint_id, 1))
+            touched = c.get("touched_weeks")
+            if isinstance(touched, list):
+                for tw in touched:
+                    if isinstance(tw, int) and tw >= 1:
+                        discovered_weeks.add(tw)
+
+        max_week = max(discovered_weeks) if discovered_weeks else 1
+        week_numbers = list(range(1, max_week + 1))
+
+        # Initialize week nodes and their 5 categories
+        category_titles = {
+            AthenaHierarchyCategory.REGULAR_CHAT: "Regular Chat",
+            AthenaHierarchyCategory.EMERGENCY: "Emergency",
+            AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS: "Weekly Plan & Goals",
+            AthenaHierarchyCategory.DAILY_JOURNALS: "Daily Journals",
+            AthenaHierarchyCategory.WEEKLY_SUMMARY: "Weekly Summary",
+        }
+        weeks_map: Dict[int, AthenaHierarchyWeekNode] = {}
+        for wk in week_numbers:
+            reg_cid = self.build_weekly_chat_id(clean_cycle, wk)
+            reg_thread = threads_by_id.get(reg_cid)
+            reg_status = (
+                reg_thread.status.value
+                if reg_thread is not None
+                else AthenaChatThreadStatus.ACTIVE.value
+            )
+            cats: Dict[str, AthenaHierarchyCategoryNode] = {}
+            for cat_enum in AthenaHierarchyCategory:
+                cats[cat_enum.value] = AthenaHierarchyCategoryNode(
+                    category=cat_enum,
+                    title=category_titles[cat_enum],
+                    week_number=wk,
+                    record_count=0,
+                    records=[],
+                    metadata={},
+                )
+            weeks_map[wk] = AthenaHierarchyWeekNode(
+                week_number=wk,
+                sprint_id=f"sprint_{clean_cycle}_w{wk}"[:64],
+                regular_chat_id=reg_cid,
+                regular_chat_status=reg_status,
+                categories=cats,
+            )
+
+        primary_report_assignments: List[str] = []
+        unique_report_ids: set[str] = set()
+
+        def _add_record(wk_num: int, cat: AthenaHierarchyCategory, ref: AthenaHierarchyRecordRef) -> None:
+            target_wk = wk_num if wk_num in weeks_map else 1
+            node = weeks_map[target_wk].categories[cat.value]
+            node.records.append(ref)
+            node.record_count = len(node.records)
+            if ref.report_id:
+                unique_report_ids.add(ref.report_id)
+                if not ref.is_cross_week_reference and ref.record_kind != "chat_message":
+                    primary_report_assignments.append(ref.report_id)
+
+        # 1. Place chat messages into Regular Chat, Emergency, or Weekly Summary
+        for msg in chat_messages:
+            msg_id = str(msg.get("message_id") or "")
+            cid = str(msg.get("chat_id") or self.build_weekly_chat_id(clean_cycle, 1))
+            ctype = str(msg.get("chat_type") or ("emergency" if "_emg_" in cid else "weekly"))
+            wk = int(msg.get("week_number") or 1)
+            c_day = msg.get("calendar_day")
+            ev_type = str(msg.get("event_type") or "")
+            ep_id = msg.get("episode_id")
+            sender = str(msg.get("sender") or "curator")
+            text_preview = str(msg.get("text") or "")[:200]
+
+            if ev_type == "weekly_wrapup":
+                target_cat = AthenaHierarchyCategory.WEEKLY_SUMMARY
+                rec_kind = "weekly_wrapup_message"
+            elif ctype == "emergency" or "_emg_" in cid or ep_id:
+                target_cat = AthenaHierarchyCategory.EMERGENCY
+                rec_kind = "emergency_chat_message"
+            else:
+                target_cat = AthenaHierarchyCategory.REGULAR_CHAT
+                rec_kind = "chat_message"
+
+            _add_record(
+                wk,
+                target_cat,
+                AthenaHierarchyRecordRef(
+                    record_id=msg_id,
+                    record_kind=rec_kind,
+                    report_id=None,
+                    report_type=ATHENA_CHAT_HISTORY_REPORT_TYPE,
+                    privacy_level=PrivacyLevel.CLIENT_FACING.value,
+                    patient_id=patient_id,
+                    cycle_id=clean_cycle,
+                    week_number=wk,
+                    calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                    category=target_cat,
+                    chat_id=cid,
+                    episode_id=str(ep_id) if ep_id else None,
+                    goal_id=str(msg["goal_id"]) if msg.get("goal_id") else None,
+                    question_id=str(msg["question_id"]) if msg.get("question_id") else None,
+                    clinical_log_report_id=(
+                        str(msg["clinical_log_report_id"])
+                        if msg.get("clinical_log_report_id")
+                        else None
+                    ),
+                    status=ev_type or sender,
+                    week_attribution_source=str(msg.get("week_attribution_source") or "explicit"),
+                    created_at_utc=str(msg.get("timestamp") or ""),
+                    title_or_summary=f"[{sender}] {text_preview}",
+                ),
+            )
+
+        # 2. Group latest versions of stateful entities so superseded versions don't pollute primary counts
+        latest_mode2_by_episode: Dict[str, ModelReport] = {}
+        latest_weekly_plan_by_week: Dict[int, ModelReport] = {}
+        latest_routine_q_by_id: Dict[str, ModelReport] = {}
+
+        for r in all_reports:
+            c = r.content or {}
+            if r.report_type == "athena_mode2_episode" and c.get("episode_id"):
+                latest_mode2_by_episode[str(c["episode_id"])] = r
+            elif r.report_type == "athena_weekly_plan":
+                wk = int(c.get("week_number") or self._extract_week_from_sprint_id(r.sprint_id, 1))
+                latest_weekly_plan_by_week[wk] = r
+            elif r.report_type == "athena_routine_question" and c.get("question_id"):
+                latest_routine_q_by_id[str(c["question_id"])] = r
+
+        # 2a. Mode 2 / Emergency Episodes (including cross-week references without duplication)
+        for ep_id, r in latest_mode2_by_episode.items():
+            c = r.content or {}
+            origin_wk = int(
+                c.get("calendar_week")
+                or self._extract_week_from_sprint_id(r.sprint_id, 1)
+            )
+            c_day = c.get("calendar_day")
+            emg_cid = str(
+                c.get("emergency_chat_id")
+                or self.build_emergency_chat_id(clean_cycle, ep_id)
+            )
+            raw_touched = c.get("touched_weeks")
+            touched_weeks = (
+                sorted(list({int(w) for w in raw_touched if isinstance(w, int) and w >= 1}))
+                if isinstance(raw_touched, list) and raw_touched
+                else [origin_wk]
+            )
+            if origin_wk not in touched_weeks:
+                touched_weeks = sorted([origin_wk] + touched_weeks)
+
+            for wk in touched_weeks:
+                is_ref = (wk != origin_wk)
+                _add_record(
+                    wk,
+                    AthenaHierarchyCategory.EMERGENCY,
+                    AthenaHierarchyRecordRef(
+                        record_id=ep_id if not is_ref else f"{ep_id}_ref_w{wk}",
+                        record_kind="mode2_episode" if not is_ref else "mode2_episode_cross_week_ref",
+                        report_id=r.report_id,
+                        report_type=r.report_type,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        calendar_day=(
+                            int(c_day)
+                            if (not is_ref and isinstance(c_day, int) and 1 <= c_day <= 7)
+                            else None
+                        ),
+                        category=AthenaHierarchyCategory.EMERGENCY,
+                        chat_id=emg_cid,
+                        episode_id=ep_id,
+                        model=r.model,
+                        created_at_utc=str(c.get("started_at_utc") or r.created_at.isoformat()),
+                        title_or_summary=str(c.get("trigger_reason") or f"Mode 2 Episode {ep_id}")[:300],
+                        is_cross_week_reference=is_ref,
+                        origin_week_number=origin_wk,
+                        touched_weeks=touched_weeks,
+                    ),
+                )
+
+        # 2b. Weekly Plans
+        for wk, r in sorted(latest_weekly_plan_by_week.items()):
+            c = r.content or {}
+            _add_record(
+                wk,
+                AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                AthenaHierarchyRecordRef(
+                    record_id=r.report_id,
+                    record_kind="weekly_plan",
+                    report_id=r.report_id,
+                    report_type=r.report_type,
+                    version=r.version,
+                    privacy_level=r.privacy_level,
+                    patient_id=patient_id,
+                    cycle_id=clean_cycle,
+                    week_number=wk,
+                    category=AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                    chat_id=self.build_weekly_chat_id(clean_cycle, wk),
+                    model=r.model,
+                    created_at_utc=str(c.get("created_at_utc") or r.created_at.isoformat()),
+                    title_or_summary=str(c.get("summary_for_curator") or f"Week {wk} Plan")[:300],
+                ),
+            )
+
+        # 2c. Routine Questions (latest state per question_id)
+        for qid, r in latest_routine_q_by_id.items():
+            c = r.content or {}
+            wk = int(c.get("sprint_number") or self._extract_week_from_sprint_id(r.sprint_id, 1))
+            c_day = c.get("sprint_day")
+            _add_record(
+                wk,
+                AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                AthenaHierarchyRecordRef(
+                    record_id=qid,
+                    record_kind="routine_question",
+                    report_id=r.report_id,
+                    report_type=r.report_type,
+                    version=r.version,
+                    privacy_level=r.privacy_level,
+                    patient_id=patient_id,
+                    cycle_id=clean_cycle,
+                    week_number=wk,
+                    calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                    category=AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                    chat_id=str(c.get("chat_id") or self.build_weekly_chat_id(clean_cycle, wk)),
+                    goal_id=str(c["goal_id"]) if c.get("goal_id") else None,
+                    question_id=qid,
+                    model=r.model,
+                    created_at_utc=str(c.get("asked_at_utc") or r.created_at.isoformat()),
+                    title_or_summary=str(c.get("question_text") or f"Routine Question {qid}")[:300],
+                ),
+            )
+
+        # 2d. Remaining Athena & Weekly Consilium reports
+        for r in all_reports:
+            c = r.content or {}
+            rtype = r.report_type
+
+            if rtype == ATHENA_CLINICAL_LOG_REPORT_TYPE:
+                c_day = c.get("calendar_day") or c.get("sprint_day")
+                if c.get("week_number") is not None:
+                    wk = max(1, int(c["week_number"]))
+                    log_attr_src = "explicit"
+                elif r.sprint_id:
+                    wk = self._extract_week_from_sprint_id(r.sprint_id, 1)
+                    log_attr_src = "explicit"
+                else:
+                    log_dt = self._parse_iso_datetime_utc(c.get("timestamp")) or self._parse_iso_datetime_utc(r.created_at)
+                    if anchor_dt is not None and log_dt is not None:
+                        if log_dt < anchor_dt:
+                            wk = 1
+                            if c_day is None:
+                                c_day = 1
+                        else:
+                            h_el = (log_dt - anchor_dt).total_seconds() / 3600.0
+                            wk = max(1, int(h_el // WEEKLY_SPRINT_HOURS) + 1)
+                            if c_day is None:
+                                c_day = min(7, max(1, int((h_el % WEEKLY_SPRINT_HOURS) // 24) + 1))
+                        log_attr_src = "inferred_from_t0_timestamp"
+                    else:
+                        wk = 1
+                        log_attr_src = "undetermined_legacy"
+                if wk not in weeks_map:
+                    wk = max_week
+                ep_id = c.get("episode_id")
+                cid = str(
+                    c.get("chat_id")
+                    or (
+                        self.build_emergency_chat_id(clean_cycle, str(ep_id))
+                        if ep_id
+                        else self.build_weekly_chat_id(clean_cycle, wk)
+                    )
+                )
+                is_emg = bool(
+                    ep_id
+                    or c.get("chat_type") == "emergency"
+                    or "_emg_" in cid
+                    or c.get("event_type") in ("vitals_alert", "mode2_update", "wearable_event")
+                    or str(c.get("status", "")).upper() == "CRITICAL"
+                    or bool(c.get("red_flags"))
+                )
+                target_cat = (
+                    AthenaHierarchyCategory.EMERGENCY
+                    if is_emg
+                    else AthenaHierarchyCategory.REGULAR_CHAT
+                )
+                _add_record(
+                    wk,
+                    target_cat,
+                    AthenaHierarchyRecordRef(
+                        record_id=r.report_id,
+                        record_kind="clinical_log",
+                        report_id=r.report_id,
+                        report_type=rtype,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                        category=target_cat,
+                        chat_id=cid,
+                        episode_id=str(ep_id) if ep_id else None,
+                        goal_id=str(c["goal_id"]) if c.get("goal_id") else None,
+                        question_id=str(c["question_id"]) if c.get("question_id") else None,
+                        clinical_log_report_id=r.report_id,
+                        model=r.model,
+                        status=str(c.get("status") or "NORMAL"),
+                        week_attribution_source=log_attr_src,
+                        created_at_utc=str(c.get("timestamp") or r.created_at.isoformat()),
+                        title_or_summary=str(c.get("summary_for_master") or "Athena Clinical Log")[:300],
+                    ),
+                )
+
+            elif rtype == "athena_plan_execution_log":
+                wk = int(c.get("sprint_number") or self._extract_week_from_sprint_id(r.sprint_id, 1))
+                c_day = c.get("sprint_day")
+                _add_record(
+                    wk,
+                    AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                    AthenaHierarchyRecordRef(
+                        record_id=str(c.get("log_id") or r.report_id),
+                        record_kind="plan_execution_log",
+                        report_id=r.report_id,
+                        report_type=rtype,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                        category=AthenaHierarchyCategory.WEEKLY_PLAN_AND_GOALS,
+                        chat_id=str(c.get("chat_id") or self.build_weekly_chat_id(clean_cycle, wk)),
+                        goal_id=str(c["goal_id"]) if c.get("goal_id") else None,
+                        question_id=str(c["question_id"]) if c.get("question_id") else None,
+                        clinical_log_report_id=(
+                            str(c["clinical_log_report_id"])
+                            if c.get("clinical_log_report_id")
+                            else None
+                        ),
+                        model=r.model,
+                        created_at_utc=str(c.get("timestamp_utc") or r.created_at.isoformat()),
+                        title_or_summary=f"Goal {c.get('goal_id')} -> {c.get('goal_status')}: {c.get('transition_reason', '')}"[:300],
+                    ),
+                )
+
+            elif rtype.startswith("athena_daily_journal"):
+                wk = int(c.get("calendar_week") or self._extract_week_from_sprint_id(r.sprint_id, 1))
+                c_day = c.get("calendar_day")
+                assessment = c.get("athena_clinical_assessment") or {}
+                interp = assessment.get("interpretation") or assessment.get("absence_reason") or f"Day {c_day} Daily Journal"
+                _add_record(
+                    wk,
+                    AthenaHierarchyCategory.DAILY_JOURNALS,
+                    AthenaHierarchyRecordRef(
+                        record_id=str(c.get("journal_id") or r.report_id),
+                        record_kind="daily_journal",
+                        report_id=r.report_id,
+                        report_type=rtype,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                        category=AthenaHierarchyCategory.DAILY_JOURNALS,
+                        chat_id=self.build_weekly_chat_id(clean_cycle, wk),
+                        model=r.model,
+                        created_at_utc=str(c.get("closure_timestamp_utc") or r.created_at.isoformat()),
+                        title_or_summary=str(interp)[:300],
+                    ),
+                )
+
+            elif rtype == "wellness_daily_report":
+                wk = int(c.get("calendar_week") or self._extract_week_from_sprint_id(r.sprint_id, 1))
+                c_day = c.get("calendar_day")
+                _add_record(
+                    wk,
+                    AthenaHierarchyCategory.DAILY_JOURNALS,
+                    AthenaHierarchyRecordRef(
+                        record_id=r.report_id,
+                        record_kind="wellness_daily_report",
+                        report_id=r.report_id,
+                        report_type=rtype,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        calendar_day=int(c_day) if isinstance(c_day, int) and 1 <= c_day <= 7 else None,
+                        category=AthenaHierarchyCategory.DAILY_JOURNALS,
+                        model=r.model,
+                        created_at_utc=str(c.get("created_at_utc") or r.created_at.isoformat()),
+                        title_or_summary=str(c.get("summary") or f"Wellness Daily Report W{wk}D{c_day}")[:300],
+                    ),
+                )
+
+            elif rtype in (
+                WEEKLY_DEPUTY_INTERNAL_REPORT_TYPE,
+                WEEKLY_CHIEF_INTERNAL_REPORT_TYPE,
+                WEEKLY_OVERALL_CLIENT_REPORT_TYPE,
+                WEEKLY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE,
+            ) or (
+                rtype == ATHENA_ACTIVE_STRATEGY_REPORT_TYPE
+                and c.get("source_consilium") == "weekly_consilium"
+            ) or (
+                rtype.startswith("system_user_report_")
+                and r.sprint_id is not None
+            ):
+                metrics = c.get("metrics") if isinstance(c.get("metrics"), dict) else {}
+                wk = int(
+                    c.get("sprint_number")
+                    or metrics.get("sprint_number")
+                    or self._extract_week_from_sprint_id(r.sprint_id, 1)
+                )
+                summary_txt = (
+                    c.get("summary")
+                    or c.get("updated_weekly_strategy")
+                    or c.get("weekly_deputy_analysis")
+                    or c.get("active_strategy_text")
+                    or rtype
+                )
+                _add_record(
+                    wk,
+                    AthenaHierarchyCategory.WEEKLY_SUMMARY,
+                    AthenaHierarchyRecordRef(
+                        record_id=r.report_id,
+                        record_kind=rtype,
+                        report_id=r.report_id,
+                        report_type=rtype,
+                        version=r.version,
+                        privacy_level=r.privacy_level,
+                        patient_id=patient_id,
+                        cycle_id=clean_cycle,
+                        week_number=wk,
+                        category=AthenaHierarchyCategory.WEEKLY_SUMMARY,
+                        chat_id=self.build_weekly_chat_id(clean_cycle, wk),
+                        model=r.model,
+                        created_at_utc=r.created_at.isoformat() if r.created_at else None,
+                        title_or_summary=str(summary_txt)[:300],
+                    ),
+                )
+
+        # Populate Day 1..Day 7 sub-structure inside each week's Daily Journals category metadata
+        for wk_num, wk_node in weeks_map.items():
+            dj_cat = wk_node.categories.get(AthenaHierarchyCategory.DAILY_JOURNALS.value)
+            if dj_cat is not None:
+                days_breakdown: List[Dict[str, Any]] = []
+                for d_idx in range(1, 8):
+                    day_recs = [
+                        rec.model_dump()
+                        for rec in dj_cat.records
+                        if rec.calendar_day == d_idx
+                    ]
+                    days_breakdown.append(
+                        {
+                            "day_number": d_idx,
+                            "title": f"Day {d_idx}",
+                            "record_count": len(day_recs),
+                            "has_daily_journal": any(
+                                r.get("record_kind") == "daily_journal" for r in day_recs
+                            ),
+                            "has_wellness_report": any(
+                                r.get("record_kind") == "wellness_daily_report" for r in day_recs
+                            ),
+                            "records": day_recs,
+                        }
+                    )
+                dj_cat.metadata["days"] = days_breakdown
+
+        dup_count = len(primary_report_assignments) - len(set(primary_report_assignments))
+        ordered_weeks = [weeks_map[w] for w in sorted(weeks_map.keys())]
+
+        return AthenaHierarchyTreeResponse(
+            patient_id=patient_id,
+            cycle_id=clean_cycle,
+            cycle_status=cycle.status,
+            total_weeks=len(ordered_weeks),
+            total_unique_report_ids=len(unique_report_ids),
+            duplicate_primary_report_instances=max(0, dup_count),
+            weeks=ordered_weeks,
+        )

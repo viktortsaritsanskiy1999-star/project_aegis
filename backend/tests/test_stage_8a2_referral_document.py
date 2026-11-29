@@ -588,10 +588,10 @@ async def test_02_recommended_true_executes_strictly_flash_then_pro_zero_flash_l
     done_doc = await cas.execute_claimed_job(claimed_doc)
     assert done_doc.status == AutomationJobStatus.COMPLETED
 
-    # Verify STRICTLY 2 calls: Flash Extractor -> Pro Author (0 Flash-Lite)
+    # Verify STRICTLY 2 calls: Flash Extractor (gemini-4-hydrogen) -> Pro Author (0 Flash-Lite)
     assert len(recorded_calls) == 2
     assert recorded_calls[0]["scenario"] == "doc_flash"
-    assert "flash" in recorded_calls[0]["url_path"].lower()
+    assert "gemini-4-hydrogen" in recorded_calls[0]["url_path"].lower()
     assert "flash-lite" not in recorded_calls[0]["url_path"].lower()
 
     assert recorded_calls[1]["scenario"] == "doc_pro"

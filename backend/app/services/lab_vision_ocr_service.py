@@ -51,7 +51,13 @@ from app.services.consilium_prompts import (
     build_lab_vision_ocr_prompt,
     build_lab_vision_ocr_reconciliation_prompt,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiGatewayError, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiGatewayError,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.lab_revision_consilium_service import (
     LABORATORY_LEDGER_REPORT_TYPE,
     LAB_REVISION_EXECUTION_LOG_REPORT_TYPE,
@@ -2756,7 +2762,11 @@ class LabVisionOcrService:
                         }
                         ocr_report = self.report_repo.create_next_version(
                             cycle_id=cycle_id,
-                            model=self.gateway.resolve_model_name(GeminiModelRole.FLASH),
+                            model=resolve_gateway_report_model(
+                                self.gateway,
+                                GeminiModelRole.FLASH,
+                                GeminiClinicalTask.LAB_RECONCILER,
+                            ),
                             report_type=PREPARATORY_OCR_REPORT_TYPE,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content=ocr_payload,

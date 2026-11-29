@@ -56,7 +56,12 @@ from app.services.ecg_context_service import (
     assemble_consilium_ecg_context,
     sanitize_pii_text,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.audit_trail_service import audit_scope
 from app.services.lab_context_service import assemble_consilium_laboratory_context
 from app.services.mode2_vitals_service import ATHENA_MODE2_EPISODE_REPORT_TYPE
@@ -867,6 +872,7 @@ class ReferralDocumentService:
                 response_schema=ReferralClinicalHistoryExtraction,
                 model=GeminiModelRole.FLASH,
             )
+            extractor_call_id = getattr(self.gateway, "last_call_id", None)
 
             # STEP 2: Gemini Pro — Doctor Observation Document Author (NEVER Flash-Lite)
             pro_prompt = build_referral_pro_document_prompt(
@@ -879,6 +885,7 @@ class ReferralDocumentService:
                 response_schema=ReferralDoctorDocumentOutput,
                 model=GeminiModelRole.PRO,
             )
+            chief_call_id = getattr(self.gateway, "last_call_id", None)
 
         now_dt = self._now_utc()
         now_iso = now_dt.isoformat()
@@ -905,6 +912,16 @@ class ReferralDocumentService:
                     "aborting publication to prevent stale active referral state."
                 )
 
+            referral_extractor_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.REFERRAL_EXTRACTOR,
+            )
+            referral_chief_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.REFERRAL_CHIEF,
+            )
             raw_content: Dict[str, Any] = {
                 "patient_id": effective_patient_id,
                 "cycle_id": clean_cycle_id,
@@ -914,6 +931,11 @@ class ReferralDocumentService:
                 "referral_source": referral_source,
                 "created_at_utc": now_iso,
                 "approved_referral_decision": snapshot["approved_referral_decision"],
+                "flash_extractor_model": referral_extractor_model_id,
+                "pro_author_model": referral_chief_model_id,
+                "extractor_call_id": extractor_call_id,
+                "chief_call_id": chief_call_id,
+                "audit_call_ids": [c for c in (extractor_call_id, chief_call_id) if c],
                 "flash_clinical_history_extraction": flash_extraction.model_dump(),
                 "pro_doctor_document": pro_document.model_dump(),
                 "rendered_english_markdown": pro_document.render_english_markdown(),
@@ -921,7 +943,7 @@ class ReferralDocumentService:
             raw_report = self.report_repo.create_next_version(
                 cycle_id=clean_cycle_id,
                 sprint_id=target_sprint_id or None,
-                model=self.gateway.pro_model,
+                model=referral_chief_model_id,
                 report_type=REFERRAL_DOCTOR_DOCUMENT_RAW_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
                 content=raw_content,
@@ -945,7 +967,7 @@ class ReferralDocumentService:
             client_report = self.report_repo.create_next_version(
                 cycle_id=clean_cycle_id,
                 sprint_id=target_sprint_id or None,
-                model=self.gateway.pro_model,
+                model=referral_chief_model_id,
                 report_type=REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE,
                 privacy_level=PrivacyLevel.CLIENT_FACING,
                 content=client_content,
@@ -989,7 +1011,7 @@ class ReferralDocumentService:
             self.report_repo.create_next_version(
                 cycle_id=clean_cycle_id,
                 sprint_id=target_sprint_id or None,
-                model=self.gateway.pro_model,
+                model=referral_chief_model_id,
                 report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
                 content=updated_lifecycle,
@@ -1067,7 +1089,11 @@ class ReferralDocumentService:
         self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=target_sprint_id or client_doc.sprint_id,
-            model=self.gateway.pro_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.REFERRAL_CHIEF,
+            ),
             report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated,

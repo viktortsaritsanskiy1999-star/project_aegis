@@ -1372,7 +1372,11 @@ async def test_c4a3_07_auto_job_operational_metadata_excludes_medical_text_and_p
         r_repo = ModelReportRepository(session)
         hist_reports = r_repo.list_server_only(cycle_id=cycle_id, report_type="athena_chat_history")
         assert len(hist_reports) >= 1
-        history_msgs = (hist_reports[0].content or {}).get("messages") or []
+        history_msgs = [
+            m
+            for r in hist_reports
+            for m in ((r.content or {}).get("messages") or [])
+        ]
         assert any(
             "Консилиум подвёл итоги вашей недели" in str(m.get("text") or "")
             for m in history_msgs

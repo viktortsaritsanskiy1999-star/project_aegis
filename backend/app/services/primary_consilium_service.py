@@ -42,7 +42,12 @@ from app.services.consilium_prompts import (
     build_neo_flash_master_prompt,
     build_neo_pro_master_prompt,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.audit_trail_service import (
     AuditContext,
     audit_scope,
@@ -1349,7 +1354,11 @@ class PrimaryConsiliumService:
                 m1_report = self.report_repo.create(
                     report_id=m1_id,
                     cycle_id=cycle_id,
-                    model=self.gateway.flash_model,
+                    model=resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.ANAMNESIS_M1,
+                    ),
                     report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content=m1_payload,
@@ -1441,7 +1450,11 @@ class PrimaryConsiliumService:
 
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ANAMNESIS_M1,
+            ),
             report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=payload,
@@ -1462,7 +1475,11 @@ class PrimaryConsiliumService:
 
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.LAB_RECONCILER,
+            ),
             report_type=PREPARATORY_OCR_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content={
@@ -1486,7 +1503,11 @@ class PrimaryConsiliumService:
 
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ECG_VISION,
+            ),
             report_type=PREPARATORY_ECG_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content={
@@ -1820,6 +1841,10 @@ class PrimaryConsiliumService:
                 )
                 ecg_context_dict = ecg_context.to_dict()
 
+                organ_call_ids: Dict[str, Optional[str]] = {}
+                deputy_call_id: Optional[str] = None
+                chief_call_id: Optional[str] = None
+
                 if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
                     # Neo Reassessment Path: Fresh + Longitudinal Historical Context
                     historical_summary = self.get_historical_context_for_cycle(cycle_id)
@@ -1841,11 +1866,13 @@ class PrimaryConsiliumService:
                             input_package=input_package,
                             historical_context=historical_summary.formatted_markdown,
                         )
-                        return await self.gateway.generate_structured(
+                        res = await self.gateway.generate_structured(
                             prompt=system_prompt,
                             response_schema=NeoSystemAgentOutput,
                             model=GeminiModelRole.FLASH_LITE,
                         )
+                        organ_call_ids[system_key] = getattr(self.gateway, "last_call_id", None)
+                        return res
 
                     async def _run_all_neo_specialists() -> Dict[str, NeoSystemAgentOutput]:
                         tasks = [_run_single_neo_specialist(k) for k in SYSTEM_KEYS]
@@ -1880,6 +1907,7 @@ class PrimaryConsiliumService:
                             model=GeminiModelRole.FLASH,
                         ),
                     )
+                    deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
                     # Step 4: Chief Physician (Gemini Pro) with Neo prompt
                     full_master_context = self._assemble_context_for_pro(
@@ -1899,6 +1927,7 @@ class PrimaryConsiliumService:
                             model=GeminiModelRole.PRO,
                         ),
                     )
+                    chief_call_id = getattr(self.gateway, "last_call_id", None)
                 else:
                     # Initial Consilium Path
                     system_outputs = {}
@@ -1923,6 +1952,7 @@ class PrimaryConsiliumService:
                                 model=GeminiModelRole.FLASH_LITE,
                             ),
                         )
+                        organ_call_ids[system_key] = getattr(self.gateway, "last_call_id", None)
                         system_outputs[system_key] = organ_result
 
                     initial_master_context = self._assemble_context_for_flash(
@@ -1943,6 +1973,7 @@ class PrimaryConsiliumService:
                             model=GeminiModelRole.FLASH,
                         ),
                     )
+                    deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
                     full_master_context = self._assemble_context_for_pro(
                         initial_master_context=initial_master_context,
@@ -1958,6 +1989,7 @@ class PrimaryConsiliumService:
                             model=GeminiModelRole.PRO,
                         ),
                     )
+                    chief_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 5. Chief Physician Quality Gate (BEFORE any client_facing report is created)
                 if not pro_output.flash_quality_review.approved_for_publication:
@@ -1996,36 +2028,82 @@ class PrimaryConsiliumService:
                 # Fencing check & atomic removal of execution lease in uncommitted transaction
                 self._verify_and_delete_cross_process_lease_uncommitted(cycle_id, lease_owner_id)
 
+                organ_model_id = resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.FLASH_LITE,
+                    GeminiClinicalTask.ORGAN_SPECIALIST,
+                )
+                deputy_task = (
+                    GeminiClinicalTask.NEO_DEPUTY
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                    else GeminiClinicalTask.PRIMARY_DEPUTY
+                )
+                deputy_model_id = resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.FLASH,
+                    deputy_task,
+                )
+                chief_task = (
+                    GeminiClinicalTask.NEO_CHIEF
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                    else GeminiClinicalTask.PRIMARY_CHIEF
+                )
+                chief_model_id = resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.PRO,
+                    chief_task,
+                )
+
+                consilium_stage_str = (
+                    "neo_consilium"
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                    else "primary_consilium"
+                )
+                corrected_keys_set = set(
+                    pro_output.flash_quality_review.corrected_user_system_reports.keys()
+                )
+
                 for system_key in SYSTEM_KEYS:
                     organ_out = system_outputs[system_key]
                     agent_role = AegisAgentRole.for_system_key(system_key)
+                    organ_content: Dict[str, Any] = {
+                        "agent_role": agent_role.value,
+                        "consilium_stage": consilium_stage_str,
+                        "clinical_task": GeminiClinicalTask.ORGAN_SPECIALIST.value,
+                        "author_model": organ_model_id,
+                        "system_key": system_key,
+                        "system_view": organ_out.system_view.model_dump(),
+                        "system_logic": organ_out.system_logic.model_dump(),
+                        "training_sandbox": organ_out.training_sandbox.model_dump(),
+                    }
+                    if organ_call_ids.get(system_key):
+                        organ_content["audit_call_id"] = organ_call_ids[system_key]
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.flash_lite_model,
+                        model=organ_model_id,
                         report_type=agent_role.value,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
-                            "agent_role": agent_role.value,
-                            "system_key": system_key,
-                            "system_view": organ_out.system_view.model_dump(),
-                            "system_logic": organ_out.system_logic.model_dump(),
-                            "training_sandbox": organ_out.training_sandbox.model_dump(),
-                        },
+                        content=organ_content,
                         commit=False,
                     )
 
-                deputy_content = {
+                deputy_content: Dict[str, Any] = {
                     "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
+                    "consilium_stage": consilium_stage_str,
+                    "clinical_task": deputy_task.value,
+                    "author_model": deputy_model_id,
                     "flash_general_shelf": flash_output.flash_general_shelf,
                     "flash_training_shelf": flash_output.flash_training_shelf,
                     "draft_user_system_reports": flash_output.user_system_reports.to_dict(),
                 }
+                if deputy_call_id:
+                    deputy_content["audit_call_id"] = deputy_call_id
                 if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
                     deputy_content["mode"] = ConsiliumMode.NEO_REASSESSMENT.value
 
                 self.report_repo.create_next_version(
                     cycle_id=cycle_id,
-                    model=self.gateway.flash_model,
+                    model=deputy_model_id,
                     report_type="deputy_chief_physician_internal",
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content=deputy_content,
@@ -2036,8 +2114,13 @@ class PrimaryConsiliumService:
                     lab_context.ledger_version if not lab_context.is_synthetic_fallback else 0
                 )
 
-                chief_content = {
+                chief_content: Dict[str, Any] = {
                     "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
+                    "consilium_stage": consilium_stage_str,
+                    "clinical_task": chief_task.value,
+                    "author_model": chief_model_id,
+                    "reviewed_deputy_model": deputy_model_id,
+                    "corrected_system_keys": sorted(list(corrected_keys_set)),
                     "pro_general_shelf": pro_output.pro_general_shelf,
                     "pro_training_shelf": pro_output.pro_training_shelf,
                     "vitals_thresholds": pro_output.vitals_thresholds.model_dump(),
@@ -2045,13 +2128,15 @@ class PrimaryConsiliumService:
                     "evaluated_ledger_version": evaluated_ledger_version,
                     "is_synthetic_fallback": bool(lab_context.is_synthetic_fallback),
                 }
+                if chief_call_id:
+                    chief_content["audit_call_id"] = chief_call_id
                 if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
                     chief_content["mode"] = ConsiliumMode.NEO_REASSESSMENT.value
                     chief_content["is_activated"] = False
 
                 self.report_repo.create_next_version(
                     cycle_id=cycle_id,
-                    model=self.gateway.pro_model,
+                    model=chief_model_id,
                     report_type="chief_physician_internal",
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content=chief_content,
@@ -2095,7 +2180,7 @@ class PrimaryConsiliumService:
 
                 self.report_repo.create_next_version(
                     cycle_id=cycle_id,
-                    model=self.gateway.pro_model,
+                    model=chief_model_id,
                     report_type=log_report_type,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content=log_content,
@@ -2106,6 +2191,7 @@ class PrimaryConsiliumService:
                 client_system_reports: Dict[str, ClientModelReportResponse] = {}
                 for system_key in SYSTEM_KEYS:
                     verified_summary = final_user_system_texts[system_key]
+                    was_corrected = system_key in corrected_keys_set
                     system_title = f"{SYSTEM_TITLES[system_key]} Overview"
                     sys_content = {
                         "title": system_title,
@@ -2113,6 +2199,15 @@ class PrimaryConsiliumService:
                         "report_date": resolved_date,
                         "system_key": system_key,
                         "has_changes": True,
+                        "metrics": {
+                            "author_model": deputy_model_id,
+                            "reviewed_by_model": chief_model_id,
+                            "was_corrected_by_chief": bool(was_corrected),
+                            "final_author_model": (
+                                chief_model_id if was_corrected else deputy_model_id
+                            ),
+                            "consilium_stage": consilium_stage_str,
+                        },
                         "entries": [
                             {
                                 "date": resolved_date,
@@ -2124,7 +2219,7 @@ class PrimaryConsiliumService:
                     ClientReportContent.model_validate(sys_content)
                     saved_sys_report = self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.flash_model,
+                        model=deputy_model_id,
                         report_type=f"system_user_report_{system_key}",
                         privacy_level=PrivacyLevel.CLIENT_FACING,
                         content=sys_content,
@@ -2143,12 +2238,14 @@ class PrimaryConsiliumService:
                         "min_pessimum_bpm": pro_output.vitals_thresholds.min_pessimum_bpm,
                         "max_pessimum_bpm": pro_output.vitals_thresholds.max_pessimum_bpm,
                         "max_spike_delta_bpm": pro_output.vitals_thresholds.max_spike_delta_bpm,
+                        "author_model": chief_model_id,
+                        "consilium_stage": consilium_stage_str,
                     },
                 }
                 ClientReportContent.model_validate(overall_content)
                 saved_overall_report = self.report_repo.create_next_version(
                     cycle_id=cycle_id,
-                    model=self.gateway.pro_model,
+                    model=chief_model_id,
                     report_type="user_overall_report",
                     privacy_level=PrivacyLevel.CLIENT_FACING,
                     content=overall_content,

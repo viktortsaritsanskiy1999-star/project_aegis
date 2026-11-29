@@ -191,13 +191,26 @@ class ModelReportRepository:
             try:
                 from app.services.audit_trail_service import get_current_audit_context, get_audit_trail_service
                 ctx = get_current_audit_context()
-                if ctx and ctx.last_call_id:
-                    audit_svc = getattr(ctx, "audit_service", None) or get_audit_trail_service()
-                    if getattr(audit_svc, "enabled", False):
+                audit_svc = (getattr(ctx, "audit_service", None) if ctx else None) or get_audit_trail_service()
+                if getattr(audit_svc, "enabled", False):
+                    explicit_call_ids: List[str] = []
+                    if isinstance(content, dict):
+                        cid_single = content.get("audit_call_id")
+                        if isinstance(cid_single, str) and cid_single.strip():
+                            explicit_call_ids.append(cid_single.strip())
+                        cid_list = content.get("audit_call_ids")
+                        if isinstance(cid_list, list):
+                            for item_cid in cid_list:
+                                if isinstance(item_cid, str) and item_cid.strip() and item_cid.strip() not in explicit_call_ids:
+                                    explicit_call_ids.append(item_cid.strip())
+                    if not explicit_call_ids and ctx and ctx.last_call_id:
+                        explicit_call_ids.append(ctx.last_call_id)
+                    pat_id = ctx.patient_id if ctx else (content.get("patient_id") if isinstance(content, dict) else None)
+                    for target_cid in explicit_call_ids:
                         audit_svc.link_report(
-                            call_id=ctx.last_call_id,
+                            call_id=target_cid,
                             report_id=report_id,
-                            patient_id=ctx.patient_id,
+                            patient_id=pat_id,
                             cycle_id=cycle_id,
                             privacy_level=validated_privacy,
                         )

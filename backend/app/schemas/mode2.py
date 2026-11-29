@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from app.schemas.health import HealthDataSource
@@ -70,8 +70,81 @@ class Mode2EpisodeRecord(BaseModel):
     episode_id: str = Field(..., description="Unique episode identifier, e.g. 'ep_mode2_{cycle_id}_{uuid}'")
     cycle_id: str
     patient_id: str
+    sprint_id: Optional[str] = Field(default=None, description="Linked weekly sprint identifier (sprint_{cycle_id}_w{week})")
     session_id: Optional[str] = Field(default=None, description="Linked workout session identifier")
     status: Mode2EpisodeStatus = Mode2EpisodeStatus.ACTIVE
+    trigger_kind: Literal["biometric_mode2", "conversational_emergency", "manual_sos"] = Field(
+        default="biometric_mode2",
+        description="Distinguishes biometric Mode 2 vitals alerts, conversational emergency episodes, and manual SOS sessions",
+    )
+    emergency_chat_id: Optional[str] = Field(
+        default=None,
+        description="Server-assigned emergency Athena chat thread ID (chat_{cycle_id}_emg_{episode_id})",
+    )
+    calendar_week: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Calendar week number when the episode started",
+    )
+    calendar_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=7,
+        description="Calendar day within the week (1..7) when the episode started",
+    )
+    touched_weeks: List[int] = Field(
+        default_factory=list,
+        description="All calendar weeks touched by this episode (for cross-week references without duplicating the episode)",
+    )
+    source_chat_id: Optional[str] = Field(
+        default=None,
+        description="Original weekly chat_id where a conversational emergency originated",
+    )
+    origin_user_message_id: Optional[str] = Field(
+        default=None,
+        description="Message ID of the patient complaint that triggered the episode",
+    )
+    transfer_message_id: Optional[str] = Field(
+        default=None,
+        description="Message ID of Athena's transfer message in the source weekly chat",
+    )
+    clinical_log_report_id: Optional[str] = Field(
+        default=None,
+        description="Latest or triggering Athena clinical log report_id linked to this episode",
+    )
+    clinical_log_report_ids: List[str] = Field(
+        default_factory=list,
+        description="All Athena clinical log report_ids linked to this episode",
+    )
+    closure_reason: Optional[str] = Field(
+        default=None,
+        description="Explicit reason for closing the episode",
+    )
+    closure_initiator: Optional[
+        Literal["patient", "system_biometric", "clinical_protocol", "manual", "system_test_detection"]
+    ] = Field(
+        default=None,
+        description="Who initiated episode closure",
+    )
+    medical_resolution_status: Literal[
+        "unresolved_active",
+        "patient_exited_unresolved",
+        "biometric_normalized_not_cured",
+        "symptom_stabilized_under_observation",
+        "uncertain_requires_followup",
+        "not_medically_assessed_test",
+    ] = Field(
+        default="unresolved_active",
+        description="Clinical resolution status; patient chat exit or test-only SOS is never equated with medical recovery",
+    )
+    danger_signs_at_closure: Optional[bool] = Field(
+        default=None,
+        description="Whether dangerous signs were still present or unruled-out when the episode closed",
+    )
+    closure_warning_issued: Optional[str] = Field(
+        default=None,
+        description="Safety warning issued by Emergency Athena upon closure when danger signs persist",
+    )
     started_at_utc: str
     closed_at_utc: Optional[str] = None
 

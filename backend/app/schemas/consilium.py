@@ -1323,6 +1323,59 @@ class AthenaClinicalLogEntry(BaseModel):
     timestamp: Optional[str] = Field(default=None, max_length=64)
     sprint_day: Optional[int] = Field(default=None, ge=1, le=7)
     event_type: Optional[str] = Field(default=None, max_length=64)
+    user_message_id: Optional[str] = Field(default=None, max_length=128)
+    curator_message_id: Optional[str] = Field(default=None, max_length=128)
+    chat_id: Optional[str] = Field(default=None, max_length=128)
+    chat_type: Optional[str] = Field(default=None, max_length=32)
+    week_number: Optional[int] = Field(default=None, ge=1, le=52)
+    calendar_day: Optional[int] = Field(default=None, ge=1, le=7)
+    goal_id: Optional[str] = Field(default=None, max_length=128)
+    question_id: Optional[str] = Field(default=None, max_length=128)
+    episode_id: Optional[str] = Field(default=None, max_length=128)
+    audit_call_id: Optional[str] = Field(default=None, max_length=128)
+    emergency_transition_required: Optional[bool] = Field(default=None)
+    symptom_temporality: Optional[
+        Literal[
+            "current_acute",
+            "past_resolved",
+            "hypothetical_or_quote",
+            "none",
+        ]
+    ] = Field(default=None)
+    emergency_reason: Optional[str] = Field(default=None, max_length=500)
+    immediate_life_threat: Optional[bool] = Field(default=None)
+    patient_requested_emergency_exit: Optional[bool] = Field(default=None)
+    danger_signs_persist: Optional[bool] = Field(default=None)
+    message_intents: List[str] = Field(default_factory=list)
+    answers_pending_question: Optional[bool] = Field(default=None)
+    has_independent_question: Optional[bool] = Field(default=None)
+    routine_answer_component: Optional[str] = Field(default=None, max_length=1000)
+    independent_question_component: Optional[str] = Field(default=None, max_length=1000)
+    related_question_id: Optional[str] = Field(default=None, max_length=128)
+    related_goal_id: Optional[str] = Field(default=None, max_length=128)
+    free_first_answer_applied: Optional[bool] = Field(default=None)
+    message_counted: Optional[bool] = Field(default=None)
+    quota_local_date: Optional[str] = Field(default=None, max_length=32)
+    quota_timezone: Optional[str] = Field(default=None, max_length=64)
+    is_test_only_sos: Optional[bool] = Field(default=None)
+
+    @field_validator("symptom_temporality", mode="before")
+    @classmethod
+    def normalize_symptom_temporality(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if not s:
+            return None
+        if s in ("current_acute", "past_resolved", "hypothetical_or_quote", "none"):
+            return s
+        if any(k in s for k in ("current", "acute", "active", "now")):
+            return "current_acute"
+        if any(k in s for k in ("past", "history", "resolved", "former")):
+            return "past_resolved"
+        if any(k in s for k in ("hypothetical", "quote", "question", "theoretical")):
+            return "hypothetical_or_quote"
+        return "none"
 
     @field_validator("referral_visit_event", mode="before")
     @classmethod
@@ -1369,7 +1422,7 @@ class ActiveAthenaStrategyContext(BaseModel):
     athena_logs_summary: str = Field(..., min_length=1)
     daily_question_limit: int = Field(default=3, ge=1, le=5)
     system_prompt: str = Field(..., min_length=1)
-    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    chat_history: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AthenaSessionState(BaseModel):
@@ -1385,7 +1438,7 @@ class AthenaSessionState(BaseModel):
     sprint_id: Optional[str] = None
     applied_strategy_version: int = Field(..., ge=1)
     system_prompt: str = Field(..., min_length=1)
-    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    chat_history: List[Dict[str, Any]] = Field(default_factory=list)
     was_reinitialized: bool = Field(default=False)
 
 

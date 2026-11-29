@@ -1008,7 +1008,7 @@ async def test_02_manual_edit_debounce_and_cooldown_lifecycle(tmp_path: Path, mo
             ]
             assert len(rev_calls) == 10
             assert sum(1 for c in rev_calls if "flash-lite" in c["url_path"]) == 8
-            assert sum(1 for c in rev_calls if "flash-lite" not in c["url_path"] and "flash" in c["url_path"]) == 1
+            assert sum(1 for c in rev_calls if "flash-lite" not in c["url_path"] and "gemini-4-neon" in c["url_path"]) == 1
             assert sum(1 for c in rev_calls if "pro" in c["url_path"] or "argon" in c["url_path"]) == 1
 
             # 6. Verify 72-hour cooldown is established

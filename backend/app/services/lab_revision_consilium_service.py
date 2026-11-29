@@ -58,7 +58,12 @@ from app.services.consilium_prompts import (
     build_background_lab_revision_deputy_prompt,
     build_background_lab_revision_chief_prompt,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.audit_trail_service import (
     AuditContext,
     set_current_audit_context,
@@ -2232,18 +2237,46 @@ class LabRevisionConsiliumService:
                         commit=False,
                     )
 
+                    organ_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH_LITE,
+                        GeminiClinicalTask.ORGAN_SPECIALIST,
+                    )
+                    deputy_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.LAB_REVISION_DEPUTY,
+                    )
+                    chief_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.PRO,
+                        GeminiClinicalTask.LAB_REVISION_CHIEF,
+                    )
+                    primary_chief_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.PRO,
+                        GeminiClinicalTask.PRIMARY_CHIEF,
+                    )
+
+                    corrected_keys_set = set(
+                        pro_output.flash_quality_review.corrected_user_system_reports.keys()
+                    )
+
                     # 7.2 Save 8 Flash-Lite organ specialist outputs (server_only)
                     for system_key in SYSTEM_KEYS:
                         organ_out = system_outputs[system_key]
                         agent_role = AegisAgentRole.for_system_key(system_key)
                         self.report_repo.create_next_version(
                             cycle_id=cycle_id,
-                            model=self.gateway.flash_lite_model,
+                            model=organ_model_id,
                             report_type=agent_role.value,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content={
                                 "agent_role": agent_role.value,
                                 "consilium_kind": "lab_revision_consilium",
+                                "consilium_stage": "lab_revision_consilium",
+                                "clinical_task": GeminiClinicalTask.ORGAN_SPECIALIST.value,
+                                "author_model": organ_model_id,
                                 "evaluated_ledger_version": ledger_state.ledger_version,
                                 "system_key": system_key,
                                 "system_view": organ_out.system_view.model_dump(),
@@ -2256,12 +2289,15 @@ class LabRevisionConsiliumService:
                     # 7.3 Save Deputy Chief Physician Flash output (server_only)
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.flash_model,
+                        model=deputy_model_id,
                         report_type="deputy_chief_physician_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
                             "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
                             "consilium_kind": "lab_revision_consilium",
+                            "consilium_stage": "lab_revision_consilium",
+                            "clinical_task": GeminiClinicalTask.LAB_REVISION_DEPUTY.value,
+                            "author_model": deputy_model_id,
                             "evaluated_ledger_version": ledger_state.ledger_version,
                             "flash_general_shelf": flash_output.flash_general_shelf,
                             "flash_training_shelf": flash_output.flash_training_shelf,
@@ -2273,12 +2309,17 @@ class LabRevisionConsiliumService:
                     # 7.4 Save Chief Physician Pro output (server_only)
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.pro_model,
+                        model=chief_model_id,
                         report_type="chief_physician_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
                             "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
                             "consilium_kind": "lab_revision_consilium",
+                            "consilium_stage": "lab_revision_consilium",
+                            "clinical_task": GeminiClinicalTask.LAB_REVISION_CHIEF.value,
+                            "author_model": chief_model_id,
+                            "reviewed_deputy_model": deputy_model_id,
+                            "corrected_system_keys": sorted(list(corrected_keys_set)),
                             "evaluated_ledger_version": ledger_state.ledger_version,
                             "pro_general_shelf": pro_output.pro_general_shelf,
                             "pro_training_shelf": pro_output.pro_training_shelf,
@@ -2300,7 +2341,7 @@ class LabRevisionConsiliumService:
                         self.report_repo.create_next_version(
                             cycle_id=cycle_id,
                             sprint_id=None,
-                            model=self.gateway.pro_model,
+                            model=primary_chief_model_id,
                             report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content={
@@ -2327,7 +2368,7 @@ class LabRevisionConsiliumService:
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         sprint_id=None,
-                        model=self.gateway.pro_model,
+                        model=chief_model_id,
                         report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
@@ -2347,7 +2388,7 @@ class LabRevisionConsiliumService:
                     # 7.6 Save authoritative execution log (marks ledger_version as evaluated & starts 168h cooldown)
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.pro_model,
+                        model=chief_model_id,
                         report_type=LAB_REVISION_EXECUTION_LOG_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
@@ -2380,6 +2421,7 @@ class LabRevisionConsiliumService:
 
                         verified_summary = final_system_updates[system_key]["summary"]
                         has_changes = bool(final_system_updates[system_key]["has_changes"])
+                        was_corrected = system_key in corrected_keys_set
                         new_dated_entry = {
                             "date": resolved_date,
                             "summary": verified_summary,
@@ -2389,7 +2431,7 @@ class LabRevisionConsiliumService:
 
                         saved_sys_report = self.report_repo.create_next_version(
                             cycle_id=cycle_id,
-                            model=self.gateway.flash_model,
+                            model=deputy_model_id,
                             report_type=sys_report_type,
                             privacy_level=PrivacyLevel.CLIENT_FACING,
                             content={
@@ -2398,6 +2440,16 @@ class LabRevisionConsiliumService:
                                 "report_date": resolved_date,
                                 "system_key": system_key,
                                 "has_changes": has_changes,
+                                "metrics": {
+                                    "author_model": deputy_model_id,
+                                    "reviewed_by_model": chief_model_id,
+                                    "was_corrected_by_chief": bool(was_corrected),
+                                    "final_author_model": (
+                                        chief_model_id if was_corrected else deputy_model_id
+                                    ),
+                                    "consilium_stage": "lab_revision_consilium",
+                                    "evaluated_ledger_version": ledger_state.ledger_version,
+                                },
                                 "entries": combined_entries,
                             },
                             commit=False,
@@ -2409,7 +2461,7 @@ class LabRevisionConsiliumService:
                     # 7.8 Save new version of client_facing user_overall_report for the Vault
                     saved_overall_report = self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.pro_model,
+                        model=chief_model_id,
                         report_type="user_overall_report",
                         privacy_level=PrivacyLevel.CLIENT_FACING,
                         content={
@@ -2422,6 +2474,8 @@ class LabRevisionConsiliumService:
                                 "max_pessimum_bpm": pro_output.vitals_thresholds.max_pessimum_bpm,
                                 "max_spike_delta_bpm": pro_output.vitals_thresholds.max_spike_delta_bpm,
                                 "evaluated_ledger_version": ledger_state.ledger_version,
+                                "author_model": chief_model_id,
+                                "consilium_stage": "lab_revision_consilium",
                             },
                         },
                         commit=False,
@@ -2797,6 +2851,22 @@ class LabRevisionConsiliumService:
                         commit=False,
                     )
 
+                    bg_organ_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH_LITE,
+                        GeminiClinicalTask.ORGAN_SPECIALIST,
+                    )
+                    bg_deputy_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.LAB_REVISION_DEPUTY,
+                    )
+                    bg_chief_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.PRO,
+                        GeminiClinicalTask.LAB_REVISION_CHIEF,
+                    )
+
                     # 4.2 Save 8 Flash-Lite specialists
                     specialist_summaries = {}
                     for system_key in SYSTEM_KEYS:
@@ -2804,7 +2874,7 @@ class LabRevisionConsiliumService:
                         agent_role = AegisAgentRole.for_system_key(system_key)
                         saved_spec = self.report_repo.create_next_version(
                             cycle_id=cycle_id,
-                            model=self.gateway.flash_lite_model,
+                            model=bg_organ_model_id,
                             report_type=agent_role.value,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content={
@@ -2827,7 +2897,7 @@ class LabRevisionConsiliumService:
                     # 4.3 Save Deputy Flash
                     saved_deputy = self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.flash_model,
+                        model=bg_deputy_model_id,
                         report_type="lab_revision_deputy_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
@@ -2842,7 +2912,7 @@ class LabRevisionConsiliumService:
                     # 4.4 Save Chief Pro
                     saved_chief = self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.pro_model,
+                        model=bg_chief_model_id,
                         report_type="lab_revision_chief_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content={
@@ -2880,7 +2950,7 @@ class LabRevisionConsiliumService:
 
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=self.gateway.pro_model,
+                        model=bg_chief_model_id,
                         report_type=BACKGROUND_LAB_REVISION_REPORT_TYPE,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content=record.model_dump(),

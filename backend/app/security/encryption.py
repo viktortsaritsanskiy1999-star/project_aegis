@@ -34,6 +34,7 @@ _ALLOWED_AAD_TABLES = frozenset(
         "model_reports",
         "health_measurements",
         "clinical_ai_audit_reviews",
+        "clinical_ai_audit_trail",
         "patient_google_identities",
         "beta_access_whitelist",
     }

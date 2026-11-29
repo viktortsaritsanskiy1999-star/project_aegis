@@ -195,6 +195,8 @@ class WellnessDailyReport(BaseModel):
     report_id: str
     cycle_id: str
     patient_id: str
+    sprint_id: Optional[str] = None
+    audit_call_id: Optional[str] = None
     calendar_week: int = Field(default=1, ge=1)
     calendar_day: int = Field(default=1, ge=1, le=7)
     status: WellnessStatus

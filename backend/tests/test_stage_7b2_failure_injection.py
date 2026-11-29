@@ -803,11 +803,14 @@ async def test_priority1_wakeup_and_wellness_continuity(tmp_path: Path):
         # Day 5 Wellness report must NOT contain the workout episode!
         assert len(d5_rep.factual_summary.mode2_episodes) == 0
 
-        # Day 6 Daily Journal MUST contain the workout episode evidence!
-        d6_journal = journal_svc.get_daily_journal(cycle_id, 1, 6)
-        assert d6_journal is not None
-        assert len(d6_journal.wellness_evidence.mode2_episodes) == 1
-        assert d6_journal.wellness_evidence.mode2_episodes[0].episode_id == ep_id
+        # Day 5 Daily Journal (covering the full 24h Day 5 window [T0 + 96h, T0 + 120h),
+        # closed once T0 + 121h >= T0 + 120h) MUST contain the Day 5 afternoon (T0 + 106h) workout episode!
+        d5_journal = journal_svc.get_daily_journal(cycle_id, 1, 5)
+        assert d5_journal is not None
+        assert len(d5_journal.wellness_evidence.mode2_episodes) == 1
+        assert d5_journal.wellness_evidence.mode2_episodes[0].episode_id == ep_id
+        # Day 6 Daily Journal is not prematurely closed at T0 + 121h (before T0 + 144h)
+        assert journal_svc.get_daily_journal(cycle_id, 1, 6) is None
 
         # Invariant: exactly 1 Mode 2 episode exists, zero loss, zero duplication
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=mock_gw, now_provider=clock.now)

@@ -234,9 +234,9 @@ async def test_weekly_consilium_strictly_two_calls_flash_then_pro_and_no_flash_l
         report_date="2026-10-25",
     )
 
-    # 1. Strictly 2 calls: Flash -> Pro
+    # 1. Strictly 2 calls: Deputy (gemini-4-neon) -> Chief (Pro / gemini-4-argon)
     assert len(weekly_calls) == 2
-    assert weekly_gateway.flash_model in weekly_calls[0]["url_path"]
+    assert "gemini-4-neon" in weekly_calls[0]["url_path"]
     assert "flash-lite" not in weekly_calls[0]["url_path"]
     assert weekly_gateway.pro_model in weekly_calls[1]["url_path"]
 

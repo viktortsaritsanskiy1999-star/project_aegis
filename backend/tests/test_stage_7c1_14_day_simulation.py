@@ -837,7 +837,7 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             primary_calls = tracker.all_calls[primary_calls_before:]
             assert len(primary_calls) == 10
             assert sum(1 for c in primary_calls if "flash-lite" in c["url_path"]) == 8
-            assert sum(1 for c in primary_calls if "flash" in c["url_path"] and "flash-lite" not in c["url_path"]) == 1
+            assert sum(1 for c in primary_calls if "gemini-4-neon" in c["url_path"] and "flash-lite" not in c["url_path"]) == 1
             assert sum(1 for c in primary_calls if "pro" in c["url_path"] or "argon" in c["url_path"]) == 1
 
             # 3. Worker executes post_primary_init -> establishes Schedule Anchor T0
@@ -896,8 +896,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep1 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 1, 1)
                 assert w_rep1 is not None and w_rep1.status == WellnessStatus.READY
-                j_rep1 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 1)
-                assert j_rep1 is not None and j_rep1.athena_clinical_assessment.is_available is True
+                # Under C5.4-B2.1, Day 1 journal remains open until T0 + 24h
+                assert AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 1) is None
 
             # --- DAY 2 (Observation Day 2: [T0 + 24h, T0 + 48h)) ---
             clock.set(t0_dt + timedelta(hours=25))
@@ -930,8 +930,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep2 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 1, 2)
                 assert w_rep2 is not None and w_rep2.status == WellnessStatus.READY
-                j_rep2 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 2)
-                assert j_rep2 is not None and j_rep2.athena_clinical_assessment.is_available is True
+                j_rep1 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 1)
+                assert j_rep1 is not None and j_rep1.athena_clinical_assessment.is_available is True
 
             # --- DAY 3: PHYSICAL ACTIVITY, MANUAL LAB EDIT & 10-MODEL LAB REVISION ---
             clock.set(t0_dt + timedelta(hours=49))
@@ -1005,20 +1005,29 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             sched_status_3 = await client.get("/api/v1/client/cascade/labs/scheduling-status", headers=auth_headers)
             assert sched_status_3.json()["cooldown_until_utc"] is not None
 
-            # Close Day 3 Wellness & Daily Journal
+            # Close Day 3 Wellness & Day 2 completed 24h Daily Journal
             clock.set(t0_dt + timedelta(hours=53))
             await _drain_worker(worker)
 
             with TestSessionFactory() as session:
                 w_rep3 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 1, 3)
                 assert w_rep3 is not None and w_rep3.status == WellnessStatus.READY
+                j_rep2 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 2)
+                assert j_rep2 is not None and j_rep2.athena_clinical_assessment.is_available is True
+
+            # --- DAY 4: SIMULATION OF DAY WITHOUT MEASUREMENTS (GAP TESTING) ---
+            # First close Day 3's completed 24h journal at T0 + 72h 1m so Day 4's 0-call counter is isolated
+            clock.set(t0_dt + timedelta(hours=72, minutes=1))
+            await _drain_worker(worker)
+            with TestSessionFactory() as session:
                 j_rep3 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 3)
                 assert j_rep3 is not None and j_rep3.athena_clinical_assessment.is_available is True
 
-            # --- DAY 4: SIMULATION OF DAY WITHOUT MEASUREMENTS (GAP TESTING) ---
             # Strictly zero vitals uploaded for Day 4!
             clock.set(t0_dt + timedelta(hours=77))
             calls_before_day4 = len(tracker.all_calls)
+            await _drain_worker(worker)
+            clock.set(t0_dt + timedelta(hours=96, minutes=1))
             await _drain_worker(worker)
             calls_after_day4 = len(tracker.all_calls)
 
@@ -1111,7 +1120,7 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             assert edit_resp_ident.json()["change_type"] == "no_change"
             assert edit_resp_ident.json()["ledger_version"] == 2
 
-            # Close Day 5 Wellness & Daily Journal
+            # Close Day 5 Wellness at midday (Day 5 journal closes after T0 + 120h)
             clock.set(t0_dt + timedelta(hours=101))
             await _drain_worker(worker)
 
@@ -1120,11 +1129,6 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
                 assert w_rep5 is not None and w_rep5.status == WellnessStatus.READY
                 assert len(w_rep5.factual_summary.mode2_episodes) == 1
                 assert w_rep5.factual_summary.mode2_episodes[0].episode_id == mode2_ep1_id
-
-                j_rep5 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 5)
-                assert j_rep5 is not None
-                assert len(j_rep5.wellness_evidence.mode2_episodes) == 1
-                assert j_rep5.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep1_id
 
             # --- DAY 6: REST DAY / RECOVERY ---
             clock.set(t0_dt + timedelta(hours=121))
@@ -1157,8 +1161,10 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep6 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 1, 6)
                 assert w_rep6 is not None and w_rep6.status == WellnessStatus.READY
-                j_rep6 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 6)
-                assert j_rep6 is not None and j_rep6.athena_clinical_assessment.is_available is True
+                j_rep5 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 5)
+                assert j_rep5 is not None
+                assert len(j_rep5.wellness_evidence.mode2_episodes) == 1
+                assert j_rep5.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep1_id
 
             # --- DAY 7: DAY 7 WELLNESS & AUTOMATIC WEEKLY CONSILIUM #1 AT T0 + 168H ---
             clock.set(t0_dt + timedelta(hours=145))
@@ -1185,21 +1191,25 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
                     ],
                 },
             )
-            # Midday fallback for Day 7 at T0 + 149h
+            # Midday fallback for Day 7 at T0 + 149h (closes Day 6 24h journal + Day 7 Wellness)
             clock.set(t0_dt + timedelta(hours=149))
             await _drain_worker(worker)
 
             with TestSessionFactory() as session:
                 w_rep7 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 1, 7)
                 assert w_rep7 is not None and w_rep7.status == WellnessStatus.READY
-                j_rep7 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 7)
-                assert j_rep7 is not None and j_rep7.athena_clinical_assessment.is_available is True
+                j_rep6 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 6)
+                assert j_rep6 is not None and j_rep6.athena_clinical_assessment.is_available is True
 
-            # Advance clock to boundary T0 + 168h + 1s for Weekly Consilium #1
+            # Advance clock to boundary T0 + 168h + 1s for Day 7 journal closure & Weekly Consilium #1
             clock.set(t0_dt + timedelta(hours=168, seconds=1))
             weekly_calls_before_1 = len(tracker.all_calls)
             await _drain_worker(worker)
             weekly_calls_after_1 = len(tracker.all_calls)
+
+            with TestSessionFactory() as session:
+                j_rep7 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 1, 7)
+                assert j_rep7 is not None and j_rep7.athena_clinical_assessment.is_available is True
 
             # INVARIANT: Weekly Consilium #1 executed strictly 2 models (Flash Deputy -> Pro Chief)!
             # Flash-Lite specialists were NOT invoked!
@@ -1330,8 +1340,7 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep8 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 1)
                 assert w_rep8 is not None and w_rep8.status == WellnessStatus.READY
-                j_rep8 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 1)
-                assert j_rep8 is not None and j_rep8.athena_clinical_assessment.is_available is True
+                assert AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 1) is None
 
             # --- DAY 9: WORKOUT DAY & LAB INGESTION DURING 72-H COOLDOWN ---
             # Ingest Glucose 5.1 -> 5.8 mmol/L during active 72-hour cooldown
@@ -1392,8 +1401,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep9 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 2)
                 assert w_rep9 is not None and w_rep9.status == WellnessStatus.READY
-                j_rep9 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 2)
-                assert j_rep9 is not None and j_rep9.athena_clinical_assessment.is_available is True
+                j_rep8 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 1)
+                assert j_rep8 is not None and j_rep8.athena_clinical_assessment.is_available is True
 
             # --- DAY 10: MODE 2 EPISODE #2 (EXERTION INCIDENT) ---
             clock.set(t0_dt + timedelta(hours=217))
@@ -1460,11 +1469,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
                 assert w_rep10 is not None and w_rep10.status == WellnessStatus.READY
                 assert len(w_rep10.factual_summary.mode2_episodes) == 1
                 assert w_rep10.factual_summary.mode2_episodes[0].episode_id == mode2_ep2_id
-
-                j_rep10 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 3)
-                assert j_rep10 is not None
-                assert len(j_rep10.wellness_evidence.mode2_episodes) == 1
-                assert j_rep10.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep2_id
+                j_rep9 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 2)
+                assert j_rep9 is not None and j_rep9.athena_clinical_assessment.is_available is True
 
             # --- DAY 11: REST DAY (NO WORKOUTS) ---
             clock.set(t0_dt + timedelta(hours=241))
@@ -1497,8 +1503,10 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep11 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 4)
                 assert w_rep11 is not None and w_rep11.status == WellnessStatus.READY
-                j_rep11 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 4)
-                assert j_rep11 is not None and j_rep11.athena_clinical_assessment.is_available is True
+                j_rep10 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 3)
+                assert j_rep10 is not None
+                assert len(j_rep10.wellness_evidence.mode2_episodes) == 1
+                assert j_rep10.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep2_id
 
             # --- DAY 12: NORMAL MONITORING ---
             clock.set(t0_dt + timedelta(hours=265))
@@ -1531,8 +1539,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep12 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 5)
                 assert w_rep12 is not None and w_rep12.status == WellnessStatus.READY
-                j_rep12 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 5)
-                assert j_rep12 is not None and j_rep12.athena_clinical_assessment.is_available is True
+                j_rep11 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 4)
+                assert j_rep11 is not None and j_rep11.athena_clinical_assessment.is_available is True
 
             # --- DAY 13: NORMAL MONITORING ---
             clock.set(t0_dt + timedelta(hours=289))
@@ -1565,8 +1573,8 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
             with TestSessionFactory() as session:
                 w_rep13 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 6)
                 assert w_rep13 is not None and w_rep13.status == WellnessStatus.READY
-                j_rep13 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 6)
-                assert j_rep13 is not None and j_rep13.athena_clinical_assessment.is_available is True
+                j_rep12 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 5)
+                assert j_rep12 is not None and j_rep12.athena_clinical_assessment.is_available is True
 
             # --- DAY 14: DAY 14 WELLNESS & AUTOMATIC WEEKLY CONSILIUM #2 AT T0 + 336H ---
             clock.set(t0_dt + timedelta(hours=313))
@@ -1593,21 +1601,25 @@ async def test_stage_7c1_14_day_simulation_pilot(tmp_path: Path, monkeypatch: py
                     ],
                 },
             )
-            # Midday fallback for Day 14 at T0 + 317h
+            # Midday fallback for Day 14 at T0 + 317h (closes Day 13 24h journal + Day 14 Wellness)
             clock.set(t0_dt + timedelta(hours=317))
             await _drain_worker(worker)
 
             with TestSessionFactory() as session:
                 w_rep14 = WellnessDailyService(db=session, now_provider=clock.now).get_daily_wellness_report(cycle_id, 2, 7)
                 assert w_rep14 is not None and w_rep14.status == WellnessStatus.READY
-                j_rep14 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 7)
-                assert j_rep14 is not None and j_rep14.athena_clinical_assessment.is_available is True
+                j_rep13 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 6)
+                assert j_rep13 is not None and j_rep13.athena_clinical_assessment.is_available is True
 
-            # Advance clock to boundary T0 + 336h + 1s for Weekly Consilium #2
+            # Advance clock to boundary T0 + 336h + 1s for Day 14 journal closure & Weekly Consilium #2
             clock.set(t0_dt + timedelta(hours=336, seconds=1))
             weekly_calls_before_2 = len(tracker.all_calls)
             await _drain_worker(worker)
             weekly_calls_after_2 = len(tracker.all_calls)
+
+            with TestSessionFactory() as session:
+                j_rep14 = AthenaDailyJournalService(db=session, now_provider=clock.now).get_daily_journal(cycle_id, 2, 7)
+                assert j_rep14 is not None and j_rep14.athena_clinical_assessment.is_available is True
 
             # INVARIANT: Weekly Consilium #2 executed strictly 2 models (Flash Deputy -> Pro Chief)!
             # Flash-Lite specialists were NOT invoked!

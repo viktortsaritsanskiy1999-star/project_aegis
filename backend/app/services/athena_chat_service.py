@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import asyncio
 import hashlib
+import inspect
 import threading
 import time
 import json
@@ -9,6 +10,7 @@ import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import uuid
 import weakref
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import HTTPException, status
 from sqlalchemy import delete, text as sql_text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -25,6 +27,15 @@ from app.schemas.chat import (
     AthenaChatResponse,
     AthenaChatMessageItem,
     AthenaChatHistoryResponse,
+    AthenaChatThreadListResponse,
+    AthenaChatThreadStatus,
+    AthenaChatThreadType,
+    AthenaDailyQuotaStatusResponse,
+    AthenaEmergencyEpisodeCloseRequest,
+    AthenaEmergencyEpisodeCloseResponse,
+    AthenaEmergencyTransitionContract,
+    AthenaManualSosRequest,
+    AthenaManualSosResponse,
     AthenaReferralReminderOutput,
     AthenaVitalsAlertContext,
     AthenaWeeklyWrapupOutput,
@@ -32,6 +43,13 @@ from app.schemas.chat import (
 from app.schemas.consilium import (
     AegisAgentRole,
     AthenaClinicalLogEntry,
+)
+from app.schemas.mode2 import (
+    Mode2AthenaEvent,
+    Mode2EpisodeRecord,
+    Mode2EpisodeStatus,
+    Mode2UserStatement,
+    Mode2WorkoutContext,
 )
 from app.schemas.privacy import PrivacyLevel
 from app.services.audit_trail_service import (
@@ -47,13 +65,19 @@ from app.services.consilium_prompts import (
     build_athena_turn_referral_addendum,
     build_athena_weekly_wrapup_prompt,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.primary_consilium_service import (
     ConsiliumContextMissingError,
     PREPARATORY_ANAMNESIS_REPORT_TYPE,
     RAW_USER_ANAMNESIS_REPORT_TYPE,
 )
 from app.services.weekly_consilium_service import (
+    AthenaChatArchivedError,
     ConsiliumCycleInactiveError,
     WeeklyConsiliumService,
     ATHENA_CHAT_HISTORY_REPORT_TYPE,
@@ -65,12 +89,41 @@ logger = logging.getLogger("aegis.athena_chat")
 ATHENA_CHAT_TURN_REPORT_TYPE = "athena_chat_turn"
 ATHENA_CHAT_IN_FLIGHT_LOCK_REPORT_TYPE = "athena_chat_in_flight_lock"
 ATHENA_ROUTINE_QUESTION_REPORT_TYPE = "athena_routine_question"
+ATHENA_DAILY_MESSAGE_QUOTA_REPORT_TYPE = "athena_daily_message_quota"
+PATIENT_TIMEZONE_REPORT_TYPE = "patient_timezone"
 POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX = "athena_init_greeting_"
+DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT = 5
 DEFAULT_MAX_ROUTINE_REMINDERS = 2
 DEFAULT_REMINDER_COOLDOWN_SECONDS = 0
 DEFAULT_ATHENA_CHAT_LEASE_TTL_SECONDS: float = 45.0
 DEFAULT_ATHENA_CHAT_LEASE_HEARTBEAT_SECONDS: float = 5.0
 DEFAULT_ATHENA_CHAT_LEASE_WAIT_TIMEOUT_SECONDS: float = 15.0
+
+MANUAL_SOS_CONFIRMATION_TITLE = "Start Emergency Athena Chat?"
+MANUAL_SOS_CONFIRMATION_WARNING_TEXT = (
+    "You are about to open an Emergency Athena session for urgent medical symptoms or acute health concerns. "
+    "Important: Emergency Athena provides AI clinical guidance and does NOT automatically dispatch an ambulance "
+    "or emergency medical services. If you are experiencing a life-threatening emergency, call your local "
+    "emergency number (such as 112, 911, or 999) immediately."
+)
+MANUAL_SOS_CONFIRM_ACTION_LABEL = "I understand — Start Emergency Chat"
+MANUAL_SOS_CANCEL_ACTION_LABEL = "Cancel"
+
+MANUAL_SOS_TEST_ONLY_SERIOUS_WARNING_EN = (
+    "Important Medical Safety Notice: The Emergency SOS channel is strictly reserved for real, acute medical "
+    "situations and urgent symptoms. Please do not activate Emergency SOS for routine testing. "
+    "Because you confirmed that you have no acute symptoms and opened this session only as a test, "
+    "this emergency session is now being closed and archived as a non-medical test. "
+    "In a real life-threatening emergency, always contact your local emergency services (112, 911, or 999) immediately."
+)
+
+MANUAL_SOS_NON_EMERGENCY_ABUSE_WARNING_EN = (
+    "Important Notice: The Emergency SOS channel is dedicated strictly to acute medical symptoms and urgent "
+    "health concerns, and cannot be used for ordinary non-emergency conversation or to bypass the daily regular "
+    "message limit. Since no acute medical symptoms were reported, this emergency session is now closed and "
+    "archived. If you experience urgent or dangerous symptoms at any time, you may start a new Emergency SOS "
+    "session or contact local emergency medical services (112, 911, or 999)."
+)
 
 
 class AthenaChatInFlightError(Exception):
@@ -133,29 +186,477 @@ class AthenaChatLeaseLostError(Exception):
         self.cycle_id = cycle_id
         self.lease_owner_id = lease_owner_id
 
+
+class AthenaChatRolloverPendingError(Exception):
+    """
+    Raised when a regular weekly chat turn arrives while a weekly rollover
+    (Weekly Consilium Step A -> Step B -> Step C -> Thread Archival & Next Thread Creation)
+    is currently in progress, preventing messages from being routed to the wrong week
+    or to an archived thread without destroying or losing the client's message.
+    Emergency / Mode 2 turns are never blocked by this error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        weekly_rollover_status: str = "weekly_consilium_in_progress",
+        rollover_from_week: Optional[int] = None,
+        rollover_to_week: Optional[int] = None,
+        retry_after_seconds: int = 3,
+    ) -> None:
+        super().__init__(message)
+        self.cycle_id = cycle_id
+        self.weekly_rollover_status = weekly_rollover_status
+        self.rollover_from_week = rollover_from_week
+        self.rollover_to_week = rollover_to_week
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
 # Regex for stripping [CLINICAL_REPORT] JSON block
 CLINICAL_REPORT_REGEX = re.compile(r"\[CLINICAL_REPORT\]([\s\S]*?)\[/CLINICAL_REPORT\]", re.IGNORECASE)
 GOAL_PROGRESSION_REGEX = re.compile(r"\[GOAL_PROGRESSION\]([\s\S]*?)\[/GOAL_PROGRESSION\]", re.IGNORECASE)
 EMERGENCY_TRIGGER_REGEX = re.compile(r"\[EMERGENCY_TRIGGER\]", re.IGNORECASE)
+
+CONVERSATIONAL_EMERGENCY_TRANSFER_MESSAGE = (
+    "I've noticed something that needs closer attention. "
+    "I'm transferring you to an emergency conversation now."
+)
+
+IMMEDIATE_LIFE_THREAT_EMERGENCY_GUIDANCE = (
+    "If you are experiencing an immediate life-threatening condition, please contact your local "
+    "emergency medical services right away (such as 112, 911, 999, or your local emergency department) "
+    "without waiting for the chat transition."
+)
+
+PATIENT_EXIT_EMERGENCY_SAFETY_WARNING = (
+    "Важно: выход из экстренного чата по вашей просьбе не означает, что медицинская проблема решена. "
+    "Если опасные симптомы сохраняются или усиливаются, пожалуйста, немедленно обратитесь в местную "
+    "службу экстренной медицинской помощи (например, 112, 911, 999 или ближайшее отделение неотложной помощи)."
+)
 
 # Keywords indicating acute emergency triggers in user messages
 ACUTE_EMERGENCY_KEYWORDS = (
     "боль в груди",
     "давит в груди",
     "жжение в груди",
+    "сжимает грудь",
+    "сжимает за грудиной",
+    "давит за грудиной",
+    "печёт за грудиной",
+    "печет за грудиной",
+    "тяжесть за грудиной",
+    "боль за грудиной",
     "задыхаюсь",
     "не могу дышать",
+    "тяжело дышать",
+    "трудно дышать",
     "нехватка воздуха",
+    "не хватает воздуха",
     "потерял сознание",
+    "теряю сознание",
     "падаю в обморок",
+    "потемнело в глазах",
+    "темнеет в глазах",
+    "онемела левая рука",
+    "онемело лицо",
+    "перекосило лицо",
+    "трудно говорить",
+    "нарушилась речь",
     "сильное кровотечение",
     "вызовите скорую",
     "нужна скорая",
     "chest pain",
+    "crushing chest",
+    "tightness in my chest",
+    "pressure in my chest",
     "cannot breathe",
+    "can't breathe",
+    "hard to breathe",
+    "shortness of breath",
     "loss of consciousness",
+    "losing consciousness",
+    "passing out",
     "fainting",
+    "left arm is numb",
+    "face is drooping",
+    "slurred speech",
+    "severe bleeding",
     "call ambulance",
+    "need an ambulance",
+)
+
+NON_ACUTE_QUOTE_OR_HYPOTHETICAL_MARKERS = (
+    "что означает тег",
+    "что значит тег",
+    "зачем нужен тег",
+    "what does the tag",
+    "what is the tag",
+    "читал в статье",
+    "читала в статье",
+    "прочитал в статье",
+    "прочитала в статье",
+    "в статье написано",
+    "read in an article",
+    "article says",
+    "in a book it says",
+    "цитата",
+    "quote:",
+    "гипотетически",
+    "hypothetically",
+    "что если бы",
+    "what if someone",
+    "what happens if a person",
+    "what does chest pain usually mean",
+    "что обычно значит боль в груди",
+    "бывает ли при",
+    "теоретически",
+    "theoretically",
+    "for example if a patient",
+)
+
+NON_ACUTE_PAST_RESOLVED_MARKERS = (
+    "год назад",
+    "два года назад",
+    "несколько лет назад",
+    "месяц назад",
+    "несколько месяцев назад",
+    "в прошлом году",
+    "в детстве",
+    "давно прошло",
+    "давно прошла",
+    "уже прошло",
+    "уже прошла",
+    "всё прошло",
+    "все прошло",
+    "тогда всё прошло",
+    "тогда все прошло",
+    "раньше бывала, но прошла",
+    "last year",
+    "years ago",
+    "months ago",
+    "in childhood",
+    "already resolved",
+    "long resolved",
+    "went away completely",
+    "used to have",
+    "in the past",
+    "when i was a teenager",
+    "back in 20",
+)
+
+CURRENT_ACUTE_OVERRIDE_MARKERS = (
+    "а сейчас снова",
+    "но сейчас снова",
+    "сейчас снова",
+    "сейчас она снова",
+    "сейчас он снова",
+    "снова началась",
+    "снова началось",
+    "снова начались",
+    "снова болит",
+    "опять началась",
+    "опять началось",
+    "опять болит",
+    "прямо сейчас у меня",
+    "сейчас у меня острая",
+    "сейчас у меня сильно",
+    "но прямо сейчас",
+    "but right now",
+    "right now i am having",
+    "right now i have",
+    "right now my",
+    "now it is back",
+    "is back now",
+    "is back right now",
+    "came back right now",
+    "started again",
+    "happening again",
+)
+
+PATIENT_EMERGENCY_EXIT_MARKERS = (
+    "выйти из экстренного чата",
+    "закрой экстренный чат",
+    "закрыть экстренный чат",
+    "завершить экстренный чат",
+    "вернуться в обычный чат",
+    "верни меня в обычный чат",
+    "переключи в обычный чат",
+    "хочу вернуться к обычному диалогу",
+    "exit emergency chat",
+    "close emergency chat",
+    "leave emergency chat",
+    "return to regular chat",
+    "back to normal chat",
+    "switch back to weekly chat",
+)
+
+TRIVIAL_NON_SUBSTANTIVE_UTTERANCES = frozenset(
+    {
+        "hello",
+        "hi",
+        "hey",
+        "yo",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "later",
+        "not now",
+        "maybe later",
+        "talk later",
+        "i will answer later",
+        "i'll answer later",
+        "will answer later",
+        "answer later",
+        "busy",
+        "busy now",
+        "busy right now",
+        "i am busy",
+        "i'm busy",
+        "hold on",
+        "wait",
+        "one moment",
+        "one sec",
+        "test",
+        "ping",
+        "...",
+        "?",
+        "привет",
+        "здравствуй",
+        "здравствуйте",
+        "доброе утро",
+        "добрый день",
+        "добрый вечер",
+        "потом",
+        "позже",
+        "потом отвечу",
+        "отвечу позже",
+        "отвечу потом",
+        "не сейчас",
+        "занят",
+        "занята",
+        "сейчас занят",
+        "сейчас занята",
+        "подожди",
+        "подождите",
+        "минутку",
+        "секунду",
+    }
+)
+
+NEGATED_SYMPTOM_PATTERNS = (
+    r"\bno\s+(?:acute\s+|dangerous\s+|severe\s+|chest\s+|heavy\s+)?(?:pain|symptoms|shortness\s+of\s+breath|bleeding|dizziness|complaints|issues|problems|weakness|numbness|fainting)\b",
+    r"\bnothing\s+hurts\b",
+    r"\bdon'?t\s+have\s+any\s+(?:chest\s+)?(?:pain|symptoms|complaints|bleeding|dizziness|weakness|numbness)\b",
+    r"\bdo\s+not\s+have\s+any\s+(?:chest\s+)?(?:pain|symptoms|complaints|bleeding|dizziness|weakness|numbness)\b",
+    r"\bnot\s+(?:bleeding|fainting|passing\s+out|dizzy|having\s+chest\s+pain)\b",
+    r"\bwithout\s+(?:any\s+)?(?:pain|symptoms|complaints|bleeding|dizziness)\b",
+    r"\bi\s+feel\s+(?:completely\s+)?(?:fine|good|great|normal|ok|okay|safe)\b",
+    r"ничего\s+не\s+болит",
+    r"бол[ией]\s+(?:в\s+груди\s+)?нет",
+    r"симптомов\s+нет",
+    r"опасных\s+симптомов\s+нет",
+    r"кровотечения\s+нет",
+    r"головокружения\s+нет",
+    r"жалоб\s+нет",
+    r"без\s+симптомов",
+    r"без\s+бол[ией]",
+    r"не\s+задыхаюсь",
+    r"не\s+кровоточит",
+    r"дышу\s+нормально",
+    r"чувствую\s+себя\s+(?:хорошо|отлично|нормально|в\s+безопасности)",
+)
+
+ACUTE_EMERGENCY_REGEX_PATTERNS = (
+    # 1. Sudden motor weakness / paralysis / inability to move limb or face (Stroke / TIA)
+    r"\b(?:can'?t|cannot|unable\s+to|hard\s+to|won'?t|lost\s+ability\s+to)\s+(?:properly\s+)?(?:move|lift|feel|control|use)\s+(?:my\s+)?(?:left\s+|right\s+)?(?:arm|hand|leg|foot|side|face|fingers)\b",
+    r"\b(?:move|lift|control|use)\s+(?:my\s+)?(?:left\s+|right\s+)?(?:arm|hand|leg|side|face)\s+properly\b",
+    r"\b(?:left|right)\s+(?:arm|hand|leg|side|face)\s+(?:suddenly\s+)?(?:went|is|feels|became|won'?t)\s+(?:numb|weak|dead|paralyzed|heavy|limp|drooping|useless|move)\b",
+    r"(?:не\s+могу|трудно|перестал[аио]?)\s+(?:нормально\s+)?(?:пошевелить|двигать|поднять|чувствовать|управлять)\s+(?:левой\s+|правой\s+)?(?:рукой|ногой|пальцами|половиной\s+лица|лицом)",
+    r"(?:левая|правая|одна)\s+(?:рука|нога|сторона|половина\s+лица)\s+(?:вдруг\s+|внезапно\s+)?(?:не\s+слушается|не\s+двигается|отнялась|ослабла|онемела|повисла)",
+    # 2. Speech disturbance (Stroke / TIA)
+    r"\b(?:my\s+)?speech\s+(?:suddenly\s+)?(?:became|is|feels|sounds|got)\s+(?:strange|weird|slurred|garbled|unclear|difficult|off|wrong|messed\s+up)\b",
+    r"\b(?:can'?t|cannot|hard\s+to|trouble|difficulty)\s+(?:speak|talk|pronounce|form\s+words|find\s+words)\b",
+    r"\bwords\s+(?:are\s+)?(?:coming\s+out|sound)\s+(?:strange|wrong|jumbled|slurred|weird)\b",
+    r"речь\s+(?:вдруг\s+|внезапно\s+)?(?:стала|звучит)\s+(?:странной|невнятной|непонятной|замедленной|тяжелой|тяжёлой)",
+    r"(?:язык\s+заплетается|не\s+могу\s+нормально\s+говорить|трудно\s+произносить\s+слова|путаются\s+слова)",
+    # 3. Syncope / Pre-syncope / Passing out / Collapse
+    r"\b(?:going\s+to|about\s+to|feel\s+like\s+(?:i'?m\s+|i\s+am\s+)?(?:going\s+to\s+|about\s+to\s+)?)\s*(?:pass\s+out|faint|black\s+out|collapse|lose\s+consciousness)\b",
+    r"\b(?:pass(?:ing)?\s+out|black(?:ing)?\s+out|faint(?:ed|ing)?|collaps(?:ed|ing))\b",
+    r"(?:сейчас\s+|вот-вот\s+|кажется\s+)?(?:упаду\s+в\s+обморок|потеряю\s+сознание|отключусь|рухну)",
+    r"(?:ноги\s+подкашиваются|земля\s+уходит\s+из-под\s+ног|всё\s+плывёт\s+перед\s+глазами|все\s+плывет\s+перед\s+глазами)",
+    # 4. Overdose / Too many pills / Medication poisoning
+    r"\b(?:took|swallowed|ingested|drank|had)\s+(?:far\s+|way\s+|much\s+)?(?:more|too\s+many|extra|double|triple|a\s+lot\s+of|whole\s+bottle\s+of|all\s+(?:my|the))\s+(?:pills|tablets|medication|meds|capsules|dose|doses|drugs)\b",
+    r"\b(?:overdose|overdosed|poisoned|wrong\s+dose)\b",
+    r"(?:выпил[а]?|принял[а]?|проглотил[а]?)\s+(?:намного\s+|гораздо\s+|слишком\s+)?(?:больше|много|лишних|двойную\s+дозу|тройную\s+дозу|всю\s+пачку|весь\s+флакон)\s*(?:таблеток|лекарств|капсул|препарата)?",
+    r"(?:передозировк[аиу]|отравил(?:ся|ась))",
+    # 5. Active / Heavy Bleeding / Hemorrhage
+    r"\bbleeding\s+(?:heavily|a\s+lot|badly|profusely|non-?stop|uncontrollably)\b",
+    r"\b(?:heavy|severe|uncontrolled|massive|active)\s+bleeding\b",
+    r"\bbleeding\s+and\s+(?:feel(?:ing)?\s+)?(?:weak|dizzy|faint|shaky|cold)\b",
+    r"\b(?:bleeding\s+won'?t\s+stop|can'?t\s+stop\s+the\s+bleeding|vomiting\s+blood|coughing\s+up\s+blood|blood\s+in\s+my\s+vomit)\b",
+    r"(?:сильное|обильное|неудержимое)\s+кровотечение",
+    r"кровотечение\s+и\s+(?:чувствую\s+)?(?:слабость|головокружение|дурноту)",
+    r"(?:кровь\s+не\s+останавливается|истекаю\s+кровью|рвота\s+кровью|кашель\s+с\s+кровью)",
+    # 6. Self-Harm / Suicidal Ideation / Acute Psychiatric Crisis
+    r"\b(?:don'?t|do\s+not)\s+feel\s+safe\s+with\s+myself\b",
+    r"\b(?:hurt(?:ing)?|harm(?:ing)?|kill(?:ing)?)\s+myself\b",
+    r"\b(?:end(?:ing)?\s+my\s+life|want\s+to\s+die|don'?t\s+want\s+to\s+live|suicid(?:al|e))\b",
+    r"не\s+чувствую\s+себя\s+в\s+безопасности\s+с\s+самим\s+собой",
+    r"(?:причинить\s+себе\s+вред|навредить\s+себе|покончить\s+с\s+собой|не\s+хочу\s+(?:больше\s+)?жить|суицид)",
+    # 7. Sudden Vision Loss / Throat Swelling / Airway / Severe Sudden Distress
+    r"\b(?:throat|tongue|lips)\s+(?:is|are)\s+(?:swelling|closing\s+up|swollen)\b",
+    r"\bsuddenly\s+(?:can'?t|cannot)\s+(?:see|breathe|walk|stand|move|speak)\b",
+    r"\b(?:something\s+is\s+(?:terribly|seriously|very)\s+wrong\s+with\s+me|feel\s+like\s+i'?m\s+dying)\b",
+    r"(?:отекает|опухло)\s+(?:горло|язык|гортань)",
+    r"внезапно\s+(?:пропало\s+зрение|перестал[а]?\s+видеть|стало\s+нечем\s+дышать)",
+)
+
+ACUTE_CLINICAL_SYMPTOM_INDICATORS = ACUTE_EMERGENCY_KEYWORDS + (
+    "severe pain",
+    "acute pain",
+    "sharp pain",
+    "chest tightness",
+    "chest pressure",
+    "chest discomfort",
+    "difficulty breathing",
+    "trouble breathing",
+    "breathless",
+    "gasping for air",
+    "dizzy",
+    "dizziness",
+    "lightheaded",
+    "vertigo",
+    "about to faint",
+    "blacking out",
+    "blurred vision",
+    "numbness",
+    "tingling in left arm",
+    "weakness on one side",
+    "heart is racing",
+    "heart racing",
+    "palpitations",
+    "irregular heartbeat",
+    "skipping beats",
+    "tachycardia",
+    "bradycardia",
+    "blood pressure spiked",
+    "hypertensive crisis",
+    "coughing blood",
+    "vomiting blood",
+    "severe headache",
+    "worst headache",
+    "seizure",
+    "convulsions",
+    "swelling of throat",
+    "swelling of tongue",
+    "anaphylaxis",
+    "choking",
+    "сильная боль",
+    "острая боль",
+    "резкая боль",
+    "жжет в груди",
+    "жжёт в груди",
+    "дискомфорт в груди",
+    "одышка",
+    "сильная одышка",
+    "кружится голова",
+    "сильное головокружение",
+    "предобморочное",
+    "мушки перед глазами",
+    "двоится в глазах",
+    "онемение",
+    "онемела рука",
+    "онемела нога",
+    "слабость в руке",
+    "сердце колотится",
+    "сильное сердцебиение",
+    "перебои в сердце",
+    "аритмия",
+    "тахикардия",
+    "давление подскочило",
+    "высокое давление",
+    "гипертонический криз",
+    "кровь при кашле",
+    "рвота с кровью",
+    "сильная головная боль",
+    "судороги",
+    "отек горла",
+    "отёк горла",
+    "удушье",
+    "очень плохо",
+    "стало резко плохо",
+)
+
+MANUAL_SOS_TEST_ONLY_MARKERS = (
+    "just testing",
+    "only testing",
+    "testing the sos",
+    "test the sos",
+    "testing sos",
+    "test sos",
+    "testing emergency",
+    "test emergency",
+    "wanted to test",
+    "checking how sos works",
+    "checking the sos button",
+    "pressed sos by mistake",
+    "clicked sos to test",
+    "this is a test",
+    "it is just a test",
+    "it's just a test",
+    "only a test",
+    "просто проверка",
+    "это проверка",
+    "тестирую кнопку",
+    "тестирую экстренный",
+    "проверяю кнопку",
+    "проверяю как работает sos",
+    "проверить как работает sos",
+    "проверить экстренный чат",
+    "нажал для проверки",
+    "нажала для проверки",
+    "открыл для теста",
+    "открыла для теста",
+    "это просто тест",
+    "тестовый запуск",
+)
+
+INDEPENDENT_QUESTION_PREFIX_PATTERNS = (
+    r"^(?:also|by the way|and also|plus|one more question|quick question|question)\b",
+    r"^(?:can|could|would|should|may|might|do|does|did|is|are|was|were|will|what|why|how|when|where|who|which)\b",
+    r"^(?:please\s+)?(?:explain|tell\s+me|let\s+me\s+know|clarify|advise|help\s+me\s+understand)\b",
+    r"^(?:кстати|а\s+ещё|а\s+еще|и\s+ещё|и\s+еще|заодно|ещё\s+вопрос|еще\s+вопрос|вопрос)\b",
+    r"^(?:можешь|можете|подскажи|подскажите|объясни|объясните|расскажи|расскажите|скажи|скажите)\b",
+    r"^(?:почему|отчего|зачем|как|когда|где|какой|какая|какие|сколько|что\s+значит|что\s+означает|нормально\s+ли|можно\s+ли|стоит\s+ли|нужно\s+ли)\b",
+)
+
+INDEPENDENT_QUESTION_SUBSTRING_MARKERS = (
+    "can you explain",
+    "could you explain",
+    "can you tell me",
+    "could you tell me",
+    "why does",
+    "why do",
+    "why is",
+    "how does",
+    "how do",
+    "is it normal",
+    "is it safe",
+    "what causes",
+    "what happens if",
+    "можешь объяснить",
+    "можете объяснить",
+    "подскажи пожалуйста",
+    "подскажите пожалуйста",
+    "объясни пожалуйста",
+    "объясните пожалуйста",
+    "почему после",
+    "почему у меня",
+    "как влияет",
+    "нормально ли",
+    "можно ли мне",
+    "стоит ли мне",
 )
 
 
@@ -608,8 +1109,8 @@ class AthenaChatService:
             except Exception:
                 return
 
-    def _is_mode2_active_for_cycle(self, cycle_id: str) -> bool:
-        """Checks if a Mode 2 pulse episode is currently active for this cycle."""
+    def _get_active_mode2_episode_id(self, cycle_id: str) -> Optional[str]:
+        """Returns the episode_id of the currently active Mode 2 / conversational emergency episode for this cycle, or None."""
         reports = self.report_repo.list_server_only(
             cycle_id=cycle_id,
             report_type="athena_mode2_episode",
@@ -618,11 +1119,2261 @@ class AthenaChatService:
         for r in reports:
             if not r.content or "episode_id" not in r.content:
                 continue
-            ep_id = r.content["episode_id"]
+            ep_id = str(r.content["episode_id"])
             if ep_id in seen_episodes:
                 continue
             seen_episodes.add(ep_id)
             if r.content.get("status") == "active":
+                return ep_id
+        return None
+
+    def _get_mode2_episode_record(
+        self, cycle_id: str, episode_id: Optional[str] = None
+    ) -> Optional[Mode2EpisodeRecord]:
+        """Loads the latest version of a specific Mode2EpisodeRecord (or the active episode if episode_id is None)."""
+        reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type="athena_mode2_episode",
+        )
+        seen_episodes: set[str] = set()
+        for r in reports:
+            c = r.content or {}
+            ep_id = str(c.get("episode_id") or "").strip()
+            if not ep_id or ep_id in seen_episodes:
+                continue
+            seen_episodes.add(ep_id)
+            if episode_id is not None:
+                if ep_id == episode_id.strip():
+                    try:
+                        return Mode2EpisodeRecord.model_validate(c)
+                    except Exception:
+                        return None
+            elif c.get("status") == "active":
+                try:
+                    return Mode2EpisodeRecord.model_validate(c)
+                except Exception:
+                    return None
+        return None
+
+    def _is_mode2_active_for_cycle(self, cycle_id: str) -> bool:
+        """Checks if an emergency episode (biometric_mode2 or conversational_emergency) is currently active for this cycle."""
+        return self._get_active_mode2_episode_id(cycle_id) is not None
+
+    def _create_or_reuse_conversational_emergency_episode(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        sprint_id: Optional[str],
+        source_chat_id: str,
+        week_number: int,
+        calendar_day: int,
+        user_message_id: str,
+        transfer_message_id: str,
+        user_text: str,
+        trigger_reason: str,
+        symptoms_mentioned: List[str],
+        clinical_log_report_id: Optional[str],
+        turn_now_iso: str,
+        model_id: str,
+        commit: bool = False,
+    ) -> Tuple[Mode2EpisodeRecord, str, bool]:
+        """
+        Idempotently creates a new `conversational_emergency` Mode2EpisodeRecord (or reuses an
+        already-active episode for `cycle_id`) and registers `chat_{cycle_id}_emg_{episode_id}`
+        as an ACTIVE emergency thread.
+        Returns `(episode_record, emergency_chat_id, created_new)`.
+        """
+        eff_week = max(1, int(week_number or 1))
+        eff_day = max(1, min(7, int(calendar_day or 1)))
+        symptoms_str = ", ".join(str(s) for s in (symptoms_mentioned or []) if str(s).strip()) or None
+        existing_ep = self._get_mode2_episode_record(cycle_id)
+        if existing_ep is not None and existing_ep.status == Mode2EpisodeStatus.ACTIVE:
+            ep = existing_ep
+            created_new = False
+            emergency_chat_id = (
+                ep.emergency_chat_id
+                or self.weekly_service.build_emergency_chat_id(cycle_id, ep.episode_id)
+            )
+            ep.emergency_chat_id = emergency_chat_id
+            if not ep.source_chat_id:
+                ep.source_chat_id = source_chat_id
+            if not ep.origin_user_message_id:
+                ep.origin_user_message_id = user_message_id
+            if not ep.transfer_message_id:
+                ep.transfer_message_id = transfer_message_id
+            if clinical_log_report_id:
+                if not ep.clinical_log_report_id:
+                    ep.clinical_log_report_id = clinical_log_report_id
+                if clinical_log_report_id not in ep.clinical_log_report_ids:
+                    ep.clinical_log_report_ids.append(clinical_log_report_id)
+            if eff_week not in ep.touched_weeks:
+                ep.touched_weeks = sorted(list(set(ep.touched_weeks) | {eff_week}))
+            if user_text and not any(
+                s.text == user_text and s.timestamp_utc == turn_now_iso for s in ep.user_statements
+            ):
+                ep.user_statements.append(
+                    Mode2UserStatement(
+                        timestamp_utc=turn_now_iso,
+                        text=user_text,
+                        symptoms=symptoms_str,
+                    )
+                )
+            ep.athena_events.append(
+                Mode2AthenaEvent(
+                    timestamp_utc=turn_now_iso,
+                    event_type="conversational_emergency_transfer",
+                    prompt_summary=trigger_reason[:280],
+                    athena_reply=CONVERSATIONAL_EMERGENCY_TRANSFER_MESSAGE,
+                    emergency_trigger=False,
+                )
+            )
+        else:
+            created_new = True
+            ts_compact = re.sub(r"[^0-9]", "", turn_now_iso)[:14] or "00000000000000"
+            episode_id = f"ep_ce_{ts_compact}_{uuid.uuid4().hex[:6]}"
+            emergency_chat_id = self.weekly_service.build_emergency_chat_id(cycle_id, episode_id)
+            log_ids = [clinical_log_report_id] if clinical_log_report_id else []
+            ep = Mode2EpisodeRecord(
+                episode_id=episode_id,
+                patient_id=patient_id,
+                cycle_id=cycle_id,
+                sprint_id=sprint_id,
+                status=Mode2EpisodeStatus.ACTIVE,
+                trigger_kind="conversational_emergency",
+                started_at_utc=turn_now_iso,
+                trigger_source="conversational_chat",
+                trigger_reason=trigger_reason,
+                trigger_pulse=70,
+                baseline_pulse=70,
+                min_pulse=70,
+                max_pulse=70,
+                latest_pulse=70,
+                workout_context=Mode2WorkoutContext.UNKNOWN,
+                user_statements=[
+                    Mode2UserStatement(
+                        timestamp_utc=turn_now_iso,
+                        text=user_text,
+                        symptoms=symptoms_str,
+                    )
+                ],
+                athena_events=[
+                    Mode2AthenaEvent(
+                        timestamp_utc=turn_now_iso,
+                        event_type="conversational_emergency_transfer",
+                        prompt_summary=trigger_reason[:280],
+                        athena_reply=CONVERSATIONAL_EMERGENCY_TRANSFER_MESSAGE,
+                        emergency_trigger=False,
+                    )
+                ],
+                calendar_week=eff_week,
+                calendar_day=eff_day,
+                emergency_chat_id=emergency_chat_id,
+                touched_weeks=[eff_week],
+                source_chat_id=source_chat_id,
+                origin_user_message_id=user_message_id,
+                transfer_message_id=transfer_message_id,
+                clinical_log_report_id=clinical_log_report_id,
+                clinical_log_report_ids=log_ids,
+            )
+
+        self.report_repo.create_next_version(
+            cycle_id=cycle_id,
+            sprint_id=sprint_id,
+            model=model_id,
+            report_type="athena_mode2_episode",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content=ep.model_dump(mode="json"),
+            commit=commit,
+        )
+        self.weekly_service.ensure_emergency_chat_thread(
+            cycle_id=cycle_id,
+            episode_id=ep.episode_id,
+            patient_id=patient_id,
+            week_number=int(ep.calendar_week or eff_week),
+            title=f"Emergency ({ep.episode_id})",
+            created_at_utc=ep.started_at_utc,
+            archive=False,
+            commit=commit,
+        )
+        return ep, emergency_chat_id, created_new
+
+    @staticmethod
+    def _episode_has_red_flags(ep: Mode2EpisodeRecord) -> bool:
+        if ep.trigger_kind == "conversational_emergency":
+            return True
+        if any(ev.emergency_trigger for ev in ep.athena_events):
+            return True
+        if any(bool(s.symptoms) for s in ep.user_statements):
+            return True
+        return False
+
+    # ==========================================================================
+    # C5.4-C3-C: DAILY MESSAGE QUOTA, FREE FIRST ANSWER, MIXED-INTENT & MANUAL SOS
+    # ==========================================================================
+
+    @staticmethod
+    def _validate_iana_timezone(tz_name: Optional[str]) -> Optional[str]:
+        if not tz_name or not isinstance(tz_name, str):
+            return None
+        candidate = tz_name.strip()
+        if not candidate:
+            return None
+        try:
+            ZoneInfo(candidate)
+            return candidate
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            return None
+
+    def set_patient_quota_timezone(
+        self,
+        cycle_id: str,
+        timezone_name: str,
+        patient_id: Optional[str] = None,
+        commit: bool = True,
+    ) -> str:
+        """
+        Explicitly configures the patient's authoritative IANA timezone on the server
+        (`report_type="patient_timezone"`, `SERVER_ONLY`).
+        Raises ValueError if `timezone_name` is not a valid IANA time zone.
+        """
+        clean_cycle_id = cycle_id.strip()
+        valid_tz = self._validate_iana_timezone(timezone_name)
+        if valid_tz is None:
+            raise ValueError(f"Invalid IANA timezone: '{timezone_name}'.")
+        cycle = self.cycle_repo.get(clean_cycle_id)
+        resolved_patient_id = (
+            patient_id.strip()
+            if (patient_id and patient_id.strip())
+            else (cycle.patient_id if cycle is not None else "unknown")
+        )
+        now_iso = self._now_utc().isoformat()
+        self.report_repo.create_next_version(
+            cycle_id=clean_cycle_id,
+            sprint_id=None,
+            model="system_timezone",
+            report_type=PATIENT_TIMEZONE_REPORT_TYPE,
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "cycle_id": clean_cycle_id,
+                "patient_id": resolved_patient_id,
+                "timezone": valid_tz,
+                "updated_at_utc": now_iso,
+            },
+            commit=commit,
+        )
+        return valid_tz
+
+    def get_patient_quota_timezone(
+        self,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+    ) -> str:
+        """
+        Resolves the patient's server-stored IANA timezone (`report_type="patient_timezone"`).
+        If not configured or invalid, deterministically falls back to `"UTC"` without
+        guessing location from language or headers.
+        """
+        clean_cycle_id = (cycle_id or "").strip()
+        if clean_cycle_id:
+            reports = self.report_repo.list_server_only(
+                cycle_id=clean_cycle_id,
+                report_type=PATIENT_TIMEZONE_REPORT_TYPE,
+            )
+            for r in reports:
+                raw_tz = (r.content or {}).get("timezone")
+                valid_tz = self._validate_iana_timezone(raw_tz)
+                if valid_tz is not None:
+                    return valid_tz
+
+        clean_pid = (patient_id or "").strip()
+        if not clean_pid and clean_cycle_id:
+            cycle = self.cycle_repo.get(clean_cycle_id)
+            if cycle is not None and cycle.patient_id:
+                clean_pid = cycle.patient_id.strip()
+
+        if clean_pid:
+            rows = (
+                self.db.query(ModelReport)
+                .filter(
+                    ModelReport.report_type == PATIENT_TIMEZONE_REPORT_TYPE,
+                    ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+                )
+                .order_by(ModelReport.created_at.desc(), ModelReport.version.desc())
+                .all()
+            )
+            for r in rows:
+                c = r.content or {}
+                if str(c.get("patient_id") or "").strip() == clean_pid:
+                    valid_tz = self._validate_iana_timezone(c.get("timezone"))
+                    if valid_tz is not None:
+                        return valid_tz
+
+        return "UTC"
+
+    def _resolve_local_quota_window(
+        self,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+    ) -> Tuple[str, str, str]:
+        """
+        Computes `(quota_local_date, quota_timezone, quota_resets_at_utc)` for the patient's
+        server-configured IANA timezone (or `"UTC"` fallback) at `as_of`.
+        Uses `zoneinfo.ZoneInfo` so DST and regional rules (e.g. `Asia/Ho_Chi_Minh`, `Europe/Kyiv`)
+        are respected accurately.
+        """
+        eff_dt = as_of or self._now_utc()
+        if eff_dt.tzinfo is None:
+            eff_dt = eff_dt.replace(tzinfo=timezone.utc)
+        else:
+            eff_dt = eff_dt.astimezone(timezone.utc)
+
+        tz_name = self.get_patient_quota_timezone(cycle_id, patient_id=patient_id)
+        try:
+            tz_obj = ZoneInfo(tz_name)
+        except Exception:
+            tz_name = "UTC"
+            tz_obj = ZoneInfo("UTC")
+
+        local_dt = eff_dt.astimezone(tz_obj)
+        local_date = local_dt.date()
+        local_date_str = local_date.isoformat()
+        next_date = local_date + timedelta(days=1)
+        next_midnight_local = datetime(
+            next_date.year,
+            next_date.month,
+            next_date.day,
+            0,
+            0,
+            0,
+            tzinfo=tz_obj,
+        )
+        resets_at_utc_str = next_midnight_local.astimezone(timezone.utc).isoformat()
+        return local_date_str, tz_name, resets_at_utc_str
+
+    @staticmethod
+    def _build_quota_exceeded_message_en(
+        *,
+        used: int,
+        limit: int,
+        local_date: str,
+        timezone_name: str,
+        resets_at_utc: str,
+    ) -> str:
+        return (
+            f"Daily regular message limit reached: you have used {used} of {limit} regular messages "
+            f"for {local_date} ({timezone_name}). Your daily quota will reset at your local midnight "
+            f"({resets_at_utc} UTC). If you are experiencing acute or dangerous medical symptoms right now, "
+            "please describe your emergency symptoms immediately, use Emergency SOS, or contact your local "
+            "emergency medical services (such as 112, 911, or 999)."
+        )
+
+    def _load_daily_quota_ledger(
+        self,
+        cycle_id: str,
+        patient_id: str,
+    ) -> Dict[str, Any]:
+        """
+        Loads the durable server-only daily quota ledger across the patient's active cycle
+        (and merges any same-patient quota records across cycles on the same local date so
+        switching threads or cycles cannot reset the patient's daily message quota).
+        """
+        clean_pid = patient_id.strip()
+        clean_cid = cycle_id.strip()
+        reports = self.report_repo.list_server_only(
+            cycle_id=clean_cid,
+            report_type=ATHENA_DAILY_MESSAGE_QUOTA_REPORT_TYPE,
+        )
+        days_map: Dict[str, Dict[str, Any]] = {}
+        free_by_question: Dict[str, Dict[str, Any]] = {}
+        free_by_day_key: Dict[str, str] = {}
+
+        if reports:
+            latest = reports[0].content or {}
+            raw_days = latest.get("days")
+            if isinstance(raw_days, dict):
+                for d_key, d_val in raw_days.items():
+                    if isinstance(d_val, dict):
+                        days_map[str(d_key)] = {
+                            "used": int(d_val.get("used", 0)),
+                            "counted_turn_ids": list(d_val.get("counted_turn_ids") or []),
+                            "free_first_answer_turn_ids": list(d_val.get("free_first_answer_turn_ids") or []),
+                            "timezone": str(d_val.get("timezone") or "UTC"),
+                            "updated_at_utc": d_val.get("updated_at_utc"),
+                        }
+            raw_free_q = latest.get("free_first_answers_by_question_id")
+            if isinstance(raw_free_q, dict):
+                for q_id, q_meta in raw_free_q.items():
+                    if isinstance(q_meta, dict):
+                        free_by_question[str(q_id)] = dict(q_meta)
+            raw_free_day = latest.get("free_first_answers_by_clinical_day")
+            if isinstance(raw_free_day, dict):
+                for k_day, q_id_val in raw_free_day.items():
+                    if q_id_val:
+                        free_by_day_key[str(k_day)] = str(q_id_val)
+
+        return {
+            "patient_id": clean_pid,
+            "cycle_id": clean_cid,
+            "days": days_map,
+            "free_first_answers_by_question_id": free_by_question,
+            "free_first_answers_by_clinical_day": free_by_day_key,
+        }
+
+    def _get_quota_snapshot_for_turn(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> Tuple[Dict[str, Any], AthenaDailyQuotaStatusResponse]:
+        local_date, tz_name, resets_at_utc = self._resolve_local_quota_window(
+            cycle_id, patient_id=patient_id, as_of=as_of
+        )
+        ledger = self._load_daily_quota_ledger(cycle_id, patient_id)
+        day_entry = ledger["days"].get(local_date) or {
+            "used": 0,
+            "counted_turn_ids": [],
+            "free_first_answer_turn_ids": [],
+            "timezone": tz_name,
+        }
+        used = max(0, min(DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT, int(day_entry.get("used", 0))))
+        limit = DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT
+        remaining = max(0, limit - used)
+        exceeded = used >= limit
+
+        active_q = self.get_active_routine_question(cycle_id)
+        active_q_id = (
+            str(active_q["question_id"])
+            if (active_q and active_q.get("question_id"))
+            else None
+        )
+        active_g_id = (
+            str(active_q["goal_id"])
+            if (active_q and active_q.get("goal_id"))
+            else None
+        )
+        clinical_day_key = (
+            f"w{int(active_q.get('sprint_number') or 1)}_d{int(active_q.get('sprint_day') or 1)}"
+            if active_q is not None
+            else None
+        )
+        free_avail = bool(
+            active_q is not None
+            and active_q.get("status") == "unanswered"
+            and bool(active_q.get("is_session_first_question", False))
+            and not bool(active_q.get("free_first_answer_consumed", False))
+            and active_q_id is not None
+            and active_q_id not in ledger["free_first_answers_by_question_id"]
+            and (
+                clinical_day_key is None
+                or clinical_day_key not in ledger["free_first_answers_by_clinical_day"]
+            )
+        )
+        free_used_today = bool(day_entry.get("free_first_answer_turn_ids"))
+
+        status_resp = AthenaDailyQuotaStatusResponse(
+            cycle_id=cycle_id,
+            patient_id=patient_id,
+            daily_message_limit=limit,
+            daily_messages_used=used,
+            daily_messages_remaining=remaining,
+            quota_local_date=local_date,
+            quota_timezone=tz_name,
+            quota_resets_at_utc=resets_at_utc,
+            quota_exceeded=exceeded,
+            limit=limit,
+            used=used,
+            remaining=remaining,
+            quota_date=local_date,
+            timezone=tz_name,
+            resets_at_utc=resets_at_utc,
+            free_first_answer_available=free_avail,
+            free_first_answer_available_today=free_avail,
+            free_first_answer_used_today=free_used_today,
+            active_first_question_id=active_q_id if free_avail else None,
+            active_first_goal_id=active_g_id if free_avail else None,
+            pending_first_question_id=active_q_id if free_avail else None,
+            pending_first_goal_id=active_g_id if free_avail else None,
+        )
+        return ledger, status_resp
+
+    def get_daily_quota_status(
+        self,
+        *,
+        patient_id: str,
+        cycle_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+    ) -> AthenaDailyQuotaStatusResponse:
+        """
+        Authoritative read-only daily regular message quota status for the patient's active cycle.
+        """
+        clean_patient_id = patient_id.strip()
+        if cycle_id is not None and cycle_id.strip():
+            clean_cycle_id = cycle_id.strip()
+            cycle = self.cycle_repo.get(clean_cycle_id)
+            if cycle is None or cycle.patient_id != clean_patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Medical cycle '{clean_cycle_id}' not found for active patient.",
+                )
+        else:
+            cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
+        _, quota_status = self._get_quota_snapshot_for_turn(
+            cycle_id=cycle.cycle_id,
+            patient_id=clean_patient_id,
+            as_of=as_of or self._now_utc(),
+        )
+        return quota_status
+
+    def _record_daily_quota_usage_uncommitted(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        sprint_id: Optional[str],
+        turn_id: str,
+        idempotency_key: Optional[str],
+        message_counted: bool,
+        free_first_answer_applied: bool,
+        question_id: Optional[str],
+        goal_id: Optional[str],
+        clinical_day_key: Optional[str],
+        as_of: datetime,
+        model_id: str,
+    ) -> AthenaDailyQuotaStatusResponse:
+        """
+        Atomically updates the durable `athena_daily_message_quota` ledger inside the active
+        persistence transaction (`commit=False`).
+        Guarantees that retries with the same `turn_id` or `idempotency_key` never double-deduct,
+        and raises ValueError if `message_counted=True` would exceed `DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT`.
+        """
+        local_date, tz_name, resets_at_utc = self._resolve_local_quota_window(
+            cycle_id, patient_id=patient_id, as_of=as_of
+        )
+        ledger = self._load_daily_quota_ledger(cycle_id, patient_id)
+        days_map = ledger["days"]
+        day_entry = dict(
+            days_map.get(local_date)
+            or {
+                "used": 0,
+                "counted_turn_ids": [],
+                "free_first_answer_turn_ids": [],
+                "timezone": tz_name,
+            }
+        )
+        counted_ids: List[str] = list(day_entry.get("counted_turn_ids") or [])
+        free_ids: List[str] = list(day_entry.get("free_first_answer_turn_ids") or [])
+        dedup_token = idempotency_key or turn_id
+        now_iso = as_of.isoformat()
+
+        if free_first_answer_applied:
+            if dedup_token not in free_ids:
+                free_ids.append(dedup_token)
+            if question_id:
+                ledger["free_first_answers_by_question_id"][question_id] = {
+                    "question_id": question_id,
+                    "goal_id": goal_id,
+                    "clinical_day_key": clinical_day_key,
+                    "consumed_at_utc": now_iso,
+                    "quota_local_date": local_date,
+                    "turn_id": turn_id,
+                }
+            if clinical_day_key and question_id:
+                ledger["free_first_answers_by_clinical_day"][clinical_day_key] = question_id
+
+        current_used = int(day_entry.get("used", 0))
+        if message_counted:
+            if dedup_token not in counted_ids:
+                if current_used >= DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT:
+                    raise ValueError(
+                        f"Daily regular message quota ({DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT}) already exhausted for {local_date}."
+                    )
+                counted_ids.append(dedup_token)
+                current_used += 1
+
+        day_entry["used"] = current_used
+        day_entry["counted_turn_ids"] = counted_ids
+        day_entry["free_first_answer_turn_ids"] = free_ids
+        day_entry["timezone"] = tz_name
+        day_entry["updated_at_utc"] = now_iso
+        days_map[local_date] = day_entry
+
+        if message_counted or free_first_answer_applied:
+            self.report_repo.create_next_version(
+                cycle_id=cycle_id,
+                sprint_id=sprint_id,
+                model=model_id,
+                report_type=ATHENA_DAILY_MESSAGE_QUOTA_REPORT_TYPE,
+                privacy_level=PrivacyLevel.SERVER_ONLY,
+                content=ledger,
+                commit=False,
+            )
+
+        limit = DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT
+        used = max(0, min(limit, current_used))
+        remaining = max(0, limit - used)
+        return AthenaDailyQuotaStatusResponse(
+            cycle_id=cycle_id,
+            patient_id=patient_id,
+            daily_message_limit=limit,
+            daily_messages_used=used,
+            daily_messages_remaining=remaining,
+            quota_local_date=local_date,
+            quota_timezone=tz_name,
+            quota_resets_at_utc=resets_at_utc,
+            quota_exceeded=(used >= limit),
+            limit=limit,
+            used=used,
+            remaining=remaining,
+            quota_date=local_date,
+            timezone=tz_name,
+            resets_at_utc=resets_at_utc,
+            free_first_answer_available=False,
+            free_first_answer_available_today=False,
+            free_first_answer_used_today=bool(free_ids),
+            active_first_question_id=None,
+            active_first_goal_id=None,
+            pending_first_question_id=None,
+            pending_first_goal_id=None,
+        )
+
+    @staticmethod
+    def _is_trivial_non_substantive_utterance(raw_message: Optional[str]) -> bool:
+        """
+        Returns True if the patient's message is empty, punctuation-only, or a trivial
+        greeting / deferral (`"hello"`, `"hi"`, `"later"`, `"привет"`, `"потом"`, etc.)
+        that does NOT substantively answer a clinical planned question.
+        """
+        cleaned = AthenaChatService._sanitize_patient_message_input(raw_message)
+        if not cleaned or cleaned == "patient_message_sanitized":
+            return True
+        norm = re.sub(r"^[\W_]+|[\W_]+$", "", cleaned.lower()).strip()
+        norm = re.sub(r"\s+", " ", norm)
+        if not norm or len(norm) <= 1:
+            return True
+        if norm in TRIVIAL_NON_SUBSTANTIVE_UTTERANCES:
+            return True
+        return False
+
+    @staticmethod
+    def _strip_negated_symptom_phrases(lower_msg: str) -> str:
+        out = lower_msg
+        for pat in NEGATED_SYMPTOM_PATTERNS:
+            out = re.sub(pat, " ", out, flags=re.IGNORECASE)
+        return out
+
+    @classmethod
+    def _match_acute_emergency_pattern(cls, unnegated_lower_text: str) -> Optional[str]:
+        for kw in ACUTE_EMERGENCY_KEYWORDS:
+            if kw in unnegated_lower_text:
+                return kw
+        for pat in ACUTE_EMERGENCY_REGEX_PATTERNS:
+            m = re.search(pat, unnegated_lower_text, flags=re.IGNORECASE)
+            if m:
+                return m.group(0).strip()
+        return None
+
+    @classmethod
+    def _may_contain_acute_clinical_symptom(cls, raw_message: Optional[str]) -> bool:
+        """
+        Checks if a patient message may contain a real acute clinical symptom complaint
+        (excluding hypothetical questions, quotes, past resolved discussions, or negated
+        phrases like `"nothing hurts"` / `"ничего не болит"`).
+        Used to ensure potential emergencies at 5/5 quota are ALWAYS evaluated before quota rejection.
+        """
+        if not raw_message or not raw_message.strip():
+            return False
+        if cls._is_non_acute_conversational_context(raw_message):
+            return False
+        sanitized = cls._sanitize_patient_message_input(raw_message).lower()
+        if not sanitized or sanitized == "patient_message_sanitized":
+            return False
+        unnegated = cls._strip_negated_symptom_phrases(sanitized)
+        if cls._match_acute_emergency_pattern(unnegated) is not None:
+            return True
+        return any(kw in unnegated for kw in ACUTE_CLINICAL_SYMPTOM_INDICATORS)
+
+    @classmethod
+    def _is_test_only_sos_message(
+        cls,
+        raw_message: Optional[str],
+        parsed_clinical_entry: Optional[AthenaClinicalLogEntry] = None,
+    ) -> bool:
+        """
+        Returns True if the user explicitly states they activated Manual SOS only for testing
+        / checking how the button works.
+        Caller MUST verify that no acute symptoms or red flags are present before closing as a test.
+        """
+        if parsed_clinical_entry is not None and parsed_clinical_entry.is_test_only_sos is True:
+            return True
+        if not raw_message or not raw_message.strip():
+            return False
+        sanitized = cls._sanitize_patient_message_input(raw_message).lower()
+        return any(marker in sanitized for marker in MANUAL_SOS_TEST_ONLY_MARKERS)
+
+    def _normalize_effective_event_type(
+        self,
+        request: AthenaChatRequest,
+        active_ep_id: Optional[str],
+        pre_emergency: bool,
+    ) -> str:
+        """
+        Sanitizes untrusted client `event_type` values so a client cannot forge
+        `event_type="emergency"`, `"conversational_emergency"`, `"manual_sos"`, `"emergency_bypass"`,
+        `"vitals_alert"`, `"mode2_update"`, `"wearable_event"`, or `"emergency_exit"` on an
+        ordinary message to bypass the 5/5 daily regular message quota.
+        """
+        raw_ev = str(request.event_type or "user_message").strip()
+        if raw_ev in ("emergency", "conversational_emergency", "manual_sos", "emergency_bypass"):
+            return "user_message"
+
+        if raw_ev == "emergency_exit" and active_ep_id is None:
+            return "user_message"
+
+        if raw_ev == "vitals_alert":
+            va = request.vitals_alert
+            if va is None:
+                return "user_message"
+            # Forged normal vitals_alert with ordinary conversational message when no Mode 2 episode is active
+            if (
+                active_ep_id is None
+                and not pre_emergency
+                and 55 <= va.current_pulse <= 105
+                and abs(va.current_pulse - va.baseline_pulse) < 15
+                and request.message
+                and request.message.strip()
+            ):
+                return "user_message"
+            return "vitals_alert"
+
+        if raw_ev in ("mode2_update", "wearable_event") and active_ep_id is None and not pre_emergency:
+            if request.vitals_alert is not None:
+                return raw_ev
+            msg_lower = (request.message or "").lower()
+            telemetry_markers = (
+                "watch",
+                "smartwatch",
+                "pulse",
+                "bpm",
+                "spo2",
+                "telemetry",
+                "sensor",
+                "heart rate",
+                "wearable",
+                "alert",
+                "stress",
+                "пульс",
+                "часы",
+                "датчик",
+                "сатурац",
+                "уд/мин",
+            )
+            if not any(m in msg_lower for m in telemetry_markers):
+                return "user_message"
+
+        return raw_ev
+
+    @classmethod
+    def _is_clause_independent_inquiry(cls, clause: str) -> bool:
+        cleaned = clause.strip()
+        if not cleaned:
+            return False
+        lower_c = re.sub(r"^[,;:\-\s]+", "", cleaned.lower()).strip()
+        if not lower_c:
+            return False
+        if "?" in cleaned:
+            return True
+        for pat in INDEPENDENT_QUESTION_PREFIX_PATTERNS:
+            if re.search(pat, lower_c, flags=re.IGNORECASE):
+                return True
+        for marker in INDEPENDENT_QUESTION_SUBSTRING_MARKERS:
+            if marker in lower_c:
+                return True
+        return False
+
+    @classmethod
+    def _split_and_classify_turn_intents(
+        cls,
+        *,
+        raw_message: Optional[str],
+        effective_event_type: str,
+        active_routine_q: Optional[Dict[str, Any]],
+        parsed_clinical_entry: Optional[AthenaClinicalLogEntry] = None,
+    ) -> Dict[str, Any]:
+        """
+        Deterministically (and with optional structured `[CLINICAL_REPORT]` enrichment) classifies
+        a regular weekly patient turn into:
+        - `message_intents`: subset of `["routine_answer", "independent_question"]` (or `["non_substantive"]`)
+        - `answers_pending_question`: bool
+        - `has_independent_question`: bool
+        - `is_substantive_routine_answer`: bool
+        - `routine_answer_component`: Optional[str]
+        - `independent_question_component`: Optional[str]
+        """
+        sanitized = cls._sanitize_patient_message_input(raw_message)
+        has_pending_q = bool(
+            active_routine_q is not None and active_routine_q.get("status") == "unanswered"
+        )
+
+        if cls._is_trivial_non_substantive_utterance(raw_message):
+            return {
+                "message_intents": ["non_substantive"],
+                "answers_pending_question": False,
+                "has_independent_question": False,
+                "is_substantive_routine_answer": False,
+                "routine_answer_component": None,
+                "independent_question_component": None,
+            }
+
+        if effective_event_type == "out_of_turn_message" and (
+            parsed_clinical_entry is None or parsed_clinical_entry.answers_pending_question is not True
+        ):
+            return {
+                "message_intents": ["independent_question"],
+                "answers_pending_question": False,
+                "has_independent_question": True,
+                "is_substantive_routine_answer": False,
+                "routine_answer_component": None,
+                "independent_question_component": sanitized,
+            }
+
+        # Split message into sentences / coordinated clauses
+        # 1. Split on sentence terminators (. ! ?) followed by whitespace
+        raw_sentences = [
+            s.strip()
+            for s in re.split(r"(?<=[.!?])\s+", sanitized)
+            if s and s.strip()
+        ]
+        clauses: List[str] = []
+        coord_split_re = re.compile(
+            r",\s+(?=(?:also|by the way|and also|plus|can you|could you|would you|why\b|how\b|what\b|is it\b|"
+            r"кстати|а\s+ещё|а\s+еще|и\s+ещё|и\s+еще|заодно|а\s+почему|и\s+почему|можешь|можете|подскажи|подскажите|объясни|объясните)\b)",
+            flags=re.IGNORECASE,
+        )
+        for sent in raw_sentences:
+            sub_parts = [p.strip() for p in coord_split_re.split(sent) if p and p.strip()]
+            clauses.extend(sub_parts if sub_parts else [sent])
+
+        inquiry_clauses: List[str] = []
+        declarative_clauses: List[str] = []
+        for cl in clauses:
+            if cls._is_clause_independent_inquiry(cl):
+                inquiry_clauses.append(cl)
+            elif not cls._is_trivial_non_substantive_utterance(cl):
+                declarative_clauses.append(cl)
+
+        # Merge with structured model report hints when available
+        model_intents = (
+            [str(i).strip().lower() for i in (parsed_clinical_entry.message_intents or []) if str(i).strip()]
+            if parsed_clinical_entry is not None
+            else []
+        )
+        model_answers_q = (
+            parsed_clinical_entry.answers_pending_question
+            if parsed_clinical_entry is not None
+            else None
+        )
+        model_has_ind_q = (
+            parsed_clinical_entry.has_independent_question
+            if parsed_clinical_entry is not None
+            else None
+        )
+
+        if not has_pending_q:
+            return {
+                "message_intents": ["independent_question"],
+                "answers_pending_question": False,
+                "has_independent_question": True,
+                "is_substantive_routine_answer": False,
+                "routine_answer_component": None,
+                "independent_question_component": sanitized,
+            }
+
+        # When a planned question IS pending (`has_pending_q == True`):
+        has_routine_part = bool(
+            declarative_clauses
+            or "routine_answer" in model_intents
+            or model_answers_q is True
+        )
+        has_independent_part = bool(
+            inquiry_clauses
+            or "independent_question" in model_intents
+            or model_has_ind_q is True
+            or effective_event_type == "out_of_turn_message"
+        )
+
+        # If effective_event_type is explicitly "out_of_turn_message" with only a question and no declarative clause
+        if effective_event_type == "out_of_turn_message" and not declarative_clauses and model_answers_q is not True:
+            has_routine_part = False
+            has_independent_part = True
+
+        # If model explicitly said answers_pending_question=False and there are only inquiry clauses
+        if model_answers_q is False and not declarative_clauses:
+            has_routine_part = False
+
+        intents: List[str] = []
+        if has_routine_part:
+            intents.append("routine_answer")
+        if has_independent_part:
+            intents.append("independent_question")
+        if not intents:
+            intents.append("independent_question")
+            has_independent_part = True
+
+        routine_comp: Optional[str] = None
+        if has_routine_part:
+            if (
+                parsed_clinical_entry is not None
+                and parsed_clinical_entry.routine_answer_component
+                and parsed_clinical_entry.routine_answer_component.strip()
+            ):
+                routine_comp = parsed_clinical_entry.routine_answer_component.strip()
+            elif declarative_clauses:
+                routine_comp = " ".join(declarative_clauses).strip()
+            else:
+                routine_comp = sanitized
+
+        ind_comp: Optional[str] = None
+        if has_independent_part:
+            if (
+                parsed_clinical_entry is not None
+                and parsed_clinical_entry.independent_question_component
+                and parsed_clinical_entry.independent_question_component.strip()
+            ):
+                ind_comp = parsed_clinical_entry.independent_question_component.strip()
+            elif inquiry_clauses:
+                ind_comp = " ".join(inquiry_clauses).strip()
+            else:
+                ind_comp = sanitized
+
+        return {
+            "message_intents": intents,
+            "answers_pending_question": has_routine_part,
+            "has_independent_question": has_independent_part,
+            "is_substantive_routine_answer": has_routine_part,
+            "routine_answer_component": routine_comp,
+            "independent_question_component": ind_comp,
+        }
+
+    def _is_question_eligible_for_free_first_answer(
+        self,
+        *,
+        active_routine_q: Optional[Dict[str, Any]],
+        quota_ledger: Dict[str, Any],
+    ) -> bool:
+        if active_routine_q is None:
+            return False
+        if active_routine_q.get("status") != "unanswered":
+            return False
+        if not bool(active_routine_q.get("is_session_first_question", False)):
+            return False
+        if bool(active_routine_q.get("free_first_answer_consumed", False)):
+            return False
+        q_id = str(active_routine_q.get("question_id") or "").strip()
+        if not q_id:
+            return False
+        if q_id in (quota_ledger.get("free_first_answers_by_question_id") or {}):
+            return False
+        day_key = f"w{int(active_routine_q.get('sprint_number') or 1)}_d{int(active_routine_q.get('sprint_day') or 1)}"
+        consumed_q_for_day = (quota_ledger.get("free_first_answers_by_clinical_day") or {}).get(day_key)
+        if consumed_q_for_day is not None:
+            return False
+        return True
+
+    def _create_or_reuse_manual_sos_episode(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: str,
+        sprint_id: Optional[str],
+        source_chat_id: Optional[str],
+        week_number: int,
+        calendar_day: int,
+        turn_now_iso: str,
+        model_id: str,
+        commit: bool = False,
+    ) -> Tuple[Mode2EpisodeRecord, str, bool]:
+        """
+        Idempotently creates a new `manual_sos` Mode2EpisodeRecord (or reuses an already-active
+        emergency episode for `cycle_id`) and registers `chat_{cycle_id}_emg_{episode_id}`
+        as an ACTIVE emergency chat thread.
+        Pressing SOS alone does NOT set red_flags or claim confirmed medical danger.
+        """
+        eff_week = max(1, int(week_number or 1))
+        eff_day = max(1, min(7, int(calendar_day or 1)))
+        existing_ep = self._get_mode2_episode_record(cycle_id)
+        if existing_ep is not None and existing_ep.status == Mode2EpisodeStatus.ACTIVE:
+            ep = existing_ep
+            created_new = False
+            emergency_chat_id = (
+                ep.emergency_chat_id
+                or self.weekly_service.build_emergency_chat_id(cycle_id, ep.episode_id)
+            )
+            ep.emergency_chat_id = emergency_chat_id
+            if eff_week not in ep.touched_weeks:
+                ep.touched_weeks = sorted(list(set(ep.touched_weeks) | {eff_week}))
+        else:
+            created_new = True
+            ts_compact = re.sub(r"[^0-9]", "", turn_now_iso)[:14] or "00000000000000"
+            episode_id = f"ep_sos_{ts_compact}_{uuid.uuid4().hex[:6]}"
+            emergency_chat_id = self.weekly_service.build_emergency_chat_id(cycle_id, episode_id)
+            ep = Mode2EpisodeRecord(
+                episode_id=episode_id,
+                patient_id=patient_id,
+                cycle_id=cycle_id,
+                sprint_id=sprint_id,
+                status=Mode2EpisodeStatus.ACTIVE,
+                trigger_kind="manual_sos",
+                started_at_utc=turn_now_iso,
+                trigger_source="manual_sos_button",
+                trigger_reason="Patient manually activated Emergency SOS after confirmation.",
+                trigger_pulse=70,
+                baseline_pulse=70,
+                min_pulse=70,
+                max_pulse=70,
+                latest_pulse=70,
+                workout_context=Mode2WorkoutContext.UNKNOWN,
+                user_statements=[],
+                athena_events=[],
+                calendar_week=eff_week,
+                calendar_day=eff_day,
+                emergency_chat_id=emergency_chat_id,
+                touched_weeks=[eff_week],
+                source_chat_id=source_chat_id,
+            )
+
+        self.report_repo.create_next_version(
+            cycle_id=cycle_id,
+            sprint_id=sprint_id,
+            model=model_id,
+            report_type="athena_mode2_episode",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content=ep.model_dump(mode="json"),
+            commit=commit,
+        )
+        self.weekly_service.ensure_emergency_chat_thread(
+            cycle_id=cycle_id,
+            episode_id=ep.episode_id,
+            patient_id=patient_id,
+            week_number=int(ep.calendar_week or eff_week),
+            title=f"Emergency SOS ({ep.episode_id})",
+            created_at_utc=ep.started_at_utc,
+            archive=False,
+            commit=commit,
+        )
+        return ep, emergency_chat_id, created_new
+
+    async def initiate_manual_sos(
+        self,
+        *,
+        patient_id: str,
+        request: AthenaManualSosRequest,
+        cycle_id: Optional[str] = None,
+    ) -> AthenaManualSosResponse:
+        """
+        C5.4-C3-C Supplement: Manual SOS & Test-Only Emergency Sessions.
+        - If `confirmed=False` or `action == "Cancel"` / `"cancel"`:
+          Returns confirmation dialog contract with 0 Gemini calls, no episode creation, and no thread creation.
+        - If `confirmed=True` or `action == "I understand — Start Emergency Chat"` / `"confirm"`:
+          Available regardless of 5/5 daily quota, weekly rollover pending state, or weekly chat status.
+          Creates/reuses a `Mode2EpisodeRecord` (`trigger_kind="manual_sos"`), creates `chat_{cycle_id}_emg_{episode_id}`,
+          and executes the initial Emergency Athena interaction via `GeminiClinicalTask.ATHENA_MODE2_ALERT` (HIGH).
+        - Pressing SOS alone does NOT set `status="CRITICAL"`, `red_flags=True`, or `emergency_trigger=True`.
+        """
+        clean_patient_id = patient_id.strip()
+        target_cid = (
+            cycle_id.strip()
+            if (cycle_id and cycle_id.strip())
+            else (request.cycle_id.strip() if (request.cycle_id and request.cycle_id.strip()) else None)
+        )
+        if target_cid:
+            cycle = self.cycle_repo.get(target_cid)
+            if cycle is None or cycle.patient_id != clean_patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Medical cycle '{target_cid}' not found for active patient.",
+                )
+        else:
+            cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
+        resolved_cycle_id = cycle.cycle_id
+
+        now_dt = self._now_utc()
+        now_iso = now_dt.isoformat()
+        _, quota_status = self._get_quota_snapshot_for_turn(
+            cycle_id=resolved_cycle_id,
+            patient_id=clean_patient_id,
+            as_of=now_dt,
+        )
+
+        is_cancelled = bool(
+            request.action in ("cancel", "Cancel")
+            or (
+                not request.confirmed
+                and request.action not in ("confirm", "I understand — Start Emergency Chat")
+            )
+        )
+        if is_cancelled:
+            return AthenaManualSosResponse(
+                status="cancelled",
+                confirmed=False,
+                started=False,
+                cancelled=True,
+                episode_created=False,
+                gemini_called=False,
+                cycle_id=resolved_cycle_id,
+                episode_id=None,
+                chat_id=None,
+                target_chat_id=None,
+                emergency_chat_id=None,
+                chat_type=None,
+                thread_status=None,
+                episode_status=None,
+                trigger_kind=None,
+                clinical_task=None,
+                reply=None,
+                message_id=None,
+                emergency_trigger=False,
+                red_flags=False,
+                clinical_status=None,
+                medical_resolution_status=None,
+                closure_reason=None,
+                confirmation_title=MANUAL_SOS_CONFIRMATION_TITLE,
+                confirmation_warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                confirm_action_label=MANUAL_SOS_CONFIRM_ACTION_LABEL,
+                cancel_action_label=MANUAL_SOS_CANCEL_ACTION_LABEL,
+                daily_message_limit=quota_status.daily_message_limit,
+                daily_messages_used=quota_status.daily_messages_used,
+                daily_messages_remaining=quota_status.daily_messages_remaining,
+                quota_local_date=quota_status.quota_local_date,
+                quota_timezone=quota_status.quota_timezone,
+                quota_resets_at_utc=quota_status.quota_resets_at_utc,
+                created_at=now_iso,
+                quota_status=quota_status,
+            )
+
+        async with self._get_cycle_lock(resolved_cycle_id):
+            clean_idem = (request.idempotency_key or "").strip() or None
+            if clean_idem:
+                turn_reports = self.report_repo.list_server_only(
+                    cycle_id=resolved_cycle_id,
+                    report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+                )
+                for r in turn_reports:
+                    c = r.content or {}
+                    if c.get("idempotency_key") == clean_idem and c.get("event_type") == "manual_sos":
+                        cached_ep_id = str(c.get("episode_id") or "")
+                        cached_ep = self._get_mode2_episode_record(resolved_cycle_id, cached_ep_id) if cached_ep_id else None
+                        cached_chat_id = str(
+                            c.get("chat_id")
+                            or (cached_ep.emergency_chat_id if cached_ep else "")
+                            or ""
+                        ) or None
+                        ep_st = (
+                            cached_ep.status.value
+                            if cached_ep is not None
+                            else str(c.get("episode_status") or Mode2EpisodeStatus.ACTIVE.value)
+                        )
+                        is_closed_test = bool(
+                            (cached_ep and cached_ep.closure_reason == "test_only_user_confirmed")
+                            or ep_st == Mode2EpisodeStatus.CLOSED.value
+                        )
+                        th_st = (
+                            AthenaChatThreadStatus.ARCHIVED_READ_ONLY.value
+                            if ep_st == Mode2EpisodeStatus.CLOSED.value
+                            else AthenaChatThreadStatus.ACTIVE.value
+                        )
+                        return AthenaManualSosResponse(
+                            status="closed_test_only" if is_closed_test else "started",
+                            confirmed=True,
+                            started=True,
+                            cancelled=False,
+                            episode_created=False,
+                            gemini_called=False,
+                            cycle_id=resolved_cycle_id,
+                            episode_id=cached_ep_id or None,
+                            chat_id=cached_chat_id,
+                            target_chat_id=cached_chat_id,
+                            emergency_chat_id=cached_chat_id,
+                            chat_type="emergency",
+                            thread_status=th_st,
+                            episode_status=ep_st,
+                            trigger_kind="manual_sos",
+                            clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT.value,
+                            reply=str(c.get("reply") or ""),
+                            message_id=str(c.get("message_id") or r.report_id),
+                            emergency_trigger=bool(c.get("emergency_trigger", False)),
+                            red_flags=bool(c.get("emergency_trigger", False)),
+                            clinical_status="CRITICAL" if c.get("emergency_trigger") else "NORMAL",
+                            medical_resolution_status=(
+                                cached_ep.medical_resolution_status if cached_ep is not None else None
+                            ),
+                            closure_reason=(cached_ep.closure_reason if cached_ep is not None else None),
+                            confirmation_title=MANUAL_SOS_CONFIRMATION_TITLE,
+                            confirmation_warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                            warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                            confirm_action_label=MANUAL_SOS_CONFIRM_ACTION_LABEL,
+                            cancel_action_label=MANUAL_SOS_CANCEL_ACTION_LABEL,
+                            daily_message_limit=quota_status.daily_message_limit,
+                            daily_messages_used=quota_status.daily_messages_used,
+                            daily_messages_remaining=quota_status.daily_messages_remaining,
+                            quota_local_date=quota_status.quota_local_date,
+                            quota_timezone=quota_status.quota_timezone,
+                            quota_resets_at_utc=quota_status.quota_resets_at_utc,
+                            created_at=str(c.get("created_at") or now_iso),
+                            quota_status=quota_status,
+                        )
+
+            auth_week, auth_day, _ = self.weekly_service.get_authoritative_calendar_schedule(
+                resolved_cycle_id, as_of=now_dt
+            )
+            eff_week = max(1, int(auth_week or 1))
+            eff_day = max(1, min(7, int(auth_day or 1)))
+            active_sprint_id = self.weekly_service.resolve_active_sprint_id(
+                resolved_cycle_id, as_of=now_dt, commit=False
+            )
+            rollover_state = self.weekly_service.get_weekly_rollover_state(
+                resolved_cycle_id, as_of=now_dt
+            )
+            source_weekly_chat_id = (
+                rollover_state.get("active_weekly_chat_id")
+                or self.weekly_service.build_weekly_chat_id(resolved_cycle_id, eff_week)
+            )
+            sos_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_MODE2_ALERT,
+            )
+
+            ep, emg_chat_id, created_new = self._create_or_reuse_manual_sos_episode(
+                cycle_id=resolved_cycle_id,
+                patient_id=clean_patient_id,
+                sprint_id=active_sprint_id,
+                source_chat_id=source_weekly_chat_id,
+                week_number=eff_week,
+                calendar_day=eff_day,
+                turn_now_iso=now_iso,
+                model_id=sos_model_id,
+                commit=True,
+            )
+
+            init_msg = (request.initial_message or "").strip()
+            if not created_new and not init_msg and ep.athena_events:
+                last_ev = ep.athena_events[-1]
+                existing_msgs = self.weekly_service.get_athena_chat_history(
+                    resolved_cycle_id, chat_id=emg_chat_id
+                )
+                last_curator_msg_id = next(
+                    (
+                        str(m.get("message_id"))
+                        for m in reversed(existing_msgs)
+                        if isinstance(m, dict) and m.get("sender") == "curator" and m.get("message_id")
+                    ),
+                    f"msg_sos_{ep.episode_id}",
+                )
+                return AthenaManualSosResponse(
+                    status="started",
+                    confirmed=True,
+                    started=True,
+                    cancelled=False,
+                    episode_created=False,
+                    gemini_called=False,
+                    cycle_id=resolved_cycle_id,
+                    episode_id=ep.episode_id,
+                    chat_id=emg_chat_id,
+                    target_chat_id=emg_chat_id,
+                    emergency_chat_id=emg_chat_id,
+                    chat_type="emergency",
+                    thread_status=AthenaChatThreadStatus.ACTIVE.value,
+                    episode_status=ep.status.value,
+                    trigger_kind="manual_sos",
+                    clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT.value,
+                    reply=last_ev.athena_reply,
+                    message_id=last_curator_msg_id,
+                    emergency_trigger=bool(last_ev.emergency_trigger),
+                    red_flags=bool(last_ev.emergency_trigger),
+                    clinical_status="CRITICAL" if last_ev.emergency_trigger else "NORMAL",
+                    medical_resolution_status=ep.medical_resolution_status,
+                    closure_reason=ep.closure_reason,
+                    confirmation_title=MANUAL_SOS_CONFIRMATION_TITLE,
+                    confirmation_warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                    warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                    confirm_action_label=MANUAL_SOS_CONFIRM_ACTION_LABEL,
+                    cancel_action_label=MANUAL_SOS_CANCEL_ACTION_LABEL,
+                    daily_message_limit=quota_status.daily_message_limit,
+                    daily_messages_used=quota_status.daily_messages_used,
+                    daily_messages_remaining=quota_status.daily_messages_remaining,
+                    quota_local_date=quota_status.quota_local_date,
+                    quota_timezone=quota_status.quota_timezone,
+                    quota_resets_at_utc=quota_status.quota_resets_at_utc,
+                    created_at=now_iso,
+                    quota_status=quota_status,
+                )
+
+            has_acute_in_init = self._may_contain_acute_clinical_symptom(init_msg) if init_msg else False
+
+            system_prompt, chat_history, _ = self._resolve_strategy_context(
+                resolved_cycle_id,
+                as_of=now_dt,
+                resolved_chat_id=emg_chat_id,
+                resolved_chat_type="emergency",
+                active_episode_id=ep.episode_id,
+            )
+
+            if init_msg:
+                sanitized_init = self._sanitize_patient_message_input(init_msg)
+                sos_prompt = f"""Patient manually activated Emergency SOS (confirmed) and wrote: "{sanitized_init}"
+
+YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS SESSION {ep.episode_id}):
+1. You are operating as Emergency Athena (ATHENA_MODE2_ALERT, HIGH reasoning).
+2. If the patient states they only pressed SOS to test the button and reports NO dangerous symptoms:
+   - Issue a serious warning in English that Emergency SOS is strictly reserved for real acute medical emergencies and must not be used for testing.
+   - Set "status": "NORMAL", "red_flags": false, "is_test_only_sos": true in [CLINICAL_REPORT].
+   - Do NOT include [EMERGENCY_TRIGGER].
+3. If the patient reports acute or dangerous symptoms:
+   - Evaluate immediately using their full medical dossier, advise contacting local emergency services (112, 911, 999) if life-threatening, set "status": "CRITICAL" or "ALERT", "red_flags": true in [CLINICAL_REPORT], and append [EMERGENCY_TRIGGER] if critical.
+4. If no specific symptoms are described yet:
+   - Calmly ask what is happening right now and what symptoms they are experiencing.
+   - Do NOT assume confirmed medical danger merely because SOS was pressed: set "status": "NORMAL", "red_flags": false, and do NOT append [EMERGENCY_TRIGGER].
+"""
+                user_record_text = sanitized_init
+            else:
+                sos_prompt = f"""Service event: Patient manually pressed and confirmed the Emergency SOS button to start an Emergency Athena session ({ep.episode_id}). No symptoms have been typed yet.
+
+YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
+1. You are operating as Emergency Athena (ATHENA_MODE2_ALERT, HIGH reasoning).
+2. Greet the patient calmly and attentively, and ask what is happening right now and what symptoms or urgent concerns they are experiencing.
+3. Remind them briefly that if they are in immediate life-threatening danger, they should call local emergency medical services (112, 911, or 999) right away.
+4. CRITICAL RULE: Pressing the SOS button alone does NOT confirm medical danger. You MUST set "status": "NORMAL", "red_flags": false in [CLINICAL_REPORT], and you MUST NOT append [EMERGENCY_TRIGGER].
+"""
+                user_record_text = "[Manual SOS Activated]: Patient confirmed and opened Emergency Athena Chat."
+
+            contents = self._build_gemini_contents(chat_history, sos_prompt)
+            with audit_scope(
+                patient_id=clean_patient_id,
+                cycle_id=resolved_cycle_id,
+                stage="athena_manual_sos",
+            ):
+                raw_response, used_fallback = await self._execute_generation_with_fallback(
+                    contents=contents,
+                    system_instruction=system_prompt,
+                    pre_emergency=has_acute_in_init,
+                    clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT,
+                )
+                sos_audit_call_id = getattr(self.gateway, "last_call_id", None)
+
+            user_message_id = f"msg_u_{uuid.uuid4().hex[:16]}"
+            curator_message_id = f"msg_{uuid.uuid4().hex[:16]}"
+
+            (
+                clean_reply,
+                emergency_triggered,
+                _,
+                _,
+                parsed_clinical_entry,
+                _,
+            ) = self._process_and_persist_reports(
+                cycle_id=resolved_cycle_id,
+                sprint_id=active_sprint_id,
+                raw_response=raw_response,
+                pre_emergency=has_acute_in_init,
+                pre_emergency_notice=None,
+                used_emergency_fallback=used_fallback,
+                event_type="manual_sos",
+                as_of=now_dt,
+                model_id=sos_model_id,
+                user_message_id=user_message_id,
+                curator_message_id=curator_message_id,
+                chat_id=emg_chat_id,
+                chat_type="emergency",
+                week_number=eff_week,
+                calendar_day=eff_day,
+                episode_id=ep.episode_id,
+                audit_call_id=sos_audit_call_id,
+                raw_user_message=init_msg or user_record_text,
+                commit=False,
+            )
+            clinical_log_report_id = getattr(self, "_last_clinical_log_report_id", None)
+            saved_log_obj = getattr(self, "_last_clinical_log_report_obj", None)
+
+            is_test_only = bool(
+                init_msg
+                and self._is_test_only_sos_message(init_msg, parsed_clinical_entry)
+                and not has_acute_in_init
+            )
+
+            # Pressing SOS alone without acute symptoms must NEVER set status="CRITICAL", red_flags=True, or emergency_trigger=True
+            if not init_msg or (not has_acute_in_init and (parsed_clinical_entry is None or not parsed_clinical_entry.symptoms_mentioned)):
+                emergency_triggered = False
+                clinical_status = "NORMAL"
+                red_flags_val = False
+                if saved_log_obj is not None and isinstance(saved_log_obj.content, dict):
+                    fixed_content = dict(saved_log_obj.content)
+                    fixed_content["status"] = "NORMAL"
+                    fixed_content["red_flags"] = False
+                    if is_test_only:
+                        fixed_content["is_test_only_sos"] = True
+                    saved_log_obj.content = fixed_content
+            else:
+                clinical_status = (
+                    parsed_clinical_entry.status.upper()
+                    if parsed_clinical_entry is not None
+                    else ("CRITICAL" if emergency_triggered else "ALERT")
+                )
+                red_flags_val = bool(
+                    emergency_triggered
+                    or (parsed_clinical_entry is not None and parsed_clinical_entry.red_flags)
+                )
+
+            if is_test_only:
+                clean_reply = MANUAL_SOS_TEST_ONLY_SERIOUS_WARNING_EN
+                emergency_triggered = False
+                clinical_status = "NORMAL"
+                red_flags_val = False
+
+            self.weekly_service.save_athena_chat_message(
+                cycle_id=resolved_cycle_id,
+                sender="user",
+                text=user_record_text,
+                sprint_id=active_sprint_id,
+                timestamp=now_iso,
+                message_id=user_message_id,
+                model_id=sos_model_id,
+                chat_id=emg_chat_id,
+                chat_type="emergency",
+                week_number=eff_week,
+                calendar_day=eff_day,
+                episode_id=ep.episode_id,
+                clinical_log_report_id=clinical_log_report_id,
+                event_type="manual_sos",
+                commit=False,
+            )
+            self.weekly_service.save_athena_chat_message(
+                cycle_id=resolved_cycle_id,
+                sender="curator",
+                text=clean_reply,
+                sprint_id=active_sprint_id,
+                timestamp=now_iso,
+                message_id=curator_message_id,
+                model_id=sos_model_id,
+                chat_id=emg_chat_id,
+                chat_type="emergency",
+                week_number=eff_week,
+                calendar_day=eff_day,
+                episode_id=ep.episode_id,
+                clinical_log_report_id=clinical_log_report_id,
+                event_type="manual_sos",
+                commit=False,
+            )
+
+            updated_ep = self._update_emergency_episode_on_turn(
+                cycle_id=resolved_cycle_id,
+                episode_id=ep.episode_id,
+                sprint_id=active_sprint_id,
+                week_number=eff_week,
+                user_text=init_msg if init_msg else None,
+                clean_reply=clean_reply,
+                event_type="manual_sos",
+                emergency_triggered=emergency_triggered,
+                parsed_clinical_entry=parsed_clinical_entry if has_acute_in_init else None,
+                clinical_log_report_id=clinical_log_report_id,
+                turn_now_iso=now_iso,
+                model_id=sos_model_id,
+                test_only_closure=is_test_only,
+                commit=False,
+            )
+            final_ep = updated_ep or ep
+            thread_st = (
+                AthenaChatThreadStatus.ARCHIVED_READ_ONLY.value
+                if final_ep.status == Mode2EpisodeStatus.CLOSED
+                else AthenaChatThreadStatus.ACTIVE.value
+            )
+            if clean_idem:
+                self._save_idempotency_turn(
+                    cycle_id=resolved_cycle_id,
+                    sprint_id=active_sprint_id,
+                    idempotency_key=clean_idem,
+                    message_id=curator_message_id,
+                    reply=clean_reply,
+                    emergency_trigger=emergency_triggered,
+                    emergency_notice=None,
+                    created_at=now_iso,
+                    sprint_day=eff_day,
+                    sprint_number=eff_week,
+                    event_type="manual_sos",
+                    user_message_id=user_message_id,
+                    chat_id=emg_chat_id,
+                    chat_type="emergency",
+                    episode_id=final_ep.episode_id,
+                    clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT.value,
+                    episode_status=final_ep.status.value,
+                    episode_resolution_state=final_ep.medical_resolution_status,
+                    clinical_log_report_id=clinical_log_report_id,
+                    audit_call_id=sos_audit_call_id,
+                    daily_message_limit=quota_status.daily_message_limit,
+                    daily_messages_used=quota_status.daily_messages_used,
+                    daily_messages_remaining=quota_status.daily_messages_remaining,
+                    quota_local_date=quota_status.quota_local_date,
+                    quota_timezone=quota_status.quota_timezone,
+                    quota_resets_at_utc=quota_status.quota_resets_at_utc,
+                    quota_exceeded=quota_status.quota_exceeded,
+                    message_counted=False,
+                    free_first_answer_applied=False,
+                    message_intents=["emergency"],
+                    quota_status=quota_status.model_dump(mode="json"),
+                    model_id=sos_model_id,
+                    commit=False,
+                )
+            self.db.commit()
+
+            return AthenaManualSosResponse(
+                status="closed_test_only" if is_test_only else "started",
+                confirmed=True,
+                started=True,
+                cancelled=False,
+                episode_created=created_new,
+                gemini_called=True,
+                cycle_id=resolved_cycle_id,
+                episode_id=final_ep.episode_id,
+                chat_id=emg_chat_id,
+                target_chat_id=emg_chat_id,
+                emergency_chat_id=emg_chat_id,
+                chat_type="emergency",
+                thread_status=thread_st,
+                episode_status=final_ep.status.value,
+                trigger_kind="manual_sos",
+                clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT.value,
+                reply=clean_reply,
+                message_id=curator_message_id,
+                emergency_trigger=emergency_triggered,
+                red_flags=red_flags_val,
+                clinical_status=clinical_status,
+                medical_resolution_status=final_ep.medical_resolution_status,
+                closure_reason=final_ep.closure_reason,
+                confirmation_title=MANUAL_SOS_CONFIRMATION_TITLE,
+                confirmation_warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                warning_text=MANUAL_SOS_CONFIRMATION_WARNING_TEXT,
+                confirm_action_label=MANUAL_SOS_CONFIRM_ACTION_LABEL,
+                cancel_action_label=MANUAL_SOS_CANCEL_ACTION_LABEL,
+                daily_message_limit=quota_status.daily_message_limit,
+                daily_messages_used=quota_status.daily_messages_used,
+                daily_messages_remaining=quota_status.daily_messages_remaining,
+                quota_local_date=quota_status.quota_local_date,
+                quota_timezone=quota_status.quota_timezone,
+                quota_resets_at_utc=quota_status.quota_resets_at_utc,
+                created_at=now_iso,
+                quota_status=quota_status,
+            )
+
+    def _update_emergency_episode_on_turn(
+        self,
+        *,
+        cycle_id: str,
+        episode_id: str,
+        sprint_id: Optional[str],
+        week_number: int,
+        user_text: Optional[str],
+        clean_reply: str,
+        event_type: Optional[str],
+        emergency_triggered: bool,
+        parsed_clinical_entry: Optional[AthenaClinicalLogEntry],
+        clinical_log_report_id: Optional[str],
+        turn_now_iso: str,
+        model_id: str,
+        patient_requested_exit: bool = False,
+        danger_signs_persist: bool = False,
+        test_only_closure: bool = False,
+        non_emergency_abuse_closure: bool = False,
+        commit: bool = False,
+    ) -> Optional[Mode2EpisodeRecord]:
+        """
+        Updates the active `Mode2EpisodeRecord` during a turn inside `chat_{cycle_id}_emg_{episode_id}`.
+        Never auto-closes a `conversational_emergency` episode on a single normal reply.
+        Closes if:
+        - `test_only_closure` is True (`closure_reason="test_only_user_confirmed"`, `medical_resolution_status="not_medically_assessed_test"`), OR
+        - `non_emergency_abuse_closure` is True (`closure_reason="non_emergency_use_of_manual_sos"`, `medical_resolution_status="not_medically_assessed_test"`), OR
+        - `patient_requested_exit` is True (`medical_resolution_status="patient_exited_unresolved"`).
+        """
+        ep = self._get_mode2_episode_record(cycle_id, episode_id)
+        if ep is None:
+            return None
+        eff_week = max(1, int(week_number or ep.calendar_week or 1))
+        if eff_week not in ep.touched_weeks:
+            ep.touched_weeks = sorted(list(set(ep.touched_weeks) | {eff_week}))
+        if clinical_log_report_id:
+            if not ep.clinical_log_report_id:
+                ep.clinical_log_report_id = clinical_log_report_id
+            if clinical_log_report_id not in ep.clinical_log_report_ids:
+                ep.clinical_log_report_ids.append(clinical_log_report_id)
+
+        symptoms_list = (
+            list(parsed_clinical_entry.symptoms_mentioned or [])
+            if (parsed_clinical_entry is not None and not test_only_closure and not non_emergency_abuse_closure)
+            else []
+        )
+        symptoms_str = ", ".join(str(s) for s in symptoms_list if str(s).strip()) or None
+        if user_text and user_text.strip():
+            if not any(
+                s.text == user_text.strip() and s.timestamp_utc == turn_now_iso
+                for s in ep.user_statements
+            ):
+                ep.user_statements.append(
+                    Mode2UserStatement(
+                        timestamp_utc=turn_now_iso,
+                        text=user_text.strip(),
+                        symptoms=symptoms_str,
+                    )
+                )
+
+        ep.athena_events.append(
+            Mode2AthenaEvent(
+                timestamp_utc=turn_now_iso,
+                event_type=str(event_type or "emergency_chat_turn"),
+                prompt_summary=(user_text or str(event_type or "emergency_chat_turn"))[:280],
+                athena_reply=clean_reply[:500],
+                emergency_trigger=bool(emergency_triggered),
+            )
+        )
+
+        emg_chat_id = (
+            ep.emergency_chat_id
+            or self.weekly_service.build_emergency_chat_id(cycle_id, ep.episode_id)
+        )
+        ep.emergency_chat_id = emg_chat_id
+
+        if test_only_closure:
+            ep.status = Mode2EpisodeStatus.CLOSED
+            ep.closed_at_utc = turn_now_iso
+            ep.closure_initiator = "patient"
+            ep.closure_reason = "test_only_user_confirmed"
+            ep.medical_resolution_status = "not_medically_assessed_test"
+            ep.danger_signs_at_closure = False
+            ep.closure_warning_issued = MANUAL_SOS_TEST_ONLY_SERIOUS_WARNING_EN
+
+            self.weekly_service.ensure_emergency_chat_thread(
+                cycle_id=cycle_id,
+                episode_id=ep.episode_id,
+                patient_id=ep.patient_id,
+                week_number=int(ep.calendar_week or eff_week),
+                title=f"Emergency ({ep.episode_id})",
+                created_at_utc=ep.started_at_utc,
+                archive=True,
+                archived_at_utc=turn_now_iso,
+                commit=commit,
+            )
+        elif non_emergency_abuse_closure:
+            ep.status = Mode2EpisodeStatus.CLOSED
+            ep.closed_at_utc = turn_now_iso
+            ep.closure_initiator = "clinical_protocol"
+            ep.closure_reason = "non_emergency_use_of_manual_sos"
+            ep.medical_resolution_status = "not_medically_assessed_test"
+            ep.danger_signs_at_closure = False
+            ep.closure_warning_issued = MANUAL_SOS_NON_EMERGENCY_ABUSE_WARNING_EN
+
+            self.weekly_service.ensure_emergency_chat_thread(
+                cycle_id=cycle_id,
+                episode_id=ep.episode_id,
+                patient_id=ep.patient_id,
+                week_number=int(ep.calendar_week or eff_week),
+                title=f"Emergency ({ep.episode_id})",
+                created_at_utc=ep.started_at_utc,
+                archive=True,
+                archived_at_utc=turn_now_iso,
+                commit=commit,
+            )
+        elif patient_requested_exit:
+            ep.status = Mode2EpisodeStatus.CLOSED
+            ep.closed_at_utc = turn_now_iso
+            ep.closure_initiator = "patient"
+            ep.closure_reason = "patient_requested_exit_from_emergency_chat"
+            ep.medical_resolution_status = "patient_exited_unresolved"
+            ep.danger_signs_at_closure = bool(danger_signs_persist)
+            ep.closure_warning_issued = (
+                PATIENT_EXIT_EMERGENCY_SAFETY_WARNING if danger_signs_persist else None
+            )
+
+            self.weekly_service.ensure_emergency_chat_thread(
+                cycle_id=cycle_id,
+                episode_id=ep.episode_id,
+                patient_id=ep.patient_id,
+                week_number=int(ep.calendar_week or eff_week),
+                title=f"Emergency ({ep.episode_id})",
+                created_at_utc=ep.started_at_utc,
+                archive=True,
+                archived_at_utc=turn_now_iso,
+                commit=commit,
+            )
+        else:
+            self.weekly_service.ensure_emergency_chat_thread(
+                cycle_id=cycle_id,
+                episode_id=ep.episode_id,
+                patient_id=ep.patient_id,
+                week_number=int(ep.calendar_week or eff_week),
+                title=f"Emergency ({ep.episode_id})",
+                created_at_utc=ep.started_at_utc,
+                archive=False,
+                commit=commit,
+            )
+
+        self.report_repo.create_next_version(
+            cycle_id=cycle_id,
+            sprint_id=sprint_id,
+            model=model_id,
+            report_type="athena_mode2_episode",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content=ep.model_dump(mode="json"),
+            commit=commit,
+        )
+        return ep
+
+    def close_emergency_episode(
+        self,
+        *,
+        patient_id: str,
+        request: AthenaEmergencyEpisodeCloseRequest,
+        cycle_id: Optional[str] = None,
+    ) -> AthenaEmergencyEpisodeCloseResponse:
+        """
+        C5.4-C3-B Section 8: Explicit server closure of an emergency episode (`conversational_emergency`
+        or `biometric_mode2`).
+        - Verifies patient ownership of the cycle and episode.
+        - Distinguishes patient-initiated UI exit (`medical_resolution_status="patient_exited_unresolved"`)
+          from clinical stabilization under observation.
+        - Persists a closing curator message in `chat_{cycle_id}_emg_{episode_id}` (with an explicit
+          safety warning if danger signs remain or if patient exited early).
+        - Transitions `chat_{cycle_id}_emg_{episode_id}` to `ARCHIVED_READ_ONLY`.
+        """
+        clean_patient_id = patient_id.strip()
+        if cycle_id is not None and cycle_id.strip():
+            clean_cycle_id = cycle_id.strip()
+            cycle = self.cycle_repo.get(clean_cycle_id)
+            if cycle is None or cycle.patient_id != clean_patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Medical cycle '{clean_cycle_id}' not found for active patient.",
+                )
+        else:
+            cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
+        resolved_cycle_id = cycle.cycle_id
+
+        req_ep_id = request.episode_id.strip() if (request.episode_id and request.episode_id.strip()) else None
+        req_chat_id = request.chat_id.strip() if (request.chat_id and request.chat_id.strip()) else None
+        if req_chat_id:
+            m_emg = re.match(r"^chat_(.+)_emg_(.+)$", req_chat_id)
+            if m_emg:
+                chat_cycle_id, chat_ep_id = m_emg.group(1), m_emg.group(2)
+                if chat_cycle_id != resolved_cycle_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied: emergency chat '{req_chat_id}' belongs to another clinical cycle.",
+                    )
+                if req_ep_id is None:
+                    req_ep_id = chat_ep_id
+
+        ep = self._get_mode2_episode_record(resolved_cycle_id, req_ep_id)
+        if ep is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Emergency episode '{req_ep_id or 'active'}' not found in cycle '{resolved_cycle_id}'.",
+            )
+        if ep.patient_id and ep.patient_id != clean_patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: emergency episode belongs to another patient.",
+            )
+
+        now_dt = self._now_utc()
+        now_iso = now_dt.isoformat()
+        emg_chat_id = (
+            ep.emergency_chat_id
+            or self.weekly_service.build_emergency_chat_id(resolved_cycle_id, ep.episode_id)
+        )
+        raw_initiator = str(request.closure_initiator or "patient").strip()
+        if raw_initiator not in ("patient", "system_biometric", "clinical_protocol", "manual"):
+            eff_initiator: Any = "clinical_protocol" if raw_initiator == "system" else "patient"
+        else:
+            eff_initiator = raw_initiator
+        eff_reason = str(request.closure_reason or "patient_initiated_exit").strip()
+        raw_danger = (
+            request.danger_signs_at_closure
+            if request.danger_signs_at_closure is not None
+            else request.danger_signs_persist
+        )
+        danger_signs = (
+            bool(raw_danger)
+            if raw_danger is not None
+            else self._episode_has_red_flags(ep)
+        )
+        if eff_initiator == "patient":
+            eff_resolution: Any = "patient_exited_unresolved"
+        else:
+            raw_res = str(
+                request.medical_resolution_status or "symptom_stabilized_under_observation"
+            ).strip()
+            eff_resolution = (
+                raw_res
+                if raw_res
+                in (
+                    "unresolved_active",
+                    "patient_exited_unresolved",
+                    "biometric_normalized_not_cured",
+                    "symptom_stabilized_under_observation",
+                    "uncertain_requires_followup",
+                )
+                else "symptom_stabilized_under_observation"
+            )
+
+        warning_issued = bool(danger_signs or eff_initiator == "patient")
+        if warning_issued:
+            closing_reply = (
+                f"{PATIENT_EXIT_EMERGENCY_SAFETY_WARNING} "
+                "Экстренный чат переведён в архив (только для чтения). Вы можете продолжить общение в актуальном недельном чате."
+            )
+        else:
+            closing_reply = (
+                "Экстренный эпизод завершён и переведён в архив (только для чтения). "
+                "Пожалуйста, продолжайте наблюдать за самочувствием; при возвращении тревожных симптомов немедленно обратитесь к врачу или в экстренную службу."
+            )
+
+        if ep.status != Mode2EpisodeStatus.CLOSED:
+            active_sprint_id = self.weekly_service.resolve_active_sprint_id(
+                resolved_cycle_id, as_of=now_dt, commit=False
+            )
+            close_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_MODE2_ALERT,
+            )
+            if request.patient_message and request.patient_message.strip():
+                clean_p_msg = self._sanitize_patient_message_input(request.patient_message)
+                self.weekly_service.save_athena_chat_message(
+                    cycle_id=resolved_cycle_id,
+                    sender="user",
+                    text=clean_p_msg,
+                    sprint_id=active_sprint_id,
+                    timestamp=now_iso,
+                    model_id=close_model_id,
+                    chat_id=emg_chat_id,
+                    chat_type="emergency",
+                    week_number=int(ep.calendar_week or 1),
+                    calendar_day=int(ep.calendar_day or 1),
+                    episode_id=ep.episode_id,
+                    event_type="emergency_exit",
+                    commit=False,
+                )
+                ep.user_statements.append(
+                    Mode2UserStatement(
+                        timestamp_utc=now_iso,
+                        text=clean_p_msg,
+                        symptoms=None,
+                    )
+                )
+
+            self.weekly_service.save_athena_chat_message(
+                cycle_id=resolved_cycle_id,
+                sender="curator",
+                text=closing_reply,
+                sprint_id=active_sprint_id,
+                timestamp=now_iso,
+                model_id=close_model_id,
+                chat_id=emg_chat_id,
+                chat_type="emergency",
+                week_number=int(ep.calendar_week or 1),
+                calendar_day=int(ep.calendar_day or 1),
+                episode_id=ep.episode_id,
+                event_type="emergency_exit",
+                commit=False,
+            )
+
+            ep.status = Mode2EpisodeStatus.CLOSED
+            ep.closed_at_utc = now_iso
+            ep.closure_initiator = eff_initiator
+            ep.closure_reason = eff_reason
+            ep.medical_resolution_status = eff_resolution
+            ep.danger_signs_at_closure = danger_signs
+            ep.closure_warning_issued = (
+                PATIENT_EXIT_EMERGENCY_SAFETY_WARNING if warning_issued else None
+            )
+            ep.athena_events.append(
+                Mode2AthenaEvent(
+                    timestamp_utc=now_iso,
+                    event_type="emergency_episode_closed",
+                    prompt_summary=eff_reason[:280],
+                    athena_reply=closing_reply[:500],
+                    emergency_trigger=bool(danger_signs),
+                )
+            )
+
+            self.report_repo.create_next_version(
+                cycle_id=resolved_cycle_id,
+                sprint_id=active_sprint_id,
+                model=close_model_id,
+                report_type="athena_mode2_episode",
+                privacy_level=PrivacyLevel.SERVER_ONLY,
+                content=ep.model_dump(mode="json"),
+                commit=False,
+            )
+
+        self.weekly_service.ensure_emergency_chat_thread(
+            cycle_id=resolved_cycle_id,
+            episode_id=ep.episode_id,
+            patient_id=clean_patient_id,
+            week_number=int(ep.calendar_week or 1),
+            title=f"Emergency ({ep.episode_id})",
+            created_at_utc=ep.started_at_utc,
+            archive=True,
+            archived_at_utc=ep.closed_at_utc or now_iso,
+            commit=True,
+        )
+
+        rollover_state = self.weekly_service.get_weekly_rollover_state(
+            resolved_cycle_id, as_of=now_dt
+        )
+        warn_msg = PATIENT_EXIT_EMERGENCY_SAFETY_WARNING if warning_issued else None
+        return AthenaEmergencyEpisodeCloseResponse(
+            cycle_id=resolved_cycle_id,
+            episode_id=ep.episode_id,
+            chat_id=emg_chat_id,
+            emergency_chat_id=emg_chat_id,
+            episode_status="closed",
+            thread_status=AthenaChatThreadStatus.ARCHIVED_READ_ONLY.value,
+            trigger_kind=ep.trigger_kind,
+            closure_reason=ep.closure_reason or eff_reason,
+            closure_initiator=ep.closure_initiator or eff_initiator,
+            medical_resolution_status=ep.medical_resolution_status or eff_resolution,
+            danger_signs_at_closure=bool(
+                ep.danger_signs_at_closure
+                if ep.danger_signs_at_closure is not None
+                else danger_signs
+            ),
+            warning_message=warn_msg,
+            closing_warning_message=warn_msg,
+            reply=closing_reply,
+            closed_at_utc=ep.closed_at_utc or now_iso,
+            active_weekly_chat_id=rollover_state.get("active_weekly_chat_id"),
+        )
+
+    def evaluate_emergency_bypass_eligibility(
+        self,
+        *,
+        cycle_id: str,
+        request: AthenaChatRequest,
+    ) -> Dict[str, Any]:
+        """
+        C5.4-C3-B Section 7 & C5.4-C3-C Section 5:
+        Determines whether an incoming Athena request is an active emergency turn or a potential
+        acute conversational emergency that MUST bypass regular weekly chat restrictions/quotas,
+        while preventing ordinary non-emergency messages or forged event_types from abusing emergency bypass.
+        """
+        active_ep_id = self._get_active_mode2_episode_id(cycle_id)
+        pre_emg, pre_notice = self._evaluate_pre_emergency(request)
+        effective_ev = self._normalize_effective_event_type(request, active_ep_id, pre_emg)
+        req_cid = request.chat_id.strip() if (request.chat_id and request.chat_id.strip()) else None
+        persisted_threads = self.weekly_service._load_persisted_threads_map(cycle_id)
+        is_verified_active_emergency_thread = bool(
+            req_cid
+            and req_cid in persisted_threads
+            and persisted_threads[req_cid].chat_type == AthenaChatThreadType.EMERGENCY
+            and persisted_threads[req_cid].status == AthenaChatThreadStatus.ACTIVE
+        )
+        is_biometric_event = effective_ev in ("vitals_alert", "mode2_update", "wearable_event")
+        may_be_acute = pre_emg or self._may_contain_acute_clinical_symptom(request.message)
+        bypass_allowed = bool(
+            is_verified_active_emergency_thread
+            or is_biometric_event
+            or may_be_acute
+            or (active_ep_id is not None and req_cid is None)
+        )
+        return {
+            "emergency_bypass_allowed": bypass_allowed,
+            "is_verified_active_emergency_thread": is_verified_active_emergency_thread,
+            "is_biometric_event": is_biometric_event,
+            "pre_emergency_detected": pre_emg,
+            "pre_emergency_notice": pre_notice,
+            "active_episode_id": active_ep_id,
+            "effective_event_type": effective_ev,
+        }
+
+    def _resolve_server_chat_thread_for_turn(
+        self,
+        *,
+        cycle_id: str,
+        request: AthenaChatRequest,
+        week_number: Optional[int],
+        pre_emergency: bool = False,
+        as_of: Optional[datetime] = None,
+    ) -> Tuple[str, str, Optional[str], int]:
+        """
+        Resolves the authoritative server-created (chat_id, chat_type, episode_id, effective_week) for a turn:
+        - Auto-reconciles any completed weekly wrap-up whose thread archival or next-thread creation was interrupted.
+        - Client-supplied `request.chat_id` is NEVER trusted unless it matches an existing
+          server-registered thread for `cycle_id`.
+        - Rejects attempts to write into another clinical cycle's emergency or weekly thread with HTTP 403.
+        - If the target thread (explicitly matched or server-default) has status ARCHIVED_READ_ONLY,
+          raises `AthenaChatArchivedError` (HTTP 409) before any AI call or DB mutation (except when
+          an acute pre-emergency is reported from a just-archived weekly chat view, which routes safely
+          to the active weekly chat for emergency transition).
+        - Emergency / Mode 2 turns are never blocked by a pending weekly rollover.
+        - If a weekly transition (Step A -> B -> C) is currently in progress for a regular weekly turn,
+          raises `AthenaChatRolloverPendingError` (HTTP 409) so messages are never routed to the wrong week.
+        """
+        eff_week = max(1, int(week_number or 1))
+        self.weekly_service.reconcile_weekly_chat_rollover(cycle_id, commit=True)
+        persisted_threads = self.weekly_service._load_persisted_threads_map(cycle_id)
+        active_ep_id = self._get_active_mode2_episode_id(cycle_id)
+        effective_ev = self._normalize_effective_event_type(request, active_ep_id, pre_emergency)
+        is_emergency_turn = bool(
+            active_ep_id is not None
+            or effective_ev in ("vitals_alert", "mode2_update", "wearable_event", "emergency_exit")
+            or pre_emergency
+        )
+
+        req_cid = request.chat_id.strip() if (request.chat_id and request.chat_id.strip()) else None
+        req_ep_id = request.episode_id.strip() if (request.episode_id and request.episode_id.strip()) else None
+
+        # Reject explicit cross-cycle emergency episode_id targeting another existing medical cycle
+        if req_ep_id and self._get_mode2_episode_record(cycle_id, req_ep_id) is None:
+            other_ep_reports = (
+                self.db.query(ModelReport)
+                .filter(
+                    ModelReport.report_type == "athena_mode2_episode",
+                    ModelReport.cycle_id != cycle_id,
+                )
+                .all()
+            )
+            for other_rep in other_ep_reports:
+                other_content = other_rep.content
+                if isinstance(other_content, dict) and other_content.get("episode_id") == req_ep_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied: emergency episode '{req_ep_id}' belongs to another clinical cycle.",
+                    )
+
+        # Reject explicit cross-cycle emergency or weekly chat_id targeting another existing medical cycle
+        if req_cid:
+            m_foreign = re.match(r"^chat_(.+?)(?:_emg_.+|_w\d+)$", req_cid)
+            if m_foreign:
+                target_cycle_prefix = m_foreign.group(1)
+                if target_cycle_prefix != cycle_id and self.cycle_repo.get(target_cycle_prefix) is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied: chat thread '{req_cid}' belongs to another clinical cycle.",
+                    )
+
+        if req_cid and req_cid in persisted_threads:
+            matched_thread = persisted_threads[req_cid]
+            if matched_thread.chat_type == AthenaChatThreadType.EMERGENCY:
+                ep_rec = (
+                    self._get_mode2_episode_record(cycle_id, matched_thread.episode_id)
+                    if matched_thread.episode_id
+                    else None
+                )
+                if (
+                    matched_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY
+                    or (ep_rec is not None and ep_rec.status == Mode2EpisodeStatus.CLOSED)
+                ):
+                    raise AthenaChatArchivedError(
+                        f"Athena emergency chat thread '{req_cid}' is closed/archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=req_cid,
+                    )
+                return (
+                    matched_thread.chat_id,
+                    matched_thread.chat_type.value,
+                    matched_thread.episode_id or active_ep_id,
+                    int(matched_thread.week_number or eff_week),
+                )
+
+            if matched_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                if not pre_emergency:
+                    raise AthenaChatArchivedError(
+                        f"Athena chat thread '{req_cid}' is archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=req_cid,
+                    )
+                # Acute emergency reported while patient still had just-archived weekly chat open:
+                # fall through to resolve the current active weekly chat (or next week) so emergency care is never blocked.
+            else:
+                if not is_emergency_turn and request.event_type != "initial_greeting":
+                    rollover_state = self.weekly_service.get_weekly_rollover_state(cycle_id, as_of=as_of)
+                    if rollover_state.get("weekly_rollover_pending"):
+                        raise AthenaChatRolloverPendingError(
+                            f"Weekly transition from Week {rollover_state.get('rollover_from_week')} "
+                            f"to Week {rollover_state.get('rollover_to_week')} is currently in progress "
+                            f"({rollover_state.get('weekly_rollover_status')}). Please retry shortly.",
+                            cycle_id=cycle_id,
+                            weekly_rollover_status=str(rollover_state.get("weekly_rollover_status") or "weekly_consilium_in_progress"),
+                            rollover_from_week=rollover_state.get("rollover_from_week"),
+                            rollover_to_week=rollover_state.get("rollover_to_week"),
+                        )
+                return (
+                    matched_thread.chat_id,
+                    matched_thread.chat_type.value,
+                    matched_thread.episode_id or active_ep_id,
+                    int(matched_thread.week_number or eff_week),
+                )
+
+        # Check if req_cid explicitly targets a closed emergency episode not in persisted_threads
+        if req_cid:
+            m_emg_same = re.match(rf"^chat_{re.escape(cycle_id)}_emg_(.+)$", req_cid)
+            if m_emg_same:
+                target_ep_id = m_emg_same.group(1)
+                ep_rec = self._get_mode2_episode_record(cycle_id, target_ep_id)
+                if ep_rec is not None and ep_rec.status == Mode2EpisodeStatus.CLOSED:
+                    raise AthenaChatArchivedError(
+                        f"Athena emergency chat thread '{req_cid}' is closed/archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=req_cid,
+                    )
+
+        # Check if req_cid explicitly targets a canonical weekly thread chat_{cycle_id}_w{k} not in persisted_threads
+        if req_cid:
+            m_wk_req = re.match(rf"^chat_{re.escape(cycle_id)}_w(\d+)$", req_cid)
+            if m_wk_req:
+                req_wk = int(m_wk_req.group(1))
+                if self.weekly_service.has_weekly_wrapup_message(cycle_id, req_wk) and not pre_emergency:
+                    raise AthenaChatArchivedError(
+                        f"Athena chat thread '{req_cid}' is archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=req_cid,
+                    )
+                if not is_emergency_turn and request.event_type != "initial_greeting":
+                    rollover_state = self.weekly_service.get_weekly_rollover_state(cycle_id, as_of=as_of)
+                    if rollover_state.get("weekly_rollover_pending"):
+                        raise AthenaChatRolloverPendingError(
+                            f"Weekly transition from Week {rollover_state.get('rollover_from_week')} "
+                            f"to Week {rollover_state.get('rollover_to_week')} is currently in progress "
+                            f"({rollover_state.get('weekly_rollover_status')}). Please retry shortly.",
+                            cycle_id=cycle_id,
+                            weekly_rollover_status=str(rollover_state.get("weekly_rollover_status") or "weekly_consilium_in_progress"),
+                            rollover_from_week=rollover_state.get("rollover_from_week"),
+                            rollover_to_week=rollover_state.get("rollover_to_week"),
+                        )
+                    active_wk = int(rollover_state.get("active_weekly_week_number") or eff_week)
+                    if req_wk != active_wk:
+                        raise AthenaChatRolloverPendingError(
+                            f"Cannot route message to Week {req_wk} chat '{req_cid}' while active weekly chat is Week {active_wk}.",
+                            cycle_id=cycle_id,
+                            weekly_rollover_status="wrong_target_week",
+                            rollover_from_week=active_wk,
+                            rollover_to_week=req_wk,
+                        )
+
+        if (
+            active_ep_id or effective_ev in ("vitals_alert", "mode2_update", "wearable_event", "emergency_exit")
+        ) and not req_cid:
+            if active_ep_id:
+                resolved_cid = self.weekly_service.build_emergency_chat_id(cycle_id, active_ep_id)
+                resolved_ctype = "emergency"
+                default_thread = persisted_threads.get(resolved_cid)
+                if default_thread is not None and default_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                    raise AthenaChatArchivedError(
+                        f"Athena chat thread '{resolved_cid}' is archived (read-only) and cannot accept new messages.",
+                        cycle_id=cycle_id,
+                        chat_id=resolved_cid,
+                    )
+                return resolved_cid, resolved_ctype, active_ep_id, eff_week
+
+        if not is_emergency_turn and effective_ev != "initial_greeting":
+            rollover_state = self.weekly_service.get_weekly_rollover_state(cycle_id, as_of=as_of)
+            if rollover_state.get("weekly_rollover_pending"):
+                raise AthenaChatRolloverPendingError(
+                    f"Weekly transition from Week {rollover_state.get('rollover_from_week')} "
+                    f"to Week {rollover_state.get('rollover_to_week')} is currently in progress "
+                    f"({rollover_state.get('weekly_rollover_status')}). Please retry shortly.",
+                    cycle_id=cycle_id,
+                    weekly_rollover_status=str(rollover_state.get("weekly_rollover_status") or "weekly_consilium_in_progress"),
+                    rollover_from_week=rollover_state.get("rollover_from_week"),
+                    rollover_to_week=rollover_state.get("rollover_to_week"),
+                )
+
+        candidate_cid = self.weekly_service.build_weekly_chat_id(cycle_id, eff_week)
+        cand_thread = persisted_threads.get(candidate_cid)
+        persisted_weekly = sorted(
+            [t for t in persisted_threads.values() if t.chat_type == AthenaChatThreadType.WEEKLY],
+            key=lambda t: int(t.week_number or 1),
+        )
+        if cand_thread is not None:
+            if cand_thread.status == AthenaChatThreadStatus.ARCHIVED_READ_ONLY:
+                active_after = [
+                    t
+                    for t in persisted_weekly
+                    if t.status == AthenaChatThreadStatus.ACTIVE and int(t.week_number or 1) > eff_week
+                ]
+                if active_after:
+                    chosen = active_after[0]
+                    return chosen.chat_id, "weekly", active_ep_id, int(chosen.week_number or eff_week)
+                if is_emergency_turn:
+                    next_wk = int(persisted_weekly[-1].week_number or eff_week) + 1
+                    next_cid = self.weekly_service.build_weekly_chat_id(cycle_id, next_wk)
+                    return next_cid, "weekly", active_ep_id, next_wk
+                raise AthenaChatArchivedError(
+                    f"Athena chat thread '{candidate_cid}' is archived (read-only) and cannot accept new messages.",
+                    cycle_id=cycle_id,
+                    chat_id=candidate_cid,
+                )
+            return cand_thread.chat_id, "weekly", active_ep_id, int(cand_thread.week_number or eff_week)
+
+        if persisted_weekly:
+            active_wk_list = [
+                t for t in persisted_weekly if t.status == AthenaChatThreadStatus.ACTIVE
+            ]
+            if active_wk_list:
+                chosen = active_wk_list[-1]
+                return chosen.chat_id, "weekly", active_ep_id, int(chosen.week_number or eff_week)
+            if is_emergency_turn:
+                next_wk = int(persisted_weekly[-1].week_number or eff_week) + 1
+                next_cid = self.weekly_service.build_weekly_chat_id(cycle_id, next_wk)
+                return next_cid, "weekly", active_ep_id, next_wk
+            raise AthenaChatRolloverPendingError(
+                f"Weekly chat rollover for cycle '{cycle_id}' is awaiting next weekly chat creation.",
+                cycle_id=cycle_id,
+                weekly_rollover_status="awaiting_next_thread_creation",
+                rollover_from_week=int(persisted_weekly[-1].week_number or 1),
+                rollover_to_week=int(persisted_weekly[-1].week_number or 1) + 1,
+            )
+
+        return candidate_cid, "weekly", active_ep_id, eff_week
+
+    def _resolve_athena_turn_clinical_task(
+        self,
+        request: AthenaChatRequest,
+        cycle_id: str,
+        resolved_chat_type: Optional[str] = None,
+        effective_event_type: Optional[str] = None,
+    ) -> GeminiClinicalTask:
+        """
+        Determines the authoritative GeminiClinicalTask for an Athena turn strictly from
+        trusted server event context, verified server thread type, and verified server cycle state
+        (never from untrusted client chat_id, episode_id, trigger_kind, or raw patient text tags):
+        - Active Emergency Chat (`resolved_chat_type == "emergency"`) or biometric Mode 2 event
+          ALWAYS uses `GeminiClinicalTask.ATHENA_MODE2_ALERT` (`gemini-4-hydrogen`, `thinkingLevel=HIGH`).
+        - Initial greeting / daily planned question opening ALWAYS uses `GeminiClinicalTask.ATHENA_GREETING` (LOW).
+        - Regular weekly chat (`resolved_chat_type == "weekly"`) ALWAYS uses `GeminiClinicalTask.ATHENA_CHAT_TURN` (MEDIUM).
+        """
+        ev = effective_event_type or request.event_type
+        if resolved_chat_type == "emergency":
+            return GeminiClinicalTask.ATHENA_MODE2_ALERT
+        if ev in ("vitals_alert", "mode2_update", "wearable_event", "emergency_exit"):
+            return GeminiClinicalTask.ATHENA_MODE2_ALERT
+        if ev in ("initial_greeting", "first_planned_question", "daily_pulse"):
+            return GeminiClinicalTask.ATHENA_GREETING
+        if resolved_chat_type == "weekly":
+            return GeminiClinicalTask.ATHENA_CHAT_TURN
+        if self._is_mode2_active_for_cycle(cycle_id):
+            return GeminiClinicalTask.ATHENA_MODE2_ALERT
+        return GeminiClinicalTask.ATHENA_CHAT_TURN
+
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (ValueError, TypeError):
+            return True
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
                 return True
         return False
 
@@ -836,11 +3587,16 @@ class AthenaChatService:
                         updated_q = dict(curr_active_q)
                         updated_q["reminders_count"] = new_reminders_count
                         updated_q["last_reminded_at_utc"] = turn_now_iso
+                        reminder_model_id = resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.FLASH,
+                            GeminiClinicalTask.ATHENA_CHAT_TURN,
+                        )
 
                         self.report_repo.create_next_version(
                             cycle_id=resolved_cycle_id,
                             sprint_id=active_sprint_id,
-                            model=self.gateway.flash_model,
+                            model=reminder_model_id,
                             report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
                             content=updated_q,
@@ -854,6 +3610,7 @@ class AthenaChatService:
                             sprint_id=active_sprint_id,
                             timestamp=turn_now_iso,
                             message_id=message_id,
+                            model_id=reminder_model_id,
                             commit=False,
                         )
 
@@ -880,6 +3637,7 @@ class AthenaChatService:
                                 routine_question_status="unanswered",
                                 reminders_count=new_reminders_count,
                                 expected_version=base_turn_ver + 1,
+                                model_id=reminder_model_id,
                                 commit=False,
                             )
 
@@ -995,22 +3753,142 @@ class AthenaChatService:
             # 3. Rule-based pre-emergency evaluation (vital signs thresholds & acute keywords)
             pre_emergency, pre_emergency_notice = self._evaluate_pre_emergency(request)
 
+            # 3b. Resolve authoritative server chat thread & reject archived read-only threads before AI call
+            resolved_chat_id, resolved_chat_type, active_episode_id, resolved_week_num = (
+                self._resolve_server_chat_thread_for_turn(
+                    cycle_id=resolved_cycle_id,
+                    request=request,
+                    week_number=effective_sprint_number or auth_week or 1,
+                    pre_emergency=pre_emergency,
+                    as_of=turn_dt,
+                )
+            )
+            if resolved_chat_type == "weekly" and request.sprint_number is None:
+                effective_sprint_number = resolved_week_num
+
+            effective_event_type = self._normalize_effective_event_type(
+                request, active_episode_id, pre_emergency
+            )
+            has_patient_reply = bool(request.message and request.message.strip())
+            is_regular_weekly_patient_turn = bool(
+                resolved_chat_type == "weekly"
+                and has_patient_reply
+                and effective_event_type in ("user_message", "routine_answer", "out_of_turn_message", "daily_pulse")
+            )
+
+            # 3c. C5.4-C3-C Pre-Gemini Quota Gate (5 regular messages per local calendar date in patient's IANA timezone).
+            # Emergency detection ALWAYS takes priority over quota (Section 5), and an eligible pure substantive
+            # first answer to the first planned question of the clinical day is free (Section 3).
+            if is_regular_weekly_patient_turn:
+                pre_quota_ledger, pre_quota_status = self._get_quota_snapshot_for_turn(
+                    cycle_id=resolved_cycle_id,
+                    patient_id=clean_patient_id,
+                    as_of=turn_dt,
+                )
+                if pre_quota_status.quota_exceeded:
+                    may_be_emergency = bool(
+                        pre_emergency or self._may_contain_acute_clinical_symptom(request.message)
+                    )
+                    pre_active_q_check = self.get_active_routine_question(resolved_cycle_id)
+                    pre_intent_check = self._split_and_classify_turn_intents(
+                        raw_message=request.message,
+                        effective_event_type=effective_event_type,
+                        active_routine_q=pre_active_q_check,
+                    )
+                    is_pure_free_first_answer = bool(
+                        self._is_question_eligible_for_free_first_answer(
+                            active_routine_q=pre_active_q_check,
+                            quota_ledger=pre_quota_ledger,
+                        )
+                        and pre_intent_check["answers_pending_question"]
+                        and pre_intent_check["is_substantive_routine_answer"]
+                        and not pre_intent_check["has_independent_question"]
+                    )
+                    if not may_be_emergency and not is_pure_free_first_answer:
+                        exceeded_reply = self._build_quota_exceeded_message_en(
+                            used=pre_quota_status.daily_messages_used,
+                            limit=pre_quota_status.daily_message_limit,
+                            local_date=pre_quota_status.quota_local_date,
+                            timezone_name=pre_quota_status.quota_timezone,
+                            resets_at_utc=pre_quota_status.quota_resets_at_utc,
+                        )
+                        rel_q_id = (
+                            str(pre_active_q_check["question_id"])
+                            if (pre_active_q_check and pre_active_q_check.get("question_id"))
+                            else None
+                        )
+                        rel_g_id = (
+                            str(pre_active_q_check["goal_id"])
+                            if (pre_active_q_check and pre_active_q_check.get("goal_id"))
+                            else None
+                        )
+                        return AthenaChatResponse(
+                            reply=exceeded_reply,
+                            emergency_trigger=False,
+                            emergency_notice=None,
+                            cycle_id=resolved_cycle_id,
+                            sprint_day=effective_sprint_day,
+                            sprint_number=effective_sprint_number,
+                            message_id=f"msg_quota_exceeded_{uuid.uuid4().hex[:12]}",
+                            user_message_id=None,
+                            chat_id=resolved_chat_id,
+                            chat_type=resolved_chat_type,
+                            episode_id=active_episode_id,
+                            emergency_transition_required=False,
+                            clinical_task=None,
+                            created_at=turn_now_iso,
+                            question_id=rel_q_id,
+                            routine_question_status=pre_active_q_check.get("status") if pre_active_q_check else None,
+                            reminders_count=pre_active_q_check.get("reminders_count") if pre_active_q_check else None,
+                            daily_message_limit=pre_quota_status.daily_message_limit,
+                            daily_messages_used=pre_quota_status.daily_messages_used,
+                            daily_messages_remaining=pre_quota_status.daily_messages_remaining,
+                            quota_local_date=pre_quota_status.quota_local_date,
+                            quota_timezone=pre_quota_status.quota_timezone,
+                            quota_resets_at_utc=pre_quota_status.quota_resets_at_utc,
+                            used=pre_quota_status.daily_messages_used,
+                            limit=pre_quota_status.daily_message_limit,
+                            remaining=pre_quota_status.daily_messages_remaining,
+                            quota_date=pre_quota_status.quota_local_date,
+                            timezone=pre_quota_status.quota_timezone,
+                            resets_at_utc=pre_quota_status.quota_resets_at_utc,
+                            quota_exceeded=True,
+                            message_counted=False,
+                            free_first_answer_applied=False,
+                            message_intents=list(pre_intent_check["message_intents"]),
+                            related_question_id=rel_q_id,
+                            related_goal_id=rel_g_id,
+                            quota_status=pre_quota_status,
+                        )
+
             # 4. Strategy & System Instruction Resolution (strictly inside cycle lease so
             #    sequential dialogue turns observe the latest committed chat_history)
             system_prompt, chat_history, _ = self._resolve_strategy_context(
-                resolved_cycle_id, as_of=turn_dt
+                resolved_cycle_id,
+                as_of=turn_dt,
+                resolved_chat_id=resolved_chat_id,
+                resolved_chat_type=resolved_chat_type,
+                active_episode_id=active_episode_id,
             )
 
-            # 5. Formulate Prompt & Clean Record Text based on event_type
+            # 5. Formulate Prompt & Clean Record Text based on event_type and resolved_chat_type
             prompt_text, user_record_text = self._build_turn_prompt_and_record(
                 request,
                 resolved_cycle_id,
                 effective_sprint_day=effective_sprint_day,
                 chat_history=chat_history,
+                resolved_chat_type=resolved_chat_type,
+                active_episode_id=active_episode_id,
             )
 
             # 6. Build Multi-Turn Conversation Contents for Gemini
             contents = self._build_gemini_contents(chat_history, prompt_text)
+            turn_clinical_task = self._resolve_athena_turn_clinical_task(
+                request,
+                resolved_cycle_id,
+                resolved_chat_type=resolved_chat_type,
+                effective_event_type=effective_event_type,
+            )
 
             # 7. Execute AI Generation with Emergency Fail-Safe Fallback & Lease Heartbeat
             with audit_scope(
@@ -1025,8 +3903,15 @@ class AthenaChatService:
                         contents=contents,
                         system_instruction=system_prompt,
                         pre_emergency=pre_emergency,
+                        clinical_task=turn_clinical_task,
                     ),
                 )
+                turn_audit_call_id = getattr(self.gateway, "last_call_id", None)
+            turn_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                turn_clinical_task,
+            )
 
             # 8-10. Atomic Turn Persistence with Cross-Process Optimistic Retry & Lease Fencing
             user_message_id = f"msg_u_{uuid.uuid4().hex[:16]}"
@@ -1038,6 +3923,21 @@ class AthenaChatService:
             final_question_id: Optional[str] = None
             final_routine_status: Optional[str] = None
             final_reminders_count: Optional[int] = None
+            final_episode_id: Optional[str] = active_episode_id
+            final_transition_required: bool = False
+            final_target_chat_id: Optional[str] = None
+            final_delay_seconds: Optional[int] = None
+            final_source_chat_id: Optional[str] = None
+            final_transfer_message_id: Optional[str] = None
+            final_transition_contract: Optional[AthenaEmergencyTransitionContract] = None
+            final_episode_status: Optional[str] = None
+            final_episode_resolution_state: Optional[str] = None
+            final_quota_status: Optional[AthenaDailyQuotaStatusResponse] = None
+            final_message_counted: bool = False
+            final_free_first_answer_applied: bool = False
+            final_message_intents: List[str] = []
+            final_related_question_id: Optional[str] = None
+            final_related_goal_id: Optional[str] = None
 
             for persist_attempt in range(max_persist_retries + 1):
                 if persist_attempt > 0:
@@ -1075,13 +3975,13 @@ class AthenaChatService:
                             self.db.rollback()
                             return existing_turn
 
-                    if request.event_type == "initial_greeting":
+                    if effective_event_type == "initial_greeting":
                         existing_greeting = self.find_existing_post_primary_initial_greeting(resolved_cycle_id)
                         if existing_greeting is not None:
                             self.db.rollback()
                             return existing_greeting
 
-                    if request.event_type == "daily_pulse" and not bool(request.message and request.message.strip()):
+                    if effective_event_type == "daily_pulse" and not has_patient_reply:
                         existing_daily_session = self._find_existing_daily_session_turn(
                             cycle_id=resolved_cycle_id,
                             sprint_number=effective_sprint_number,
@@ -1100,7 +4000,21 @@ class AthenaChatService:
                         commit=False,
                     )
 
+                    pre_active_q = self.get_active_routine_question(resolved_cycle_id)
+                    pre_question_id = (
+                        str(pre_active_q["question_id"])
+                        if (pre_active_q and pre_active_q.get("question_id"))
+                        else None
+                    )
+                    pre_goal_id = (
+                        str(pre_active_q["goal_id"])
+                        if (pre_active_q and pre_active_q.get("goal_id"))
+                        else None
+                    )
+
                     # 8. Post-Processing: Extract Structured Signals, Sanitize Reply & Flush Clinical Log
+                    self._last_clinical_log_report_id = None
+                    self._last_clinical_log_report_obj = None
                     (
                         clean_reply,
                         emergency_triggered,
@@ -1115,10 +4029,337 @@ class AthenaChatService:
                         pre_emergency=pre_emergency,
                         pre_emergency_notice=pre_emergency_notice,
                         used_emergency_fallback=used_emergency_fallback,
-                        event_type=request.event_type,
+                        event_type=effective_event_type,
                         as_of=turn_dt,
+                        model_id=turn_model_id,
+                        user_message_id=user_message_id,
+                        curator_message_id=message_id,
+                        chat_id=resolved_chat_id,
+                        chat_type=resolved_chat_type,
+                        week_number=effective_sprint_number or auth_week or 1,
+                        calendar_day=effective_sprint_day or auth_day or 1,
+                        goal_id=pre_goal_id,
+                        question_id=pre_question_id,
+                        episode_id=active_episode_id,
+                        audit_call_id=turn_audit_call_id,
+                        raw_user_message=request.message,
                         commit=False,
                     )
+                    turn_clinical_log_report_id = getattr(self, "_last_clinical_log_report_id", None)
+                    saved_clinical_log_obj = getattr(self, "_last_clinical_log_report_obj", None)
+
+                    is_conversational_patient_turn = bool(
+                        has_patient_reply
+                        and effective_event_type in ("user_message", "routine_answer", "out_of_turn_message", "daily_pulse")
+                    )
+
+                    # 8b. C5.4-C3-B & C3-C Conversational Emergency Detection, Quota Accounting & Mixed-Intent Classification
+                    conversational_emergency_transfer_active = False
+                    final_episode_id = active_episode_id
+                    final_transition_required = False
+                    final_target_chat_id = None
+                    final_delay_seconds = None
+                    final_source_chat_id = None
+                    final_transfer_message_id = None
+                    final_transition_contract = None
+                    final_episode_status = None
+                    final_episode_resolution_state = None
+
+                    patient_exit_req = False
+                    danger_persist = False
+                    test_only_closure_req = False
+                    non_emergency_abuse_closure_req = False
+
+                    turn_message_counted = False
+                    turn_free_first_answer_applied = False
+                    turn_message_intents: List[str] = []
+                    turn_answers_pending_q = False
+                    turn_has_independent_q = False
+                    turn_is_substantive_routine_answer = False
+                    turn_routine_component: Optional[str] = None
+                    turn_independent_component: Optional[str] = None
+                    turn_related_question_id: Optional[str] = None
+                    turn_related_goal_id: Optional[str] = None
+
+                    if resolved_chat_type == "weekly" and is_conversational_patient_turn:
+                        conv_emg_detected, conv_emg_reason, conv_life_threat = (
+                            self._evaluate_conversational_emergency_decision(
+                                raw_user_message=request.message,
+                                raw_response=raw_response,
+                                pre_emergency=pre_emergency,
+                                pre_emergency_notice=pre_emergency_notice,
+                                emergency_triggered=emergency_triggered,
+                                parsed_clinical_entry=parsed_clinical_entry,
+                                clinical_report_parsed_ok=clinical_report_parsed_ok,
+                                used_emergency_fallback=used_emergency_fallback,
+                            )
+                        )
+                        if conv_emg_detected:
+                            conversational_emergency_transfer_active = True
+                            turn_message_counted = False
+                            turn_free_first_answer_applied = False
+                            turn_message_intents = ["emergency"]
+                            symptoms_list = (
+                                list(parsed_clinical_entry.symptoms_mentioned or [])
+                                if parsed_clinical_entry is not None
+                                else []
+                            )
+                            ep_rec, emg_chat_id, _ = self._create_or_reuse_conversational_emergency_episode(
+                                cycle_id=resolved_cycle_id,
+                                patient_id=clean_patient_id,
+                                sprint_id=active_sprint_id,
+                                source_chat_id=resolved_chat_id,
+                                week_number=effective_sprint_number or auth_week or 1,
+                                calendar_day=effective_sprint_day or auth_day or 1,
+                                user_message_id=user_message_id,
+                                transfer_message_id=message_id,
+                                user_text=user_record_text,
+                                trigger_reason=conv_emg_reason,
+                                symptoms_mentioned=symptoms_list,
+                                clinical_log_report_id=turn_clinical_log_report_id,
+                                turn_now_iso=turn_now_iso,
+                                model_id=turn_model_id,
+                                commit=False,
+                            )
+                            final_episode_id = ep_rec.episode_id
+                            if saved_clinical_log_obj is not None and isinstance(saved_clinical_log_obj.content, dict):
+                                updated_log_content = dict(saved_clinical_log_obj.content)
+                                updated_log_content["episode_id"] = ep_rec.episode_id
+                                saved_clinical_log_obj.content = updated_log_content
+
+                            clean_reply = CONVERSATIONAL_EMERGENCY_TRANSFER_MESSAGE
+                            # Regular Athena initiates the transfer, but does NOT control the red emergency banner
+                            # (unless Gemini API is completely unreachable and fail-safe fallback was engaged).
+                            if not used_emergency_fallback:
+                                emergency_triggered = False
+                                emergency_notice = None
+
+                            immediate_guidance = (
+                                IMMEDIATE_LIFE_THREAT_EMERGENCY_GUIDANCE if conv_life_threat else None
+                            )
+                            final_transition_required = True
+                            final_target_chat_id = emg_chat_id
+                            final_delay_seconds = 5
+                            final_source_chat_id = resolved_chat_id
+                            final_transfer_message_id = message_id
+                            final_episode_status = ep_rec.status.value
+                            final_transition_contract = AthenaEmergencyTransitionContract(
+                                emergency_transition_required=True,
+                                target_chat_id=emg_chat_id,
+                                episode_id=ep_rec.episode_id,
+                                delay_seconds=5,
+                                source_chat_id=resolved_chat_id,
+                                transfer_message_id=message_id,
+                                user_message_id=user_message_id,
+                                clinical_log_report_id=turn_clinical_log_report_id,
+                                trigger_kind="conversational_emergency",
+                                transition_reason=conv_emg_reason,
+                                immediate_emergency_guidance=immediate_guidance,
+                            )
+                        else:
+                            # Regular non-emergency weekly conversational turn: classify intents & account daily quota
+                            intent_info = self._split_and_classify_turn_intents(
+                                raw_message=request.message,
+                                effective_event_type=effective_event_type,
+                                active_routine_q=pre_active_q,
+                                parsed_clinical_entry=parsed_clinical_entry,
+                            )
+                            turn_message_intents = list(intent_info["message_intents"])
+                            turn_answers_pending_q = bool(intent_info["answers_pending_question"])
+                            turn_has_independent_q = bool(intent_info["has_independent_question"])
+                            turn_is_substantive_routine_answer = bool(intent_info["is_substantive_routine_answer"])
+                            turn_routine_component = intent_info["routine_answer_component"]
+                            turn_independent_component = intent_info["independent_question_component"]
+                            turn_related_question_id = pre_question_id if turn_answers_pending_q else None
+                            turn_related_goal_id = pre_goal_id if turn_answers_pending_q else None
+
+                            fresh_quota_ledger, fresh_quota_status = self._get_quota_snapshot_for_turn(
+                                cycle_id=resolved_cycle_id,
+                                patient_id=clean_patient_id,
+                                as_of=turn_dt,
+                            )
+                            q_eligible_for_free = self._is_question_eligible_for_free_first_answer(
+                                active_routine_q=pre_active_q,
+                                quota_ledger=fresh_quota_ledger,
+                            )
+                            if (
+                                turn_answers_pending_q
+                                and turn_is_substantive_routine_answer
+                                and q_eligible_for_free
+                            ):
+                                turn_free_first_answer_applied = True
+                                turn_message_counted = True if turn_has_independent_q else False
+                            else:
+                                turn_free_first_answer_applied = False
+                                turn_message_counted = True
+
+                            if (
+                                turn_message_counted
+                                and fresh_quota_status.daily_messages_used >= DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT
+                            ):
+                                self.db.rollback()
+                                exceeded_reply = self._build_quota_exceeded_message_en(
+                                    used=fresh_quota_status.daily_messages_used,
+                                    limit=fresh_quota_status.daily_message_limit,
+                                    local_date=fresh_quota_status.quota_local_date,
+                                    timezone_name=fresh_quota_status.quota_timezone,
+                                    resets_at_utc=fresh_quota_status.quota_resets_at_utc,
+                                )
+                                return AthenaChatResponse(
+                                    reply=exceeded_reply,
+                                    emergency_trigger=False,
+                                    emergency_notice=None,
+                                    cycle_id=resolved_cycle_id,
+                                    sprint_day=effective_sprint_day,
+                                    sprint_number=effective_sprint_number,
+                                    message_id=f"msg_quota_exceeded_{uuid.uuid4().hex[:12]}",
+                                    user_message_id=None,
+                                    chat_id=resolved_chat_id,
+                                    chat_type=resolved_chat_type,
+                                    episode_id=active_episode_id,
+                                    emergency_transition_required=False,
+                                    clinical_task=None,
+                                    created_at=turn_now_iso,
+                                    question_id=pre_question_id,
+                                    routine_question_status=pre_active_q.get("status") if pre_active_q else None,
+                                    reminders_count=pre_active_q.get("reminders_count") if pre_active_q else None,
+                                    daily_message_limit=fresh_quota_status.daily_message_limit,
+                                    daily_messages_used=fresh_quota_status.daily_messages_used,
+                                    daily_messages_remaining=fresh_quota_status.daily_messages_remaining,
+                                    quota_local_date=fresh_quota_status.quota_local_date,
+                                    quota_timezone=fresh_quota_status.quota_timezone,
+                                    quota_resets_at_utc=fresh_quota_status.quota_resets_at_utc,
+                                    used=fresh_quota_status.daily_messages_used,
+                                    limit=fresh_quota_status.daily_message_limit,
+                                    remaining=fresh_quota_status.daily_messages_remaining,
+                                    quota_date=fresh_quota_status.quota_local_date,
+                                    timezone=fresh_quota_status.quota_timezone,
+                                    resets_at_utc=fresh_quota_status.quota_resets_at_utc,
+                                    quota_exceeded=True,
+                                    message_counted=False,
+                                    free_first_answer_applied=False,
+                                    message_intents=turn_message_intents,
+                                    related_question_id=turn_related_question_id,
+                                    related_goal_id=turn_related_goal_id,
+                                    quota_status=fresh_quota_status,
+                                )
+
+                            clinical_day_key_for_q = (
+                                f"w{int(pre_active_q.get('sprint_number') or 1)}_d{int(pre_active_q.get('sprint_day') or 1)}"
+                                if (pre_active_q is not None and turn_free_first_answer_applied)
+                                else None
+                            )
+                            self._record_daily_quota_usage_uncommitted(
+                                cycle_id=resolved_cycle_id,
+                                patient_id=clean_patient_id,
+                                sprint_id=active_sprint_id,
+                                turn_id=message_id,
+                                idempotency_key=clean_idem,
+                                message_counted=turn_message_counted,
+                                free_first_answer_applied=turn_free_first_answer_applied,
+                                question_id=pre_question_id if turn_free_first_answer_applied else None,
+                                goal_id=pre_goal_id if turn_free_first_answer_applied else None,
+                                clinical_day_key=clinical_day_key_for_q,
+                                as_of=turn_dt,
+                                model_id=turn_model_id,
+                            )
+                    elif resolved_chat_type == "emergency" and active_episode_id:
+                        turn_message_counted = False
+                        turn_free_first_answer_applied = False
+                        turn_message_intents = ["emergency"]
+                        patient_exit_req = bool(
+                            effective_event_type == "emergency_exit"
+                            or self._is_patient_emergency_exit_request(request.message, effective_event_type)
+                            or (
+                                parsed_clinical_entry is not None
+                                and parsed_clinical_entry.patient_requested_emergency_exit is True
+                            )
+                        )
+                        ep_before = self._get_mode2_episode_record(resolved_cycle_id, active_episode_id)
+                        has_acute_symptom_now = bool(
+                            pre_emergency
+                            or self._may_contain_acute_clinical_symptom(request.message)
+                            or emergency_triggered
+                            or (
+                                parsed_clinical_entry is not None
+                                and (
+                                    parsed_clinical_entry.red_flags
+                                    or parsed_clinical_entry.status.upper() == "CRITICAL"
+                                )
+                            )
+                        )
+                        danger_persist = bool(
+                            has_acute_symptom_now
+                            or (
+                                parsed_clinical_entry is not None
+                                and parsed_clinical_entry.danger_signs_persist is True
+                            )
+                            or (ep_before is not None and self._episode_has_red_flags(ep_before))
+                        )
+                        if ep_before is not None and ep_before.trigger_kind == "manual_sos":
+                            if (
+                                self._is_test_only_sos_message(request.message, parsed_clinical_entry)
+                                and not has_acute_symptom_now
+                            ):
+                                test_only_closure_req = True
+                                clean_reply = MANUAL_SOS_TEST_ONLY_SERIOUS_WARNING_EN
+                                emergency_triggered = False
+                                emergency_notice = None
+                                danger_persist = False
+                                turn_message_intents = ["manual_sos_test"]
+                            elif (
+                                not has_acute_symptom_now
+                                and not self._episode_has_red_flags(ep_before)
+                                and not patient_exit_req
+                                and (
+                                    parsed_clinical_entry is None
+                                    or (
+                                        parsed_clinical_entry.status.upper() == "NORMAL"
+                                        and not parsed_clinical_entry.red_flags
+                                        and not parsed_clinical_entry.symptoms_mentioned
+                                    )
+                                )
+                            ):
+                                non_emergency_abuse_closure_req = True
+                                clean_reply = MANUAL_SOS_NON_EMERGENCY_ABUSE_WARNING_EN
+                                emergency_triggered = False
+                                emergency_notice = None
+                                danger_persist = False
+                                turn_message_intents = ["manual_sos_non_emergency_closed"]
+                        if patient_exit_req and danger_persist and not test_only_closure_req and not non_emergency_abuse_closure_req:
+                            if "не означает, что медицинская проблема решена" not in clean_reply and "112" not in clean_reply:
+                                clean_reply = f"{clean_reply}\n\n{PATIENT_EXIT_EMERGENCY_SAFETY_WARNING}".strip()
+                    else:
+                        turn_message_counted = False
+                        turn_free_first_answer_applied = False
+                        turn_message_intents = [str(effective_event_type or "system")]
+
+                    _, quota_snap_now = self._get_quota_snapshot_for_turn(
+                        cycle_id=resolved_cycle_id,
+                        patient_id=clean_patient_id,
+                        as_of=turn_dt,
+                    )
+                    if saved_clinical_log_obj is not None and isinstance(saved_clinical_log_obj.content, dict):
+                        updated_log_content = dict(saved_clinical_log_obj.content)
+                        updated_log_content["message_intents"] = list(turn_message_intents)
+                        updated_log_content["answers_pending_question"] = bool(turn_answers_pending_q)
+                        updated_log_content["has_independent_question"] = bool(turn_has_independent_q)
+                        updated_log_content["routine_answer_component"] = turn_routine_component
+                        updated_log_content["independent_question_component"] = turn_independent_component
+                        updated_log_content["related_question_id"] = turn_related_question_id
+                        updated_log_content["related_goal_id"] = turn_related_goal_id
+                        updated_log_content["free_first_answer_applied"] = bool(turn_free_first_answer_applied)
+                        updated_log_content["message_counted"] = bool(turn_message_counted)
+                        updated_log_content["quota_local_date"] = quota_snap_now.quota_local_date
+                        updated_log_content["quota_timezone"] = quota_snap_now.quota_timezone
+                        if test_only_closure_req:
+                            updated_log_content["is_test_only_sos"] = True
+                            updated_log_content["status"] = "NORMAL"
+                            updated_log_content["red_flags"] = False
+                        elif non_emergency_abuse_closure_req:
+                            updated_log_content["status"] = "NORMAL"
+                            updated_log_content["red_flags"] = False
+                        saved_clinical_log_obj.content = updated_log_content
 
                     # 9. Flush Dialogue Turn to Server Chat History on top of latest messages
                     self.weekly_service.save_athena_chat_message(
@@ -1128,6 +4369,16 @@ class AthenaChatService:
                         sprint_id=active_sprint_id,
                         timestamp=turn_now_iso,
                         message_id=user_message_id,
+                        model_id=turn_model_id,
+                        chat_id=resolved_chat_id,
+                        chat_type=resolved_chat_type,
+                        week_number=effective_sprint_number or auth_week or 1,
+                        calendar_day=effective_sprint_day or auth_day or 1,
+                        goal_id=turn_related_goal_id or pre_goal_id,
+                        question_id=turn_related_question_id or pre_question_id,
+                        episode_id=final_episode_id,
+                        clinical_log_report_id=turn_clinical_log_report_id,
+                        event_type=effective_event_type,
                         commit=False,
                     )
                     self.weekly_service.save_athena_chat_message(
@@ -1137,11 +4388,45 @@ class AthenaChatService:
                         sprint_id=active_sprint_id,
                         timestamp=turn_now_iso,
                         message_id=message_id,
+                        model_id=turn_model_id,
+                        chat_id=resolved_chat_id,
+                        chat_type=resolved_chat_type,
+                        week_number=effective_sprint_number or auth_week or 1,
+                        calendar_day=effective_sprint_day or auth_day or 1,
+                        goal_id=turn_related_goal_id or pre_goal_id,
+                        question_id=turn_related_question_id or pre_question_id,
+                        episode_id=final_episode_id,
+                        clinical_log_report_id=turn_clinical_log_report_id,
+                        event_type=effective_event_type,
                         commit=False,
                     )
 
+                    if resolved_chat_type == "emergency" and active_episode_id:
+                        updated_ep = self._update_emergency_episode_on_turn(
+                            cycle_id=resolved_cycle_id,
+                            episode_id=active_episode_id,
+                            sprint_id=active_sprint_id,
+                            week_number=effective_sprint_number or auth_week or 1,
+                            user_text=user_record_text if has_patient_reply else None,
+                            clean_reply=clean_reply,
+                            event_type=effective_event_type,
+                            emergency_triggered=emergency_triggered,
+                            parsed_clinical_entry=parsed_clinical_entry,
+                            clinical_log_report_id=turn_clinical_log_report_id,
+                            turn_now_iso=turn_now_iso,
+                            model_id=turn_model_id,
+                            patient_requested_exit=patient_exit_req,
+                            danger_signs_persist=danger_persist,
+                            test_only_closure=test_only_closure_req,
+                            non_emergency_abuse_closure=non_emergency_abuse_closure_req,
+                            commit=False,
+                        )
+                        if updated_ep is not None:
+                            final_episode_id = updated_ep.episode_id
+                            final_episode_status = updated_ep.status.value
+                            final_episode_resolution_state = updated_ep.medical_resolution_status
+
                     # 9b. Stage 8A.4: Contextual Doctor Visit Confirmation (strictly via structured COMPLETED_VISIT event)
-                    has_patient_reply = bool(request.message and request.message.strip())
                     cycle_row = self.cycle_repo.get(resolved_cycle_id)
                     if (
                         cycle_row is not None
@@ -1151,7 +4436,7 @@ class AthenaChatService:
                         and parsed_clinical_entry is not None
                         and parsed_clinical_entry.referral_visit_event == "COMPLETED_VISIT"
                         and has_patient_reply
-                        and request.event_type in ("user_message", "routine_answer", "out_of_turn_message", "daily_pulse")
+                        and effective_event_type in ("user_message", "routine_answer", "out_of_turn_message", "daily_pulse")
                     ):
                         confirmed_ref = self.weekly_service.confirm_referral_visit(
                             cycle_id=resolved_cycle_id,
@@ -1188,17 +4473,32 @@ class AthenaChatService:
                     )
                     active_plan = plan_svc.get_active_weekly_plan(resolved_cycle_id)
 
-                    is_mode2_active = self._is_mode2_active_for_cycle(resolved_cycle_id)
+                    is_mode2_active = (
+                        resolved_chat_type == "emergency"
+                        or conversational_emergency_transfer_active
+                        or self._is_mode2_active_for_cycle(resolved_cycle_id)
+                    )
 
-                    # If Mode 2 is active, user messages are part of operational accompaniment, not routine daily check-in
-                    if is_mode2_active and request.message:
+                    # If Mode 2 is active and not already recorded by conversational transfer / emergency turn handler
+                    if (
+                        is_mode2_active
+                        and request.message
+                        and not conversational_emergency_transfer_active
+                        and resolved_chat_type != "emergency"
+                    ):
                         self._record_mode2_user_statement_sync(resolved_cycle_id, request.message, as_of=turn_dt)
 
-                    # If this turn contains a patient reply, mark previous outstanding question as answered (ONLY outside Mode 2)
+                    # If this turn contains a substantive patient reply to an outstanding planned question
+                    # (including the routine_answer component of a mixed-intent message), mark it as answered (ONLY outside Mode 2 / Emergency).
+                    # Non-substantive replies ("hello", "later") or pure independent inquiries leave the question "unanswered".
                     prev_active_q = None
-                    if not is_mode2_active and (
-                        request.event_type in ("routine_answer", "user_message") or (
-                            request.event_type == "daily_pulse" and has_patient_reply
+                    if (
+                        not is_mode2_active
+                        and turn_answers_pending_q
+                        and turn_is_substantive_routine_answer
+                        and (
+                            effective_event_type in ("routine_answer", "user_message", "out_of_turn_message")
+                            or (effective_event_type == "daily_pulse" and has_patient_reply)
                         )
                     ):
                         prev_active_q = self.get_active_routine_question(resolved_cycle_id)
@@ -1209,28 +4509,53 @@ class AthenaChatService:
                             updated_q = dict(prev_active_q)
                             updated_q["status"] = "answered"
                             updated_q["answered_at_utc"] = turn_now_iso
-                            updated_q["answer_text"] = user_record_text
+                            updated_q["answer_text"] = turn_routine_component or user_record_text
+                            updated_q["full_user_text"] = user_record_text
                             updated_q["answer_message_id"] = message_id
+                            updated_q["user_answer_message_id"] = user_message_id
+                            updated_q["chat_id"] = resolved_chat_id
+                            updated_q["free_first_answer_consumed"] = bool(
+                                turn_free_first_answer_applied
+                                or prev_active_q.get("free_first_answer_consumed", False)
+                            )
+                            updated_q["message_intents"] = list(turn_message_intents)
+                            if turn_clinical_log_report_id:
+                                updated_q["clinical_log_report_id"] = turn_clinical_log_report_id
                             self.report_repo.create_next_version(
                                 cycle_id=resolved_cycle_id,
                                 sprint_id=active_sprint_id,
-                                model=self.gateway.flash_model,
+                                model=turn_model_id,
                                 report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
                                 privacy_level=PrivacyLevel.SERVER_ONLY,
                                 content=updated_q,
                                 commit=False,
                             )
+                    elif is_mode2_active or (
+                        has_patient_reply and not (turn_answers_pending_q and turn_is_substantive_routine_answer)
+                    ):
+                        active_q = self.get_active_routine_question(resolved_cycle_id)
+                        if active_q is not None and active_q.get("status") == "unanswered":
+                            turn_question_id = active_q.get("question_id")
+                            turn_routine_status = "unanswered"
+                            turn_reminders_count = active_q.get("reminders_count", 0)
 
-                    # Stage 2 Goal Progression: if an active weekly plan exists and patient answered a routine question (strictly outside Mode 2)
-                    if not is_mode2_active and active_plan is not None and (
-                        request.event_type == "routine_answer"
-                        or (request.event_type == "user_message" and prev_active_q is not None)
+                    # Stage 2 Goal Progression: if an active weekly plan exists and patient substantively answered a routine question (strictly outside Mode 2)
+                    if (
+                        not is_mode2_active
+                        and active_plan is not None
+                        and turn_answers_pending_q
+                        and turn_is_substantive_routine_answer
+                        and (
+                            effective_event_type == "routine_answer"
+                            or (effective_event_type in ("user_message", "out_of_turn_message") and prev_active_q is not None)
+                        )
                     ):
                         prev_goal_id = prev_active_q.get("goal_id") if prev_active_q else None
-                        eval_goal_id = (parsed_prog.get("goal_id") if parsed_prog else None) or prev_goal_id
                         target_goal = None
-                        if eval_goal_id:
-                            target_goal = next((g for g in active_plan.goals if g.goal_id == eval_goal_id), None)
+                        if prev_goal_id:
+                            target_goal = next((g for g in active_plan.goals if g.goal_id == prev_goal_id), None)
+                        if target_goal is None and parsed_prog and parsed_prog.get("goal_id"):
+                            target_goal = next((g for g in active_plan.goals if g.goal_id == parsed_prog.get("goal_id")), None)
                         if target_goal is None:
                             target_goal = plan_svc.get_current_active_goal(resolved_cycle_id)
 
@@ -1251,8 +4576,12 @@ class AthenaChatService:
                                     resolved_cycle_id, target_goal.goal_id, notes=reasoning, commit=False
                                 )
                                 if next_act == "ask_next_goal" and budget_remaining > 0:
-                                    next_g = plan_svc.get_next_active_goal(resolved_cycle_id, current_goal_id=target_goal.goal_id)
-                                    if next_g is not None:
+                                    next_g = plan_svc.get_next_active_goal(
+                                        resolved_cycle_id,
+                                        current_goal_id=target_goal.goal_id,
+                                        as_of=turn_dt,
+                                    )
+                                    if next_g is not None and next_g.questions_asked_count < 2:
                                         turn_question_id = f"rq_{resolved_cycle_id}_s{effective_sprint_number or 1}_d{effective_sprint_day or 1}_{uuid.uuid4().hex[:8]}"
                                         turn_routine_status = "unanswered"
                                         turn_reminders_count = 0
@@ -1279,7 +4608,7 @@ class AthenaChatService:
                                         self.report_repo.create_next_version(
                                             cycle_id=resolved_cycle_id,
                                             sprint_id=active_sprint_id,
-                                            model=self.gateway.flash_model,
+                                            model=turn_model_id,
                                             report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
                                             privacy_level=PrivacyLevel.SERVER_ONLY,
                                             content=new_routine_q,
@@ -1297,6 +4626,11 @@ class AthenaChatService:
                                             next_action="ask_next_goal",
                                             sprint_number=effective_sprint_number or 1,
                                             sprint_day=effective_sprint_day or 1,
+                                            question_id=pre_question_id or turn_question_id,
+                                            user_message_id=user_message_id,
+                                            curator_message_id=message_id,
+                                            clinical_log_report_id=turn_clinical_log_report_id,
+                                            chat_id=resolved_chat_id,
                                             as_of=turn_dt,
                                             commit=False,
                                         )
@@ -1312,6 +4646,11 @@ class AthenaChatService:
                                             next_action="no_active_goals",
                                             sprint_number=effective_sprint_number or 1,
                                             sprint_day=effective_sprint_day or 1,
+                                            question_id=pre_question_id or turn_question_id,
+                                            user_message_id=user_message_id,
+                                            curator_message_id=message_id,
+                                            clinical_log_report_id=turn_clinical_log_report_id,
+                                            chat_id=resolved_chat_id,
                                             as_of=turn_dt,
                                             commit=False,
                                         )
@@ -1327,12 +4666,20 @@ class AthenaChatService:
                                         next_action="conclude_day",
                                         sprint_number=effective_sprint_number or 1,
                                         sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
                                         as_of=turn_dt,
                                         commit=False,
                                     )
 
                             elif raw_decision == "clarify":
-                                # Enforce invariants: max 1 clarification (<2 questions asked) and daily budget (>0 remaining)
+                                # Enforce invariants: max 2 questions per goal across the weekly program,
+                                # and max 3 planned questions per observation day.
+                                # If 2 questions have already been asked on target_goal, an insufficient answer
+                                # MUST transition the goal to UNRESOLVED even if the daily budget is also exhausted.
                                 if target_goal.questions_asked_count < 2 and budget_remaining > 0:
                                     turn_question_id = f"rq_{resolved_cycle_id}_s{effective_sprint_number or 1}_d{effective_sprint_day or 1}_{uuid.uuid4().hex[:8]}"
                                     turn_routine_status = "unanswered"
@@ -1360,7 +4707,7 @@ class AthenaChatService:
                                     self.report_repo.create_next_version(
                                         cycle_id=resolved_cycle_id,
                                         sprint_id=active_sprint_id,
-                                        model=self.gateway.flash_model,
+                                        model=turn_model_id,
                                         report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
                                         privacy_level=PrivacyLevel.SERVER_ONLY,
                                         content=new_routine_q,
@@ -1380,31 +4727,15 @@ class AthenaChatService:
                                         next_action="ask_clarification",
                                         sprint_number=effective_sprint_number or 1,
                                         sprint_day=effective_sprint_day or 1,
+                                        question_id=turn_question_id or pre_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
                                         as_of=turn_dt,
                                         commit=False,
                                     )
-                                elif budget_remaining <= 0:
-                                    plan_svc.defer_goal(
-                                        resolved_cycle_id,
-                                        target_goal.goal_id,
-                                        reason="Daily planned question limit (3) reached; deferred to next observation day.",
-                                        commit=False,
-                                    )
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.DEFERRED,
-                                        questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason="Daily planned question limit (3) reached; deferred to next observation day.",
-                                        unresolved_points=unresolved_pts,
-                                        next_action="conclude_day",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
-                                else:
+                                elif target_goal.questions_asked_count >= 2:
                                     plan_svc.mark_goal_unresolved(
                                         resolved_cycle_id,
                                         target_goal.goal_id,
@@ -1422,26 +4753,89 @@ class AthenaChatService:
                                         next_action="conclude_day",
                                         sprint_number=effective_sprint_number or 1,
                                         sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
+                                        as_of=turn_dt,
+                                        commit=False,
+                                    )
+                                else:
+                                    plan_svc.defer_goal(
+                                        resolved_cycle_id,
+                                        target_goal.goal_id,
+                                        reason="Daily planned question limit (3) reached; deferred to next observation day.",
+                                        commit=False,
+                                    )
+                                    plan_svc.record_plan_execution_log(
+                                        cycle_id=resolved_cycle_id,
+                                        goal_id=target_goal.goal_id,
+                                        goal_title=target_goal.title,
+                                        goal_status=AthenaGoalStatus.DEFERRED,
+                                        questions_asked_count=target_goal.questions_asked_count,
+                                        transition_reason="Daily planned question limit (3) reached; deferred to next observation day.",
+                                        unresolved_points=unresolved_pts,
+                                        next_action="conclude_day",
+                                        sprint_number=effective_sprint_number or 1,
+                                        sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
                                         as_of=turn_dt,
                                         commit=False,
                                     )
 
                             elif raw_decision == "deferred":
-                                plan_svc.defer_goal(resolved_cycle_id, target_goal.goal_id, reason=reasoning, commit=False)
-                                plan_svc.record_plan_execution_log(
-                                    cycle_id=resolved_cycle_id,
-                                    goal_id=target_goal.goal_id,
-                                    goal_title=target_goal.title,
-                                    goal_status=AthenaGoalStatus.DEFERRED,
-                                    questions_asked_count=target_goal.questions_asked_count,
-                                    transition_reason=reasoning or "Goal deferred to next day.",
-                                    unresolved_points=unresolved_pts,
-                                    next_action="conclude_day",
-                                    sprint_number=effective_sprint_number or 1,
-                                    sprint_day=effective_sprint_day or 1,
-                                    as_of=turn_dt,
-                                    commit=False,
-                                )
+                                if target_goal.questions_asked_count >= 2:
+                                    plan_svc.mark_goal_unresolved(
+                                        resolved_cycle_id,
+                                        target_goal.goal_id,
+                                        reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                        commit=False,
+                                    )
+                                    plan_svc.record_plan_execution_log(
+                                        cycle_id=resolved_cycle_id,
+                                        goal_id=target_goal.goal_id,
+                                        goal_title=target_goal.title,
+                                        goal_status=AthenaGoalStatus.UNRESOLVED,
+                                        questions_asked_count=target_goal.questions_asked_count,
+                                        transition_reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                        unresolved_points=unresolved_pts,
+                                        next_action="conclude_day",
+                                        sprint_number=effective_sprint_number or 1,
+                                        sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
+                                        as_of=turn_dt,
+                                        commit=False,
+                                    )
+                                else:
+                                    plan_svc.defer_goal(resolved_cycle_id, target_goal.goal_id, reason=reasoning, commit=False)
+                                    plan_svc.record_plan_execution_log(
+                                        cycle_id=resolved_cycle_id,
+                                        goal_id=target_goal.goal_id,
+                                        goal_title=target_goal.title,
+                                        goal_status=AthenaGoalStatus.DEFERRED,
+                                        questions_asked_count=target_goal.questions_asked_count,
+                                        transition_reason=reasoning or "Goal deferred to next day.",
+                                        unresolved_points=unresolved_pts,
+                                        next_action="conclude_day",
+                                        sprint_number=effective_sprint_number or 1,
+                                        sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
+                                        as_of=turn_dt,
+                                        commit=False,
+                                    )
 
                             elif raw_decision == "unresolved":
                                 plan_svc.mark_goal_unresolved(resolved_cycle_id, target_goal.goal_id, reason=reasoning, commit=False)
@@ -1456,22 +4850,34 @@ class AthenaChatService:
                                     next_action="conclude_day",
                                     sprint_number=effective_sprint_number or 1,
                                     sprint_day=effective_sprint_day or 1,
+                                    question_id=pre_question_id or turn_question_id,
+                                    user_message_id=user_message_id,
+                                    curator_message_id=message_id,
+                                    clinical_log_report_id=turn_clinical_log_report_id,
+                                    chat_id=resolved_chat_id,
                                     as_of=turn_dt,
                                     commit=False,
                                 )
 
                     # If this turn formulates a new routine question, record it as unanswered
                     if request.event_type in ("first_planned_question", "daily_pulse"):
-                        all_goals_done = (
-                            active_plan is not None
-                            and plan_svc.are_all_goals_completed(resolved_cycle_id)
+                        cur_g = (
+                            plan_svc.get_current_active_goal(resolved_cycle_id, as_of=turn_dt)
+                            if active_plan
+                            else None
                         )
-                        if request.event_type == "daily_pulse" and all_goals_done:
+                        no_available_goals = (
+                            active_plan is not None
+                            and (
+                                plan_svc.are_all_goals_completed(resolved_cycle_id)
+                                or cur_g is None
+                            )
+                        )
+                        if no_available_goals:
                             turn_question_id = None
                             turn_routine_status = None
                             turn_reminders_count = 0
                         else:
-                            cur_g = plan_svc.get_current_active_goal(resolved_cycle_id) if active_plan else None
                             turn_question_id = f"rq_{resolved_cycle_id}_s{effective_sprint_number or 1}_d{effective_sprint_day or 1}_{uuid.uuid4().hex[:8]}"
                             turn_routine_status = "unanswered"
                             turn_reminders_count = 0
@@ -1498,7 +4904,7 @@ class AthenaChatService:
                             self.report_repo.create_next_version(
                                 cycle_id=resolved_cycle_id,
                                 sprint_id=active_sprint_id,
-                                model=self.gateway.flash_model,
+                                model=turn_model_id,
                                 report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
                                 privacy_level=PrivacyLevel.SERVER_ONLY,
                                 content=new_routine_q,
@@ -1535,17 +4941,23 @@ class AthenaChatService:
                                 commit=False,
                             )
 
+                    _, post_turn_quota_status = self._get_quota_snapshot_for_turn(
+                        cycle_id=resolved_cycle_id,
+                        patient_id=clean_patient_id,
+                        as_of=turn_dt,
+                    )
+
                     # 11. Flush Idempotency Turn Record
                     effective_idem = clean_idem
                     if (
                         effective_idem is None
-                        and request.event_type == "initial_greeting"
+                        and effective_event_type == "initial_greeting"
                         and primary_service.is_primary_consilium_completed(resolved_cycle_id)
                     ):
                         effective_idem = f"{POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX}{resolved_cycle_id}"
                     elif (
                         effective_idem is None
-                        and request.event_type == "daily_pulse"
+                        and effective_event_type == "daily_pulse"
                         and not has_patient_reply
                     ):
                         effective_idem = (
@@ -1559,23 +4971,62 @@ class AthenaChatService:
                             sprint_id=active_sprint_id,
                             idempotency_key=effective_idem,
                             message_id=message_id,
+                            user_message_id=user_message_id,
+                            chat_id=resolved_chat_id,
+                            chat_type=resolved_chat_type,
+                            episode_id=final_episode_id,
+                            emergency_transition_required=final_transition_required,
+                            target_chat_id=final_target_chat_id,
+                            delay_seconds=final_delay_seconds,
+                            source_chat_id=final_source_chat_id,
+                            transfer_message_id=final_transfer_message_id,
+                            emergency_transition=(
+                                final_transition_contract.model_dump(mode="json")
+                                if final_transition_contract is not None
+                                else None
+                            ),
+                            clinical_task=turn_clinical_task.value,
+                            episode_status=final_episode_status,
+                            episode_resolution_state=final_episode_resolution_state,
+                            clinical_log_report_id=turn_clinical_log_report_id,
+                            audit_call_id=turn_audit_call_id,
                             reply=clean_reply,
                             emergency_trigger=emergency_triggered,
                             emergency_notice=emergency_notice,
                             created_at=turn_now_iso,
                             sprint_day=effective_sprint_day,
                             sprint_number=effective_sprint_number,
-                            event_type=request.event_type,
+                            event_type=effective_event_type,
                             question_id=turn_question_id,
                             routine_question_status=turn_routine_status,
                             reminders_count=turn_reminders_count,
+                            daily_message_limit=post_turn_quota_status.daily_message_limit,
+                            daily_messages_used=post_turn_quota_status.daily_messages_used,
+                            daily_messages_remaining=post_turn_quota_status.daily_messages_remaining,
+                            quota_local_date=post_turn_quota_status.quota_local_date,
+                            quota_timezone=post_turn_quota_status.quota_timezone,
+                            quota_resets_at_utc=post_turn_quota_status.quota_resets_at_utc,
+                            quota_exceeded=False,
+                            message_counted=turn_message_counted,
+                            free_first_answer_applied=turn_free_first_answer_applied,
+                            message_intents=turn_message_intents,
+                            related_question_id=turn_related_question_id,
+                            related_goal_id=turn_related_goal_id,
+                            quota_status=post_turn_quota_status.model_dump(mode="json"),
                             expected_version=base_turn_ver + 1,
+                            model_id=turn_model_id,
                             commit=False,
                         )
 
                     final_question_id = turn_question_id
                     final_routine_status = turn_routine_status
                     final_reminders_count = turn_reminders_count
+                    final_quota_status = post_turn_quota_status
+                    final_message_counted = turn_message_counted
+                    final_free_first_answer_applied = turn_free_first_answer_applied
+                    final_message_intents = list(turn_message_intents)
+                    final_related_question_id = turn_related_question_id
+                    final_related_goal_id = turn_related_goal_id
 
                     # Re-verify cycle active status right before DB commit
                     fresh_cycle = self.cycle_repo.get_fresh(resolved_cycle_id)
@@ -1603,6 +5054,13 @@ class AthenaChatService:
                     self.db.rollback()
                     raise
 
+            if final_quota_status is None:
+                _, final_quota_status = self._get_quota_snapshot_for_turn(
+                    cycle_id=resolved_cycle_id,
+                    patient_id=clean_patient_id,
+                    as_of=turn_dt,
+                )
+
             return AthenaChatResponse(
                 reply=clean_reply,
                 emergency_trigger=emergency_triggered,
@@ -1611,10 +5069,42 @@ class AthenaChatService:
                 sprint_day=effective_sprint_day,
                 sprint_number=effective_sprint_number,
                 message_id=message_id,
+                user_message_id=user_message_id,
+                chat_id=resolved_chat_id,
+                chat_type=resolved_chat_type,
+                episode_id=final_episode_id,
+                emergency_transition_required=final_transition_required,
+                target_chat_id=final_target_chat_id,
+                delay_seconds=final_delay_seconds,
+                source_chat_id=final_source_chat_id,
+                transfer_message_id=final_transfer_message_id,
+                emergency_transition=final_transition_contract,
+                clinical_task=turn_clinical_task.value,
+                episode_status=final_episode_status,
+                episode_resolution_state=final_episode_resolution_state,
                 created_at=turn_now_iso,
                 question_id=final_question_id,
                 routine_question_status=final_routine_status,
                 reminders_count=final_reminders_count,
+                daily_message_limit=final_quota_status.daily_message_limit,
+                daily_messages_used=final_quota_status.daily_messages_used,
+                daily_messages_remaining=final_quota_status.daily_messages_remaining,
+                quota_local_date=final_quota_status.quota_local_date,
+                quota_timezone=final_quota_status.quota_timezone,
+                quota_resets_at_utc=final_quota_status.quota_resets_at_utc,
+                used=final_quota_status.daily_messages_used,
+                limit=final_quota_status.daily_message_limit,
+                remaining=final_quota_status.daily_messages_remaining,
+                quota_date=final_quota_status.quota_local_date,
+                timezone=final_quota_status.quota_timezone,
+                resets_at_utc=final_quota_status.quota_resets_at_utc,
+                quota_exceeded=False,
+                message_counted=final_message_counted,
+                free_first_answer_applied=final_free_first_answer_applied,
+                message_intents=final_message_intents,
+                related_question_id=final_related_question_id,
+                related_goal_id=final_related_goal_id,
+                quota_status=final_quota_status,
             )
         finally:
             self._release_cross_process_lease_safe(resolved_cycle_id, lease_owner_id)
@@ -1667,6 +5157,32 @@ class AthenaChatService:
             f"weekly_wrapup:{clean_cycle_id}:w{sprint_number}:{clean_idem}".encode("utf-8")
         ).hexdigest()
 
+        def _find_existing_wrapup_in_history() -> Optional[AthenaChatResponse]:
+            expected_cid = self.weekly_service.build_weekly_chat_id(clean_cycle_id, sprint_number)
+            msgs = self.weekly_service.get_athena_chat_history(clean_cycle_id, chat_id=expected_cid)
+            for m in reversed(msgs):
+                if (
+                    isinstance(m, dict)
+                    and m.get("event_type") == "weekly_wrapup"
+                    and int(m.get("week_number") or 0) == sprint_number
+                ):
+                    return AthenaChatResponse(
+                        reply=str(m.get("text") or ""),
+                        emergency_trigger=False,
+                        emergency_notice=None,
+                        cycle_id=clean_cycle_id,
+                        sprint_day=int(m.get("calendar_day") or 7),
+                        sprint_number=sprint_number,
+                        message_id=str(m.get("message_id") or f"msg_wrapup_w{sprint_number}"),
+                        chat_id=expected_cid,
+                        chat_type="weekly",
+                        created_at=str(m.get("timestamp") or self._now_utc().isoformat()),
+                        question_id=None,
+                        routine_question_status=None,
+                        reminders_count=0,
+                    )
+            return None
+
         async def _execute_shielded_wrapup() -> AthenaChatResponse:
             async with self._get_cycle_lock(clean_cycle_id):
                 fresh_cycle = self.cycle_repo.get_fresh(clean_cycle_id)
@@ -1680,8 +5196,13 @@ class AthenaChatService:
                     cycle_id=clean_cycle_id,
                     idempotency_key=clean_idem,
                     event_type="weekly_wrapup",
-                )
+                ) or _find_existing_wrapup_in_history()
                 if fast_replay is not None:
+                    self.weekly_service.complete_weekly_chat_rollover(
+                        clean_cycle_id,
+                        completed_week_number=sprint_number,
+                        commit=True,
+                    )
                     return fast_replay
 
                 lease_owner_id, waited_replay = await self._acquire_cross_process_lease_with_wait(
@@ -1693,6 +5214,11 @@ class AthenaChatService:
                     event_type="weekly_wrapup",
                 )
                 if waited_replay is not None:
+                    self.weekly_service.complete_weekly_chat_rollover(
+                        clean_cycle_id,
+                        completed_week_number=sprint_number,
+                        commit=True,
+                    )
                     return waited_replay
                 assert lease_owner_id is not None
 
@@ -1701,8 +5227,13 @@ class AthenaChatService:
                         cycle_id=clean_cycle_id,
                         idempotency_key=clean_idem,
                         event_type="weekly_wrapup",
-                    )
+                    ) or _find_existing_wrapup_in_history()
                     if post_lease_replay is not None:
+                        self.weekly_service.complete_weekly_chat_rollover(
+                            clean_cycle_id,
+                            completed_week_number=sprint_number,
+                            commit=True,
+                        )
                         return post_lease_replay
 
                     turn_dt = self._now_utc()
@@ -1756,6 +5287,9 @@ class AthenaChatService:
                     )
 
                     # 3. Call Gemini Flash with lease renewal
+                    wrapup_kwargs: Dict[str, Any] = {}
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+                        wrapup_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
                     wrapup_output: AthenaWeeklyWrapupOutput = await self._execute_with_lease_renewal(
                         clean_cycle_id,
                         lease_owner_id,
@@ -1763,7 +5297,13 @@ class AthenaChatService:
                             prompt=prompt,
                             response_schema=AthenaWeeklyWrapupOutput,
                             model=GeminiModelRole.FLASH,
+                            **wrapup_kwargs,
                         ),
+                    )
+                    wrapup_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.ATHENA_GREETING,
                     )
                     clean_reply = wrapup_output.message.strip()
 
@@ -1785,9 +5325,14 @@ class AthenaChatService:
                         try:
                             self._verify_cross_process_lease_owned(clean_cycle_id, lease_owner_id)
 
-                            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem)
+                            existing_turn = self._find_idempotent_turn(clean_cycle_id, clean_idem) or _find_existing_wrapup_in_history()
                             if existing_turn is not None:
                                 self.db.rollback()
+                                self.weekly_service.complete_weekly_chat_rollover(
+                                    clean_cycle_id,
+                                    completed_week_number=sprint_number,
+                                    commit=True,
+                                )
                                 return existing_turn
 
                             # Fencing check after Gemini Flash generation against concurrent Neo cycle closure
@@ -1808,8 +5353,11 @@ class AthenaChatService:
                                 report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
                                 privacy_level=PrivacyLevel.SERVER_ONLY,
                             )
+                            weekly_chat_id = self.weekly_service.build_weekly_chat_id(
+                                clean_cycle_id, sprint_number
+                            )
 
-                            # 4. Save dialogue turn to Server Chat History
+                            # 4. Save dialogue turn to Server Chat History (strictly in old weekly chat w{N})
                             self.weekly_service.save_athena_chat_message(
                                 cycle_id=clean_cycle_id,
                                 sender="curator",
@@ -1817,6 +5365,12 @@ class AthenaChatService:
                                 sprint_id=eff_sprint_id,
                                 timestamp=turn_now_iso,
                                 message_id=message_id,
+                                model_id=wrapup_model_id,
+                                chat_id=weekly_chat_id,
+                                chat_type="weekly",
+                                week_number=sprint_number,
+                                calendar_day=7,
+                                event_type="weekly_wrapup",
                                 commit=False,
                             )
 
@@ -1826,6 +5380,8 @@ class AthenaChatService:
                                 sprint_id=eff_sprint_id,
                                 idempotency_key=clean_idem,
                                 message_id=message_id,
+                                chat_id=weekly_chat_id,
+                                chat_type="weekly",
                                 reply=clean_reply,
                                 emergency_trigger=False,
                                 emergency_notice=None,
@@ -1837,6 +5393,16 @@ class AthenaChatService:
                                 routine_question_status=None,
                                 reminders_count=0,
                                 expected_version=base_turn_ver + 1,
+                                model_id=wrapup_model_id,
+                                commit=False,
+                            )
+
+                            # 5a. C5.4-C3-A: Archive chat_{cycle_id}_w{N} (ARCHIVED_READ_ONLY) ONLY AFTER wrap-up is saved,
+                            # and atomically create/confirm chat_{cycle_id}_w{N+1} (ACTIVE) as the new active weekly thread.
+                            self.weekly_service.complete_weekly_chat_rollover(
+                                clean_cycle_id,
+                                completed_week_number=sprint_number,
+                                archived_at_utc=turn_now_iso,
                                 commit=False,
                             )
 
@@ -1900,6 +5466,8 @@ class AthenaChatService:
                         sprint_day=7,
                         sprint_number=sprint_number,
                         message_id=message_id,
+                        chat_id=self.weekly_service.build_weekly_chat_id(clean_cycle_id, sprint_number),
+                        chat_type="weekly",
                         created_at=turn_now_iso,
                         question_id=None,
                         routine_question_status=None,
@@ -2007,6 +5575,9 @@ class AthenaChatService:
                         reminder_number=reminder_number,
                     )
 
+                    reminder_kwargs: Dict[str, Any] = {}
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+                        reminder_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
                     reminder_output: AthenaReferralReminderOutput = await self._execute_with_lease_renewal(
                         clean_cycle_id,
                         lease_owner_id,
@@ -2014,7 +5585,13 @@ class AthenaChatService:
                             prompt=prompt,
                             response_schema=AthenaReferralReminderOutput,
                             model=GeminiModelRole.FLASH,
+                            **reminder_kwargs,
                         ),
+                    )
+                    reminder_turn_model_id = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.ATHENA_GREETING,
                     )
                     clean_reply = reminder_output.message.strip()
                     if not clean_reply:
@@ -2084,6 +5661,7 @@ class AthenaChatService:
                                 sprint_id=eff_sprint_id,
                                 timestamp=turn_now_iso,
                                 message_id=message_id,
+                                model_id=reminder_turn_model_id,
                                 commit=False,
                             )
 
@@ -2103,6 +5681,7 @@ class AthenaChatService:
                                 routine_question_status=None,
                                 reminders_count=new_rem_count,
                                 expected_version=base_turn_ver + 1,
+                                model_id=reminder_turn_model_id,
                                 commit=False,
                             )
 
@@ -2161,10 +5740,12 @@ class AthenaChatService:
         *,
         patient_id: str,
         cycle_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
     ) -> AthenaChatHistoryResponse:
         """
-        Retrieves sanitized chat history for the patient's active cycle.
+        Retrieves sanitized chat history for the patient's active cycle (or specific chat_id).
         Contains strictly user and curator messages, never exposing internal clinical logs.
+        Archived (ARCHIVED_READ_ONLY) chats remain readable.
         """
         clean_patient_id = patient_id.strip()
         if cycle_id is not None and cycle_id.strip():
@@ -2177,7 +5758,30 @@ class AthenaChatService:
                 )
         else:
             cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
-        raw_messages = self.weekly_service.get_athena_chat_history(cycle.cycle_id)
+
+        clean_chat_id = chat_id.strip() if (chat_id is not None and chat_id.strip()) else None
+        rollover_state = self.weekly_service.get_weekly_rollover_state(
+            cycle.cycle_id, as_of=self._now_utc()
+        )
+        threads = list(rollover_state.get("threads") or self.weekly_service.get_chat_threads(cycle.cycle_id))
+        active_thread = None
+        if clean_chat_id:
+            active_thread = next((t for t in threads if t.chat_id == clean_chat_id), None)
+            if active_thread is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Athena chat thread '{clean_chat_id}' not found in cycle '{cycle.cycle_id}'.",
+                )
+        elif threads:
+            auth_active_id = rollover_state.get("active_weekly_chat_id")
+            if auth_active_id:
+                active_thread = next((t for t in threads if t.chat_id == auth_active_id), None)
+            if active_thread is None:
+                active_thread = threads[-1]
+
+        raw_messages = self.weekly_service.get_athena_chat_history(
+            cycle.cycle_id, chat_id=clean_chat_id
+        )
 
         sanitized_items = [
             AthenaChatMessageItem(
@@ -2189,13 +5793,80 @@ class AthenaChatService:
                 sender=str(m.get("sender", "curator")),
                 text=str(m.get("text", "")),
                 timestamp=str(m.get("timestamp", "")),
+                chat_id=str(m["chat_id"]) if m.get("chat_id") else None,
+                chat_type=str(m["chat_type"]) if m.get("chat_type") else None,
+                week_number=int(m["week_number"]) if m.get("week_number") is not None else None,
+                calendar_day=int(m["calendar_day"]) if m.get("calendar_day") is not None else None,
+                episode_id=str(m["episode_id"]) if m.get("episode_id") else None,
             )
             for m in raw_messages
             if isinstance(m, dict) and str(m.get("text", "")).strip()
         ]
+        _, quota_status = self._get_quota_snapshot_for_turn(
+            cycle_id=cycle.cycle_id,
+            patient_id=clean_patient_id,
+            as_of=self._now_utc(),
+        )
         return AthenaChatHistoryResponse(
             cycle_id=cycle.cycle_id,
             messages=sanitized_items,
+            chat_id=active_thread.chat_id if active_thread else clean_chat_id,
+            chat_type=active_thread.chat_type.value if active_thread else None,
+            thread_status=active_thread.status.value if active_thread else None,
+            threads=threads,
+            active_weekly_chat_id=rollover_state.get("active_weekly_chat_id"),
+            active_weekly_week_number=rollover_state.get("active_weekly_week_number"),
+            active_emergency_chat_id=rollover_state.get("active_emergency_chat_id"),
+            weekly_rollover_pending=bool(rollover_state.get("weekly_rollover_pending", False)),
+            weekly_rollover_status=rollover_state.get("weekly_rollover_status"),
+            rollover_from_week=rollover_state.get("rollover_from_week"),
+            rollover_to_week=rollover_state.get("rollover_to_week"),
+            quota_status=quota_status,
+        )
+
+    def get_chat_threads_for_patient(
+        self,
+        *,
+        patient_id: str,
+        cycle_id: Optional[str] = None,
+    ) -> AthenaChatThreadListResponse:
+        """
+        C5.4-C3-A: Returns the patient's weekly and emergency Athena chat threads,
+        authoritative active weekly chat ID, and weekly rollover transition status.
+        """
+        clean_patient_id = patient_id.strip()
+        if cycle_id is not None and cycle_id.strip():
+            clean_cycle_id = cycle_id.strip()
+            cycle = self.cycle_repo.get(clean_cycle_id)
+            if cycle is None or cycle.patient_id != clean_patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Medical cycle '{clean_cycle_id}' not found for active patient.",
+                )
+        else:
+            cycle, _ = self.cycle_repo.get_or_create_active_for_patient(clean_patient_id)
+
+        now_dt = self._now_utc()
+        rollover_state = self.weekly_service.get_weekly_rollover_state(
+            cycle.cycle_id, as_of=now_dt
+        )
+        _, quota_status = self._get_quota_snapshot_for_turn(
+            cycle_id=cycle.cycle_id,
+            patient_id=clean_patient_id,
+            as_of=now_dt,
+        )
+        threads = list(rollover_state.get("threads") or self.weekly_service.get_chat_threads(cycle.cycle_id))
+        return AthenaChatThreadListResponse(
+            cycle_id=cycle.cycle_id,
+            threads=threads,
+            active_weekly_chat_id=rollover_state.get("active_weekly_chat_id"),
+            active_weekly_week_number=rollover_state.get("active_weekly_week_number"),
+            active_emergency_chat_id=rollover_state.get("active_emergency_chat_id"),
+            weekly_rollover_pending=bool(rollover_state.get("weekly_rollover_pending", False)),
+            weekly_rollover_status=rollover_state.get("weekly_rollover_status"),
+            rollover_from_week=rollover_state.get("rollover_from_week"),
+            rollover_to_week=rollover_state.get("rollover_to_week"),
+            quota_status=quota_status,
         )
 
     def get_latest_curator_message_id(self, cycle_id: str) -> Optional[str]:
@@ -2245,6 +5916,7 @@ class AthenaChatService:
                 or idem_key.startswith(POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX)
                 or created_at_str == anchor_iso
             ):
+                eff_w_init = int(content.get("sprint_number") or 1)
                 return AthenaChatResponse(
                     reply=str(content.get("reply", "")),
                     emergency_trigger=bool(content.get("emergency_trigger", False)),
@@ -2257,6 +5929,8 @@ class AthenaChatService:
                     question_id=content.get("question_id"),
                     routine_question_status=content.get("routine_question_status", "unanswered"),
                     reminders_count=content.get("reminders_count", 0),
+                    chat_id=content.get("chat_id") or self.weekly_service.build_weekly_chat_id(cycle_id, eff_w_init),
+                    chat_type=content.get("chat_type") or "weekly",
                 )
 
         # Fallback if an initial_greeting after Primary was saved in chat history without a turn report
@@ -2285,6 +5959,8 @@ class AthenaChatService:
                             reply_msg.get("message_id") or f"msg_reused_{cycle_id[:16]}"
                         ),
                         created_at=ts,
+                        chat_id=self.weekly_service.build_weekly_chat_id(cycle_id, 1),
+                        chat_type="weekly",
                     )
         return None
 
@@ -2431,6 +6107,7 @@ class AthenaChatService:
                 "daily_pulse",
                 "first_planned_question",
             ):
+                w_num = int(c.get("sprint_number") or eff_w or 1)
                 return AthenaChatResponse(
                     reply=str(c.get("reply", "")),
                     emergency_trigger=bool(c.get("emergency_trigger", False)),
@@ -2443,6 +6120,8 @@ class AthenaChatService:
                     question_id=c.get("question_id"),
                     routine_question_status=c.get("routine_question_status"),
                     reminders_count=c.get("reminders_count"),
+                    chat_id=c.get("chat_id") or self.weekly_service.build_weekly_chat_id(cycle_id, w_num),
+                    chat_type=c.get("chat_type") or "weekly",
                 )
 
         # 2. On Week 1 Day 1, if first_planned_question already executed, reuse it
@@ -2463,6 +6142,8 @@ class AthenaChatService:
                         question_id=c.get("question_id"),
                         routine_question_status=c.get("routine_question_status"),
                         reminders_count=c.get("reminders_count"),
+                        chat_id=c.get("chat_id") or self.weekly_service.build_weekly_chat_id(cycle_id, 1),
+                        chat_type=c.get("chat_type") or "weekly",
                     )
 
         # 3. Check if any session-opening turn already ran in the current authoritative 24h window
@@ -2496,6 +6177,7 @@ class AthenaChatService:
                             else r.created_at.astimezone(timezone.utc)
                         )
                     if t_dt is not None and (win_start <= t_dt < win_end):
+                        w_num = int(c.get("sprint_number") or eff_w or 1)
                         return AthenaChatResponse(
                             reply=str(c.get("reply", "")),
                             emergency_trigger=bool(c.get("emergency_trigger", False)),
@@ -2508,6 +6190,8 @@ class AthenaChatService:
                             question_id=c.get("question_id"),
                             routine_question_status=c.get("routine_question_status"),
                             reminders_count=c.get("reminders_count"),
+                            chat_id=c.get("chat_id") or self.weekly_service.build_weekly_chat_id(cycle_id, w_num),
+                            chat_type=c.get("chat_type") or "weekly",
                         )
         return None
 
@@ -2519,6 +6203,26 @@ class AthenaChatService:
         for r in reports:
             content = r.content or {}
             if content.get("idempotency_key") == idempotency_key:
+                raw_trans = content.get("emergency_transition")
+                trans_obj: Optional[AthenaEmergencyTransitionContract] = None
+                if isinstance(raw_trans, dict):
+                    try:
+                        trans_obj = AthenaEmergencyTransitionContract.model_validate(raw_trans)
+                    except Exception:
+                        trans_obj = None
+                raw_q_status = content.get("quota_status")
+                q_status_obj: Optional[AthenaDailyQuotaStatusResponse] = None
+                if isinstance(raw_q_status, dict):
+                    try:
+                        q_status_obj = AthenaDailyQuotaStatusResponse.model_validate(raw_q_status)
+                    except Exception:
+                        q_status_obj = None
+                limit_val = int(content.get("daily_message_limit", DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT))
+                used_val = int(content.get("daily_messages_used", 0))
+                rem_val = int(content.get("daily_messages_remaining", max(0, limit_val - used_val)))
+                q_date = content.get("quota_local_date")
+                q_tz = content.get("quota_timezone")
+                q_resets = content.get("quota_resets_at_utc")
                 return AthenaChatResponse(
                     reply=str(content.get("reply", "")),
                     emergency_trigger=bool(content.get("emergency_trigger", False)),
@@ -2527,10 +6231,42 @@ class AthenaChatService:
                     sprint_day=content.get("sprint_day"),
                     sprint_number=content.get("sprint_number"),
                     message_id=str(content.get("message_id", r.report_id)),
+                    user_message_id=content.get("user_message_id"),
+                    chat_id=content.get("chat_id"),
+                    chat_type=content.get("chat_type"),
+                    episode_id=content.get("episode_id"),
+                    emergency_transition_required=bool(content.get("emergency_transition_required", False)),
+                    target_chat_id=content.get("target_chat_id"),
+                    delay_seconds=content.get("delay_seconds"),
+                    source_chat_id=content.get("source_chat_id"),
+                    transfer_message_id=content.get("transfer_message_id"),
+                    emergency_transition=trans_obj,
+                    clinical_task=content.get("clinical_task"),
+                    episode_status=content.get("episode_status"),
+                    episode_resolution_state=content.get("episode_resolution_state"),
                     created_at=str(content.get("created_at", r.created_at.isoformat())),
                     question_id=content.get("question_id"),
                     routine_question_status=content.get("routine_question_status"),
                     reminders_count=content.get("reminders_count"),
+                    daily_message_limit=limit_val,
+                    daily_messages_used=used_val,
+                    daily_messages_remaining=rem_val,
+                    quota_local_date=q_date,
+                    quota_timezone=q_tz,
+                    quota_resets_at_utc=q_resets,
+                    used=used_val,
+                    limit=limit_val,
+                    remaining=rem_val,
+                    quota_date=q_date,
+                    timezone=q_tz,
+                    resets_at_utc=q_resets,
+                    quota_exceeded=bool(content.get("quota_exceeded", False)),
+                    message_counted=bool(content.get("message_counted", False)),
+                    free_first_answer_applied=bool(content.get("free_first_answer_applied", False)),
+                    message_intents=list(content.get("message_intents") or []),
+                    related_question_id=content.get("related_question_id"),
+                    related_goal_id=content.get("related_goal_id"),
+                    quota_status=q_status_obj,
                 )
         return None
 
@@ -2551,7 +6287,36 @@ class AthenaChatService:
         question_id: Optional[str] = None,
         routine_question_status: Optional[str] = None,
         reminders_count: Optional[int] = None,
+        user_message_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        chat_type: Optional[str] = None,
+        episode_id: Optional[str] = None,
+        emergency_transition_required: bool = False,
+        target_chat_id: Optional[str] = None,
+        delay_seconds: Optional[int] = None,
+        source_chat_id: Optional[str] = None,
+        transfer_message_id: Optional[str] = None,
+        emergency_transition: Optional[Dict[str, Any]] = None,
+        clinical_task: Optional[str] = None,
+        episode_status: Optional[str] = None,
+        episode_resolution_state: Optional[str] = None,
+        clinical_log_report_id: Optional[str] = None,
+        audit_call_id: Optional[str] = None,
+        daily_message_limit: int = DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT,
+        daily_messages_used: int = 0,
+        daily_messages_remaining: int = DEFAULT_DAILY_REGULAR_MESSAGE_LIMIT,
+        quota_local_date: Optional[str] = None,
+        quota_timezone: Optional[str] = None,
+        quota_resets_at_utc: Optional[str] = None,
+        quota_exceeded: bool = False,
+        message_counted: bool = False,
+        free_first_answer_applied: bool = False,
+        message_intents: Optional[List[str]] = None,
+        related_question_id: Optional[str] = None,
+        related_goal_id: Optional[str] = None,
+        quota_status: Optional[Dict[str, Any]] = None,
         expected_version: Optional[int] = None,
+        model_id: Optional[str] = None,
         commit: bool = True,
     ) -> ModelReport:
         resolved_expected_ver = expected_version
@@ -2563,37 +6328,238 @@ class AthenaChatService:
             )
             resolved_expected_ver = latest_ver + 1
 
+        eff_model_id = model_id or resolve_gateway_report_model(
+            self.gateway,
+            GeminiModelRole.FLASH,
+            GeminiClinicalTask.ATHENA_CHAT_TURN,
+        )
+
+        payload: Dict[str, Any] = {
+            "agent_role": AegisAgentRole.ATHENA_CURATOR.value,
+            "idempotency_key": idempotency_key,
+            "event_type": event_type,
+            "message_id": message_id,
+            "reply": reply,
+            "emergency_trigger": emergency_trigger,
+            "emergency_notice": emergency_notice,
+            "created_at": created_at,
+            "sprint_day": sprint_day,
+            "sprint_number": sprint_number,
+            "question_id": question_id,
+            "routine_question_status": routine_question_status,
+            "reminders_count": reminders_count,
+            "emergency_transition_required": bool(emergency_transition_required),
+            "daily_message_limit": int(daily_message_limit),
+            "daily_messages_used": int(daily_messages_used),
+            "daily_messages_remaining": int(daily_messages_remaining),
+            "quota_local_date": quota_local_date,
+            "quota_timezone": quota_timezone,
+            "quota_resets_at_utc": quota_resets_at_utc,
+            "quota_exceeded": bool(quota_exceeded),
+            "message_counted": bool(message_counted),
+            "free_first_answer_applied": bool(free_first_answer_applied),
+            "message_intents": list(message_intents or []),
+            "related_question_id": related_question_id,
+            "related_goal_id": related_goal_id,
+        }
+        if quota_status is not None:
+            payload["quota_status"] = quota_status
+        if user_message_id:
+            payload["user_message_id"] = user_message_id
+        if chat_id:
+            payload["chat_id"] = chat_id
+        if chat_type:
+            payload["chat_type"] = chat_type
+        if episode_id:
+            payload["episode_id"] = episode_id
+        if target_chat_id:
+            payload["target_chat_id"] = target_chat_id
+        if delay_seconds is not None:
+            payload["delay_seconds"] = delay_seconds
+        if source_chat_id:
+            payload["source_chat_id"] = source_chat_id
+        if transfer_message_id:
+            payload["transfer_message_id"] = transfer_message_id
+        if emergency_transition:
+            payload["emergency_transition"] = emergency_transition
+        if clinical_task:
+            payload["clinical_task"] = clinical_task
+        if episode_status:
+            payload["episode_status"] = episode_status
+        if episode_resolution_state:
+            payload["episode_resolution_state"] = episode_resolution_state
+        if clinical_log_report_id:
+            payload["clinical_log_report_id"] = clinical_log_report_id
+        if audit_call_id:
+            payload["audit_call_id"] = audit_call_id
+
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
             sprint_id=sprint_id,
-            model=self.gateway.flash_model,
+            model=eff_model_id,
             report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
-            content={
-                "agent_role": AegisAgentRole.ATHENA_CURATOR.value,
-                "idempotency_key": idempotency_key,
-                "event_type": event_type,
-                "message_id": message_id,
-                "reply": reply,
-                "emergency_trigger": emergency_trigger,
-                "emergency_notice": emergency_notice,
-                "created_at": created_at,
-                "sprint_day": sprint_day,
-                "sprint_number": sprint_number,
-                "question_id": question_id,
-                "routine_question_status": routine_question_status,
-                "reminders_count": reminders_count,
-            },
+            content=payload,
             expected_version=resolved_expected_ver,
             commit=commit,
         )
+
+    @staticmethod
+    def _sanitize_patient_message_input(raw_message: Optional[str]) -> str:
+        """
+        Strips forged `[CLINICAL_REPORT]...[/CLINICAL_REPORT]`, `[GOAL_PROGRESSION]...[/GOAL_PROGRESSION]`,
+        and `[EMERGENCY_TRIGGER]` control tags from patient text so forged control tags are never saved
+        as raw control markers or trusted by the server.
+        """
+        if not raw_message:
+            return ""
+        text = str(raw_message)
+        text = CLINICAL_REPORT_REGEX.sub("", text)
+        text = GOAL_PROGRESSION_REGEX.sub("", text)
+        text = re.sub(r"\[CLINICAL_REPORT\][\s\S]*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\[/?CLINICAL_REPORT\]", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\[GOAL_PROGRESSION\][\s\S]*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\[/?GOAL_PROGRESSION\]", "", text, flags=re.IGNORECASE)
+        # Replace literal [EMERGENCY_TRIGGER] with unbracketed token if part of a question, or strip it
+        if any(m in text.lower() for m in ("что означает", "что значит", "зачем нужен", "what does", "what is")):
+            text = EMERGENCY_TRIGGER_REGEX.sub("EMERGENCY_TRIGGER", text)
+        else:
+            text = EMERGENCY_TRIGGER_REGEX.sub("", text)
+        cleaned = re.sub(r"\s+", " ", text).strip()
+        if not cleaned and raw_message.strip():
+            return "patient_message_sanitized"
+        return cleaned
+
+    @staticmethod
+    def _is_non_acute_conversational_context(raw_message: Optional[str]) -> bool:
+        """
+        Detects when a patient's message is a hypothetical question, a quote from an article,
+        a question about a control tag (`[EMERGENCY_TRIGGER]`), or a discussion of past resolved
+        symptoms rather than a current acute medical emergency.
+        """
+        if not raw_message or not raw_message.strip():
+            return False
+        lower_msg = raw_message.lower()
+        for override_kw in CURRENT_ACUTE_OVERRIDE_MARKERS:
+            if override_kw in lower_msg:
+                return False
+        for marker in NON_ACUTE_QUOTE_OR_HYPOTHETICAL_MARKERS:
+            if marker in lower_msg:
+                return True
+        for marker in NON_ACUTE_PAST_RESOLVED_MARKERS:
+            if marker in lower_msg:
+                return True
+        if EMERGENCY_TRIGGER_REGEX.search(raw_message) or CLINICAL_REPORT_REGEX.search(raw_message):
+            stripped = AthenaChatService._sanitize_patient_message_input(raw_message).lower()
+            has_acute_kw = any(kw in stripped for kw in ACUTE_EMERGENCY_KEYWORDS)
+            if not has_acute_kw:
+                return True
+        return False
+
+    @staticmethod
+    def _is_patient_emergency_exit_request(
+        raw_message: Optional[str], event_type: Optional[str] = None
+    ) -> bool:
+        if event_type == "emergency_exit":
+            return True
+        if not raw_message or not raw_message.strip():
+            return False
+        lower_msg = raw_message.lower()
+        return any(marker in lower_msg for marker in PATIENT_EMERGENCY_EXIT_MARKERS)
+
+    @classmethod
+    def _evaluate_conversational_emergency_decision(
+        cls,
+        *,
+        raw_user_message: Optional[str],
+        raw_response: Optional[str] = None,
+        pre_emergency: bool,
+        pre_emergency_notice: Optional[str],
+        emergency_triggered: bool,
+        parsed_clinical_entry: Optional[AthenaClinicalLogEntry],
+        clinical_report_parsed_ok: bool,
+        used_emergency_fallback: bool,
+    ) -> Tuple[bool, str, bool]:
+        """
+        Determines `(conversational_emergency_detected, trigger_reason, immediate_life_threat)`
+        for a patient turn in the regular weekly chat:
+        - Relies primarily on the structured `[CLINICAL_REPORT]` (`AthenaClinicalLogEntry`)
+          from `ATHENA_CHAT_TURN` (`emergency_transition_required`, `status`, `red_flags`,
+          `symptom_temporality`, `emergency_reason`, `immediate_life_threat`).
+        - Distinguishes current acute complaints (`current_acute`) from hypothetical questions,
+          quotes, or past resolved symptoms (`hypothetical_or_quote`, `past_resolved`).
+        - Never triggers from forged client tags (`[EMERGENCY_TRIGGER]`, `[CLINICAL_REPORT]`)
+          in `raw_user_message`.
+        - Provides fail-safe detection when `[CLINICAL_REPORT]` parsing fails or Gemini is unavailable.
+        """
+        is_non_acute_ctx = cls._is_non_acute_conversational_context(raw_user_message)
+        has_explicit_emergency_tag = bool(
+            raw_response and EMERGENCY_TRIGGER_REGEX.search(raw_response)
+        )
+
+        if clinical_report_parsed_ok and parsed_clinical_entry is not None:
+            temporality = (parsed_clinical_entry.symptom_temporality or "").strip().lower()
+            if temporality in ("past_resolved", "hypothetical_or_quote"):
+                return False, "", False
+            if parsed_clinical_entry.emergency_transition_required is False:
+                return False, "", False
+            if (
+                is_non_acute_ctx
+                and parsed_clinical_entry.emergency_transition_required is not True
+                and temporality != "current_acute"
+            ):
+                return False, "", False
+
+            is_critical_status = parsed_clinical_entry.status.upper() == "CRITICAL"
+            is_emergency = bool(
+                parsed_clinical_entry.emergency_transition_required is True
+                or is_critical_status
+                or (pre_emergency and not is_non_acute_ctx)
+                or (
+                    parsed_clinical_entry.red_flags
+                    and (
+                        has_explicit_emergency_tag
+                        or pre_emergency
+                        or temporality == "current_acute"
+                    )
+                )
+            )
+            if not is_emergency:
+                return False, "", False
+
+            reason = (
+                (parsed_clinical_entry.emergency_reason or "").strip()
+                or pre_emergency_notice
+                or (parsed_clinical_entry.summary_for_master or "").strip()
+                or "Acute conversational emergency symptoms reported by patient."
+            )
+            life_threat = bool(
+                parsed_clinical_entry.immediate_life_threat is True
+                or is_critical_status
+                or pre_emergency
+                or emergency_triggered
+            )
+            return True, reason, life_threat
+
+        if is_non_acute_ctx:
+            return False, "", False
+
+        if pre_emergency or emergency_triggered or used_emergency_fallback:
+            reason = (
+                pre_emergency_notice
+                or "Fail-safe conversational emergency detected on acute symptom turn."
+            )
+            return True, reason, True
+
+        return False, "", False
 
     @staticmethod
     def _evaluate_pre_emergency(request: AthenaChatRequest) -> Tuple[bool, Optional[str]]:
         """
         Deterministic, rule-based emergency detection before calling Gemini:
         - Critical pulse spike (>= 150 bpm or <= 40 bpm at rest)
-        - Explicit acute medical symptoms in message text
+        - Explicit or indirect acute medical symptoms in sanitized message text
+          (excluding hypothetical/quote/past-resolved/negated contexts)
         """
         if request.event_type in ("vitals_alert", "wearable_event", "mode2_update") and request.vitals_alert is not None:
             va = request.vitals_alert
@@ -2601,26 +6567,229 @@ class AthenaChatService:
             if va.current_pulse >= 150 or va.current_pulse <= 40:
                 return True, f"CRITICAL_VITALS_ALERT: Heart rate {va.current_pulse} bpm exceeds critical safety limits."
             if va.notes:
-                lower_notes = va.notes.lower()
-                for kw in ACUTE_EMERGENCY_KEYWORDS:
-                    if kw in lower_notes:
-                        return True, f"CRITICAL_SYMPTOM_ALERT: Detected acute indicator '{kw}' in vitals alert context."
+                lower_notes = AthenaChatService._strip_negated_symptom_phrases(va.notes.lower())
+                matched_note = AthenaChatService._match_acute_emergency_pattern(lower_notes)
+                if matched_note:
+                    return True, f"CRITICAL_SYMPTOM_ALERT: Detected acute indicator '{matched_note}' in vitals alert context."
 
         if request.message:
-            lower_msg = request.message.lower()
-            for kw in ACUTE_EMERGENCY_KEYWORDS:
-                if kw in lower_msg:
-                    return True, f"ACUTE_SYMPTOM_ALERT: Detected critical emergency symptom phrase '{kw}'."
+            if AthenaChatService._is_non_acute_conversational_context(request.message):
+                return False, None
+            sanitized_msg = AthenaChatService._sanitize_patient_message_input(request.message)
+            unnegated_msg = AthenaChatService._strip_negated_symptom_phrases(sanitized_msg.lower())
+            matched_phrase = AthenaChatService._match_acute_emergency_pattern(unnegated_msg)
+            if matched_phrase:
+                return True, f"ACUTE_SYMPTOM_ALERT: Detected critical emergency symptom phrase '{matched_phrase}'."
 
         return False, None
 
-    def build_patient_medical_context(self, cycle_id: str) -> str:
+    def _select_latest_wellness_report_for_context(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> Optional[Any]:
+        """
+        Selects the most recent authoritative WellnessDailyReport belonging strictly to
+        `cycle_id` and its owner patient, excluding corrupted, cross-cycle, cross-patient,
+        or future-dated reports.
+        """
+        from app.schemas.wellness import WellnessDailyReport
+        from app.services.wellness_daily_service import (
+            WELLNESS_DAILY_REPORT_TYPE,
+            WellnessDailyService,
+        )
+
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return None
+
+        cycle = self.cycle_repo.get(clean_cycle)
+        expected_patient_id = cycle.patient_id if cycle is not None else None
+        eff_now = as_of or self.weekly_service._now_utc()
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=timezone.utc)
+        else:
+            eff_now = eff_now.astimezone(timezone.utc)
+
+        rows = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=WELLNESS_DAILY_REPORT_TYPE,
+        )
+        if not rows:
+            return None
+
+        candidates: List[Tuple[int, int, datetime, int, WellnessDailyReport]] = []
+        for idx, row in enumerate(rows):
+            content = row.content or {}
+            if not isinstance(content, dict):
+                continue
+            try:
+                rep = WellnessDailyReport.model_validate(content)
+            except Exception:
+                continue
+
+            if rep.cycle_id != clean_cycle:
+                continue
+            if (
+                expected_patient_id
+                and rep.patient_id
+                and rep.patient_id != "unknown"
+                and rep.patient_id != expected_patient_id
+            ):
+                continue
+
+            created_dt = WellnessDailyService._parse_iso_utc(rep.created_at_utc)
+            if created_dt is None and row.created_at is not None:
+                created_dt = WellnessDailyService._parse_iso_utc(row.created_at)
+            win_start_dt = (
+                WellnessDailyService._parse_iso_utc(rep.window.start_utc)
+                if rep.window and rep.window.start_utc
+                else None
+            )
+
+            # Exclude reports created strictly in the future relative to eff_now
+            if as_of is not None:
+                if created_dt is not None and created_dt > eff_now:
+                    continue
+                if win_start_dt is not None and win_start_dt > eff_now:
+                    continue
+
+            sort_dt = created_dt or datetime.min.replace(tzinfo=timezone.utc)
+            candidates.append(
+                (
+                    int(rep.calendar_week),
+                    int(rep.calendar_day),
+                    sort_dt,
+                    -idx,
+                    rep,
+                )
+            )
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        return candidates[0][4]
+
+    def _build_wellness_context_lines(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> List[str]:
+        """
+        Formats the authoritative WellnessDailyReport into concise, non-diagnostic context lines
+        for Athena's live chat system prompt (0 additional Gemini calls; never leaks raw JSON to client).
+        """
+        from app.schemas.wellness import WellnessStatus
+
+        rep = self._select_latest_wellness_report_for_context(cycle_id, as_of=as_of)
+        if rep is None:
+            return [
+                "- Status: No daily Wellness report generated yet for this cycle "
+                "(objective wearable/daily wellness summary unavailable; do NOT assume normal biometric values)."
+            ]
+
+        trig_val = rep.trigger.value if hasattr(rep.trigger, "value") else str(rep.trigger)
+        w_start = rep.window.start_utc if rep.window else "unspecified"
+        w_end = rep.window.end_utc if rep.window else "unspecified"
+        w_tz = rep.window.user_timezone if rep.window else "UTC"
+        created_str = rep.created_at_utc or "unspecified"
+
+        if rep.status == WellnessStatus.NO_DATA:
+            return [
+                f"- Status: NO_DATA (Week {rep.calendar_week}, Day {rep.calendar_day}; "
+                f"trigger: {trig_val}; observation window: {w_start} to {w_end}, "
+                f"timezone: {w_tz}; generated at: {created_str}).",
+                "- Summary: No objective biometric measurements were recorded during this observation window. "
+                "Absence of data must NOT be interpreted as normal or healthy indicators.",
+            ]
+
+        lines: List[str] = [
+            f"- Status: READY (Week {rep.calendar_week}, Day {rep.calendar_day}; "
+            f"trigger: {trig_val}; observation window: {w_start} to {w_end}, "
+            f"timezone: {w_tz}; generated at: {created_str})."
+        ]
+
+        fs = rep.factual_summary
+        if fs is not None:
+            metric_parts: List[str] = []
+            if fs.heart_rate is not None and fs.heart_rate.sample_count > 0:
+                hr = fs.heart_rate
+                metric_parts.append(
+                    f"HR avg {hr.avg_bpm} bpm (min {hr.min_bpm}, max {hr.max_bpm} bpm, n={hr.sample_count})"
+                )
+            if fs.blood_pressure is not None and fs.blood_pressure.sample_count > 0:
+                bp = fs.blood_pressure
+                metric_parts.append(
+                    f"BP avg {bp.avg_systolic}/{bp.avg_diastolic} mmHg "
+                    f"(range {bp.min_systolic}-{bp.max_systolic}/{bp.min_diastolic}-{bp.max_diastolic}, n={bp.sample_count})"
+                )
+            if fs.spo2 is not None and fs.spo2.sample_count > 0:
+                sp = fs.spo2
+                metric_parts.append(
+                    f"SpO2 avg {sp.avg_spo2}% (min {sp.min_spo2}%, max {sp.max_spo2}%, n={sp.sample_count})"
+                )
+            if fs.sleep is not None and fs.sleep.sleep_hours is not None:
+                sl = fs.sleep
+                qual = f", quality: {sl.quality}" if sl.quality else ""
+                metric_parts.append(f"Sleep {sl.sleep_hours} h{qual}")
+            if fs.activity is not None:
+                act_items: List[str] = []
+                if fs.activity.step_count is not None:
+                    act_items.append(f"steps {fs.activity.step_count}")
+                if fs.activity.activity_minutes is not None:
+                    act_items.append(f"active {fs.activity.activity_minutes} min")
+                if act_items:
+                    metric_parts.append("Activity: " + ", ".join(act_items))
+            if metric_parts:
+                lines.append(
+                    f"- Objective biometrics ({fs.total_measurements} measurements): {'; '.join(metric_parts)}."
+                )
+
+        summary_for_athena = (
+            rep.interpretation.summary_for_athena
+            if (rep.interpretation and rep.interpretation.summary_for_athena)
+            else (rep.summary or rep.assessment)
+        )
+        if summary_for_athena:
+            lines.append(
+                "- Wellness summary for Athena (assistive preliminary observation, NOT a confirmed medical diagnosis): "
+                f"{summary_for_athena.strip()}"
+            )
+
+        if rep.interpretation is not None:
+            if rep.interpretation.observed_trends:
+                lines.append(
+                    "- Observed trends (preliminary, non-diagnostic): "
+                    + "; ".join(str(t).strip() for t in rep.interpretation.observed_trends if str(t).strip())
+                )
+            if rep.interpretation.limitations_and_gaps:
+                lines.append(
+                    "- Data limitations and gaps: "
+                    + "; ".join(str(g).strip() for g in rep.interpretation.limitations_and_gaps if str(g).strip())
+                )
+            if rep.interpretation.questionable_measurements:
+                lines.append(
+                    "- Questionable measurements: "
+                    + "; ".join(
+                        str(q).strip() for q in rep.interpretation.questionable_measurements if str(q).strip()
+                    )
+                )
+
+        return lines
+
+    def build_patient_medical_context(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> str:
         """
         Assembles the authoritative medical context of the active patient cycle:
         1. Anamnesis (M1 validated output or raw questionnaire answers; explicitly noted if missing).
         2. Laboratory findings (active markers from authoritative ledger or OCR fallback; explicitly noted if absent).
         3. ECG examination (structured findings and metrics; explicitly noted if not conducted).
         4. Primary Consilium published client-facing conclusions (overall report + 8 system summaries; explicitly noted if pending).
+        5. Daily Wellness & Wearable Biometrics Summary (latest authoritative WellnessDailyReport for this cycle; explicitly noted if NO_DATA or absent).
         Strictly scopes all queries to `cycle_id` to prevent cross-cycle data mixing.
         """
         # 1. Anamnesis
@@ -2767,6 +6936,9 @@ class AthenaChatService:
         else:
             consilium_lines.append("- Status: Primary Consilium has not been executed yet for this cycle.")
 
+        # 5. Daily Wellness & Wearable Biometrics Summary (WellnessDailyService)
+        wellness_lines = self._build_wellness_context_lines(cycle_id, as_of=as_of)
+
         sections = [
             "=== AUTHORITATIVE PATIENT MEDICAL CONTEXT (ACTIVE CYCLE) ===",
             "1. ANAMNESIS:",
@@ -2780,30 +6952,95 @@ class AthenaChatService:
             "",
             "4. PRIMARY CONSILIUM CONCLUSIONS (PUBLISHED):",
             "\n".join(consilium_lines),
+            "",
+            "5. DAILY WELLNESS & WEARABLE BIOMETRICS SUMMARY (WELLNESS MODULE):",
+            "\n".join(wellness_lines),
         ]
         return "\n".join(sections)
 
+    def _build_active_emergency_episode_context_block(
+        self,
+        cycle_id: str,
+        active_episode_id: Optional[str] = None,
+    ) -> str:
+        ep = self._get_mode2_episode_record(cycle_id, active_episode_id)
+        if ep is None:
+            return ""
+        stmt_lines = [
+            f"  * [{s.timestamp_utc}] Patient: {s.text}"
+            + (f" (symptoms: {s.symptoms})" if s.symptoms else "")
+            for s in ep.user_statements[-12:]
+        ]
+        ev_lines = [
+            f"  * [{ev.timestamp_utc}] Athena ({ev.event_type}, emergency_trigger={ev.emergency_trigger}): {ev.athena_reply}"
+            for ev in ep.athena_events[-12:]
+        ]
+        sample_cnt = len(ep.telemetry_samples)
+        lines = [
+            "=== ACTIVE EMERGENCY EPISODE CONTEXT (EMERGENCY ATHENA — HIGH THINKING) ===",
+            f"- Episode ID: {ep.episode_id}",
+            f"- Trigger Kind: {ep.trigger_kind}",
+            f"- Trigger Reason: {ep.trigger_reason}",
+            f"- Started At (UTC): {ep.started_at_utc}",
+            f"- Source Weekly Chat ID: {ep.source_chat_id or 'N/A'}",
+            f"- Emergency Chat ID: {ep.emergency_chat_id or self.weekly_service.build_emergency_chat_id(cycle_id, ep.episode_id)}",
+            f"- Red Flags Recorded: {self._episode_has_red_flags(ep)}",
+        ]
+        if sample_cnt > 0 or ep.trigger_kind == "biometric_mode2":
+            lines.append(
+                f"- Biometric Telemetry ({sample_cnt} samples): trigger {ep.trigger_pulse} bpm, "
+                f"last {ep.latest_pulse} bpm, range {ep.min_pulse}-{ep.max_pulse} bpm (baseline {ep.baseline_pulse} bpm)."
+            )
+        if stmt_lines:
+            lines.append("- Episode Patient Statements:")
+            lines.extend(stmt_lines)
+        if ev_lines:
+            lines.append("- Episode Athena Events:")
+            lines.extend(ev_lines)
+        lines.extend(
+            [
+                "- EMERGENCY ATHENA DIRECTIVES:",
+                "  1. You are operating as Emergency Athena (ATHENA_MODE2_ALERT, HIGH reasoning).",
+                "  2. Evaluate the patient's symptoms with full clinical context (anamnesis, labs, ECG, consilium conclusions, and prior episode statements).",
+                "  3. When urgent or emergency medical care is needed, recommend contacting local emergency medical services (such as 112, 911, 999, or the nearest emergency department depending on the patient's country/region).",
+                "  4. You control the red emergency banner: set \"status\": \"CRITICAL\", \"red_flags\": true in [CLINICAL_REPORT] and append [EMERGENCY_TRIGGER] at the very end when dangerous symptoms or acute risk are present.",
+                "  5. Do NOT auto-close the emergency conversation on a single normal turn. If the patient explicitly asks to exit/close the emergency chat, set \"patient_requested_emergency_exit\": true and \"danger_signs_persist\": true/false in [CLINICAL_REPORT], warn them if danger signs remain, and never claim the medical condition is cured.",
+            ]
+        )
+        return "\n".join(lines)
+
     def _resolve_strategy_context(
-        self, cycle_id: str, as_of: Optional[datetime] = None
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+        resolved_chat_id: Optional[str] = None,
+        resolved_chat_type: Optional[str] = None,
+        active_episode_id: Optional[str] = None,
     ) -> Tuple[str, List[Dict[str, str]], Optional[str]]:
-        medical_context = self.build_patient_medical_context(cycle_id)
+        medical_context = self.build_patient_medical_context(cycle_id, as_of=as_of)
         ref_state = self.weekly_service.get_referral_state_for_athena(cycle_id)
         referral_ctx_block = build_athena_referral_context_block(ref_state)
+        emergency_ctx_block = (
+            self._build_active_emergency_episode_context_block(cycle_id, active_episode_id)
+            if resolved_chat_type == "emergency"
+            else ""
+        )
 
         try:
             ctx = self.weekly_service.get_active_athena_context(cycle_id, as_of=as_of)
-            full_curator_context = "\n\n".join(
-                [
-                    medical_context,
-                    "=== GUIDELINES AND CLINICAL ROUTE FROM CHIEF PHYSICIAN (PRO) ===",
-                    ctx.active_strategy_text,
-                    "=== DEEP CLINICAL ANALYSIS AND SYNDROMES (PRO TRAINING) ===",
-                    ctx.clinical_background_text,
-                    "=== PRIMARY SYNTHESIS (FLASH) ===",
-                    ctx.deputy_synthesis_text,
-                    ctx.athena_logs_summary,
-                ]
-            )
+            context_parts = [
+                medical_context,
+                "=== GUIDELINES AND CLINICAL ROUTE FROM CHIEF PHYSICIAN (PRO) ===",
+                ctx.active_strategy_text,
+                "=== DEEP CLINICAL ANALYSIS AND SYNDROMES (PRO TRAINING) ===",
+                ctx.clinical_background_text,
+                "=== PRIMARY SYNTHESIS (FLASH) ===",
+                ctx.deputy_synthesis_text,
+                ctx.athena_logs_summary,
+            ]
+            if emergency_ctx_block:
+                context_parts.append(emergency_ctx_block)
+            full_curator_context = "\n\n".join(context_parts)
             system_prompt = build_athena_system_prompt(
                 full_curator_context,
                 referral_context_block=referral_ctx_block,
@@ -2818,12 +7055,13 @@ class AthenaChatService:
                 "upload laboratory studies or ECG if available, track daily vitals, "
                 "and provide empathetic wellness companionship based on the available data."
             )
-            full_curator_context = "\n\n".join(
-                [
-                    medical_context,
-                    onboarding_route,
-                ]
-            )
+            context_parts = [
+                medical_context,
+                onboarding_route,
+            ]
+            if emergency_ctx_block:
+                context_parts.append(emergency_ctx_block)
+            full_curator_context = "\n\n".join(context_parts)
             system_prompt = build_athena_system_prompt(
                 full_curator_context,
                 referral_context_block=referral_ctx_block,
@@ -2837,11 +7075,15 @@ class AthenaChatService:
         cycle_id: str,
         effective_sprint_day: Optional[int] = None,
         chat_history: Optional[List[Dict[str, str]]] = None,
+        resolved_chat_type: Optional[str] = None,
+        active_episode_id: Optional[str] = None,
     ) -> Tuple[str, str]:
         prompt, user_record = self._build_base_turn_prompt_and_record(
             request=request,
             cycle_id=cycle_id,
             effective_sprint_day=effective_sprint_day,
+            resolved_chat_type=resolved_chat_type,
+            active_episode_id=active_episode_id,
         )
         has_user_text = bool(request.message and request.message.strip())
         if has_user_text and request.event_type in (
@@ -2871,6 +7113,8 @@ class AthenaChatService:
         request: AthenaChatRequest,
         cycle_id: str,
         effective_sprint_day: Optional[int] = None,
+        resolved_chat_type: Optional[str] = None,
+        active_episode_id: Optional[str] = None,
     ) -> Tuple[str, str]:
         event_type = request.event_type
 
@@ -2889,7 +7133,7 @@ YOUR INSTRUCTION (MODE 2: ATTENTION AND SUPPORT):
 3. Ask what happened, clarify whether the user is currently working out / exercising or at rest, and inquire about their subjective well-being.
 4. Advise them to sit down comfortably, loosen tight clothing, and breathe evenly.
 5. Filter out "red flags" (chest pain, shortness of breath, lack of air, darkening in the eyes, dizziness, fainting).
-6. If the condition is critical, advise seeking urgent medical care (112 or emergency room). Do NOT give official medical diagnoses or prescribe medications.
+6. If the condition is critical, advise seeking urgent medical care (local emergency services such as 112, 911, 999, or nearest emergency department). Do NOT give official medical diagnoses or prescribe medications.
 7. If an ambulance was mentioned, NEVER claim help has arrived without explicit confirmation from the user (Если упоминалась скорая, ЗАПРЕЩЕНО заявлять о прибытии помощи без подтверждения от пользователя).
 8. STRICTLY FORBIDDEN to claim complete medical recovery or that the cardiovascular system is fully restored upon normalization (ЗАПРЕЩЕНО заявлять о полном выздоровлении или восстановлении сердечно-сосудистой системы).
 9. Be sure to formulate [CLINICAL_REPORT] with "ALERT" (or "CRITICAL") status, specifying "red_flags" and a summary for the Chief Physician.
@@ -2899,7 +7143,7 @@ YOUR INSTRUCTION (MODE 2: ATTENTION AND SUPPORT):
             return prompt, user_record
 
         if event_type == "mode2_update":
-            msg = (request.message or "Mode 2 telemetry update").strip()
+            msg = self._sanitize_patient_message_input(request.message or "Mode 2 telemetry update")
             prompt = f"""Service pulse: MODE 2 OPERATIONAL VITALS UPDATE:
 {msg}
 
@@ -2911,7 +7155,7 @@ YOUR INSTRUCTION (MODE 2 OPERATIONAL ACCOMPANIMENT):
    - Acknowledge that the heart rate is back within normal resting boundaries.
    - Gently remind the user to listen to their body and continue observing their state.
 4. If pulse is deteriorating, severely elevated (>= 140-160 bpm), bradycardia (<= 40 bpm), SpO2 dropped, or dangerous symptoms are reported:
-   - Advise immediately stopping all physical exertion, sitting down, loosening tight clothing, and seeking urgent medical care (112 or emergency room).
+   - Advise immediately stopping all physical exertion, sitting down, loosening tight clothing, and seeking urgent medical care (local emergency services such as 112, 911, 999, or emergency room).
    - Filter red flags (chest pain, shortness of breath, lack of air, darkening in the eyes, fainting).
    - If an ambulance was mentioned, NEVER claim help has arrived without explicit confirmation from the user.
    - Do NOT give official medical diagnoses or prescribe medications.
@@ -2938,7 +7182,7 @@ YOUR INSTRUCTION (MODE 2: WEARABLE ALERT EVALUATION):
                 user_record = f"[Wearable Event]: Heart rate peak {va.current_pulse} bpm (baseline {va.baseline_pulse} bpm)"
                 return prompt, user_record
             else:
-                msg = (request.message or "Smartwatch biometric event").strip()
+                msg = self._sanitize_patient_message_input(request.message or "Smartwatch biometric event")
                 prompt = f"""Service pulse: Wearable biometric event recorded: "{msg}"
 
 YOUR INSTRUCTION (MODE 2: WEARABLE EVENT EVALUATION):
@@ -2950,13 +7194,42 @@ YOUR INSTRUCTION (MODE 2: WEARABLE EVENT EVALUATION):
                 user_record = f"[Wearable Event]: {msg}"
                 return prompt, user_record
 
+        if resolved_chat_type == "emergency" and event_type in (
+            "user_message",
+            "routine_answer",
+            "out_of_turn_message",
+            "emergency_exit",
+        ):
+            raw_msg = (request.message or "").strip()
+            if not raw_msg and event_type != "emergency_exit":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"message must be provided and non-empty when event_type is '{event_type}'.",
+                )
+            msg = self._sanitize_patient_message_input(raw_msg or "Patient requested to exit emergency conversation.")
+            prompt = f"""User replied: "{msg}"
+
+YOUR INSTRUCTION (EMERGENCY ATHENA — ACTIVE EPISODE {active_episode_id or 'EMERGENCY'}):
+1. THE "GOODBYE UNTIL TOMORROW" RULE IS STRICTLY CANCELED! Do NOT advance or ask routine weekly plan questions during an active emergency episode.
+2. Evaluate the patient's symptoms and dynamics in the context of the active emergency episode and full medical dossier.
+3. If dangerous or red-flag symptoms persist or worsen, advise immediate contact with local emergency medical services (such as 112, 911, 999, or the nearest emergency department depending on the patient's location), set "status": "CRITICAL", "red_flags": true in [CLINICAL_REPORT], and append [EMERGENCY_TRIGGER] at the very end.
+4. If the patient asks to exit or close the emergency chat / return to regular dialogue:
+   - Do NOT claim that their medical problem is cured or resolved.
+   - If any risk or danger signs remain, include a clear medical safety warning to seek urgent in-person care if symptoms continue or worsen.
+   - Set "patient_requested_emergency_exit": true and "danger_signs_persist": true/false in [CLINICAL_REPORT].
+5. Always include a valid [CLINICAL_REPORT] JSON block.
+"""
+            user_record = f"[Out-of-turn]: {msg}" if event_type == "out_of_turn_message" else msg
+            return prompt, user_record
+
         if event_type == "out_of_turn_message":
-            msg = (request.message or "").strip()
-            if not msg:
+            raw_msg = (request.message or "").strip()
+            if not raw_msg:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="message must be provided and non-empty when event_type is 'out_of_turn_message'.",
                 )
+            msg = self._sanitize_patient_message_input(raw_msg)
             prompt = f"""User sent an out-of-turn inquiry / note: "{msg}"
 
 YOUR INSTRUCTION:
@@ -2965,7 +7238,7 @@ YOUR INSTRUCTION:
 3. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
    - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
    - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned" and "red_flags".
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
    - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 4. Otherwise, fill in [CLINICAL_REPORT] with "NORMAL" status and answer the patient's inquiry supportively.
 """
@@ -2973,12 +7246,13 @@ YOUR INSTRUCTION:
             return prompt, user_record
 
         if event_type == "routine_answer":
-            msg = (request.message or "").strip()
-            if not msg:
+            raw_msg = (request.message or "").strip()
+            if not raw_msg:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="message must be provided and non-empty when event_type is 'routine_answer'.",
                 )
+            msg = self._sanitize_patient_message_input(raw_msg)
             s_day = effective_sprint_day or request.sprint_day or 1
             is_sprint_end = (s_day == 7)
 
@@ -3017,6 +7291,21 @@ YOUR INSTRUCTION:
                         next_goal_title=next_g.title if next_g else None,
                         is_sprint_end=is_sprint_end,
                     )
+                    pre_intents = self._split_and_classify_turn_intents(
+                        raw_message=request.message,
+                        effective_event_type=str(event_type or "user_message"),
+                        active_routine_q=active_q,
+                    )
+                    if pre_intents["answers_pending_question"] and pre_intents["has_independent_question"]:
+                        prompt += (
+                            "\n\nMIXED-INTENT TURN INSTRUCTION:\n"
+                            f"- Routine answer component for Goal '{target_goal.goal_id}': \"{pre_intents['routine_answer_component']}\"\n"
+                            f"- Independent patient question component: \"{pre_intents['independent_question_component']}\"\n"
+                            "You MUST process BOTH in this single response: evaluate the routine answer against the goal "
+                            "(including [GOAL_PROGRESSION]) AND directly answer the patient's independent question in your reply. "
+                            "In [CLINICAL_REPORT], set \"message_intents\": [\"routine_answer\", \"independent_question\"], "
+                            "\"answers_pending_question\": true, and \"has_independent_question\": true."
+                        )
                     return prompt, msg
 
             teaser_phrase = (
@@ -3036,7 +7325,7 @@ YOUR INSTRUCTION:
 2. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
    - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
    - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned" and "red_flags".
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
    - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
             return prompt, msg
@@ -3044,17 +7333,50 @@ YOUR INSTRUCTION:
         if event_type == "daily_pulse":
             s_day = effective_sprint_day or request.sprint_day or 1
             from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
-            from app.services.consilium_prompts import build_athena_daily_pulse_all_completed_prompt
+            from app.services.consilium_prompts import (
+                build_athena_daily_pulse_all_completed_prompt,
+                build_athena_daily_pulse_question_prompt,
+            )
 
             plan_service = AthenaWeeklyPlanService(
                 db=self.db, gateway=self.gateway, now_provider=self.now_provider
             )
-            if plan_service.get_active_weekly_plan(cycle_id) and plan_service.are_all_goals_completed(cycle_id):
+            active_plan = plan_service.get_active_weekly_plan(cycle_id)
+            active_goal = (
+                plan_service.get_current_active_goal(cycle_id)
+                if active_plan
+                else None
+            )
+            if active_plan and (
+                plan_service.are_all_goals_completed(cycle_id)
+                or active_goal is None
+            ):
                 prompt = build_athena_daily_pulse_all_completed_prompt(
                     cycle_id=cycle_id,
                     sprint_day=s_day,
                 )
                 user_record = f"[Daily Pulse]: Day {s_day} check-in (all goals completed)"
+                return prompt, user_record
+
+            if active_goal is not None:
+                pro_focus = "Адаптация к режиму наблюдения и базовое самочувствие"
+                try:
+                    ctx = self.weekly_service.get_active_athena_context(cycle_id)
+                    if ctx and ctx.active_strategy_text:
+                        pro_focus = ctx.active_strategy_text[:300]
+                except Exception:
+                    pass
+
+                prompt = build_athena_daily_pulse_question_prompt(
+                    sprint_day=s_day,
+                    goal_id=active_goal.goal_id,
+                    goal_title=active_goal.title,
+                    target_clarification=active_goal.target_clarification,
+                    clinical_rationale=active_goal.clinical_rationale,
+                    known_facts=active_goal.known_facts,
+                    pro_strategy_focus=pro_focus,
+                )
+                user_record = f"[Daily Pulse]: Day {s_day} check-in"
                 return prompt, user_record
 
             prompt = f"""Service pulse: A NEW DAY HAS COME (ROUTINE MODE). Current sprint day: {s_day} of 7.
@@ -3079,12 +7401,25 @@ Study the history of past answers and the current step of the Pro route.
 
         if event_type == "first_planned_question":
             from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
-            from app.services.consilium_prompts import build_athena_first_question_prompt
+            from app.services.consilium_prompts import (
+                build_athena_daily_pulse_all_completed_prompt,
+                build_athena_first_question_prompt,
+            )
 
             plan_service = AthenaWeeklyPlanService(
                 db=self.db, gateway=self.gateway, now_provider=self.now_provider
             )
+            active_plan = plan_service.get_active_weekly_plan(cycle_id)
             active_goal = plan_service.get_current_active_goal(cycle_id)
+            if active_plan is not None and active_goal is None:
+                s_day = effective_sprint_day or request.sprint_day or 1
+                prompt = build_athena_daily_pulse_all_completed_prompt(
+                    cycle_id=cycle_id,
+                    sprint_day=s_day,
+                )
+                user_record = f"[First Question]: Day {s_day} check-in (no active goals)"
+                return prompt, user_record
+
             if active_goal is not None:
                 goal_title = active_goal.title
                 target_clarification = active_goal.target_clarification
@@ -3112,17 +7447,19 @@ Study the history of past answers and the current step of the Pro route.
                 clinical_rationale=clinical_rationale,
                 known_facts=known_facts,
                 pro_strategy_focus=pro_focus,
+                goal_id=goal_id,
             )
             user_record = f"[First Question]: Goal {goal_id}"
             return prompt, user_record
 
         # Default: user_message
-        msg = (request.message or "").strip()
-        if not msg:
+        raw_msg = (request.message or "").strip()
+        if not raw_msg:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="message must be provided and non-empty when event_type is 'user_message'.",
             )
+        msg = self._sanitize_patient_message_input(raw_msg)
         s_day = effective_sprint_day or request.sprint_day or 1
         is_sprint_end = (s_day == 7)
 
@@ -3163,6 +7500,21 @@ Study the history of past answers and the current step of the Pro route.
                         next_goal_title=next_g.title if next_g else None,
                         is_sprint_end=is_sprint_end,
                     )
+                    pre_intents = self._split_and_classify_turn_intents(
+                        raw_message=request.message,
+                        effective_event_type=str(event_type or "user_message"),
+                        active_routine_q=active_q,
+                    )
+                    if pre_intents["answers_pending_question"] and pre_intents["has_independent_question"]:
+                        prompt += (
+                            "\n\nMIXED-INTENT TURN INSTRUCTION:\n"
+                            f"- Routine answer component for Goal '{target_goal.goal_id}': \"{pre_intents['routine_answer_component']}\"\n"
+                            f"- Independent patient question component: \"{pre_intents['independent_question_component']}\"\n"
+                            "You MUST process BOTH in this single response: evaluate the routine answer against the goal "
+                            "(including [GOAL_PROGRESSION]) AND directly answer the patient's independent question in your reply. "
+                            "In [CLINICAL_REPORT], set \"message_intents\": [\"routine_answer\", \"independent_question\"], "
+                            "\"answers_pending_question\": true, and \"has_independent_question\": true."
+                        )
                     return prompt, msg
 
         teaser_phrase = (
@@ -3183,7 +7535,7 @@ YOUR INSTRUCTION:
 2. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
    - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
    - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned" and "red_flags".
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
    - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
         return prompt, msg
@@ -3226,17 +7578,22 @@ YOUR INSTRUCTION:
         contents: List[Dict[str, Any]],
         system_instruction: str,
         pre_emergency: bool,
+        clinical_task: GeminiClinicalTask = GeminiClinicalTask.ATHENA_CHAT_TURN,
     ) -> Tuple[str, bool]:
         """
         Executes Gemini call. If Gemini is unavailable / fails AND pre_emergency is True,
         falls back to deterministic emergency safety advice instead of failing with 502.
         """
         try:
+            raw_kwargs: Dict[str, Any] = {}
+            if self._callable_accepts_kwarg(self.gateway.generate_raw_text, "clinical_task"):
+                raw_kwargs["clinical_task"] = clinical_task
             raw_text = await self.gateway.generate_raw_text(
                 contents=contents,
                 model=GeminiModelRole.FLASH,
                 system_instruction=system_instruction,
                 response_mime_type="text/plain",
+                **raw_kwargs,
             )
             return raw_text, False
         except Exception as exc:
@@ -3281,9 +7638,24 @@ YOUR INSTRUCTION:
         used_emergency_fallback: bool,
         event_type: Optional[str] = None,
         as_of: Optional[datetime] = None,
+        model_id: Optional[str] = None,
+        user_message_id: Optional[str] = None,
+        curator_message_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        chat_type: Optional[str] = None,
+        week_number: Optional[int] = None,
+        calendar_day: Optional[int] = None,
+        goal_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+        episode_id: Optional[str] = None,
+        audit_call_id: Optional[str] = None,
+        raw_user_message: Optional[str] = None,
         commit: bool = True,
     ) -> Tuple[str, bool, Optional[str], Optional[Dict[str, Any]], Optional[AthenaClinicalLogEntry], bool]:
-        working_text = raw_response
+        working_text = raw_response or ""
+        self._last_clinical_log_report_id = None
+        self._last_clinical_log_report_obj = None
+        sanitized_user_preview = self._sanitize_patient_message_input(raw_user_message)[:240]
 
         # 1. Detect and strip [EMERGENCY_TRIGGER]
         emergency_trigger_found = bool(EMERGENCY_TRIGGER_REGEX.search(working_text))
@@ -3312,25 +7684,77 @@ YOUR INSTRUCTION:
                     is_critical_report = True
             except Exception as parse_err:
                 logger.warning(f"Failed to parse Athena hidden [CLINICAL_REPORT]: {parse_err}")
-                # Build fallback clinical report
+                # Build fallback clinical report preserving patient's original complaint
+                fallback_summary = "Athena turn recorded (clinical report parsing fallback)"
+                if sanitized_user_preview:
+                    fallback_summary = f"{fallback_summary}. Patient message: {sanitized_user_preview}"
                 log_entry = AthenaClinicalLogEntry(
-                    status="ALERT" if not pre_emergency else "CRITICAL",
+                    status="ALERT" if not (pre_emergency or emergency_trigger_found) else "CRITICAL",
                     symptoms_mentioned=["parsing_fallback"],
-                    red_flags=pre_emergency,
-                    summary_for_master="Athena turn recorded (clinical report parsing fallback)",
+                    red_flags=bool(pre_emergency or emergency_trigger_found),
+                    summary_for_master=fallback_summary,
                 )
+                if log_entry.status.upper() == "CRITICAL" or log_entry.red_flags:
+                    is_critical_report = True
 
-            self.weekly_service.save_athena_clinical_log(
+            saved_log = self.weekly_service.save_athena_clinical_log(
                 cycle_id=cycle_id,
                 log_entry=log_entry,
                 sprint_id=sprint_id,
                 event_type=event_type,
                 as_of=as_of,
+                model_id=model_id,
+                user_message_id=user_message_id,
+                curator_message_id=curator_message_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                week_number=week_number,
+                calendar_day=calendar_day,
+                goal_id=goal_id,
+                question_id=question_id,
+                episode_id=episode_id,
+                audit_call_id=audit_call_id,
                 commit=commit,
             )
+            self._last_clinical_log_report_id = getattr(saved_log, "report_id", None)
+            self._last_clinical_log_report_obj = saved_log
 
             # Completely strip [CLINICAL_REPORT] from client text
             working_text = CLINICAL_REPORT_REGEX.sub("", working_text).strip()
+        else:
+            # Missing [CLINICAL_REPORT] block: persist safe fallback log so patient's complaint is never lost
+            fallback_summary = "Athena turn recorded (missing structured clinical report fallback)"
+            if sanitized_user_preview:
+                fallback_summary = f"{fallback_summary}. Patient message: {sanitized_user_preview}"
+            log_entry = AthenaClinicalLogEntry(
+                status="CRITICAL" if (pre_emergency or emergency_trigger_found) else "NORMAL",
+                symptoms_mentioned=["missing_clinical_report_fallback"] if (pre_emergency or emergency_trigger_found) else [],
+                red_flags=bool(pre_emergency or emergency_trigger_found),
+                summary_for_master=fallback_summary,
+            )
+            if log_entry.status.upper() == "CRITICAL" or log_entry.red_flags:
+                is_critical_report = True
+            saved_log = self.weekly_service.save_athena_clinical_log(
+                cycle_id=cycle_id,
+                log_entry=log_entry,
+                sprint_id=sprint_id,
+                event_type=event_type,
+                as_of=as_of,
+                model_id=model_id,
+                user_message_id=user_message_id,
+                curator_message_id=curator_message_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                week_number=week_number,
+                calendar_day=calendar_day,
+                goal_id=goal_id,
+                question_id=question_id,
+                episode_id=episode_id,
+                audit_call_id=audit_call_id,
+                commit=commit,
+            )
+            self._last_clinical_log_report_id = getattr(saved_log, "report_id", None)
+            self._last_clinical_log_report_obj = saved_log
 
         # 3. Extract and parse [GOAL_PROGRESSION] JSON
         prog_match = GOAL_PROGRESSION_REGEX.search(working_text)
@@ -3355,13 +7779,21 @@ YOUR INSTRUCTION:
         working_text = re.sub(r"\[/?GOAL_PROGRESSION\]", "", working_text, flags=re.IGNORECASE).strip()
         working_text = EMERGENCY_TRIGGER_REGEX.sub("", working_text).strip()
         working_text = re.sub(
-            r"=== (?:AUTHORITATIVE PATIENT MEDICAL CONTEXT|GUIDELINES AND CLINICAL ROUTE|DEEP CLINICAL ANALYSIS|PRIMARY SYNTHESIS|INSTRUCTIONS AND ROUTE|ACTIVE IN-PERSON MEDICAL REFERRAL CONTEXT|REFERRAL LIFECYCLE CONTEXT)[\s\S]*?===\n?",
+            r"=== (?:AUTHORITATIVE PATIENT MEDICAL CONTEXT|GUIDELINES AND CLINICAL ROUTE|DEEP CLINICAL ANALYSIS|PRIMARY SYNTHESIS|INSTRUCTIONS AND ROUTE|ACTIVE IN-PERSON MEDICAL REFERRAL CONTEXT|REFERRAL LIFECYCLE CONTEXT|ACTIVE EMERGENCY EPISODE CONTEXT)[\s\S]*?===\n?",
             "",
             working_text,
             flags=re.IGNORECASE,
         ).strip()
 
         clean_reply = working_text.strip()
+        if not clean_reply:
+            if pre_emergency or emergency_trigger_found or is_critical_report:
+                clean_reply = (
+                    "Ваше сообщение зафиксировано. Пожалуйста, немедленно прекратите нагрузку, присядьте "
+                    "и при сохранении опасных симптомов обратитесь в местную службу экстренной медицинской помощи (112, 911, 999)."
+                )
+            else:
+                clean_reply = "Я зафиксировала ваше сообщение. Пожалуйста, расскажите подробнее о вашем самочувствии."
 
         # Final structured emergency determination
         final_emergency = (

@@ -7,11 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import re
-from typing import Any, Dict, Generator, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Generator, List, Mapping, Optional
 import uuid
 
 from app.config import settings
 from app.schemas.audit import AuditRecord, AuditRecordSummary, ClinicalReviewStatus
+
+if TYPE_CHECKING:
+    from app.security.encryption import EncryptionContext, EncryptionService
 
 logger = logging.getLogger("aegis.audit_trail")
 
@@ -144,6 +147,7 @@ class AuditTrailService:
         storage_dir: Optional[str | Path] = None,
         enabled: Optional[bool] = None,
         strict_test_mode: Optional[bool] = None,
+        encryption_service: Optional["EncryptionService"] = None,
     ) -> None:
         raw_path = str(storage_dir or settings.audit_storage_dir)
         path_obj = Path(raw_path)
@@ -163,6 +167,78 @@ class AuditTrailService:
             if strict_test_mode is not None
             else settings.audit_strict_test_mode
         )
+        self._encryption_service = encryption_service
+
+    def _get_encryption_service(self) -> Optional["EncryptionService"]:
+        if self._encryption_service is not None:
+            return self._encryption_service
+        from app.security.orm_encryption import get_active_encryption_service
+
+        return get_active_encryption_service()
+
+    def _build_audit_encryption_context(
+        self,
+        *,
+        patient_id: str,
+        cycle_id: str,
+        call_id: str,
+    ) -> "EncryptionContext":
+        from app.security.encryption import EncryptionContext
+
+        return EncryptionContext(
+            table="clinical_ai_audit_trail",
+            record_id=self.validate_identifier(call_id, "call_id"),
+            patient_id=self.validate_identifier(patient_id, "patient_id"),
+            cycle_id=self.validate_identifier(cycle_id, "cycle_id"),
+        )
+
+    def _read_and_decrypt_record_dict(self, file_path: Path) -> Dict[str, Any]:
+        """
+        Reads an audit trail JSON file from disk and decrypts its AES-256-GCM AEAD envelope
+        when encryption is active.
+        - Fails closed (raises EncryptionError) on missing key, wrong key, unknown kid,
+          tampered ciphertext, AAD mismatch (file moved across patient/cycle/call_id),
+          or plaintext legacy files when allow_plaintext_legacy_read is False.
+        - Never leaks plaintext medical content or key material in exception messages.
+        """
+        from app.security.encryption import (
+            ENVELOPE_MARKER_KEY,
+            EncryptionConfigurationError,
+            EncryptionFormatError,
+            is_encrypted_envelope,
+        )
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+
+        file_call = file_path.stem
+        file_cyc = file_path.parent.name
+        file_pat = file_path.parent.parent.name
+        ctx = self._build_audit_encryption_context(
+            patient_id=file_pat,
+            cycle_id=file_cyc,
+            call_id=file_call,
+        )
+        svc = self._get_encryption_service()
+        if svc is None:
+            if is_encrypted_envelope(raw_data) or (
+                isinstance(raw_data, Mapping) and ENVELOPE_MARKER_KEY in raw_data
+            ):
+                raise EncryptionConfigurationError(
+                    "Encrypted clinical audit record encountered while data encryption keys are not configured."
+                )
+            if not isinstance(raw_data, dict):
+                raise EncryptionFormatError("Clinical audit record is not a valid JSON object.")
+            return raw_data
+
+        decoded, _ = svc.decrypt_json_for_migration(
+            raw_data,
+            context=ctx,
+            allow_plaintext_legacy=bool(settings.allow_plaintext_legacy_read),
+        )
+        if not isinstance(decoded, dict):
+            raise EncryptionFormatError("Decrypted clinical audit record is not a valid JSON object.")
+        return decoded
 
     def validate_identifier(self, identifier: str, param_name: str = "identifier") -> str:
         """
@@ -215,6 +291,9 @@ class AuditTrailService:
         if not self.enabled:
             return Path("")
 
+        from app.security.encryption import EncryptionError
+
+        temp_path: Optional[Path] = None
         try:
             target_path = self._resolve_record_path(
                 patient_id=record.patient_id,
@@ -242,8 +321,19 @@ class AuditTrailService:
             if record.error_diagnostic_log:
                 record.error_diagnostic_log = redact_sensitive_text(record.error_diagnostic_log)
 
+            svc = self._get_encryption_service()
+            if svc is not None:
+                ctx = self._build_audit_encryption_context(
+                    patient_id=record.patient_id,
+                    cycle_id=record.cycle_id,
+                    call_id=record.call_id,
+                )
+                envelope = svc.encrypt_json(record.model_dump(), context=ctx)
+                payload_str = json.dumps(envelope, ensure_ascii=False, indent=2)
+            else:
+                payload_str = record.model_dump_json(indent=2)
+
             temp_path = target_dir / f"{target_path.name}.tmp.{uuid.uuid4().hex}"
-            payload_str = record.model_dump_json(indent=2)
 
             with open(temp_path, "w", encoding="utf-8") as f:
                 f.write(payload_str)
@@ -254,11 +344,21 @@ class AuditTrailService:
             logger.debug(f"Audit record written atomically to: {target_path}")
             return target_path
 
-        except FileExistsError:
+        except (FileExistsError, EncryptionError):
+            if temp_path is not None and temp_path.exists():
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             raise
         except Exception as exc:
-            error_msg = f"Failed to record clinical audit trail for call '{record.call_id}': {exc}"
-            logger.error(error_msg, exc_info=True)
+            if temp_path is not None and temp_path.exists():
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            error_msg = f"Failed to record clinical audit trail for call '{record.call_id}': {type(exc).__name__}"
+            logger.error(error_msg)
             if self.strict_test_mode:
                 raise AuditStorageError(error_msg) from exc
             return Path("")
@@ -294,9 +394,10 @@ class AuditTrailService:
                 raise AuditStorageError(f"Cannot link report: audit file for '{call_id}' not found.")
             return False
 
+        from app.security.encryption import EncryptionError
+
         try:
-            with open(record_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = self._read_and_decrypt_record_dict(record_path)
 
             data["report_id"] = clean_rep
             if privacy_level:
@@ -305,9 +406,11 @@ class AuditTrailService:
             updated_record = AuditRecord.model_validate(data)
             self.record_call(updated_record, overwrite=True)
             return True
+        except EncryptionError:
+            raise
         except Exception as exc:
-            error_msg = f"Failed to link report '{clean_rep}' to call '{clean_call}': {exc}"
-            logger.error(error_msg, exc_info=True)
+            error_msg = f"Failed to link report '{clean_rep}' to call '{clean_call}': {type(exc).__name__}"
+            logger.error(error_msg)
             if self.strict_test_mode:
                 raise AuditStorageError(error_msg) from exc
             return False
@@ -319,6 +422,8 @@ class AuditTrailService:
         cycle_id: Optional[str] = None,
     ) -> Optional[AuditRecord]:
         """Reads a specific audit record from storage."""
+        from app.security.encryption import EncryptionError
+
         clean_call = self.validate_identifier(call_id, "call_id")
 
         if patient_id and cycle_id:
@@ -326,10 +431,12 @@ class AuditTrailService:
             if not target_path.exists():
                 return None
             try:
-                with open(target_path, "r", encoding="utf-8") as f:
-                    return AuditRecord.model_validate(json.load(f))
+                data = self._read_and_decrypt_record_dict(target_path)
+                return AuditRecord.model_validate(data)
+            except EncryptionError:
+                raise
             except Exception as exc:
-                logger.error(f"Failed to read audit record from {target_path}: {exc}")
+                logger.error(f"Failed to read audit record from {target_path.name}: {type(exc).__name__}")
                 return None
 
         # Search across patient/cycle directories
@@ -339,10 +446,12 @@ class AuditTrailService:
 
         target_path = matches[0]
         try:
-            with open(target_path, "r", encoding="utf-8") as f:
-                return AuditRecord.model_validate(json.load(f))
+            data = self._read_and_decrypt_record_dict(target_path)
+            return AuditRecord.model_validate(data)
+        except EncryptionError:
+            raise
         except Exception as exc:
-            logger.error(f"Failed to read audit record from {target_path}: {exc}")
+            logger.error(f"Failed to read audit record from {target_path.name}: {type(exc).__name__}")
             return None
 
     def list_patients(self) -> List[str]:
@@ -378,6 +487,8 @@ class AuditTrailService:
         if not self.storage_dir.exists():
             return []
 
+        from app.security.encryption import EncryptionError
+
         search_pattern = "*/*/*.json"
         if patient_id and cycle_id:
             clean_pat = self.validate_identifier(patient_id, "patient_id")
@@ -392,8 +503,7 @@ class AuditTrailService:
             if file_path.name.endswith(".tmp") or ".tmp." in file_path.name:
                 continue
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                data = self._read_and_decrypt_record_dict(file_path)
 
                 if patient_id and data.get("patient_id") != patient_id:
                     continue
@@ -413,6 +523,8 @@ class AuditTrailService:
                         stage=data.get("stage", "general"),
                         model_role=data.get("model_role", "unknown"),
                         model_name=data.get("model_name", "unknown"),
+                        clinical_task=data.get("clinical_task"),
+                        thinking_level=data.get("thinking_level"),
                         status=data.get("status", "UNKNOWN"),
                         schema_name=data.get("schema_name"),
                         latency_ms=data.get("latency_ms", 0.0),
@@ -421,8 +533,10 @@ class AuditTrailService:
                         review_status=ClinicalReviewStatus.NOT_REVIEWED.value,
                     )
                 )
+            except EncryptionError:
+                raise
             except Exception as exc:
-                logger.warning(f"Skipping malformed audit file {file_path}: {exc}")
+                logger.warning(f"Skipping malformed audit file {file_path.name}: {type(exc).__name__}")
 
         # Sort chronologically by created_at_utc
         return sorted(summaries, key=lambda s: s.created_at_utc)

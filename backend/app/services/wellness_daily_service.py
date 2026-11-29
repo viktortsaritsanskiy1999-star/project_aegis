@@ -31,7 +31,13 @@ from app.schemas.wellness import (
     WellnessTriggerType,
 )
 from app.services.consilium_prompts import build_wellness_daily_analysis_prompt
-from app.services.gemini_gateway import GeminiGateway, GeminiGatewayError, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiGatewayError,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.audit_trail_service import audit_scope
 from app.services.weekly_consilium_service import (
     WeeklyConsiliumService,
@@ -236,31 +242,49 @@ class WellnessDailyService:
     ) -> datetime:
         """
         Computes the exact UTC timestamp of 12:00:00 in the user's local timezone
-        corresponding to (calendar_week, calendar_day).
-        Guaranteed to use the user's configured timezone, NOT server local time.
+        corresponding to the observation window of (calendar_week, calendar_day).
+        Invariants:
+        - Guaranteed to use the user's configured IANA timezone, NEVER server local time.
+        - Selects the earliest valid 12:00:00 local time strictly after the nominal window start
+          (`nominal_start < midday_utc <= window_end`).
+        - If the window starts at or after 12:00:00 local time, advances to the next calendar day's
+          12:00:00 local time (clamped to `window_end` if a 25-hour DST fall-back day shifts noon
+          past `window_end`), preventing premature immediate midday triggers at window open.
         """
-        window_start, _ = self.resolve_observation_window(
+        _, window_end = self.resolve_observation_window(
             cycle_id, calendar_week, calendar_day
         )
+        anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle_id)
+        if anchor_dt is None:
+            raise ValueError(
+                f"Cannot resolve midday fallback for cycle '{cycle_id}': "
+                "schedule anchor T0 has not been established."
+            )
+        offset_days = (calendar_week - 1) * 7 + (calendar_day - 1)
+        nominal_start = anchor_dt + timedelta(days=offset_days)
+
         tz_name = self.get_patient_timezone(cycle_id)
         user_tz = ZoneInfo(tz_name)
 
-        # Convert window start (or anchor-relative date) to user local time
-        # The nominal calendar date in user timezone for this observation day:
-        user_local_dt = window_start.astimezone(user_tz)
-        local_date = user_local_dt.date()
+        user_local_start = nominal_start.astimezone(user_tz)
+        local_date = user_local_start.date()
 
-        # Local midday (12:00:00) on that local date
-        local_midday = datetime(
-            local_date.year,
-            local_date.month,
-            local_date.day,
-            12,
-            0,
-            0,
-            tzinfo=user_tz,
-        )
-        return local_midday.astimezone(timezone.utc)
+        for day_offset in (0, 1, 2):
+            cand_date = local_date + timedelta(days=day_offset)
+            local_midday = datetime(
+                cand_date.year,
+                cand_date.month,
+                cand_date.day,
+                12,
+                0,
+                0,
+                tzinfo=user_tz,
+            )
+            cand_utc = local_midday.astimezone(timezone.utc)
+            if cand_utc > nominal_start:
+                return cand_utc if cand_utc <= window_end else window_end
+
+        return window_end
 
     # ==========================================================================
     # 3. TRIGGER EVALUATION: WAKE-UP VS MIDDAY FALLBACK
@@ -324,6 +348,13 @@ class WellnessDailyService:
         nominal_start, nominal_end = self.resolve_observation_window(
             cycle_id, calendar_week, calendar_day
         )
+        anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle_id)
+        offset_days = (calendar_week - 1) * 7 + (calendar_day - 1)
+        day_anchor_start = (
+            anchor_dt + timedelta(days=offset_days)
+            if anchor_dt is not None
+            else nominal_start
+        )
         prev_rep = self.get_previous_daily_wellness_report(
             cycle_id, calendar_week, calendar_day
         )
@@ -333,8 +364,8 @@ class WellnessDailyService:
         else:
             window_start = nominal_start
 
-        # Do not evaluate future windows
-        if effective_now < window_start:
+        # Do not evaluate future windows before the day's nominal anchor start
+        if effective_now < max(window_start, day_anchor_start):
             return None
 
         # 1. Check for confirmed wake-up in measurements collected so far
@@ -796,6 +827,15 @@ class WellnessDailyService:
 
         now_iso = effective_now.isoformat()
         report_id = f"rep_wellness_{clean_cycle}_w{calendar_week}_d{calendar_day}_{uuid.uuid4().hex[:8]}"
+        sprint_id = f"sprint_{clean_cycle}_w{calendar_week}"[:64]
+        if self.weekly_service.sprint_repo.get(sprint_id) is None:
+            self.weekly_service.sprint_repo.create(
+                sprint_id=sprint_id,
+                cycle_id=clean_cycle,
+                sprint_number=calendar_week,
+                status="active",
+                commit=commit,
+            )
 
         # 3. Absence of data -> Deterministic NO_DATA report (0 Gemini calls!)
         if not measurements and not mode2_episodes:
@@ -824,12 +864,15 @@ class WellnessDailyService:
                     f"Cannot save wellness daily report for inactive cycle '{clean_cycle}' (status='{cycle.status}')."
                 )
 
+            no_data_payload = no_data_report.model_dump()
+            no_data_payload["sprint_id"] = sprint_id
             self.report_repo.create_next_version(
                 cycle_id=clean_cycle,
+                sprint_id=sprint_id,
                 model="aegis-wellness-analyzer",
                 report_type=WELLNESS_DAILY_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
-                content=no_data_report.model_dump(),
+                content=no_data_payload,
                 report_id=report_id,
                 commit=commit,
             )
@@ -847,6 +890,7 @@ class WellnessDailyService:
         with audit_scope(
             patient_id=patient_id,
             cycle_id=clean_cycle,
+            sprint_id=sprint_id,
             stage="wellness_daily",
             input_context_summary={"calendar_week": calendar_week, "calendar_day": calendar_day},
         ):
@@ -855,6 +899,7 @@ class WellnessDailyService:
                 calendar_week=calendar_week,
                 calendar_day=calendar_day,
             )
+            wellness_call_id = getattr(self.gateway, "last_call_id", None)
 
         ready_report = WellnessDailyReport(
             report_id=report_id,
@@ -880,12 +925,21 @@ class WellnessDailyService:
                 f"Cannot save wellness daily report for inactive cycle '{clean_cycle}' (status='{cycle.status}')."
             )
 
+        ready_payload = ready_report.model_dump()
+        ready_payload["sprint_id"] = sprint_id
+        if wellness_call_id:
+            ready_payload["audit_call_id"] = wellness_call_id
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
-            model=self.gateway.flash_model,
+            sprint_id=sprint_id,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.WELLNESS_DAILY,
+            ),
             report_type=WELLNESS_DAILY_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
-            content=ready_report.model_dump(),
+            content=ready_payload,
             report_id=report_id,
             commit=commit,
         )
@@ -902,6 +956,22 @@ class WellnessDailyService:
         calendar_day: int,
         as_of: datetime,
     ) -> None:
+        """
+        Triggers Athena Daily Journal closure ONLY if the full 24-hour observation window
+        [nominal_start, nominal_end) relative to T0 has already completed (as_of >= nominal_end).
+        Never prematurely closes the clinical journal of the day upon an early wake-up or midday Wellness run.
+        """
+        _, nominal_end = self.resolve_observation_window(
+            cycle_id, calendar_week, calendar_day
+        )
+        eff_as_of = (
+            as_of.replace(tzinfo=timezone.utc)
+            if as_of.tzinfo is None
+            else as_of.astimezone(timezone.utc)
+        )
+        if eff_as_of < nominal_end:
+            return
+
         if self.journal_service is None:
             from app.services.athena_daily_journal_service import AthenaDailyJournalService
             self.journal_service = AthenaDailyJournalService(
@@ -914,7 +984,7 @@ class WellnessDailyService:
                 cycle_id=cycle_id,
                 calendar_week=calendar_week,
                 calendar_day=calendar_day,
-                as_of=as_of,
+                as_of=eff_as_of,
             )
         except Exception as j_err:
             logger.warning(

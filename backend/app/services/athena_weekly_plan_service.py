@@ -22,7 +22,13 @@ from app.schemas.chat import (
 )
 from app.schemas.privacy import PrivacyLevel
 from app.services.consilium_prompts import build_athena_weekly_plan_prompt
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole, GeminiValidationError
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    GeminiValidationError,
+    resolve_gateway_report_model,
+)
 
 logger = logging.getLogger("aegis.athena_weekly_plan")
 
@@ -93,26 +99,98 @@ class AthenaWeeklyPlanService:
                 continue
         return None
 
+    def _is_goal_deferred_or_asked_in_current_window(
+        self,
+        cycle_id: str,
+        goal_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> bool:
+        """
+        Checks whether `goal_id` was deferred or had a planned question asked/answered
+        within the current 24-hour observation window [window_start, window_end) relative to T0.
+        Ensures a DEFERRED goal cannot resume on the same observation day it was deferred.
+        """
+        clean_cycle = cycle_id.strip()
+        ref_dt = as_of or self._now_utc()
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        else:
+            ref_dt = ref_dt.astimezone(timezone.utc)
+
+        window_start, window_end, _, _ = self.resolve_daily_window(
+            clean_cycle, as_of=ref_dt
+        )
+
+        # 1. Check plan execution log for a DEFERRED transition in the current 24h window
+        for entry in self.list_plan_execution_logs(clean_cycle):
+            if entry.goal_id != goal_id:
+                continue
+            if entry.goal_status == AthenaGoalStatus.DEFERRED:
+                log_dt = self._parse_iso_utc(entry.timestamp_utc)
+                if log_dt is not None and window_start <= log_dt < window_end:
+                    return True
+
+        # 2. Check routine question records for questions asked/answered on goal_id in the current 24h window
+        rq_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
+        )
+        for rq in rq_reports:
+            c = rq.content or {}
+            if c.get("goal_id") != goal_id:
+                continue
+            asked_dt = self._parse_iso_utc(c.get("asked_at_utc"), rq.created_at)
+            if asked_dt is not None and window_start <= asked_dt < window_end:
+                return True
+            ans_dt = self._parse_iso_utc(c.get("answered_at_utc"))
+            if ans_dt is not None and window_start <= ans_dt < window_end:
+                return True
+
+        return False
+
     def get_current_active_goal(
-        self, cycle_id: str, week_number: Optional[int] = None
+        self,
+        cycle_id: str,
+        week_number: Optional[int] = None,
+        as_of: Optional[datetime] = None,
     ) -> Optional[AthenaGoalItem]:
         """
-        Retrieves the highest priority active observation goal from the current weekly plan.
-        Prioritizes lowest numerical priority rank (1 is highest priority).
+        Retrieves the highest priority eligible observation goal from the current weekly plan:
+        1. Prioritizes lowest numerical priority rank (1 is highest priority).
+        2. NEVER returns a COMPLETED, UNRESOLVED, or exhausted (questions_asked_count >= 2) goal.
+        3. Selects an ACTIVE goal with questions_asked_count < 2 first.
+        4. If no eligible ACTIVE goals remain, selects the highest-priority DEFERRED goal
+           with questions_asked_count < 2 ONLY if it was not deferred/asked in the current
+           24-hour observation window (preventing same-day resumption).
+        5. Returns None when no eligible goals are available.
         """
         plan = self.get_active_weekly_plan(cycle_id, week_number=week_number)
         if not plan or not plan.goals:
             return None
 
         active_goals = [
-            g for g in plan.goals if g.status == AthenaGoalStatus.ACTIVE
+            g
+            for g in plan.goals
+            if g.status == AthenaGoalStatus.ACTIVE and g.questions_asked_count < 2
         ]
-        if not active_goals:
-            # Fallback to any goal if all completed
-            return plan.goals[0] if plan.goals else None
+        if active_goals:
+            active_goals.sort(key=lambda g: g.priority)
+            return active_goals[0]
 
-        active_goals.sort(key=lambda g: g.priority)
-        return active_goals[0]
+        deferred_goals = [
+            g
+            for g in plan.goals
+            if g.status == AthenaGoalStatus.DEFERRED
+            and g.questions_asked_count < 2
+            and not self._is_goal_deferred_or_asked_in_current_window(
+                cycle_id, g.goal_id, as_of=as_of
+            )
+        ]
+        if deferred_goals:
+            deferred_goals.sort(key=lambda g: g.priority)
+            return deferred_goals[0]
+
+        return None
 
     def _gather_pro_strategy(self, cycle_id: str) -> tuple[str, Optional[str], Optional[int]]:
         """Resolves Chief Physician Pro strategy text and source report metadata."""
@@ -141,66 +219,292 @@ class AthenaWeeklyPlanService:
         return default_strat, None, None
 
     def _gather_known_facts(self, cycle_id: str) -> List[str]:
-        """Extracts established facts from preparatory anamnesis to prevent repeat questions."""
+        """
+        Extracts established facts from the latest preparatory Anamnesis M1 (AnamnesisModelOutput),
+        raw questionnaire fallback, active laboratory ledger, and conducted ECG context to prevent
+        redundant weekly plan goals.
+        Strictly preserves epistemic distinction between:
+        - confirmed objective findings (labs, ECG),
+        - patient-reported anamnesis facts (M1 user_view.summary, system_logic.<system>.data, raw answers),
+        - preliminary AI hypotheses (M1 internal_comment, raw_diagnostic_hypothesis — never framed as confirmed diagnoses).
+        Reads only the latest version of each report type so superseded/stale records are never duplicated.
+        """
+        from app.schemas.consilium import SYSTEM_KEYS, SYSTEM_TITLES
+        from app.services.ecg_context_service import assemble_consilium_ecg_context
+        from app.services.lab_context_service import assemble_consilium_laboratory_context
+
         facts: List[str] = []
-        reports = self.report_repo.list_server_only(cycle_id=cycle_id)
 
-        # Check preparatory_anamnesis_m1
-        for r in reports:
-            if r.report_type == PREPARATORY_ANAMNESIS_REPORT_TYPE:
-                content = r.content or {}
-                extracted = content.get("extracted_facts") or []
-                if isinstance(extracted, list):
-                    facts.extend(str(f).strip() for f in extracted if str(f).strip())
-                summary = content.get("summary")
-                if summary:
-                    facts.append(f"Анамнез: {summary}")
-                lifestyle = content.get("lifestyle") or {}
-                if isinstance(lifestyle, dict):
-                    for k, v in lifestyle.items():
-                        if v:
-                            facts.append(f"{k}: {v}")
-                allergies = content.get("allergies")
-                if allergies:
-                    facts.append(f"Аллергии: {allergies}")
-                complaints = content.get("complaints")
-                if isinstance(complaints, list):
-                    facts.extend(f"Жалоба: {c}" for c in complaints if c)
+        # 1. Latest preparatory_anamnesis_m1 (authoritative AnamnesisModelOutput + legacy fallback keys)
+        m1_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+        )
+        if m1_reports:
+            content = m1_reports[0].content or {}
 
-        # Check raw_user_anamnesis
-        for r in reports:
-            if r.report_type == RAW_USER_ANAMNESIS_REPORT_TYPE:
-                content = r.content or {}
-                answers = content.get("answers") or {}
+            # 1a. Authoritative AnamnesisModelOutput: user_view.summary
+            user_view = content.get("user_view")
+            if isinstance(user_view, dict):
+                uv_summary = user_view.get("summary")
+                if isinstance(uv_summary, str) and uv_summary.strip():
+                    facts.append(f"Сводка анамнеза (M1): {uv_summary.strip()}")
+
+            # 1b. Authoritative AnamnesisModelOutput: system_logic.<system>.data & internal_comment
+            system_logic = content.get("system_logic")
+            if isinstance(system_logic, dict):
+                ordered_sys_keys = list(SYSTEM_KEYS) + [
+                    k for k in sorted(system_logic.keys()) if k not in SYSTEM_KEYS
+                ]
+                for sys_key in ordered_sys_keys:
+                    organ_entry = system_logic.get(sys_key)
+                    if not isinstance(organ_entry, dict):
+                        continue
+                    sys_title = SYSTEM_TITLES.get(sys_key, sys_key)
+                    data_val = organ_entry.get("data")
+                    if isinstance(data_val, str) and data_val.strip():
+                        facts.append(f"Анамнез [{sys_title} ({sys_key})]: {data_val.strip()}")
+                    comment_val = organ_entry.get("internal_comment")
+                    if isinstance(comment_val, str) and comment_val.strip():
+                        facts.append(
+                            f"Предварительный комментарий-гипотеза M1 [{sys_key}] (не подтверждённый диагноз): "
+                            f"{comment_val.strip()}"
+                        )
+
+            # 1c. Authoritative AnamnesisModelOutput: training_sandbox.raw_diagnostic_hypothesis
+            training_sandbox = content.get("training_sandbox")
+            if isinstance(training_sandbox, dict):
+                raw_hyp = training_sandbox.get("raw_diagnostic_hypothesis")
+                if isinstance(raw_hyp, str) and raw_hyp.strip():
+                    facts.append(
+                        "Предварительная рабочая гипотеза M1 (НЕ подтверждённый диагноз, требует проверки): "
+                        f"{raw_hyp.strip()}"
+                    )
+
+            # 1d. Legacy / partial M1 fallback keys
+            extracted = content.get("extracted_facts") or []
+            if isinstance(extracted, list):
+                facts.extend(str(f).strip() for f in extracted if str(f).strip())
+            summary = content.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                facts.append(f"Анамнез: {summary.strip()}")
+            lifestyle = content.get("lifestyle") or {}
+            if isinstance(lifestyle, dict):
+                for k, v in lifestyle.items():
+                    if v:
+                        facts.append(f"{k}: {v}")
+            allergies = content.get("allergies")
+            if allergies:
+                facts.append(f"Аллергии: {allergies}")
+            complaints = content.get("complaints")
+            if isinstance(complaints, list):
+                facts.extend(f"Жалоба: {c}" for c in complaints if c)
+
+        # 2. Latest raw_user_anamnesis (patient self-reported questionnaire answers)
+        raw_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+        )
+        if raw_reports:
+            content = raw_reports[0].content or {}
+            answers = content.get("answers") or {}
+            if isinstance(answers, dict):
                 if answers.get("age"):
                     facts.append(f"Возраст: {answers.get('age')}")
                 if answers.get("gender"):
                     facts.append(f"Пол: {answers.get('gender')}")
-                if answers.get("chronic_diseases") and str(answers.get("chronic_diseases")).lower() != "none":
+                if answers.get("height") and answers.get("weight"):
+                    facts.append(
+                        f"Антропометрия (со слов пациента): рост {answers.get('height')} см, вес {answers.get('weight')} кг"
+                    )
+                if answers.get("chronic_diseases") and str(answers.get("chronic_diseases")).strip().lower() not in (
+                    "none",
+                    "no",
+                    "нет",
+                ):
                     facts.append(f"Указанные хронические особенности: {answers.get('chronic_diseases')}")
-                if answers.get("medications") and str(answers.get("medications")).lower() != "none":
+                if answers.get("medications") and str(answers.get("medications")).strip().lower() not in (
+                    "none",
+                    "no",
+                    "нет",
+                ):
                     facts.append(f"Принимаемые препараты: {answers.get('medications')}")
+                if answers.get("nicotine_status"):
+                    facts.append(f"Статус курения/никотина (со слов пациента): {answers.get('nicotine_status')}")
+                if answers.get("alcohol_status"):
+                    facts.append(f"Употребление алкоголя (со слов пациента): {answers.get('alcohol_status')}")
+                if answers.get("sleep_quality"):
+                    facts.append(f"Качество сна (со слов пациента): {answers.get('sleep_quality')}")
+                if answers.get("diet_types"):
+                    facts.append(f"Питание (со слов пациента): {answers.get('diet_types')}")
+                if answers.get("work_type"):
+                    facts.append(f"Характер работы (со слов пациента): {answers.get('work_type')}")
+                if answers.get("sport_level"):
+                    facts.append(f"Физическая активность (со слов пациента): {answers.get('sport_level')}")
+
+        # 3. Active Laboratory Results from authoritative ledger (or OCR fallback), excluding superseded entries
+        try:
+            lab_ctx = assemble_consilium_laboratory_context(self.db, cycle_id)
+            if lab_ctx.shared_labs_table:
+                for marker_key in sorted(lab_ctx.shared_labs_table.keys()):
+                    marker = lab_ctx.shared_labs_table[marker_key]
+                    if isinstance(marker, dict):
+                        disp = marker.get("display_name") or marker_key
+                        val = marker.get("value")
+                        unit = marker.get("unit") or ""
+                        ref = marker.get("reference_range")
+                        ref_str = ""
+                        if isinstance(ref, dict):
+                            ref_text = ref.get("text") or (
+                                f"{ref.get('low')}-{ref.get('high')}"
+                                if ref.get("low") is not None or ref.get("high") is not None
+                                else ""
+                            )
+                            if ref_text:
+                                ref_str = f" [ норма: {ref_text} ]"
+                        date_str = f" (дата: {marker.get('sample_date')})" if marker.get("sample_date") else ""
+                        facts.append(
+                            f"Лаборатория (объективный анализ): {disp} = {val} {unit}{ref_str}{date_str}".strip()
+                        )
+                    elif marker is not None:
+                        facts.append(f"Лаборатория (объективный анализ): {marker_key} = {marker}")
+        except Exception as exc:
+            logger.warning(f"Failed to load laboratory context for weekly plan in cycle {cycle_id}: {exc}")
+
+        # 4. Authoritative ECG Examination context (if conducted)
+        try:
+            ecg_ctx = assemble_consilium_ecg_context(self.db, cycle_id)
+            if ecg_ctx.is_conducted and ecg_ctx.ecg_summary:
+                ecg_details: List[str] = [ecg_ctx.ecg_summary.strip()]
+                if ecg_ctx.heart_rate_bpm is not None:
+                    ecg_details.append(f"ЧСС {ecg_ctx.heart_rate_bpm} bpm")
+                if ecg_ctx.rhythm_type:
+                    ecg_details.append(f"ритм: {ecg_ctx.rhythm_type}")
+                if ecg_ctx.record_date:
+                    ecg_details.append(f"дата: {ecg_ctx.record_date}")
+                facts.append(f"ЭКГ (объективное исследование): {'; '.join(ecg_details)}")
+        except Exception as exc:
+            logger.warning(f"Failed to load ECG context for weekly plan in cycle {cycle_id}: {exc}")
 
         return list(dict.fromkeys(facts))  # Unique preserved order
 
     def _gather_objective_measurements(self, cycle_id: str) -> str:
-        """Summarizes known baseline measurements."""
-        measurements = (
-            self.db.query(HealthMeasurement)
-            .filter(HealthMeasurement.cycle_id == cycle_id)
-            .all()
-        )
-        if not measurements:
-            return "Объективные измерения пока отсутствуют."
+        """
+        Summarizes known real baseline measurements (strictly excluding simulated data:
+        HealthMeasurement.is_simulated == False) alongside available laboratory and ECG findings.
+        """
+        from app.services.ecg_context_service import assemble_consilium_ecg_context
+        from app.services.lab_context_service import assemble_consilium_laboratory_context
 
-        pulses = [m.pulse for m in measurements if m.pulse is not None]
-        bps = [f"{m.systolic}/{m.diastolic}" for m in measurements if m.systolic and m.diastolic]
+        measurements = [
+            m
+            for m in (
+                self.db.query(HealthMeasurement)
+                .filter(
+                    HealthMeasurement.cycle_id == cycle_id,
+                    HealthMeasurement.is_simulated == False,  # noqa: E712
+                )
+                .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
+                .all()
+            )
+            if not m.is_simulated and m.source not in ("test_chip", "simulated")
+        ]
+
         parts: List[str] = []
-        if pulses:
-            parts.append(f"Зафиксированный пульс: min {min(pulses)}, max {max(pulses)} bpm")
-        if bps:
-            parts.append(f"Последние замеры АД: {', '.join(bps[-3:])}")
-        return "; ".join(parts) if parts else "Базовые измерения в норме."
+        if measurements:
+            pulses = [m.pulse for m in measurements if m.pulse is not None]
+            bps = [f"{m.systolic}/{m.diastolic}" for m in measurements if m.systolic and m.diastolic]
+            spo2s = [m.spo2 for m in measurements if m.spo2 is not None]
+            if pulses:
+                parts.append(f"Зафиксированный пульс: min {min(pulses)}, max {max(pulses)} bpm")
+            if bps:
+                parts.append(f"Последние замеры АД: {', '.join(bps[-3:])}")
+            if spo2s:
+                parts.append(f"Сатурация SpO2: {spo2s[-1]}%")
+            if not parts:
+                parts.append("Базовые измерения в норме.")
+
+        try:
+            lab_ctx = assemble_consilium_laboratory_context(self.db, cycle_id)
+            if lab_ctx.shared_labs_table:
+                lab_items: List[str] = []
+                for mk in sorted(lab_ctx.shared_labs_table.keys()):
+                    mv = lab_ctx.shared_labs_table[mk]
+                    if isinstance(mv, dict):
+                        disp = mv.get("display_name") or mk
+                        val = mv.get("value")
+                        unit = mv.get("unit") or ""
+                        lab_items.append(f"{disp}: {val} {unit}".strip())
+                    elif mv is not None:
+                        lab_items.append(f"{mk}: {mv}")
+                if lab_items:
+                    parts.append(f"Лабораторные маркеры: {', '.join(lab_items)}")
+        except Exception:
+            pass
+
+        try:
+            ecg_ctx = assemble_consilium_ecg_context(self.db, cycle_id)
+            if ecg_ctx.is_conducted and ecg_ctx.ecg_summary:
+                parts.append(f"ЭКГ: {ecg_ctx.ecg_summary.strip()}")
+        except Exception:
+            pass
+
+        if not parts:
+            return "Объективные измерения пока отсутствуют."
+        return "; ".join(parts)
+
+    def _gather_identified_gaps(self, cycle_id: str, measurements_summary: str) -> List[str]:
+        """Collects explicit data gaps from missing vitals, M1 data_gap_analysis, labs, and ECG."""
+        from app.services.ecg_context_service import assemble_consilium_ecg_context
+        from app.services.lab_context_service import assemble_consilium_laboratory_context
+
+        gaps: List[str] = []
+        has_real_vitals = any(
+            not m.is_simulated and m.source not in ("test_chip", "simulated")
+            for m in (
+                self.db.query(HealthMeasurement)
+                .filter(
+                    HealthMeasurement.cycle_id == cycle_id,
+                    HealthMeasurement.is_simulated == False,  # noqa: E712
+                )
+                .all()
+            )
+        )
+        if not has_real_vitals or not measurements_summary or "отсутствуют" in measurements_summary:
+            gaps.append("Нет исходных данных пульса в покое и динамики АД")
+
+        m1_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+        )
+        raw_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+        )
+        if m1_reports:
+            ts = (m1_reports[0].content or {}).get("training_sandbox")
+            if isinstance(ts, dict):
+                gap_analysis = ts.get("data_gap_analysis")
+                if isinstance(gap_analysis, str) and gap_analysis.strip():
+                    gaps.append(f"Дефицит данных по оценке M1: {gap_analysis.strip()}")
+        elif not raw_reports:
+            gaps.append("Анамнез пациента (M1 и анкета) не заполнен")
+
+        try:
+            lab_ctx = assemble_consilium_laboratory_context(self.db, cycle_id)
+            if not lab_ctx.shared_labs_table:
+                gaps.append("Лабораторные анализы в текущем цикле не загружены")
+        except Exception:
+            pass
+
+        try:
+            ecg_ctx = assemble_consilium_ecg_context(self.db, cycle_id)
+            if not ecg_ctx.is_conducted:
+                gaps.append("ЭКГ в текущем цикле не проводилась")
+        except Exception:
+            pass
+
+        return list(dict.fromkeys(gaps))
 
     async def create_or_get_weekly_plan(
         self, cycle_id: str, week_number: int = 1
@@ -218,9 +522,7 @@ class AthenaWeeklyPlanService:
         strategy_text, rep_id, rep_ver = self._gather_pro_strategy(clean_cycle)
         known_facts = self._gather_known_facts(clean_cycle)
         measurements_summary = self._gather_objective_measurements(clean_cycle)
-        identified_gaps: List[str] = []
-        if not measurements_summary or "отсутствуют" in measurements_summary:
-            identified_gaps.append("Нет исходных данных пульса в покое и динамики АД")
+        identified_gaps = self._gather_identified_gaps(clean_cycle, measurements_summary)
 
         prev_goals_summary = None
         if week_number > 1:
@@ -228,7 +530,14 @@ class AthenaWeeklyPlanService:
             if prev_plan and prev_plan.goals:
                 summary_lines = []
                 for g in prev_plan.goals:
-                    status_desc = "Завершена" if g.status == "completed" else "В процессе / Не завершена"
+                    if g.status in (AthenaGoalStatus.COMPLETED, "completed"):
+                        status_desc = "Завершена (completed)"
+                    elif g.status in (AthenaGoalStatus.UNRESOLVED, "unresolved"):
+                        status_desc = "Не закрыта / лимит 2 вопросов исчерпан (unresolved)"
+                    elif g.status in (AthenaGoalStatus.DEFERRED, "deferred"):
+                        status_desc = "Отложена (deferred)"
+                    else:
+                        status_desc = "В процессе (active)"
                     clar_count = getattr(g, "clarifications_asked_count", 0)
                     clar_info = f", уточнений {clar_count}" if clar_count else ""
                     summary_lines.append(
@@ -279,10 +588,15 @@ class AthenaWeeklyPlanService:
         # Persist safely under SERVER_ONLY
         cand_sprint = f"sprint_{clean_cycle}_w{week_number}"
         eff_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
+        plan_model_id = resolve_gateway_report_model(
+            self.gateway,
+            GeminiModelRole.FLASH,
+            GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+        )
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
             sprint_id=eff_sprint_id,
-            model=self.gateway.flash_model,
+            model=plan_model_id,
             report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=normalized_plan.model_dump(),
@@ -294,7 +608,12 @@ class AthenaWeeklyPlanService:
     def record_goal_question_asked(
         self, cycle_id: str, goal_id: str, commit: bool = True
     ) -> Optional[AthenaGoalItem]:
-        """Increments question counter for the specified goal in the active plan."""
+        """
+        Increments question counter for the specified goal in the active plan.
+        Enforces the hard maximum of 2 planned questions per goal across the weekly program.
+        When a previously DEFERRED goal (< 2 questions) is resumed on a new day, restores its
+        status to ACTIVE while awaiting the patient's answer.
+        """
         clean_cycle = cycle_id.strip()
         reports = self.report_repo.list_server_only(
             cycle_id=clean_cycle,
@@ -314,9 +633,18 @@ class AthenaWeeklyPlanService:
         updated_goals: List[AthenaGoalItem] = []
         for g in plan.goals:
             if g.goal_id == goal_id:
-                updated_g = g.model_copy(update={"questions_asked_count": g.questions_asked_count + 1})
-                matched_goal = updated_g
-                updated_goals.append(updated_g)
+                if g.status in (AthenaGoalStatus.COMPLETED, AthenaGoalStatus.UNRESOLVED) or g.questions_asked_count >= 2:
+                    matched_goal = g
+                    updated_goals.append(g)
+                else:
+                    updates: Dict[str, Any] = {
+                        "questions_asked_count": g.questions_asked_count + 1,
+                    }
+                    if g.status == AthenaGoalStatus.DEFERRED:
+                        updates["status"] = AthenaGoalStatus.ACTIVE
+                    updated_g = g.model_copy(update=updates)
+                    matched_goal = updated_g
+                    updated_goals.append(updated_g)
             else:
                 updated_goals.append(g)
 
@@ -326,7 +654,11 @@ class AthenaWeeklyPlanService:
         updated_plan = plan.model_copy(update={"goals": updated_goals})
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            ),
             report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated_plan.model_dump(),
@@ -377,7 +709,11 @@ class AthenaWeeklyPlanService:
         updated_plan = plan.model_copy(update={"goals": updated_goals})
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            ),
             report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated_plan.model_dump(),
@@ -390,31 +726,52 @@ class AthenaWeeklyPlanService:
         cycle_id: str,
         current_goal_id: Optional[str] = None,
         week_number: Optional[int] = None,
+        as_of: Optional[datetime] = None,
     ) -> Optional[AthenaGoalItem]:
         """
-        Retrieves the next active observation goal (status == ACTIVE)
-        excluding current_goal_id, prioritized by lowest numerical rank.
+        Retrieves the next eligible observation goal excluding current_goal_id,
+        prioritized by lowest numerical rank:
+        - Never returns COMPLETED, UNRESOLVED, or exhausted (questions_asked_count >= 2) goals.
+        - Selects ACTIVE goals (< 2 questions) first, then DEFERRED goals (< 2 questions)
+          that were not deferred/asked in the current 24h observation window.
         """
         plan = self.get_active_weekly_plan(cycle_id, week_number=week_number)
         if not plan or not plan.goals:
             return None
 
         active_goals = [
-            g for g in plan.goals
-            if g.status == AthenaGoalStatus.ACTIVE and (current_goal_id is None or g.goal_id != current_goal_id)
+            g
+            for g in plan.goals
+            if g.status == AthenaGoalStatus.ACTIVE
+            and g.questions_asked_count < 2
+            and (current_goal_id is None or g.goal_id != current_goal_id)
         ]
-        if not active_goals:
-            return None
+        if active_goals:
+            active_goals.sort(key=lambda g: g.priority)
+            return active_goals[0]
 
-        active_goals.sort(key=lambda g: g.priority)
-        return active_goals[0]
+        deferred_goals = [
+            g
+            for g in plan.goals
+            if g.status == AthenaGoalStatus.DEFERRED
+            and g.questions_asked_count < 2
+            and (current_goal_id is None or g.goal_id != current_goal_id)
+            and not self._is_goal_deferred_or_asked_in_current_window(
+                cycle_id, g.goal_id, as_of=as_of
+            )
+        ]
+        if deferred_goals:
+            deferred_goals.sort(key=lambda g: g.priority)
+            return deferred_goals[0]
+
+        return None
 
     def are_all_goals_completed(
         self, cycle_id: str, week_number: Optional[int] = None
     ) -> bool:
         """
-        Returns True if all goals in the active weekly plan are either COMPLETED or UNRESOLVED
-        (i.e. no ACTIVE or DEFERRED goals remaining).
+        Returns True if all goals in the active weekly plan are terminal
+        (COMPLETED, UNRESOLVED, or have reached the maximum 2 planned questions).
         """
         plan = self.get_active_weekly_plan(cycle_id, week_number=week_number)
         if not plan or not plan.goals:
@@ -422,6 +779,7 @@ class AthenaWeeklyPlanService:
 
         return all(
             g.status in (AthenaGoalStatus.COMPLETED, AthenaGoalStatus.UNRESOLVED)
+            or g.questions_asked_count >= 2
             for g in plan.goals
         )
 
@@ -687,6 +1045,11 @@ class AthenaWeeklyPlanService:
         next_action: str,
         sprint_number: int = 1,
         sprint_day: int = 1,
+        question_id: Optional[str] = None,
+        user_message_id: Optional[str] = None,
+        curator_message_id: Optional[str] = None,
+        clinical_log_report_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
         as_of: Optional[datetime] = None,
         commit: bool = True,
     ) -> AthenaPlanExecutionLogEntry:
@@ -699,6 +1062,9 @@ class AthenaWeeklyPlanService:
         now_dt = as_of or self._now_utc()
         now_iso = now_dt.isoformat()
         log_id = f"log_exec_{clean_cycle}_s{sprint_number}_d{sprint_day}_{uuid.uuid4().hex[:8]}"
+        resolved_chat_id = chat_id or f"chat_{clean_cycle}_w{sprint_number}"
+        cand_sprint = f"sprint_{clean_cycle}_w{sprint_number}"[:64]
+        eff_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
 
         entry = AthenaPlanExecutionLogEntry(
             log_id=log_id,
@@ -713,11 +1079,21 @@ class AthenaWeeklyPlanService:
             unresolved_points=list(unresolved_points or []),
             next_action=next_action,
             timestamp_utc=now_iso,
+            question_id=question_id,
+            user_message_id=user_message_id,
+            curator_message_id=curator_message_id,
+            clinical_log_report_id=clinical_log_report_id,
+            chat_id=resolved_chat_id,
         )
 
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
-            model=self.gateway.flash_model,
+            sprint_id=eff_sprint_id,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            ),
             report_type=ATHENA_PLAN_EXECUTION_LOG_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=entry.model_dump(),
@@ -755,7 +1131,25 @@ class AthenaWeeklyPlanService:
     def defer_goal(
         self, cycle_id: str, goal_id: str, reason: Optional[str] = None, commit: bool = True
     ) -> Optional[AthenaGoalItem]:
-        """Postpones goal to next day (DEFERRED)."""
+        """
+        Postpones goal to next day (DEFERRED) ONLY if it can still legally receive a question
+        (questions_asked_count < 2). If 2 questions have already been asked on this goal,
+        transitions it to UNRESOLVED instead of DEFERRED.
+        """
+        plan = self.get_active_weekly_plan(cycle_id)
+        if plan and plan.goals:
+            target = next((g for g in plan.goals if g.goal_id == goal_id), None)
+            if target is not None and target.questions_asked_count >= 2:
+                return self.update_goal_status(
+                    cycle_id=cycle_id,
+                    goal_id=goal_id,
+                    status=AthenaGoalStatus.UNRESOLVED,
+                    progress_notes=(
+                        reason
+                        or "Maximum clarification attempts (2 questions per goal) reached without meeting sufficiency criteria."
+                    ),
+                    commit=commit,
+                )
         return self.update_goal_status(
             cycle_id=cycle_id,
             goal_id=goal_id,
@@ -803,7 +1197,11 @@ class AthenaWeeklyPlanService:
 
         self.report_repo.create_next_version(
             cycle_id=clean_cycle,
-            model=self.gateway.flash_model,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            ),
             report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=updated_plan.model_dump(),

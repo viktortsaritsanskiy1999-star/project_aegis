@@ -651,7 +651,7 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
             flash_lite_count = sum(1 for c in primary_consilium_calls if "flash-lite" in c["url_path"])
             flash_count = sum(
                 1 for c in primary_consilium_calls
-                if "flash" in c["url_path"] and "flash-lite" not in c["url_path"]
+                if "gemini-4-neon" in c["url_path"] and "flash-lite" not in c["url_path"]
             )
             pro_count = sum(1 for c in primary_consilium_calls if "pro" in c["url_path"] or "argon" in c["url_path"])
             assert flash_lite_count == 8, f"Expected 8 Flash-Lite calls, got {flash_lite_count}"
@@ -746,9 +746,9 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 well_svc = WellnessDailyService(db=session, now_provider=clock.now)
                 rep1 = well_svc.get_daily_wellness_report(cycle_id, 1, 1)
                 assert rep1 is not None and rep1.status == WellnessStatus.READY
+                # Under C5.4-B2.1, Day 1 Daily Journal remains open until T0 + 24h
                 jour_svc = AthenaDailyJournalService(db=session, now_provider=clock.now)
-                j1 = jour_svc.get_daily_journal(cycle_id, 1, 1)
-                assert j1 is not None and j1.athena_clinical_assessment.is_available is True
+                assert jour_svc.get_daily_journal(cycle_id, 1, 1) is None
 
             # --- DAY 2 (Observation Day 2: [T0 + 24h, T0 + 48h)) ---
             # Morning wake-up at T0 + 25h (09:00 UTC)
@@ -784,6 +784,9 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 well_svc = WellnessDailyService(db=session, now_provider=clock.now)
                 rep2 = well_svc.get_daily_wellness_report(cycle_id, 1, 2)
                 assert rep2 is not None and rep2.status == WellnessStatus.READY
+                jour_svc = AthenaDailyJournalService(db=session, now_provider=clock.now)
+                j1 = jour_svc.get_daily_journal(cycle_id, 1, 1)
+                assert j1 is not None and j1.athena_clinical_assessment.is_available is True
 
             # --- DAY 3 (Observation Day 3: [T0 + 48h, T0 + 72h)) ---
             # Morning wake-up at T0 + 49h (09:00 UTC)
@@ -821,12 +824,18 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 assert rep3 is not None and rep3.status == WellnessStatus.READY
 
             # --- DAY 4 (Observation Day 4: [T0 + 72h, T0 + 96h)) — SIMULATION OF DAY WITHOUT MEASUREMENTS ---
+            # First close Day 3's completed 24h journal at T0 + 72h 1m so Day 4's 0-call counter is isolated
+            clock.set(t0_dt + timedelta(hours=72, minutes=1))
+            await _drain_worker(worker)
+
             # Zero vitals uploaded for Day 4!
-            # Advance past Day 4 midday fallback (T0 + 77h = 13:00 UTC)
+            # Advance past Day 4 midday fallback (T0 + 77h = 13:00 UTC) and then Day 4 24h window end (T0 + 96h 1m)
             clock.set(t0_dt + timedelta(hours=77))
             calls_before_day4 = len(recorded_gemini_calls)
 
-            # Worker processes Day 4 without vitals (Wellness -> NO_DATA, then Daily Journal closed)
+            # Worker processes Day 4 without vitals (Wellness -> NO_DATA at midday, then Daily Journal closed at T0 + 96h 1m)
+            await _drain_worker(worker)
+            clock.set(t0_dt + timedelta(hours=96, minutes=1))
             await _drain_worker(worker)
 
             # INVARIANT: Day 4 Wellness transitions to NO_DATA with STRICTLY 0 Gemini calls!
@@ -979,11 +988,11 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 daily_q_count = plan_svc.get_daily_planned_questions_count(cycle_id, as_of=clock.now())
                 assert daily_q_count <= 3
 
-            # Advance past Day 5 midday (T0 + 101h = 13:00 UTC) and run worker for Day 5 Wellness & Journal
+            # Advance past Day 5 midday (T0 + 101h = 13:00 UTC) and run worker for Day 5 Wellness
             clock.set(t0_dt + timedelta(hours=101))
             await _drain_worker(worker)
 
-            # INVARIANT: Mode 2 episode recorded EXACTLY ONCE in Wellness and Daily Journal
+            # INVARIANT: Mode 2 episode recorded EXACTLY ONCE in Wellness, and Daily Journal remains open until T0 + 120h
             with TestSessionFactory() as session:
                 well_svc = WellnessDailyService(db=session, now_provider=clock.now)
                 rep5 = well_svc.get_daily_wellness_report(cycle_id, 1, 5)
@@ -992,10 +1001,7 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 assert rep5.factual_summary.mode2_episodes[0].episode_id == mode2_ep_id
 
                 jour_svc = AthenaDailyJournalService(db=session, now_provider=clock.now)
-                j5 = jour_svc.get_daily_journal(cycle_id, 1, 5)
-                assert j5 is not None
-                assert len(j5.wellness_evidence.mode2_episodes) == 1
-                assert j5.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep_id
+                assert jour_svc.get_daily_journal(cycle_id, 1, 5) is None
 
             # --- DAY 6 (Observation Day 6: [T0 + 120h, T0 + 144h)) ---
             # Morning wake-up at T0 + 121h (09:00 UTC)
@@ -1023,7 +1029,7 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                     ],
                 },
             )
-            # Advance past Day 6 midday (T0 + 125h = 13:00 UTC) & run worker
+            # Advance past Day 6 midday (T0 + 125h = 13:00 UTC) & run worker (closes Day 5 24h journal + Day 6 Wellness)
             clock.set(t0_dt + timedelta(hours=125))
             await _drain_worker(worker)
 
@@ -1031,6 +1037,11 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
                 well_svc = WellnessDailyService(db=session, now_provider=clock.now)
                 rep6 = well_svc.get_daily_wellness_report(cycle_id, 1, 6)
                 assert rep6 is not None and rep6.status == WellnessStatus.READY
+                jour_svc = AthenaDailyJournalService(db=session, now_provider=clock.now)
+                j5 = jour_svc.get_daily_journal(cycle_id, 1, 5)
+                assert j5 is not None
+                assert len(j5.wellness_evidence.mode2_episodes) == 1
+                assert j5.wellness_evidence.mode2_episodes[0].episode_id == mode2_ep_id
 
             # ------------------------------------------------------------------
             # DAY 7: T0 + 168 HOURS — AUTOMATIC WEEKLY CONSILIUM

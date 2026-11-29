@@ -28,7 +28,12 @@ from app.schemas.mode2 import (
     Mode2WorkoutContext,
 )
 from app.services.athena_chat_service import AthenaChatService
-from app.services.gemini_gateway import GeminiGateway
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 
 ATHENA_MODE2_EPISODE_REPORT_TYPE = "athena_mode2_episode"
 MODE2_VITALS_IN_FLIGHT_LOCK_REPORT_TYPE = "mode2_vitals_in_flight_lock"
@@ -883,13 +888,81 @@ class Mode2VitalsMonitoringService:
         """
         Persists or updates the Mode 2 episode record in model_reports (SERVER_ONLY).
         Uses create_next_version to maintain versioned auditability.
+        Populates deterministic emergency_chat_id, calendar_week, calendar_day,
+        touched_weeks (for boundary-crossing episodes), sprint_id, and registers/updates
+        the emergency chat thread lifecycle.
         If `lease_owner_id` is supplied, verifies lease ownership fencing before committing.
         """
         if lease_owner_id is not None:
             self._verify_cross_process_lease_owned(episode.cycle_id, lease_owner_id)
+
+        if not episode.emergency_chat_id:
+            episode.emergency_chat_id = f"chat_{episode.cycle_id}_emg_{episode.episode_id}"[:128]
+
+        start_dt = self._parse_iso_utc(episode.started_at_utc) or self._now_utc()
+        end_dt = self._parse_iso_utc(episode.closed_at_utc) if episode.closed_at_utc else None
+        if end_dt is None and episode.telemetry_samples:
+            end_dt = self._parse_iso_utc(episode.telemetry_samples[-1].timestamp_utc)
+        if end_dt is None:
+            end_dt = self._now_utc()
+
+        weekly_svc = self.athena_chat_service.weekly_service
+        start_week, start_day, _ = weekly_svc.get_authoritative_calendar_schedule(
+            episode.cycle_id, as_of=start_dt
+        )
+        end_week, _, _ = weekly_svc.get_authoritative_calendar_schedule(
+            episode.cycle_id, as_of=end_dt
+        )
+        eff_start_week = int(episode.calendar_week or start_week or 1)
+        eff_start_day = int(episode.calendar_day or start_day or 1)
+        eff_end_week = int(end_week or eff_start_week)
+        if eff_end_week < eff_start_week:
+            eff_end_week = eff_start_week
+
+        episode.calendar_week = eff_start_week
+        episode.calendar_day = max(1, min(7, eff_start_day))
+        touched = sorted(
+            list(
+                set(episode.touched_weeks or [])
+                | set(range(eff_start_week, eff_end_week + 1))
+            )
+        )
+        episode.touched_weeks = touched
+
+        sprint_id = weekly_svc._resolve_or_create_sprint_id(
+            episode.cycle_id,
+            f"sprint_{episode.cycle_id}_w{eff_start_week}"[:64],
+            as_of=start_dt,
+            commit=False,
+        )
+        valid_session_id: Optional[str] = None
+        if episode.session_id and self.workout_repo.get(episode.session_id) is not None:
+            valid_session_id = episode.session_id
+
+        # Register / sync server-side Emergency Chat thread contract
+        try:
+            weekly_svc.ensure_emergency_chat_thread(
+                cycle_id=episode.cycle_id,
+                episode_id=episode.episode_id,
+                patient_id=episode.patient_id,
+                week_number=eff_start_week,
+                created_at_utc=episode.started_at_utc,
+                archive=(episode.status == Mode2EpisodeStatus.CLOSED),
+                archived_at_utc=episode.closed_at_utc,
+                commit=False,
+            )
+        except Exception:
+            pass
+
         report = self.report_repo.create_next_version(
             cycle_id=episode.cycle_id,
-            model=self.gateway.flash_model,
+            sprint_id=sprint_id,
+            session_id=valid_session_id,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_MODE2_ALERT,
+            ),
             report_type=ATHENA_MODE2_EPISODE_REPORT_TYPE,
             privacy_level=PrivacyLevel.SERVER_ONLY,
             content=episode.model_dump(),
@@ -1533,6 +1606,7 @@ class Mode2VitalsMonitoringService:
                 if not active_ep.session_id:
                     active_ep.session_id = act_w.session_id
 
+        had_no_telemetry = len(active_ep.telemetry_samples) == 0
         active_ep.telemetry_samples.append(
             Mode2TelemetryPoint(
                 timestamp_utc=now_iso,
@@ -1546,8 +1620,13 @@ class Mode2VitalsMonitoringService:
                 note=note,
             )
         )
-        active_ep.min_pulse = min(active_ep.min_pulse, pulse)
-        active_ep.max_pulse = max(active_ep.max_pulse, pulse)
+        if had_no_telemetry:
+            active_ep.trigger_pulse = pulse
+            active_ep.min_pulse = pulse
+            active_ep.max_pulse = pulse
+        else:
+            active_ep.min_pulse = min(active_ep.min_pulse, pulse)
+            active_ep.max_pulse = max(active_ep.max_pulse, pulse)
         active_ep.latest_pulse = pulse
         if spo2 is not None:
             active_ep.latest_spo2 = spo2
@@ -1612,8 +1691,11 @@ class Mode2VitalsMonitoringService:
 
         if is_normal:
             active_ep.consecutive_normal_readings += 1
-            if active_ep.consecutive_normal_readings >= 2:
-                # Sustained normalization -> Clean episode closure
+            if (
+                active_ep.consecutive_normal_readings >= 2
+                and active_ep.trigger_kind == "biometric_mode2"
+            ):
+                # Sustained normalization -> Clean episode closure for biometric Mode 2
                 norm_msg = (
                     f"Стойкая нормализация показателей:\n"
                     f"- Пульс стабилизировался на уровне {pulse} уд/мин (безопасный диапазон {thresholds['min_pessimum_bpm']}–{thresholds['max_pessimum_bpm']} уд/мин).\n"
@@ -1650,10 +1732,13 @@ class Mode2VitalsMonitoringService:
 
                 active_ep.status = Mode2EpisodeStatus.CLOSED
                 active_ep.closed_at_utc = now_iso
+                active_ep.closure_initiator = "system_biometric"
+                active_ep.closure_reason = "biometric_sustained_normalization"
+                active_ep.medical_resolution_status = "biometric_normalized_not_cured"
                 self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
                 return active_ep
             else:
-                # First normal reading: record silently, await sustained confirmation
+                # First normal reading (or conversational emergency episode): record silently
                 self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
                 return active_ep
 
@@ -2237,6 +2322,15 @@ class Mode2VitalsMonitoringService:
         now_iso = self._now_utc().isoformat()
         active_ep.status = Mode2EpisodeStatus.CLOSED
         active_ep.closed_at_utc = now_iso
+        active_ep.closure_reason = reason
+        if not active_ep.closure_initiator:
+            active_ep.closure_initiator = "patient" if "patient" in reason else "manual"
+        if active_ep.medical_resolution_status == "unresolved_active":
+            active_ep.medical_resolution_status = (
+                "patient_exited_unresolved"
+                if active_ep.closure_initiator == "patient"
+                else "uncertain_requires_followup"
+            )
         self.save_episode(active_ep, commit=True)
         return active_ep
 
@@ -2349,6 +2443,11 @@ class Mode2VitalsMonitoringService:
             for kw in RED_FLAG_KEYWORDS:
                 if kw in s_low and kw not in symptoms_found:
                     symptoms_found.append(kw)
+            if s.symptoms:
+                for raw_sym in str(s.symptoms).split(","):
+                    clean_sym = raw_sym.strip()
+                    if clean_sym and clean_sym not in symptoms_found:
+                        symptoms_found.append(clean_sym)
 
         user_facts = Mode2UserFacts(
             workout_context=episode.workout_context.value,
@@ -2360,14 +2459,57 @@ class Mode2VitalsMonitoringService:
         changes: List[str] = []
         for ev in episode.athena_events:
             changes.append(f"[{ev.event_type}] {ev.prompt_summary}")
+
+        is_biometric_normalized = False
         if episode.status == Mode2EpisodeStatus.CLOSED and episode.closed_at_utc:
-            changes.append(f"[closed] Завершение эпизода (нормализация ЧСС: {episode.latest_pulse} уд/мин)")
+            if episode.medical_resolution_status == "not_medically_assessed_test":
+                changes.append(
+                    f"[closed] Завершение тестовой сессии Manual SOS "
+                    f"(причина: {episode.closure_reason or 'test_only_user_confirmed'}, "
+                    f"клинический статус: {episode.medical_resolution_status})"
+                )
+                is_biometric_normalized = False
+                notes_str = (
+                    "Тестовый запуск Manual SOS закрыт без медицинской оценки "
+                    "(not_medically_assessed_test; не является медицинским выздоровлением или нормализацией биометрии)"
+                )
+            elif (
+                episode.trigger_kind in ("conversational_emergency", "manual_sos")
+                or episode.closure_initiator == "patient"
+                or episode.medical_resolution_status == "patient_exited_unresolved"
+            ):
+                changes.append(
+                    f"[closed] Завершение экстренного диалога "
+                    f"(причина: {episode.closure_reason or 'patient_initiated_exit'}, "
+                    f"клинический статус: {episode.medical_resolution_status})"
+                )
+                is_biometric_normalized = False
+                notes_str = (
+                    "Экстренный диалог завершён по инициативе пациента (медицинское разрешение симптомов не подтверждено)"
+                    if episode.medical_resolution_status == "patient_exited_unresolved"
+                    else f"Экстренный диалог закрыт (статус: {episode.medical_resolution_status})"
+                )
+            else:
+                changes.append(f"[closed] Завершение эпизода (нормализация ЧСС: {episode.latest_pulse} уд/мин)")
+                is_biometric_normalized = True
+                notes_str = "Эпизод завершён со стойкой нормализацией"
+        else:
+            is_biometric_normalized = False
+            notes_str = (
+                "Разговорный экстренный эпизод активен"
+                if episode.trigger_kind == "conversational_emergency"
+                else (
+                    "Экстренная сессия Manual SOS активна"
+                    if episode.trigger_kind == "manual_sos"
+                    else "Эпизод активен"
+                )
+            )
 
         model_ctx = Mode2ModelContext(
             athena_events_count=len(episode.athena_events),
             significant_changes=changes,
-            is_normalized=(episode.status == Mode2EpisodeStatus.CLOSED),
-            model_notes="Эпизод завершён со стойкой нормализацией" if episode.status == Mode2EpisodeStatus.CLOSED else "Эпизод активен",
+            is_normalized=is_biometric_normalized,
+            model_notes=notes_str,
         )
 
         return Mode2EpisodeWellnessSummary(

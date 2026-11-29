@@ -26,6 +26,8 @@ class AuditRecord(BaseModel):
 
     model_role: str = Field(..., description="Model cascade role (flash_lite, flash, pro, vision)")
     model_name: str = Field(..., description="Exact resolved Gemini model identifier")
+    clinical_task: Optional[str] = Field(None, description="Resolved GeminiClinicalTask value")
+    thinking_level: Optional[str] = Field(None, description="Effective thinkingLevel applied to this call")
 
     system_instruction: Optional[str] = Field(None, description="Exact system prompt provided to the model")
     prompt: Optional[str] = Field(None, description="Exact user prompt or payload sent to the model")
@@ -61,6 +63,8 @@ class AuditRecordSummary(BaseModel):
     stage: str
     model_role: str
     model_name: str
+    clinical_task: Optional[str] = None
+    thinking_level: Optional[str] = None
     status: str
     schema_name: Optional[str] = None
     latency_ms: float

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -45,7 +46,12 @@ from app.services.consilium_prompts import (
     build_athena_daily_assessment_prompt,
     build_athena_system_prompt,
 )
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.weekly_consilium_service import (
     WeeklyConsiliumService,
     ConsiliumCycleInactiveError,
@@ -300,6 +306,18 @@ class AthenaDailyJournalService:
             cycle_id=cycle_id,
             report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
         )
+        clinical_log_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=ATHENA_CLINICAL_LOG_REPORT_TYPE,
+        )
+        clog_by_id: Dict[str, Dict[str, Any]] = {}
+        clog_by_user_msg_id: Dict[str, Dict[str, Any]] = {}
+        for cr in clinical_log_reports:
+            cc = cr.content or {}
+            clog_by_id[str(cr.report_id)] = cc
+            u_mid = cc.get("user_message_id")
+            if u_mid:
+                clog_by_user_msg_id[str(u_mid)] = cc
 
         patient_answers: List[PatientAnswerEntry] = []
         out_of_turn_messages: List[OutOfTurnPatientMessage] = []
@@ -352,6 +370,11 @@ class AthenaDailyJournalService:
                 "raw_text": raw_text,
                 "text": clean_text,
                 "timestamp": str(msg.get("timestamp") or ts_dt.isoformat()),
+                "message_id": msg.get("message_id"),
+                "chat_id": msg.get("chat_id"),
+                "goal_id": msg.get("goal_id"),
+                "question_id": msg.get("question_id"),
+                "clinical_log_report_id": msg.get("clinical_log_report_id"),
                 "is_oot": is_oot,
                 "used": False,
             })
@@ -361,6 +384,10 @@ class AthenaDailyJournalService:
             ev_type = str(turn.get("event_type") or "user_message")
             msg_id = str(turn.get("message_id") or "")
             ts_str = str(turn.get("created_at") or "")
+            turn_user_msg_id = turn.get("user_message_id")
+            turn_chat_id = turn.get("chat_id")
+            turn_q_id = turn.get("question_id")
+            turn_clin_log_id = turn.get("clinical_log_report_id")
 
             # If this turn was an out-of-turn message, store separately
             if ev_type == "out_of_turn_message":
@@ -382,6 +409,21 @@ class AthenaDailyJournalService:
                         timestamp_utc=ts_str,
                         source_event_id=msg_id,
                         event_type=ev_type,
+                        message_id=str(
+                            (matching_msg.get("message_id") if matching_msg else None)
+                            or turn_user_msg_id
+                            or msg_id
+                        ) or None,
+                        chat_id=str(
+                            (matching_msg.get("chat_id") if matching_msg else None)
+                            or turn_chat_id
+                            or self.weekly_service.build_weekly_chat_id(cycle_id, 1)
+                        ),
+                        clinical_log_report_id=str(
+                            (matching_msg.get("clinical_log_report_id") if matching_msg else None)
+                            or turn_clin_log_id
+                            or ""
+                        ) or None,
                     )
                 )
             elif ev_type in ("routine_answer", "user_message") or (
@@ -398,38 +440,139 @@ class AthenaDailyJournalService:
                     )
                 if matching_msg is not None:
                     matching_msg["used"] = True
+                    resolved_msg_id = str(
+                        matching_msg.get("message_id") or turn_user_msg_id or msg_id
+                    ) or None
+                    resolved_cid = str(
+                        matching_msg.get("chat_id")
+                        or turn_chat_id
+                        or self.weekly_service.build_weekly_chat_id(cycle_id, 1)
+                    )
+                    resolved_clog_id = str(
+                        matching_msg.get("clinical_log_report_id")
+                        or turn_clin_log_id
+                        or ""
+                    ) or None
+                    linked_clog = (
+                        (clog_by_id.get(resolved_clog_id) if resolved_clog_id else None)
+                        or (clog_by_user_msg_id.get(resolved_msg_id) if resolved_msg_id else None)
+                        or {}
+                    )
+                    turn_intents = list(
+                        turn.get("message_intents")
+                        or linked_clog.get("message_intents")
+                        or []
+                    )
+                    is_mixed_turn = (
+                        "routine_answer" in turn_intents and "independent_question" in turn_intents
+                    )
+                    ans_text = matching_msg["text"]
+                    if is_mixed_turn:
+                        ans_text = str(
+                            turn.get("routine_answer_component")
+                            or linked_clog.get("routine_answer_component")
+                            or matching_msg["text"]
+                        )
                     patient_answers.append(
                         PatientAnswerEntry(
-                            text=matching_msg["text"],
+                            text=ans_text,
                             timestamp_utc=str(matching_msg.get("timestamp") or ts_str),
                             source_event_id=msg_id,
                             event_type=ev_type,
+                            question_id=str(
+                                matching_msg.get("question_id")
+                                or turn.get("related_question_id")
+                                or linked_clog.get("question_id")
+                                or turn_q_id
+                                or ""
+                            ) or None,
+                            goal_id=str(
+                                matching_msg.get("goal_id")
+                                or turn.get("related_goal_id")
+                                or linked_clog.get("goal_id")
+                                or ""
+                            ) or None,
+                            message_id=resolved_msg_id,
+                            chat_id=resolved_cid,
+                            clinical_log_report_id=resolved_clog_id,
                         )
                     )
+                    if is_mixed_turn:
+                        ind_text = str(
+                            turn.get("independent_question_component")
+                            or linked_clog.get("independent_question_component")
+                            or matching_msg["text"]
+                        )
+                        out_of_turn_messages.append(
+                            OutOfTurnPatientMessage(
+                                text=ind_text,
+                                timestamp_utc=str(matching_msg.get("timestamp") or ts_str),
+                                source_event_id=msg_id,
+                                event_type="independent_question",
+                                message_id=resolved_msg_id,
+                                chat_id=resolved_cid,
+                                clinical_log_report_id=resolved_clog_id,
+                            )
+                        )
 
         # Remaining genuine user messages in window not linked to a specific turn
         for u_msg in genuine_user_msgs:
             if u_msg["used"]:
                 continue
             u_msg["used"] = True
+            u_mid = u_msg.get("message_id")
+            u_clog_id = u_msg.get("clinical_log_report_id")
+            linked_clog = (
+                (clog_by_id.get(str(u_clog_id)) if u_clog_id else None)
+                or (clog_by_user_msg_id.get(str(u_mid)) if u_mid else None)
+                or {}
+            )
+            clog_intents = list(linked_clog.get("message_intents") or [])
+            is_mixed_msg = "routine_answer" in clog_intents and "independent_question" in clog_intents
             if u_msg["is_oot"]:
                 out_of_turn_messages.append(
                     OutOfTurnPatientMessage(
                         text=u_msg["text"],
                         timestamp_utc=u_msg["timestamp"],
-                        source_event_id=None,
+                        source_event_id=u_msg.get("message_id"),
                         event_type="out_of_turn_message",
+                        message_id=u_msg.get("message_id"),
+                        chat_id=u_msg.get("chat_id"),
+                        clinical_log_report_id=u_msg.get("clinical_log_report_id"),
                     )
                 )
             else:
+                ans_text = str(
+                    linked_clog.get("routine_answer_component") or u_msg["text"]
+                ) if is_mixed_msg else u_msg["text"]
                 patient_answers.append(
                     PatientAnswerEntry(
-                        text=u_msg["text"],
+                        text=ans_text,
                         timestamp_utc=u_msg["timestamp"],
-                        source_event_id=None,
+                        source_event_id=u_msg.get("message_id"),
                         event_type="user_message",
+                        question_id=u_msg.get("question_id") or linked_clog.get("question_id"),
+                        goal_id=u_msg.get("goal_id") or linked_clog.get("goal_id"),
+                        message_id=u_msg.get("message_id"),
+                        chat_id=u_msg.get("chat_id"),
+                        clinical_log_report_id=u_msg.get("clinical_log_report_id"),
                     )
                 )
+                if is_mixed_msg:
+                    ind_text = str(
+                        linked_clog.get("independent_question_component") or u_msg["text"]
+                    )
+                    out_of_turn_messages.append(
+                        OutOfTurnPatientMessage(
+                            text=ind_text,
+                            timestamp_utc=u_msg["timestamp"],
+                            source_event_id=u_msg.get("message_id"),
+                            event_type="independent_question",
+                            message_id=u_msg.get("message_id"),
+                            chat_id=u_msg.get("chat_id"),
+                            clinical_log_report_id=u_msg.get("clinical_log_report_id"),
+                        )
+                    )
 
         # Determine routine question state for this day
         rq_reports = self.report_repo.list_server_only(
@@ -447,6 +590,7 @@ class AthenaDailyJournalService:
         routine_section = RoutineQuestionJournalSection()
         if active_q_content is not None:
             routine_section.question_id = active_q_content.get("question_id")
+            routine_section.goal_id = active_q_content.get("goal_id")
             routine_section.question_text = active_q_content.get("question_text")
             ans_dt = self._parse_iso_utc(active_q_content.get("answered_at_utc"))
             status = str(active_q_content.get("status") or "")
@@ -533,10 +677,17 @@ class AthenaDailyJournalService:
                     f"Independent wellness report reported NO_DATA for Day {calendar_day}."
                 )
             else:
+                interp_obj = c.get("interpretation")
+                interp_summary = (
+                    interp_obj.get("summary_for_athena")
+                    if isinstance(interp_obj, dict)
+                    else ""
+                )
                 assessment = str(
                     c.get("assessment")
                     or c.get("summary")
                     or c.get("wellness_assessment")
+                    or interp_summary
                     or ""
                 ).strip() or None
         else:
@@ -775,6 +926,10 @@ class AthenaDailyJournalService:
             msg_id = str(c.get("message_id") or r.report_id)
             ts_str = (ts_dt or window_start).isoformat()
             is_emerg = bool(c.get("emergency_trigger", False))
+            is_trans = bool(c.get("emergency_transition_required", False))
+            turn_cid = str(c["chat_id"]) if c.get("chat_id") else None
+            turn_ep_id = str(c["episode_id"]) if c.get("episode_id") else None
+            turn_clog_id = str(c["clinical_log_report_id"]) if c.get("clinical_log_report_id") else None
 
             if ev_type in ("vitals_alert", "wearable_event"):
                 desc = str(c.get("emergency_notice") or c.get("reply") or f"Biometric alert ({ev_type})")
@@ -787,19 +942,34 @@ class AthenaDailyJournalService:
                         description=desc,
                         clinical_event_identity=f"{ev_type}_{msg_id}",
                         safety_tier="Mode 2 Intervention" if is_emerg else "Wearable Telemetry Alert",
+                        chat_id=turn_cid,
+                        episode_id=turn_ep_id,
+                        message_id=msg_id,
+                        clinical_log_report_id=turn_clog_id,
                     )
                 )
-            elif is_emerg:
-                desc = str(c.get("emergency_notice") or "Pre-emergency threshold triggered")
+            elif is_emerg or is_trans or c.get("chat_type") == "emergency":
+                desc = str(
+                    c.get("emergency_notice")
+                    or (
+                        f"Conversational emergency transition to {c.get('target_chat_id')}"
+                        if is_trans
+                        else "Emergency intervention turn"
+                    )
+                )
                 events.append(
                     ExceptionalEventEntry(
                         event_type="emergency_trigger",
                         event_id=msg_id,
                         timestamp_utc=ts_str,
-                        source="safety_guard",
+                        source="patient_message" if (is_trans or c.get("chat_type") == "emergency") else "safety_guard",
                         description=desc,
                         clinical_event_identity=f"emerg_{msg_id}",
                         safety_tier="Mode 2 Intervention",
+                        chat_id=turn_cid,
+                        episode_id=turn_ep_id,
+                        message_id=msg_id,
+                        clinical_log_report_id=turn_clog_id,
                     )
                 )
 
@@ -815,7 +985,8 @@ class AthenaDailyJournalService:
                 continue
             red_flags = bool(c.get("red_flags", False))
             status_val = str(c.get("status") or "").lower()
-            if red_flags or status_val == "critical":
+            is_trans_log = bool(c.get("emergency_transition_required", False))
+            if red_flags or status_val == "critical" or is_trans_log:
                 summary = str(c.get("summary_for_master") or f"Clinical status: {status_val}")
                 events.append(
                     ExceptionalEventEntry(
@@ -826,32 +997,60 @@ class AthenaDailyJournalService:
                         description=summary,
                         clinical_event_identity=f"red_flag_{r.report_id}",
                         safety_tier="Pre-emergency Alert",
+                        chat_id=str(c["chat_id"]) if c.get("chat_id") else None,
+                        episode_id=str(c["episode_id"]) if c.get("episode_id") else None,
+                        message_id=str(c.get("user_message_id") or c.get("curator_message_id") or "") or None,
+                        clinical_log_report_id=r.report_id,
                     )
                 )
 
-        # 3. From Mode 2 episodes
+        # 3. From Mode 2 & Conversational Emergency episodes
         try:
             from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
             mode2_svc = Mode2VitalsMonitoringService(db=self.db, now_provider=self.now_provider)
             mode2_eps = mode2_svc.get_wellness_episodes_for_window(cycle_id, window_start, window_end)
+            raw_ep_map = {ep.episode_id: ep for ep in mode2_svc.get_episode_history(cycle_id)}
             seen_event_ids = {e.event_id for e in events}
             for ep in mode2_eps:
                 if ep.episode_id not in seen_event_ids:
+                    raw_ep = raw_ep_map.get(ep.episode_id)
+                    trig_kind = getattr(raw_ep, "trigger_kind", "biometric_mode2") if raw_ep else "biometric_mode2"
+                    emg_cid = getattr(raw_ep, "emergency_chat_id", None) if raw_ep else None
+                    orig_msg_id = getattr(raw_ep, "origin_user_message_id", None) if raw_ep else None
+                    clog_id = getattr(raw_ep, "clinical_log_report_id", None) if raw_ep else None
+                    res_status = getattr(raw_ep, "medical_resolution_status", "unresolved_active") if raw_ep else "unresolved_active"
                     symptom_str = ", ".join(ep.user_facts.confirmed_symptoms) if ep.user_facts.confirmed_symptoms else "none"
+                    if trig_kind in ("conversational_emergency", "manual_sos"):
+                        label_prefix = (
+                            "Manual SOS emergency episode"
+                            if trig_kind == "manual_sos"
+                            else "Conversational emergency episode"
+                        )
+                        desc_str = (
+                            f"{label_prefix} ({ep.episode_id}): "
+                            f"reason={ep.event_type}, symptoms={symptom_str}, "
+                            f"resolution_status={res_status}"
+                        )
+                    else:
+                        desc_str = (
+                            f"Mode 2 vitals episode: trigger={ep.objective_metrics.trigger_pulse} bpm, "
+                            f"range={ep.objective_metrics.min_pulse}-{ep.objective_metrics.max_pulse} bpm, "
+                            f"workout={ep.user_facts.workout_context}, "
+                            f"symptoms={symptom_str}"
+                        )
                     events.append(
                         ExceptionalEventEntry(
                             event_type="mode2_episode",
                             event_id=ep.episode_id,
                             timestamp_utc=ep.started_at_utc,
                             source=ep.measurement_source,
-                            description=(
-                                f"Mode 2 vitals episode: trigger={ep.objective_metrics.trigger_pulse} bpm, "
-                                f"range={ep.objective_metrics.min_pulse}-{ep.objective_metrics.max_pulse} bpm, "
-                                f"workout={ep.user_facts.workout_context}, "
-                                f"symptoms={symptom_str}"
-                            ),
+                            description=desc_str,
                             clinical_event_identity=f"mode2_{ep.episode_id}",
                             safety_tier="Mode 2",
+                            chat_id=emg_cid,
+                            episode_id=ep.episode_id,
+                            message_id=orig_msg_id,
+                            clinical_log_report_id=clog_id,
                         )
                     )
                     seen_event_ids.add(ep.episode_id)
@@ -1021,7 +1220,7 @@ class AthenaDailyJournalService:
             ):
                 refs.append(f"clinical_log:{rep_id}")
 
-        return refs
+        return list(dict.fromkeys(refs))
 
     def _build_athena_clinical_assessment(
         self,
@@ -1123,7 +1322,12 @@ class AthenaDailyJournalService:
             gateway=self.gateway,
             now_provider=self.now_provider,
         )
-        system_prompt, _, _ = athena_chat._resolve_strategy_context(cycle_id)
+        try:
+            system_prompt, _, _ = athena_chat._resolve_strategy_context(cycle_id)
+        except Exception:
+            system_prompt = build_athena_system_prompt(
+                athena_chat.build_patient_medical_context(cycle_id)
+            )
 
         window_start = self._parse_iso_utc(journal_record.window_start_utc)
         window_end = self._parse_iso_utc(journal_record.window_end_utc)
@@ -1222,7 +1426,7 @@ class AthenaDailyJournalService:
         if not cycle.patient_id:
             raise ValueError(f"Medical cycle '{cycle_id}' has no associated patient_id.")
 
-        nominal_start, nominal_end = self.resolve_daily_window(
+        window_start, window_end = self.resolve_daily_window(
             cycle_id, calendar_week, calendar_day
         )
         effective_now = as_of or self._now_utc()
@@ -1231,26 +1435,7 @@ class AthenaDailyJournalService:
         else:
             effective_now = effective_now.astimezone(timezone.utc)
 
-        # 1. Observation window start: after previous daily journal if one exists
-        prev_journal = self.get_previous_daily_journal(
-            cycle_id, calendar_week, calendar_day
-        )
-        if prev_journal is not None:
-            prev_end = self._parse_iso_utc(prev_journal.window_end_utc)
-            window_start = prev_end if prev_end is not None else nominal_start
-        else:
-            window_start = nominal_start
-
-        # 2. Observation window end:
-        # If running early (before nominal_end), window_end is effective_now (as_of).
-        # If running after nominal_end, window_end is nominal_end (or effective_now if nominal_end <= window_start).
-        if effective_now < nominal_end:
-            window_end = max(effective_now, window_start + timedelta(seconds=1))
-            closure_type = "wellness_triggered"
-        else:
-            window_end = max(nominal_end, window_start + timedelta(seconds=1))
-            closure_type = "deterministic_utc_fallback"
-
+        closure_type = "deterministic_utc_fallback"
         closure_ts = effective_now.isoformat()
 
         # Section A: Patient-Reported Evidence
@@ -1305,6 +1490,20 @@ class AthenaDailyJournalService:
             athena_clinical_assessment=athena_assessment,
         )
 
+    _CLOSURE_LOCKS: Dict[Tuple[str, int, int, int], asyncio.Lock] = {}
+
+    @classmethod
+    def _get_closure_lock(
+        cls, cycle_id: str, calendar_week: int, calendar_day: int
+    ) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        key = (cycle_id.strip(), int(calendar_week), int(calendar_day), loop_id)
+        lock = cls._CLOSURE_LOCKS.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._CLOSURE_LOCKS[key] = lock
+        return lock
+
     async def close_daily_journal(
         self,
         cycle_id: str,
@@ -1314,14 +1513,33 @@ class AthenaDailyJournalService:
     ) -> Tuple[AthenaDailyJournalRecord, ModelReport, bool]:
         """
         End-of-day closure orchestration for a completed observation day:
-        1. Persists Layer 1 source evidence independently of AI assessment.
-        2. If substantive daily evidence exists, runs one internal non-chat Gemini Flash
+        1. Protected by a per-(cycle_id, calendar_week, calendar_day) async lock to prevent
+           double closure or duplicate Gemini calls from concurrent background tasks.
+        2. Persists Layer 1 source evidence independently of AI assessment.
+        3. If substantive daily evidence exists, runs one internal non-chat Gemini Flash
            clinical assessment and updates ONLY Section D (athena_clinical_assessment).
-        3. If no substantive evidence exists, persists a missing-data journal with
+        4. If no substantive evidence exists, persists a missing-data journal with
            ZERO Gemini calls.
-        4. If Gemini fails transiently, preserves Layer 1 evidence in SQLite, records
+        5. If Gemini fails transiently, preserves Layer 1 evidence in SQLite, records
            explicit assessment-unavailable status, and re-raises for durable worker retry.
         """
+        async with self._get_closure_lock(cycle_id, calendar_week, calendar_day):
+            if not self.db.new and not self.db.dirty and not self.db.deleted:
+                self.db.expire_all()
+            return await self._close_daily_journal_locked(
+                cycle_id=cycle_id,
+                calendar_week=calendar_week,
+                calendar_day=calendar_day,
+                as_of=as_of,
+            )
+
+    async def _close_daily_journal_locked(
+        self,
+        cycle_id: str,
+        calendar_week: int,
+        calendar_day: int,
+        as_of: Optional[datetime] = None,
+    ) -> Tuple[AthenaDailyJournalRecord, ModelReport, bool]:
         report_id = f"rep_journal_{cycle_id}_w{calendar_week}_d{calendar_day}"[:64]
         existing_row = (
             self.db.query(ModelReport)
@@ -1336,7 +1554,7 @@ class AthenaDailyJournalService:
             if (
                 existing_journal.athena_clinical_assessment.is_available
                 and existing_journal.athena_clinical_assessment.provenance_model
-                == GeminiModelRole.FLASH.value
+                != "athena_clinical_log_aggregation"
             ):
                 return existing_journal, existing_row, True
 
@@ -1480,6 +1698,12 @@ class AthenaDailyJournalService:
                     "athena_clinical_assessment"
                 ]
                 existing_row.content = persisted_content
+                if journal_record.athena_clinical_assessment.is_available:
+                    existing_row.model = resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.FLASH,
+                        GeminiClinicalTask.ATHENA_DAILY_JOURNAL,
+                    )
                 if commit:
                     self.db.commit()
                     self.db.refresh(existing_row)

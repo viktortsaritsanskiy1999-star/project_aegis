@@ -33,7 +33,12 @@ from app.schemas.consilium import (
     ConsiliumMode,
     NeoActivationResponse,
 )
-from app.services.gemini_gateway import GeminiGateway
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.primary_consilium_service import (
     ConsiliumError,
     ConsiliumCycleNotFoundError,
@@ -189,10 +194,15 @@ class NeoConsiliumActivationService:
             )
             chief_content = validation_ctx["chief_content"]
             deputy_content = validation_ctx["deputy_content"]
+            neo_chief_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.PRO,
+                GeminiClinicalTask.NEO_CHIEF,
+            )
             if not existing_strat:
                 self.report_repo.create_next_version(
                     cycle_id=clean_cycle_id,
-                    model=self.gateway.pro_model,
+                    model=neo_chief_model_id,
                     report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content={
@@ -224,7 +234,7 @@ class NeoConsiliumActivationService:
             # 3.6 Create audit report
             self.report_repo.create_next_version(
                 cycle_id=clean_cycle_id,
-                model=self.gateway.pro_model,
+                model=neo_chief_model_id,
                 report_type=NEO_ACTIVATION_AUDIT_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY,
                 content={

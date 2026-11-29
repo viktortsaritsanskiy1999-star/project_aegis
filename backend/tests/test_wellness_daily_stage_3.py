@@ -567,10 +567,10 @@ async def test_08_handover_ready_and_no_data_to_athena_daily_journal(test_setup)
 @pytest.mark.anyio
 async def test_09_wellness_finishing_early_triggers_athena_daily_journal_immediately(test_setup):
     """
-    Test 9: Saving Wellness report triggers Athena Daily Journal immediately:
-    - Wellness finishes early at 10:00 (T0 + 2h) after confirmed wake up.
-    - Daily Journal for Day 1 does NOT wait for T0 + 24h.
-    - Daily Journal is formed immediately with window [T0, T0 + 2h).
+    Test 9 (Updated for C5.4-B2.1 24h journal lifecycle):
+    - Wellness finishes early at 10:00 (T0 + 2h) after confirmed wake up and saves WellnessDailyReport.
+    - Daily Journal for Day 1 does NOT prematurely close at T0 + 2h.
+    - When Day 1's 24-hour window completes at T0 + 24h, Daily Journal closes and references the morning Wellness report.
     """
     s = test_setup["session"]
     cid = test_setup["cycle_id"]
@@ -590,25 +590,28 @@ async def test_09_wellness_finishing_early_triggers_athena_daily_journal_immedia
     )
     assert is_new is True
 
-    # Daily Journal Day 1 is ALREADY created at T0 + 2h!
-    j1 = journal_svc.get_daily_journal(cid, 1, 1)
+    # Daily Journal Day 1 must NOT be prematurely closed at T0 + 2h
+    assert journal_svc.get_daily_journal(cid, 1, 1) is None
+
+    # After the 24-hour observation window completes, closing the journal links the Day 1 Wellness report
+    clock.set(t0 + timedelta(hours=24, minutes=1))
+    j1, _, _ = await journal_svc.close_daily_journal(cid, 1, 1, as_of=clock.now())
     assert j1 is not None
     assert j1.calendar_day == 1
-    assert j1.closure_type == "wellness_triggered"
+    assert j1.closure_type == "deterministic_utc_fallback"
     assert j1.wellness_evidence.report_reference.report_id == w_rep.report_id
 
 
 @pytest.mark.anyio
 async def test_10_patient_replies_after_previous_journal_gathered_in_next_journal(test_setup):
     """
-    Test 10: Patient answers arriving after previous daily journal are cleanly
-    gathered in the subsequent daily journal without message loss or double-counting:
-    - Day 1: Wellness finishes at 12:00 (T0 + 4h) -> Day 1 Daily Journal created.
+    Test 10 (Updated for C5.4-B2.1 24h journal lifecycle):
+    - Day 1: Wellness finishes at 12:00 (T0 + 4h) -> WellnessDailyReport saved, Day 1 journal remains open.
     - Patient answers Athena question at 16:00 (T0 + 8h).
     - Patient sends out-of-turn message at 21:00 (T0 + 13h).
-    - Day 2: Wellness finishes at 10:00 (T0 + 26h) -> Day 2 Daily Journal created.
-    - Day 1 journal does NOT include the 16:00/21:00 messages (no retrospective alteration).
-    - Day 2 journal DOES include both messages in Section A (no message loss).
+    - At T0 + 24h, Day 1 journal closes across the full 24h window [T0 - 10m, T0 + 24h) and includes
+      both the 16:00 routine answer and the 21:00 out-of-turn message in Day 1's Section A.
+    - Day 2 journal covers [T0 + 24h, T0 + 48h) without duplicating Day 1's evening messages.
     """
     s = test_setup["session"]
     cid = test_setup["cycle_id"]
@@ -616,16 +619,24 @@ async def test_10_patient_replies_after_previous_journal_gathered_in_next_journa
     clock = test_setup["clock"]
     t0 = test_setup["anchor_dt"]
 
-    # 1. Day 1 Wellness finishes at midday (T0 + 4h) -> triggers Day 1 Journal
+    # 1. Day 1 Wellness finishes at midday (T0 + 4h)
     clock.set(t0 + timedelta(hours=4))
-    journal_svc = AthenaDailyJournalService(db=s, now_provider=clock.now)
+    def journal_flash_mock(_):
+        return httpx.Response(200, json=_gemini_structured_envelope({
+            "status": "NORMAL",
+            "interpretation": "Суточный синтез Дня 1.",
+            "observations": [],
+            "relevant_changes": [],
+            "contradictions": [],
+            "uncertainties": [],
+            "red_flags": False,
+        }))
+    journal_svc = AthenaDailyJournalService(db=s, gateway=_make_gateway(journal_flash_mock), now_provider=clock.now)
     wellness_svc = WellnessDailyService(db=s, now_provider=clock.now, journal_service=journal_svc)
     await wellness_svc.process_wellness_for_day(
         cid, 1, 1, trigger=WellnessTriggerType.SCHEDULED_MIDDAY, as_of=clock.now(), auto_trigger_journal=True
     )
-    j1 = journal_svc.get_daily_journal(cid, 1, 1)
-    assert j1 is not None
-    assert len(j1.patient_reported_evidence.patient_answers) == 0
+    assert journal_svc.get_daily_journal(cid, 1, 1) is None
 
     # 2. Patient interacts at T0 + 8h
     clock.set(t0 + timedelta(hours=8))
@@ -654,27 +665,33 @@ async def test_10_patient_replies_after_previous_journal_gathered_in_next_journa
         ),
     )
 
-    # 4. Day 2 Wellness finishes at T0 + 26h -> triggers Day 2 Journal
+    # 4. Day 1 24h window closes at T0 + 24h
+    clock.set(t0 + timedelta(hours=24, minutes=1))
+    j1, _, _ = await journal_svc.close_daily_journal(cid, 1, 1, as_of=clock.now())
+    assert j1 is not None
+
+    # 5. Day 2 Wellness at T0 + 26h and Day 2 journal closure at T0 + 48h
     clock.set(t0 + timedelta(hours=26))
     await wellness_svc.process_wellness_for_day(
         cid, 1, 2, trigger=WellnessTriggerType.WAKE_UP, as_of=clock.now(), auto_trigger_journal=True
     )
-    j2 = journal_svc.get_daily_journal(cid, 1, 2)
+    clock.set(t0 + timedelta(hours=48, minutes=1))
+    j2, _, _ = await journal_svc.close_daily_journal(cid, 1, 2, as_of=clock.now())
     assert j2 is not None
 
     # Verifications:
-    # Section A of Day 2 includes all answers sent after Day 1 journal closure
-    answers = j2.patient_reported_evidence.patient_answers
-    assert len(answers) >= 1
-    assert "125 на 85" in answers[0].text
+    # Section A of Day 1 includes the 16:00 and 21:00 messages from Day 1's 24h window
+    answers_d1 = j1.patient_reported_evidence.patient_answers
+    assert len(answers_d1) >= 1
+    assert "125 на 85" in answers_d1[0].text
 
-    oot = j2.patient_reported_evidence.out_of_turn_messages
-    assert len(oot) >= 1
-    assert "витамины" in oot[0].text
+    oot_d1 = j1.patient_reported_evidence.out_of_turn_messages
+    assert len(oot_d1) >= 1
+    assert "витамины" in oot_d1[0].text
 
-    # Day 1 journal remains immutable without double counting
-    j1_recheck = journal_svc.get_daily_journal(cid, 1, 1)
-    assert len(j1_recheck.patient_reported_evidence.patient_answers) == 0
+    # Day 2 journal does not duplicate Day 1's messages
+    assert len(j2.patient_reported_evidence.patient_answers) == 0
+    assert len(j2.patient_reported_evidence.out_of_turn_messages) == 0
 
 
 @pytest.mark.anyio
@@ -998,12 +1015,11 @@ async def test_18_weekly_consilium_independent_of_wellness_success(test_setup):
 @pytest.mark.anyio
 async def test_19_worker_restart_discovers_wellness_report_and_triggers_daily_journal_without_24h_wait(test_setup):
     """
-    Test 19: Worker restart / crash recovery:
+    Test 19 (Updated for C5.4-B2.1 24h journal lifecycle):
     - Wellness report was created at midday 12:00 (T0 + 4h).
-    - Server/worker crashed before Daily Journal was created.
-    - Worker restarts at T0 + 5h (well before 24h completion).
-    - discover_and_enqueue_jobs immediately discovers the existing Wellness report and enqueues Daily Journal.
-    - Daily Journal executes cleanly without waiting for 24 hours.
+    - Worker restarts at T0 + 5h (before 24h completion) and does NOT prematurely close Day 1 journal.
+    - Once the 24-hour window completes (T0 + 24h 5m), worker discovers the completed Day 1 window,
+      closes Day 1 journal, and links the earlier Day 1 Wellness report.
     """
     sf = test_setup["session_factory"]
     cid = test_setup["cycle_id"]
@@ -1016,7 +1032,7 @@ async def test_19_worker_restart_discovers_wellness_report_and_triggers_daily_jo
         wellness_svc = WellnessDailyService(db=s, now_provider=clock.now)
         await wellness_svc.process_wellness_for_day(cid, 1, 1, trigger=WellnessTriggerType.SCHEDULED_MIDDAY, as_of=clock.now())
 
-    # 2. Advance to T0 + 5h ("Worker restarted after crash")
+    # 2. Advance to T0 + 5h ("Worker restarted after crash" before 24h window ends)
     clock.set(t0 + timedelta(hours=5))
     worker = ClinicalAutomationWorker(
         session_factory=sf,
@@ -1024,12 +1040,18 @@ async def test_19_worker_restart_discovers_wellness_report_and_triggers_daily_jo
         enable_wellness_daily=True,
         enable_daily_journal=True,
     )
+    ran_early = await worker.run_once(discover=True)
+    dj_early = [j for j in ran_early if j.job_type == AutomationJobType.DAILY_JOURNAL_CLOSURE]
+    assert len(dj_early) == 0
+
+    # 3. Advance past 24h window completion (T0 + 24h 5m)
+    clock.set(t0 + timedelta(hours=24, minutes=5))
     ran_jobs = await worker.run_once(discover=True)
     dj_jobs = [j for j in ran_jobs if j.job_type == AutomationJobType.DAILY_JOURNAL_CLOSURE]
     assert len(dj_jobs) == 1
     assert dj_jobs[0].status == AutomationJobStatus.COMPLETED
 
-    # 3. Verify Daily Journal exists
+    # 4. Verify Daily Journal exists and references the Day 1 Wellness report
     with sf() as s:
         j_svc = AthenaDailyJournalService(db=s, now_provider=clock.now)
         journal = j_svc.get_daily_journal(cid, 1, 1)
@@ -1041,9 +1063,10 @@ async def test_19_worker_restart_discovers_wellness_report_and_triggers_daily_jo
 @pytest.mark.anyio
 async def test_20_repeat_events_and_no_duplicate_journals(test_setup):
     """
-    Test 20: Repeat events and zero duplicate journals:
-    - Multiple successive worker runs or re-triggers for the same day do NOT duplicate journals.
-    - Exact idempotency is preserved across repeated executions.
+    Test 20 (Updated for C5.4-B2.1 24h journal lifecycle):
+    - At T0 + 4h, worker runs wellness_daily without prematurely closing the Day 1 journal.
+    - At T0 + 24h 5m, worker closes the completed Day 1 journal.
+    - Subsequent worker runs do NOT duplicate wellness reports or daily journals.
     """
     sf = test_setup["session_factory"]
     cid = test_setup["cycle_id"]
@@ -1058,19 +1081,21 @@ async def test_20_repeat_events_and_no_duplicate_journals(test_setup):
         enable_daily_journal=True,
     )
 
-    # First pass: executes wellness_daily and immediately enqueues daily journal closure
+    # First pass at T0 + 4h: executes wellness_daily only (24h window not completed yet)
     ran1 = await worker.run_once(discover=True)
     wellness_ran = [j for j in ran1 if j.job_type == AutomationJobType.WELLNESS_DAILY]
     assert len(wellness_ran) == 1
     assert wellness_ran[0].status == AutomationJobStatus.COMPLETED
+    assert len([j for j in ran1 if j.job_type == AutomationJobType.DAILY_JOURNAL_CLOSURE]) == 0
 
-    # Second pass: executes the enqueued daily_journal_closure
+    # Second pass after 24h window ends (T0 + 24h 5m): executes daily_journal_closure for Day 1
+    clock.set(t0 + timedelta(hours=24, minutes=5))
     ran2 = await worker.run_once(discover=True)
     dj_ran = [j for j in ran2 if j.job_type == AutomationJobType.DAILY_JOURNAL_CLOSURE]
     assert len(dj_ran) == 1
     assert dj_ran[0].status == AutomationJobStatus.COMPLETED
 
-    # Third pass immediately after: nothing new for wellness or daily journal
+    # Third pass immediately after: nothing new for Day 1 wellness or daily journal
     ran3 = await worker.run_once(discover=True)
     w_and_dj = [
         j for j in ran3

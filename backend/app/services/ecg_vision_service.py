@@ -21,7 +21,12 @@ from app.schemas.consilium import (
 from app.schemas.privacy import PrivacyLevel
 from app.services.audit_trail_service import audit_scope
 from app.services.consilium_prompts import build_vision_ecg_prompt
-from app.services.gemini_gateway import GeminiGateway, GeminiModelRole
+from app.services.gemini_gateway import (
+    GeminiClinicalTask,
+    GeminiGateway,
+    GeminiModelRole,
+    resolve_gateway_report_model,
+)
 from app.services.lab_vision_ocr_service import detect_image_mime_type_from_bytes
 from app.services.primary_consilium_service import (
     ConsiliumConcurrencyConflictError,
@@ -903,7 +908,11 @@ class EcgVisionService:
                 )
                 new_report = self.report_repo.create_next_version(
                     cycle_id=cycle_id,
-                    model=self.gateway.resolve_model_name(GeminiModelRole.VISION),
+                    model=resolve_gateway_report_model(
+                        self.gateway,
+                        GeminiModelRole.VISION,
+                        GeminiClinicalTask.ECG_VISION,
+                    ),
                     report_type=PREPARATORY_ECG_REPORT_TYPE,
                     privacy_level=PrivacyLevel.SERVER_ONLY,
                     content=ecg_payload,

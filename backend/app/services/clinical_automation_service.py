@@ -622,6 +622,21 @@ class ClinicalAutomationService:
                 "window_end_utc": window_end_utc.isoformat(),
             }
 
+        if cal_week > 1:
+            rollover_state = self.weekly_service.get_weekly_rollover_state(
+                clean_cycle, as_of=now_dt
+            )
+            if rollover_state.get("weekly_rollover_pending") is True:
+                return {
+                    "eligible": False,
+                    "reason": "weekly_rollover_pending",
+                    "weekly_rollover_status": rollover_state.get("weekly_rollover_status"),
+                    "calendar_week": cal_week,
+                    "calendar_day": cal_day,
+                    "window_start_utc": window_start_utc.isoformat(),
+                    "window_end_utc": window_end_utc.isoformat(),
+                }
+
         if self.athena_service.has_unanswered_routine_question(clean_cycle):
             return {
                 "eligible": False,
@@ -1575,6 +1590,7 @@ class ClinicalAutomationService:
             # Runs before daily question discovery so due weekly boundary jobs (A -> B -> C)
             # are enqueued and prioritized before Week N+1 Day 1 daily questions.
             if self.enable_automatic_weekly:
+                self.weekly_service.reconcile_weekly_chat_rollover(cycle.cycle_id, commit=True)
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
                 if anchor_dt is not None:
                     n = 1
@@ -1642,12 +1658,27 @@ class ClinicalAutomationService:
                             else:
                                 step_c_key = f"weekly_consilium_step_c_{cycle.cycle_id}_w{n}"
                                 step_c_job = self.get_job(cycle.cycle_id, AutomationJobType.WEEKLY_CONSILIUM_C, step_c_key)
-                                has_wrapup = self.athena_service._find_idempotent_turn(
-                                    cycle.cycle_id, f"athena_weekly_wrapup_{cycle.cycle_id}_w{n}"
-                                ) is not None
+                                has_wrapup = (
+                                    self.athena_service._find_idempotent_turn(
+                                        cycle.cycle_id, f"athena_weekly_wrapup_{cycle.cycle_id}_w{n}"
+                                    ) is not None
+                                    or self.weekly_service.has_weekly_wrapup_message(cycle.cycle_id, n)
+                                )
+                                if has_wrapup and not self.weekly_service.is_weekly_chat_rollover_completed(cycle.cycle_id, n):
+                                    self.weekly_service.complete_weekly_chat_rollover(
+                                        cycle.cycle_id,
+                                        completed_week_number=n,
+                                        commit=True,
+                                    )
+                                is_rollover_done = self.weekly_service.is_weekly_chat_rollover_completed(
+                                    cycle.cycle_id, n
+                                )
                                 is_step_c_done = (
-                                    (step_c_job is not None and step_c_job.status == AutomationJobStatus.COMPLETED)
-                                    or has_wrapup
+                                    (
+                                        (step_c_job is not None and step_c_job.status == AutomationJobStatus.COMPLETED)
+                                        or has_wrapup
+                                    )
+                                    and is_rollover_done
                                 )
 
                                 if not is_step_c_done:
@@ -1690,18 +1721,14 @@ class ClinicalAutomationService:
                 if anchor_dt is not None:
                     candidate_pairs: Set[Tuple[int, int]] = set()
 
-                    # 1. Nominal completed 24h windows
+                    # Strictly completed 24h observation windows relative to T0 (end_dt <= now_utc).
+                    # Never prematurely close a daily journal merely because an early wake-up
+                    # or midday WellnessDailyReport was saved inside an ongoing 24h window.
                     completed_windows = self.journal_service.get_completed_daily_windows(
                         cycle.cycle_id, as_of=self._now_utc()
                     )
                     for w, d, _, _ in completed_windows:
                         candidate_pairs.add((w, d))
-
-                    # 2. Days with existing Wellness reports (READY or NO_DATA)
-                    if self.wellness_service is not None:
-                        wellness_reports = self.wellness_service.list_wellness_reports(cycle.cycle_id)
-                        for w_rep in wellness_reports:
-                            candidate_pairs.add((w_rep.calendar_week, w_rep.calendar_day))
 
                     for w, d in sorted(candidate_pairs):
                         existing_journal = self.journal_service.get_daily_journal(
@@ -2651,14 +2678,19 @@ class ClinicalAutomationService:
                 "reason": "cycle_not_active",
             }
 
-        # Immediate trigger of Athena Daily Journal upon saving Wellness report
+        # Do NOT prematurely enqueue or close Athena Daily Journal before the 24h window completes.
+        # Only enqueue closure if this 24-hour observation window has already ended.
         if self.enable_daily_journal:
-            self.enqueue_daily_journal_closure(
-                cycle_id=job.cycle_id,
-                patient_id=job.patient_id,
-                calendar_week=cal_week,
-                calendar_day=cal_day,
+            _, window_end = self.journal_service.resolve_daily_window(
+                job.cycle_id, cal_week, cal_day
             )
+            if self._now_utc() >= window_end:
+                self.enqueue_daily_journal_closure(
+                    cycle_id=job.cycle_id,
+                    patient_id=job.patient_id,
+                    calendar_week=cal_week,
+                    calendar_day=cal_day,
+                )
 
         return {
             "reused_existing": not is_new,
@@ -2705,11 +2737,80 @@ class ClinicalAutomationService:
 
         m = re.search(r'_w(\d+)$', job.idempotency_key)
         week_num = int(m.group(1)) if m else 1
+        now_dt = self._now_utc()
         due_at = anchor_dt + timedelta(hours=168 * week_num)
-        if self._now_utc() < due_at:
+        if now_dt < due_at:
             raise ConsiliumError(
                 f"Cannot execute weekly consilium for week {week_num} before scheduled time {due_at.isoformat()}."
             )
+
+        # Ensure all 7 completed daily journals of `week_num` are closed before Weekly Consilium
+        # analyzes the week when daily journal automation is enabled, or wait if a daily journal
+        # closure job for `week_num` is currently running on another worker.
+        for day_num in range(1, 8):
+            dj_idem = f"athena_daily_journal_{job.cycle_id}_w{week_num}_d{day_num}"
+            dj_job = self.get_job(
+                job.cycle_id,
+                AutomationJobType.DAILY_JOURNAL_CLOSURE,
+                dj_idem,
+            )
+            if dj_job is not None and dj_job.status == AutomationJobStatus.RUNNING:
+                raise ConsiliumConcurrencyConflictError(
+                    f"Daily journal closure for week {week_num} day {day_num} is currently running; "
+                    f"deferring Weekly Consilium Step A until all 7 daily journals are ready."
+                )
+
+        if self.enable_wellness_daily and self.wellness_service is not None:
+            for day_num in range(1, 8):
+                if self.wellness_service.get_daily_wellness_report(job.cycle_id, week_num, day_num) is None:
+                    await self.wellness_service.process_wellness_for_day(
+                        cycle_id=job.cycle_id,
+                        calendar_week=week_num,
+                        calendar_day=day_num,
+                        as_of=now_dt,
+                        auto_trigger_journal=False,
+                    )
+
+        if self.enable_daily_journal:
+            for day_num in range(1, 8):
+                existing_j = self.journal_service.get_daily_journal(
+                    job.cycle_id, week_num, day_num
+                )
+                needs_closure = existing_j is None or (
+                    not existing_j.athena_clinical_assessment.is_available
+                    and self.journal_service.has_substantive_daily_evidence(existing_j)
+                )
+                if needs_closure:
+                    await self.journal_service.close_daily_journal(
+                        cycle_id=job.cycle_id,
+                        calendar_week=week_num,
+                        calendar_day=day_num,
+                        as_of=now_dt,
+                    )
+                j_key = f"daily_journal_{job.cycle_id}_w{week_num}_d{day_num}"
+                j_job = self.get_job(
+                    job.cycle_id,
+                    AutomationJobType.DAILY_JOURNAL_CLOSURE,
+                    j_key,
+                )
+                if j_job is not None and j_job.status in (
+                    AutomationJobStatus.PENDING,
+                    AutomationJobStatus.RETRYABLE_FAILURE,
+                ):
+                    now_iso = self._now_utc().isoformat()
+                    j_job.status = AutomationJobStatus.COMPLETED
+                    j_job.completed_at_utc = now_iso
+                    j_job.updated_at_utc = now_iso
+                    j_job.lease_owner = None
+                    j_job.lease_expires_at_utc = None
+                    j_job.result_metadata = {
+                        "journal_id": f"journal_{job.cycle_id}_w{week_num}_d{day_num}",
+                        "calendar_week": week_num,
+                        "calendar_day": day_num,
+                        "reused_existing": True,
+                        "closed_during_weekly_consilium_a": True,
+                    }
+                    self.db.commit()
 
         sprint_id = f"sprint_{job.cycle_id}_w{week_num}"
         core_idem = f"weekly_consilium_core_{job.cycle_id}_w{week_num}"
@@ -2862,6 +2963,25 @@ class ClinicalAutomationService:
                 f"Cannot execute Step C: Weekly Consilium Step A not completed for week {week_num}."
             )
 
+        from app.services.athena_weekly_plan_service import AthenaWeeklyPlanService
+
+        plan_svc = AthenaWeeklyPlanService(
+            db=self.db, gateway=self.gateway, now_provider=self.now_provider
+        )
+        next_week_plan = plan_svc.get_active_weekly_plan(
+            job.cycle_id, week_number=week_num + 1
+        )
+        step_b_job = self.get_job(
+            job.cycle_id,
+            AutomationJobType.WEEKLY_CONSILIUM_B,
+            f"weekly_consilium_step_b_{job.cycle_id}_w{week_num}",
+        )
+        if next_week_plan is None and (self.enable_weekly_plan or step_b_job is not None):
+            if step_b_job is None or step_b_job.status != AutomationJobStatus.COMPLETED:
+                raise ConsiliumContextMissingError(
+                    f"Cannot execute Step C: Weekly Consilium Step B (Week {week_num + 1} plan) not completed for week {week_num}."
+                )
+
         try:
             chat_resp = await self.athena_service.send_weekly_wrapup_message(
                 cycle_id=job.cycle_id,
@@ -2881,10 +3001,20 @@ class ClinicalAutomationService:
                 }
             raise
 
+        rollover_meta = self.weekly_service.complete_weekly_chat_rollover(
+            job.cycle_id,
+            completed_week_number=week_num,
+            commit=True,
+        )
+
         return {
             "message_id": chat_resp.message_id,
             "sprint_number": week_num,
             "created_at_utc": chat_resp.created_at,
+            "archived_chat_id": rollover_meta.get("archived_chat_id"),
+            "archived_chat_status": rollover_meta.get("archived_chat_status"),
+            "next_active_chat_id": rollover_meta.get("next_active_chat_id"),
+            "next_active_week_number": rollover_meta.get("next_active_week_number"),
         }
 
     async def _execute_lab_revision(
@@ -3213,6 +3343,21 @@ class ClinicalAutomationService:
         candidates = [
             job for job in self.list_jobs() if self.is_job_claimable(job, now_dt)
         ]
+        # Ensure due daily wellness and daily journal closure jobs execute ahead of
+        # Weekly Consilium Step A when both become claimable in the same tick (e.g. T0 + 168h).
+        if any(
+            j.job_type in (AutomationJobType.WELLNESS_DAILY, AutomationJobType.DAILY_JOURNAL_CLOSURE)
+            for j in candidates
+        ):
+            candidates.sort(
+                key=lambda j: (
+                    0
+                    if j.job_type in (AutomationJobType.WELLNESS_DAILY, AutomationJobType.DAILY_JOURNAL_CLOSURE)
+                    else 1,
+                    j.created_at_utc,
+                    j.job_id,
+                )
+            )
 
         processed: List[AutomationJobRecord] = []
         for candidate in candidates[: max(1, int(limit))]:

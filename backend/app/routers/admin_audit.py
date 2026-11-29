@@ -42,6 +42,7 @@ from app.schemas.audit import (
     UnifiedTimelineEvent,
     UnifiedTimelineResponse,
 )
+from app.schemas.chat import AthenaHierarchyTreeResponse
 from app.schemas.privacy import PrivacyLevel
 from app.security.auth import (
     AuthSession,
@@ -700,6 +701,166 @@ _ORGAN_ALIASES: Dict[str, List[str]] = {
     "endocrine": ["endocrine", "endo"],
     "integumentary": ["integumentary", "kidneys", "renal", "skin"],
 }
+
+
+@router.get(
+    "/api/v1/admin/audit/patients/{patient_id}/cycles/{cycle_id}/athena-hierarchy",
+    response_model=AthenaHierarchyTreeResponse,
+    summary="Hierarchical Athena storage tree for a patient cycle (Server Admin Only)",
+)
+def get_patient_cycle_athena_hierarchy(
+    patient_id: str,
+    cycle_id: str,
+    request: Request,
+    source: Optional[str] = Query(None, description="Optional audit data source identifier"),
+    db: Session = Depends(get_db),
+    admin_session: ServiceAdminSession = Depends(require_service_admin_session),
+    audit_service: AuditTrailService = Depends(get_audit_trail_service),
+) -> AthenaHierarchyTreeResponse:
+    """
+    Returns the logical hierarchical view of Athena records for a cycle:
+    Patient -> Clinical Cycle -> Athena -> Week N -> Category -> Records.
+    """
+    from app.services.weekly_consilium_service import WeeklyConsiliumService
+    from app.services.primary_consilium_service import ConsiliumCycleNotFoundError
+
+    with get_effective_audit_context(source, db, audit_service) as (eff_db, eff_audit):
+        clean_pat = eff_audit.validate_identifier(patient_id, "patient_id")
+        clean_cyc = eff_audit.validate_identifier(cycle_id, "cycle_id")
+        cycle = eff_db.scalar(
+            select(MedicalCycle).where(
+                MedicalCycle.cycle_id == clean_cyc,
+                MedicalCycle.patient_id == clean_pat,
+            )
+        )
+        if cycle is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Medical cycle '{clean_cyc}' not found for patient '{clean_pat}'.",
+            )
+        weekly_svc = WeeklyConsiliumService(db=eff_db)
+        try:
+            return weekly_svc.build_athena_hierarchy_tree(clean_cyc)
+        except ConsiliumCycleNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+
+
+@router.get(
+    "/api/v1/admin/audit/patients/{patient_id}/cycles/{cycle_id}/dossier",
+    response_model=Dict[str, Any],
+    summary="Human-Readable 8-Section Clinical Dossier for a patient cycle (Server Admin Only, Read-Only)",
+)
+def get_patient_cycle_clinical_dossier(
+    patient_id: str,
+    cycle_id: str,
+    request: Request,
+    week_number: Optional[int] = Query(None, ge=1, le=52, description="Optional filter by week number"),
+    consilium_stage: Optional[str] = Query(None, description="Optional filter by consilium stage"),
+    model: Optional[str] = Query(None, description="Optional filter by model ID"),
+    report_type: Optional[str] = Query(None, description="Optional filter by report_type"),
+    privacy_level: Optional[str] = Query(None, description="Optional filter by server_only or client_facing"),
+    version_mode: str = Query("latest", description="'latest' (default) or 'all' historical versions"),
+    include_full_content: bool = Query(False, description="When False, defers full raw JSON to on-demand report detail endpoint"),
+    chat_limit: int = Query(200, ge=1, le=2000, description="Pagination limit for chat messages"),
+    chat_offset: int = Query(0, ge=0, description="Pagination offset for chat messages"),
+    source: Optional[str] = Query(None, description="Optional audit data source identifier"),
+    db: Session = Depends(get_db),
+    admin_session: ServiceAdminSession = Depends(require_service_admin_session),
+    audit_service: AuditTrailService = Depends(get_audit_trail_service),
+) -> Dict[str, Any]:
+    """
+    Assembles the 8-section Human-Readable Clinical Dossier (Sections A through H),
+    medical chain trace (M1 -> Organ Specialists -> Neon -> Argon -> Athena),
+    and interactive Athena hierarchy for an authorized administrator.
+    Strictly READ-ONLY; decrypts in-memory only and never creates plaintext files.
+    """
+    from app.services.clinical_dossier_service import ClinicalDossierService
+
+    with get_effective_audit_context(source, db, audit_service) as (eff_db, eff_audit):
+        try:
+            clean_pat = eff_audit.validate_identifier(patient_id, "patient_id")
+            clean_cyc = eff_audit.validate_identifier(cycle_id, "cycle_id")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        dossier_svc = ClinicalDossierService(db=eff_db, audit_service=eff_audit)
+        dossier = dossier_svc.build_patient_cycle_dossier(
+            patient_id=clean_pat,
+            cycle_id=clean_cyc,
+            week_number=week_number,
+            consilium_stage=consilium_stage,
+            model=model,
+            report_type=report_type,
+            privacy_level=privacy_level,
+            version_mode=version_mode,
+            include_full_content=include_full_content,
+            chat_limit=chat_limit,
+            chat_offset=chat_offset,
+        )
+        if dossier is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Medical cycle '{clean_cyc}' not found for patient '{clean_pat}'.",
+            )
+        return dossier
+
+
+@router.get(
+    "/api/v1/admin/audit/patients/{patient_id}/cycles/{cycle_id}/reports/{report_id}",
+    response_model=Dict[str, Any],
+    summary="On-demand human-readable report, version switcher, and provenance inspector (Server Admin Only, Read-Only)",
+)
+def get_patient_cycle_report_dossier_detail(
+    patient_id: str,
+    cycle_id: str,
+    report_id: str,
+    request: Request,
+    version: Optional[int] = Query(None, ge=1, description="Optional specific version number to inspect"),
+    source: Optional[str] = Query(None, description="Optional audit data source identifier"),
+    db: Session = Depends(get_db),
+    admin_session: ServiceAdminSession = Depends(require_service_admin_session),
+    audit_service: AuditTrailService = Depends(get_audit_trail_service),
+) -> Dict[str, Any]:
+    """
+    Returns on-demand human-readable breakdown of a single ModelReport:
+    - Clinical Facts vs AI Hypotheses vs Clinical Conclusions
+    - Neon Draft vs Argon Review / Corrections
+    - Full Provenance metadata (marking missing historical metadata as 'not_established')
+    - Version history list (allowing switching between current and historical versions)
+    - Collapsible raw decrypted JSON for technical diagnostics
+    """
+    from app.services.clinical_dossier_service import ClinicalDossierService
+
+    with get_effective_audit_context(source, db, audit_service) as (eff_db, eff_audit):
+        try:
+            clean_pat = eff_audit.validate_identifier(patient_id, "patient_id")
+            clean_cyc = eff_audit.validate_identifier(cycle_id, "cycle_id")
+            clean_rep = eff_audit.validate_identifier(report_id, "report_id")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        dossier_svc = ClinicalDossierService(db=eff_db, audit_service=eff_audit)
+        detail = dossier_svc.build_report_inspection_detail(
+            patient_id=clean_pat,
+            cycle_id=clean_cyc,
+            report_id=clean_rep,
+            requested_version=version,
+        )
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Report '{clean_rep}' not found in cycle '{clean_cyc}' for patient '{clean_pat}'.",
+            )
+        return detail
 
 
 @router.get(
@@ -1696,6 +1857,149 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 4px;
       margin-bottom: 14px;
     }
+
+    /* VIEW 4 & 5: Clinical Dossier (A-H) & Athena Hierarchy (Матрёшка) */
+    .dossier-grid {
+      display: grid;
+      grid-template-columns: 270px 1fr 440px;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    .dossier-sidebar {
+      background: var(--bg-card);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .dossier-sec-btn {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      padding: 10px 12px;
+      border-radius: 6px;
+      text-align: left;
+      cursor: pointer;
+      font-size: 0.78rem;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      transition: all 0.15s;
+    }
+    .dossier-sec-btn:hover { border-color: var(--accent); }
+    .dossier-sec-btn.active {
+      background: rgba(56, 189, 248, 0.15);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .dossier-center {
+      overflow-y: auto;
+      padding: 16px 20px;
+      background: var(--bg-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .dossier-detail-col {
+      background: var(--bg-card);
+      border-left: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .dossier-card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .dossier-card h4 {
+      font-size: 0.88rem;
+      color: #fff;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge-privacy {
+      font-size: 0.65rem;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge-server-only {
+      background: rgba(245, 158, 11, 0.15);
+      border: 1px solid #f59e0b;
+      color: #fbbf24;
+    }
+    .badge-client-facing {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid #10b981;
+      color: #34d399;
+    }
+    .badge-prov {
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.5);
+      color: #7dd3fc;
+      font-size: 0.68rem;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+    }
+    .tree-node {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 8px;
+      background: var(--bg-secondary);
+      overflow: hidden;
+    }
+    .tree-node > summary {
+      padding: 9px 12px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.82rem;
+      background: var(--bg-tertiary);
+      color: #fff;
+      user-select: none;
+    }
+    .tree-node-body {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .fact-block {
+      border-left: 3px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.06);
+      padding: 8px 10px;
+      border-radius: 0 6px 6px 0;
+      font-size: 0.78rem;
+      margin-top: 6px;
+    }
+    .hypothesis-block {
+      border-left: 3px solid #f59e0b;
+      background: rgba(245, 158, 11, 0.06);
+      padding: 8px 10px;
+      border-radius: 0 6px 6px 0;
+      font-size: 0.78rem;
+      margin-top: 6px;
+    }
+    .conclusion-block {
+      border-left: 3px solid #10b981;
+      background: rgba(16, 185, 129, 0.06);
+      padding: 8px 10px;
+      border-radius: 0 6px 6px 0;
+      font-size: 0.78rem;
+      margin-top: 6px;
+    }
   </style>
 </head>
 <body>
@@ -1711,7 +2015,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     <!-- Navigation View Switcher -->
     <div class="nav-tabs">
-      <button class="nav-tab active" id="tab-btn-inferences" onclick="switchView('inferences')">
+      <button class="nav-tab active" id="tab-btn-dossier" onclick="switchView('dossier')">
+        <span>📋</span> Clinical Dossier (A–H)
+      </button>
+      <button class="nav-tab" id="tab-btn-athena-tree" onclick="switchView('athena-tree')">
+        <span>🪆</span> Athena Hierarchy (Матрёшка)
+      </button>
+      <button class="nav-tab" id="tab-btn-inferences" onclick="switchView('inferences')">
         <span>🔍</span> Model Inferences
       </button>
       <button class="nav-tab" id="tab-btn-preview" onclick="switchView('preview')">
@@ -1763,8 +2073,137 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <!-- Main View Container -->
   <div class="view-container">
 
+    <!-- VIEW 0A: HUMAN-READABLE CLINICAL DOSSIER (SECTIONS A-H) -->
+    <div class="view-pane active" id="pane-dossier">
+      <div class="dossier-grid">
+        <!-- Left Sidebar: 8 Canonical Sections & Filters -->
+        <div class="dossier-sidebar">
+          <div style="font-size: 0.75rem; font-weight: 700; color: var(--accent); text-transform: uppercase; margin-bottom: 4px;">
+            Разделы Клинического Досье (A–H)
+          </div>
+          <button class="dossier-sec-btn active" id="dsec-btn-A" onclick="selectDossierSection('A')">
+            <span>A — Patient Clinical Facts</span>
+            <span class="badge-prov" id="dsec-cnt-A">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-B" onclick="selectDossierSection('B')">
+            <span>B — Clinical AI Reports</span>
+            <span class="badge-prov" id="dsec-cnt-B">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-C" onclick="selectDossierSection('C')">
+            <span>C — Athena Plans & Goals</span>
+            <span class="badge-prov" id="dsec-cnt-C">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-D" onclick="selectDossierSection('D')">
+            <span>D — Athena Conversations</span>
+            <span class="badge-prov" id="dsec-cnt-D">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-E" onclick="selectDossierSection('E')">
+            <span>E — Emergency Episodes</span>
+            <span class="badge-prov" id="dsec-cnt-E">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-F" onclick="selectDossierSection('F')">
+            <span>F — Clinical History & Referrals</span>
+            <span class="badge-prov" id="dsec-cnt-F">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-G" onclick="selectDossierSection('G')">
+            <span>G — Wellness</span>
+            <span class="badge-prov" id="dsec-cnt-G">0</span>
+          </button>
+          <button class="dossier-sec-btn" id="dsec-btn-H" onclick="selectDossierSection('H')">
+            <span>H — Technical Audit</span>
+            <span class="badge-prov" id="dsec-cnt-H">0</span>
+          </button>
+
+          <hr style="border: none; border-top: 1px solid var(--border); margin: 8px 0;">
+          <div style="font-size: 0.72rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase;">
+            Фильтры Досье
+          </div>
+          <label style="font-size: 0.72rem; color: var(--text-muted);">Неделя (Week N):</label>
+          <select id="dossierWeekFilter" onchange="loadClinicalDossier()">
+            <option value="">Все недели</option>
+          </select>
+
+          <label style="font-size: 0.72rem; color: var(--text-muted);">Этап / Консилиум:</label>
+          <select id="dossierStageFilter" onchange="loadClinicalDossier()">
+            <option value="">Все этапы</option>
+            <option value="primary">Primary Consilium</option>
+            <option value="neo">Neo Consilium</option>
+            <option value="lab_revision">Lab Revision (10-Model)</option>
+            <option value="weekly">Weekly Consilium</option>
+            <option value="athena">Athena Accompaniment</option>
+            <option value="wellness">Wellness Daily</option>
+            <option value="referral">Referral Documents</option>
+          </select>
+
+          <label style="font-size: 0.72rem; color: var(--text-muted);">AI Модель:</label>
+          <select id="dossierModelFilter" onchange="loadClinicalDossier()">
+            <option value="">Все модели</option>
+          </select>
+
+          <label style="font-size: 0.72rem; color: var(--text-muted);">Тип отчёта (report_type):</label>
+          <select id="dossierReportTypeFilter" onchange="loadClinicalDossier()">
+            <option value="">Все типы отчётов</option>
+          </select>
+
+          <label style="font-size: 0.72rem; color: var(--text-muted);">Уровень доступа:</label>
+          <select id="dossierPrivacyFilter" onchange="loadClinicalDossier()">
+            <option value="">SERVER_ONLY + CLIENT_FACING</option>
+            <option value="server_only">Только SERVER_ONLY</option>
+            <option value="client_facing">Только CLIENT_FACING</option>
+          </select>
+
+          <label style="font-size: 0.72rem; color: var(--text-muted);">Версии отчётов:</label>
+          <select id="dossierVersionMode" onchange="loadClinicalDossier()">
+            <option value="latest">Актуальные версии (с историей)</option>
+            <option value="all">Все исторические версии сразу</option>
+          </select>
+        </div>
+
+        <!-- Center Content: Human-Readable Dossier Cards & Medical Chain -->
+        <div class="dossier-center">
+          <div id="dossierChainBanner" class="dossier-card" style="background: rgba(56, 189, 248, 0.07); border-color: rgba(56, 189, 248, 0.35);">
+            Выберите пациента и медицинский цикл для загрузки человекочитаемого клинического досье.
+          </div>
+          <div id="dossierSectionBody"></div>
+        </div>
+
+        <!-- Right Inspector: On-Demand Report Breakdown, Provenance, Version Switcher & Raw JSON Toggle -->
+        <div class="dossier-detail-col" id="dossierReportInspector">
+          <div class="review-title">Инспектор Отчёта и Происхождения (Provenance)</div>
+          <div style="font-size: 0.78rem; color: var(--text-muted);">
+            Нажмите на любой отчёт, сообщение или запись в досье слева, чтобы просмотреть:
+            <ul style="margin: 8px 0 0 18px; line-height: 1.5;">
+              <li>Медицинские факты (отдельно от гипотез)</li>
+              <li>AI-гипотезы и анализ пробелов данных</li>
+              <li>Черновик Neon vs Проверка и правки Argon</li>
+              <li>Точный Provenance (author_model, reviewed_by_model, clinical_task, thinking_level, call_id)</li>
+              <li>Переключатель исторических версий (v1..vN)</li>
+              <li>Скрытый исходный JSON для технической диагностики</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- VIEW 0B: ATHENA HIERARCHY ("МАТРЁШКА ATHENA": Patient -> Cycle -> Athena -> Week N -> 5 Subsections) -->
+    <div class="view-pane" id="pane-athena-tree">
+      <div class="dossier-grid" style="grid-template-columns: 1fr 480px;">
+        <div class="dossier-center" id="athenaHierarchyTreeContainer">
+          <div class="dossier-card">
+            Выберите пациента и цикл для просмотра иерархического дерева Athena (Patient → Clinical Cycle → Athena → Week N → 5 разделов).
+          </div>
+        </div>
+        <div class="dossier-detail-col" id="athenaHierarchyRecordInspector">
+          <div class="review-title">Детали Записи Athena (Матрёшка)</div>
+          <div style="font-size: 0.78rem; color: var(--text-muted);">
+            Выберите любую запись внутри Недели N (1. Regular Chat, 2. Emergency, 3. Weekly Plan & Goals, 4. Daily Journals Day 1–7, 5. Weekly Summary) для просмотра её читаемого содержимого и связей.
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- VIEW 1: MODEL INFERENCES AUDIT TRAIL -->
-    <div class="view-pane active" id="pane-inferences">
+    <div class="view-pane" id="pane-inferences">
       <div class="audit-grid">
         <!-- Calls List -->
         <div class="col-calls">
@@ -1979,7 +2418,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     // State management
     let state = {
       dataSource: 'synthetic_patient_001',
-      activeView: 'inferences',
+      activeView: 'dossier',
+      activeDossierSection: 'A',
       activeInspectorTab: 'prompt',
       activeTraceTab: 'comparison',
       token: sessionStorage.getItem('aegis_admin_token') || '',
@@ -1990,6 +2430,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       calls: [],
       currentCallDetail: null,
       previewData: null,
+      dossierData: null,
+      athenaHierarchyData: null,
       timelineEvents: [],
       anomalyCounts: {}
     };
@@ -2085,7 +2527,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('tab-btn-' + viewName).classList.add('active');
       document.getElementById('pane-' + viewName).classList.add('active');
 
-      if (viewName === 'preview') loadPreview();
+      if (viewName === 'dossier') loadClinicalDossier();
+      else if (viewName === 'athena-tree') loadAthenaHierarchyTree();
+      else if (viewName === 'preview') loadPreview();
       else if (viewName === 'timeline') loadTimeline();
       else if (viewName === 'inferences') loadCalls();
     }
@@ -2190,9 +2634,573 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function reloadActiveView() {
-      if (state.activeView === 'inferences') loadCalls();
+      if (state.activeView === 'dossier') loadClinicalDossier();
+      else if (state.activeView === 'athena-tree') loadAthenaHierarchyTree();
+      else if (state.activeView === 'inferences') loadCalls();
       else if (state.activeView === 'preview') loadPreview();
       else if (state.activeView === 'timeline') loadTimeline();
+    }
+
+    // --- CLINICAL DOSSIER (SECTIONS A-H) & ON-DEMAND REPORT INSPECTOR ---
+    function selectDossierSection(secCode) {
+      state.activeDossierSection = secCode;
+      document.querySelectorAll('.dossier-sec-btn').forEach(b => b.classList.remove('active'));
+      const btn = document.getElementById('dsec-btn-' + secCode);
+      if (btn) btn.classList.add('active');
+      renderDossierSection();
+    }
+
+    async function loadClinicalDossier() {
+      if (!state.patientId || !state.cycleId) return;
+      const wk = document.getElementById('dossierWeekFilter').value;
+      const stg = document.getElementById('dossierStageFilter').value;
+      const mdl = document.getElementById('dossierModelFilter').value;
+      const rtype = document.getElementById('dossierReportTypeFilter').value;
+      const priv = document.getElementById('dossierPrivacyFilter').value;
+      const vmode = document.getElementById('dossierVersionMode').value || 'latest';
+
+      let params = new URLSearchParams();
+      if (wk) params.set('week_number', wk);
+      if (stg) params.set('consilium_stage', stg);
+      if (mdl) params.set('model', mdl);
+      if (rtype) params.set('report_type', rtype);
+      if (priv) params.set('privacy_level', priv);
+      params.set('version_mode', vmode);
+
+      const url = `/api/v1/admin/audit/patients/${encodeURIComponent(state.patientId)}/cycles/${encodeURIComponent(state.cycleId)}/dossier?${params.toString()}`;
+      const res = await apiRequest(url);
+      if (!res.ok) return;
+      state.dossierData = await res.json();
+      state.athenaHierarchyData = state.dossierData.athena_hierarchy;
+
+      // Populate dynamic filter options preserving selections
+      const wkSel = document.getElementById('dossierWeekFilter');
+      const curWk = wkSel.value;
+      wkSel.innerHTML = '<option value="">Все недели</option>';
+      (state.dossierData.available_weeks || []).forEach(w => {
+        wkSel.innerHTML += `<option value="${w}" ${String(w) === curWk ? 'selected' : ''}>Неделя ${w} (Week ${w})</option>`;
+      });
+
+      const mdlSel = document.getElementById('dossierModelFilter');
+      const curMdl = mdlSel.value;
+      mdlSel.innerHTML = '<option value="">Все модели</option>';
+      (state.dossierData.available_models || []).forEach(m => {
+        mdlSel.innerHTML += `<option value="${escapeHtml(m)}" ${m === curMdl ? 'selected' : ''}>${escapeHtml(m)}</option>`;
+      });
+
+      const rtSel = document.getElementById('dossierReportTypeFilter');
+      const curRt = rtSel.value;
+      rtSel.innerHTML = '<option value="">Все типы отчётов</option>';
+      (state.dossierData.available_report_types || []).forEach(rt => {
+        rtSel.innerHTML += `<option value="${escapeHtml(rt)}" ${rt === curRt ? 'selected' : ''}>${escapeHtml(rt)}</option>`;
+      });
+
+      updateDossierCounters();
+      renderDossierChainBanner();
+      renderDossierSection();
+    }
+
+    function updateDossierCounters() {
+      if (!state.dossierData || !state.dossierData.sections) return;
+      const s = state.dossierData.sections;
+      const secA = s.A_patient_clinical_facts || {};
+      const cntA = (secA.patient_questionnaire || []).length + (secA.m1_anamnesis || []).length
+        + ((secA.laboratory_documents_and_ledger || {}).reconciled_ledgers || []).length + (secA.ecg_extractions || []).length;
+      const secB = s.B_clinical_ai_reports || {};
+      const cntB = ((secB.primary_consilium || {}).organ_specialists || []).length
+        + ((secB.primary_consilium || {}).deputy_neon || []).length
+        + ((secB.primary_consilium || {}).chief_argon || []).length
+        + (secB.lab_revisions || []).length
+        + (secB.weekly_consiliums || []).length;
+      const secC = s.C_athena_plans_and_goals || {};
+      const cntC = (secC.weekly_plans || []).length + (secC.routine_questions || []).length + (secC.goal_progression_logs || []).length;
+      const secD = s.D_athena_conversations || {};
+      const cntD = secD.total_messages_count || 0;
+      const secE = s.E_emergency_episodes || {};
+      const cntE = secE.total_unique_episodes || 0;
+      const secF = s.F_clinical_history_and_referrals || {};
+      const cntF = Object.values(secF.daily_journals_by_week || {}).reduce((acc, arr) => acc + arr.length, 0)
+        + (((secF.referrals_and_documents || {}).doctor_documents) || []).length;
+      const secG = s.G_wellness || {};
+      const cntG = (secG.daily_reports || []).length;
+      const secH = s.H_technical_audit || {};
+      const cntH = secH.audit_records_count || 0;
+
+      document.getElementById('dsec-cnt-A').textContent = cntA;
+      document.getElementById('dsec-cnt-B').textContent = cntB;
+      document.getElementById('dsec-cnt-C').textContent = cntC;
+      document.getElementById('dsec-cnt-D').textContent = cntD;
+      document.getElementById('dsec-cnt-E').textContent = cntE;
+      document.getElementById('dsec-cnt-F').textContent = cntF;
+      document.getElementById('dsec-cnt-G').textContent = cntG;
+      document.getElementById('dsec-cnt-H').textContent = cntH;
+    }
+
+    function renderDossierChainBanner() {
+      const box = document.getElementById('dossierChainBanner');
+      if (!state.dossierData) return;
+      const d = state.dossierData;
+      const tr = d.medical_chain_trace || {};
+      const enc = d.encryption_status || {};
+      box.innerHTML = `
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+          <b style="color: var(--accent); font-size: 0.85rem;">Медицинская цепочка происхождения данных (Patient: ${escapeHtml(d.patient_id)} | Cycle: ${escapeHtml(d.cycle_id)} | T0: ${escapeHtml(d.schedule_anchor_t0_utc || 'N/A')})</b>
+          <span class="badge-ip">${enc.encryption_active ? 'AES-256-GCM ENCRYPTED AT REST' : 'LOCAL VAULT'} | READ-ONLY ADMIN</span>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.74rem; color: #e2e8f0;">
+          <span class="badge-prov">1. M1 (Hydrogen): ${(tr.step_1_intake_and_m1 || {}).count || 0}</span>
+          <span>→</span>
+          <span class="badge-prov">2. Organ Specialists (Flash-Lite): ${(tr.step_2_organ_specialists || {}).count || 0}</span>
+          <span>→</span>
+          <span class="badge-prov">3. Deputy (Neon): ${(tr.step_3_deputy_neon || {}).count || 0}</span>
+          <span>→</span>
+          <span class="badge-prov">4. Chief & Strategy (Argon): ${(tr.step_4_chief_argon || {}).count || 0}</span>
+          <span>→</span>
+          <span class="badge-prov">5. Athena (Plans: ${(tr.step_5_athena_accompaniment || {}).plans_count || 0}, Msgs: ${(tr.step_5_athena_accompaniment || {}).messages_count || 0}, Journals: ${(tr.step_5_athena_accompaniment || {}).daily_journals_count || 0}, Wellness: ${(tr.step_5_athena_accompaniment || {}).wellness_reports_count || 0})</span>
+        </div>
+      `;
+    }
+
+    function renderReportCardHtml(rep) {
+      if (!rep) return '';
+      const pBadgeClass = rep.privacy_level === 'client_facing' ? 'badge-client-facing' : 'badge-server-only';
+      const prov = rep.provenance || {};
+      return `
+        <div class="dossier-card" style="margin-bottom: 10px;">
+          <h4>
+            <span>${escapeHtml(rep.human_title || rep.report_type)} <span class="badge-prov">v${escapeHtml(rep.version || 1)}/${escapeHtml(rep.total_versions || 1)}</span></span>
+            <span class="badge-privacy ${pBadgeClass}">${escapeHtml(rep.privacy_badge || rep.privacy_level)}</span>
+          </h4>
+          <div style="font-size: 0.73rem; color: var(--text-muted); margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 10px;">
+            <span><b>Report ID:</b> ${escapeHtml(rep.report_id)}</span>
+            <span><b>Model:</b> ${escapeHtml(rep.model || 'N/A')}</span>
+            <span><b>Author:</b> ${escapeHtml(prov.author_model || 'not_established')}</span>
+            <span><b>Reviewed By:</b> ${escapeHtml(prov.reviewed_by_model || 'not_established')}</span>
+            <span><b>Task:</b> ${escapeHtml(prov.clinical_task || 'not_established')} (${escapeHtml(prov.thinking_level || 'not_established')})</span>
+            <span><b>Created:</b> ${escapeHtml(rep.created_at_utc || '')}</span>
+          </div>
+          <div style="font-size: 0.8rem; color: #e2e8f0; margin-bottom: 8px; line-height: 1.45;">
+            ${escapeHtml(rep.summary_preview || '')}
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button class="btn" style="font-size: 0.72rem; padding: 4px 10px;" onclick="openDossierReportDetail('${escapeHtml(rep.report_id)}')">
+              🔍 Открыть структурированный отчёт / версии
+            </button>
+            ${prov.was_corrected_by_chief === true ? '<span class="badge-privacy badge-server-only">Скорректировано Главврачом Argon</span>' : (prov.was_corrected_by_chief === false ? '<span class="badge-privacy badge-client-facing">Утверждён черновик Neon без правок</span>' : '<span class="badge-prov">Правки Главврача: Не установлено</span>')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDossierSection() {
+      const body = document.getElementById('dossierSectionBody');
+      if (!state.dossierData || !state.dossierData.sections) {
+        body.innerHTML = '';
+        return;
+      }
+      const s = state.dossierData.sections;
+      const code = state.activeDossierSection;
+
+      if (code === 'A') {
+        const a = s.A_patient_clinical_facts || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">A — Patient Clinical Facts (Анкета, M1, Анализы, ЭКГ, Измерения)</h3>`;
+        (a.m1_anamnesis || []).forEach(m1 => {
+          html += renderReportCardHtml(m1);
+          html += `<div class="dossier-card">
+            <h4>M1: Факты по 8 системам vs Предварительные AI-гипотезы</h4>
+            <div class="conclusion-block"><b>Сводка пациента:</b> ${escapeHtml(m1.patient_summary || '')}</div>
+            <div class="hypothesis-block">
+              <b>Предварительная гипотеза M1 (Training Sandbox):</b> ${escapeHtml((m1.ai_hypotheses || {}).raw_diagnostic_hypothesis || 'N/A')}<br>
+              <b>Анализ пробелов данных:</b> ${escapeHtml((m1.ai_hypotheses || {}).data_gap_analysis || 'N/A')} |
+              <b>Вероятность ошибки:</b> ${escapeHtml((m1.ai_hypotheses || {}).error_probability || 'N/A')}
+            </div>
+            <div style="margin-top: 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+              ${(m1.organ_systems || []).map(org => `
+                <div class="fact-block">
+                  <b>${escapeHtml(org.system_title)}</b><br>
+                  <span><b>Факты:</b> ${escapeHtml(org.extracted_facts)}</span><br>
+                  <span style="color: #fbbf24;"><b>Комментарий M1:</b> ${escapeHtml(org.internal_comment)}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+        });
+        (a.patient_questionnaire || []).forEach(q => {
+          if (q.report_id) html += renderReportCardHtml(q);
+        });
+        (((a.laboratory_documents_and_ledger || {}).reconciled_ledgers) || []).forEach(l => {
+          html += renderReportCardHtml(l);
+        });
+        (a.ecg_extractions || []).forEach(e => {
+          html += renderReportCardHtml(e);
+        });
+        const meas = a.objective_measurements || {};
+        html += `<div class="dossier-card">
+          <h4>Объективные измерения (HealthMeasurements: ${meas.total_count || 0})</h4>
+          <div style="font-size: 0.78rem; color: #cbd5e1;">
+            Источники: ${escapeHtml((meas.sources || []).join(', ') || 'нет данных')} |
+            Пульс: ${meas.pulse_range_bpm ? `${meas.pulse_range_bpm.min}–${meas.pulse_range_bpm.max} bpm` : 'N/A'} |
+            SpO2: ${meas.spo2_range_pct ? `${meas.spo2_range_pct.min}–${meas.spo2_range_pct.max}%` : 'N/A'}
+          </div>
+        </div>`;
+        body.innerHTML = html;
+      } else if (code === 'B') {
+        const b = s.B_clinical_ai_reports || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">B — Clinical AI Reports (Primary, Neo, Lab Revision, Weekly Consiliums)</h3>`;
+        const pri = b.primary_consilium || {};
+        if (pri.is_present) {
+          html += `<details class="tree-node" open><summary>Primary Consilium (8 Organ Specialists → Neon Deputy → Argon Chief)</summary><div class="tree-node-body">`;
+          (pri.chief_argon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (pri.deputy_neon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (pri.user_overall_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          (pri.user_system_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          (pri.organ_specialists || []).forEach(r => { html += renderReportCardHtml(r); });
+          html += `</div></details>`;
+        }
+        const neo = b.neo_consilium || {};
+        if (neo.is_present) {
+          html += `<details class="tree-node" open><summary>Neo Consilium (Reassessment)</summary><div class="tree-node-body">`;
+          (neo.chief_argon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (neo.deputy_neon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (neo.user_overall_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          (neo.user_system_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          html += `</div></details>`;
+        }
+        (b.lab_revisions || []).forEach(lr => {
+          html += `<details class="tree-node" open><summary>Background 10-Model Lab Revision (Ledger v${escapeHtml(lr.evaluated_ledger_version || 1)})</summary><div class="tree-node-body">${renderReportCardHtml(lr)}</div></details>`;
+        });
+        (b.weekly_consiliums || []).forEach(wk => {
+          html += `<details class="tree-node" open><summary>Weekly Consilium — Неделя ${wk.week_number} (${escapeHtml(wk.sprint_id)})</summary><div class="tree-node-body">`;
+          (wk.chief_argon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (wk.deputy_neon || []).forEach(r => { html += renderReportCardHtml(r); });
+          (wk.user_overall_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          (wk.user_system_reports || []).forEach(r => { html += renderReportCardHtml(r); });
+          html += `</div></details>`;
+        });
+        body.innerHTML = html;
+      } else if (code === 'C') {
+        const c = s.C_athena_plans_and_goals || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">C — Athena Plans & Goals (Недельные планы, цели и прогресс)</h3>`;
+        (c.weekly_plans || []).forEach(pl => {
+          html += renderReportCardHtml(pl);
+          html += `<div class="dossier-card">
+            <h4>Цели Недели ${escapeHtml(pl.week_number)} (${(pl.goals || []).length})</h4>
+            ${(pl.goals || []).map(g => `
+              <div class="fact-block">
+                <b>[${escapeHtml(g.status)}] ${escapeHtml(g.title)}</b> (ID: ${escapeHtml(g.goal_id)}, Приоритет: ${escapeHtml(g.priority)}, Вопросов задано: ${escapeHtml(g.questions_asked_count)}/2)<br>
+                <span><b>Обоснование:</b> ${escapeHtml(g.rationale)}</span><br>
+                <span><b>Критерий достаточности:</b> ${escapeHtml(g.sufficiency_criteria)}</span>
+              </div>
+            `).join('')}
+          </div>`;
+        });
+        (c.goal_progression_logs || []).forEach(gl => { html += renderReportCardHtml(gl); });
+        body.innerHTML = html;
+      } else if (code === 'D') {
+        const d = s.D_athena_conversations || {};
+        const leg = d.legacy_attribution_summary || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">D — Athena Conversations (Чаты по неделям и клинические логи)</h3>`;
+        html += `<div class="dossier-card">
+          <h4>Потоки чатов (${(d.threads || []).length}) | Всего сообщений: ${d.total_messages_count || 0}</h4>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">
+            T0: ${escapeHtml(leg.schedule_anchor_t0_utc || 'N/A')} |
+            Восстановлено по T0+timestamp (legacy): ${leg.inferred_from_t0_timestamp_count || 0} |
+            Неопределённая неделя (legacy): ${leg.undetermined_legacy_count || 0}
+          </div>
+        </div>`;
+        for (const [wk, msgs] of Object.entries(d.messages_by_week || {})) {
+          html += `<details class="tree-node" open><summary>Неделя ${escapeHtml(wk)} — Сообщения (${msgs.length})</summary><div class="tree-node-body">`;
+          msgs.forEach(m => {
+            const attrBadge = m.week_attribution_source === 'undetermined_legacy'
+              ? '<span class="badge-privacy badge-server-only">LEGACY: НЕДЕЛЯ НЕ УСТАНОВЛЕНА</span>'
+              : (m.week_attribution_source === 'inferred_from_t0_timestamp' ? '<span class="badge-prov">LEGACY: T0+TIMESTAMP</span>' : '');
+            html += `<div class="fact-block">
+              <div style="display: flex; justify-content: space-between;">
+                <b>[${escapeHtml(m.sender.toUpperCase())}] (${escapeHtml(m.chat_id)})</b>
+                <span>${attrBadge} <span class="badge-prov">${escapeHtml(m.timestamp)}</span></span>
+              </div>
+              <div style="margin-top: 4px; color: #fff;">${escapeHtml(m.text)}</div>
+              <div style="margin-top: 4px; font-size: 0.7rem; color: var(--text-muted);">
+                msg_id: ${escapeHtml(m.message_id)}
+                ${m.goal_id ? ` | goal_id: ${escapeHtml(m.goal_id)}` : ''}
+                ${m.question_id ? ` | question_id: ${escapeHtml(m.question_id)}` : ''}
+                ${m.clinical_log_report_id ? ` | <a href="#" style="color: var(--accent);" onclick="openDossierReportDetail('${escapeHtml(m.clinical_log_report_id)}'); return false;">Открыть клинический лог (${escapeHtml(m.clinical_log_report_id)})</a>` : ''}
+              </div>
+            </div>`;
+          });
+          html += `</div></details>`;
+        }
+        body.innerHTML = html;
+      } else if (code === 'E') {
+        const e = s.E_emergency_episodes || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">E — Emergency Episodes (Уникальных эпизодов: ${e.total_unique_episodes || 0} | Дубликатов: ${e.duplicate_episode_instances || 0})</h3>`;
+        (e.episodes || []).forEach(ep => {
+          html += renderReportCardHtml(ep);
+          html += `<div class="dossier-card">
+            <h4>Эпизод ${escapeHtml(ep.episode_id)} (${escapeHtml(ep.emergency_chat_id)})</h4>
+            <div style="font-size: 0.78rem; color: #e2e8f0;">
+              <b>Тип:</b> ${escapeHtml(ep.trigger_kind)} | <b>Статус:</b> ${escapeHtml(ep.status)} |
+              <b>Недели (touched_weeks):</b> ${escapeHtml((ep.touched_weeks || []).join(', '))} ${ep.is_cross_week ? '<span class="badge-privacy badge-server-only">CROSS-WEEK EPISODE (БЕЗ ДУБЛИРОВАНИЯ)</span>' : ''}<br>
+              <b>Причина запуска:</b> ${escapeHtml(ep.trigger_reason)}
+            </div>
+          </div>`;
+        });
+        body.innerHTML = html;
+      } else if (code === 'F') {
+        const f = s.F_clinical_history_and_referrals || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">F — Clinical History & Referrals (Daily Journals Day 1–7, Направления к врачу)</h3>`;
+        for (const [wk, jlist] of Object.entries(f.daily_journals_by_week || {})) {
+          html += `<details class="tree-node" open><summary>Неделя ${escapeHtml(wk)} — Daily Journals (${jlist.length} из 7 дней)</summary><div class="tree-node-body">`;
+          jlist.forEach(j => { html += renderReportCardHtml(j); });
+          html += `</div></details>`;
+        }
+        (((f.referrals_and_documents || {}).doctor_documents) || []).forEach(doc => {
+          html += renderReportCardHtml(doc);
+        });
+        body.innerHTML = html;
+      } else if (code === 'G') {
+        const g = s.G_wellness || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">G — Wellness (Дневные отчёты биометрии: ${(g.daily_reports || []).length})</h3>`;
+        (g.daily_reports || []).forEach(w => { html += renderReportCardHtml(w); });
+        body.innerHTML = html;
+      } else if (code === 'H') {
+        const h = s.H_technical_audit || {};
+        const ops = h.operational_records_separated_from_medical || {};
+        let html = `<h3 style="color: var(--accent); font-size: 1rem;">H — Technical Audit (AuditRecords: ${h.audit_records_count || 0} | Ошибки/Ретраи: ${(h.errors_and_retries || []).length})</h3>`;
+        html += `<div class="dossier-card">
+          <h4>Технические записи автоматизации (отделены от медицинских отчётов)</h4>
+          <div style="font-size: 0.78rem; color: var(--text-muted);">
+            Фоновые задания (auto_job_*): ${(ops.background_automation_jobs || []).length} |
+            Активные блокировки (*_in_flight_lock): ${(ops.active_service_locks || []).length} |
+            Логи выполнения и идемпотентности: ${(ops.idempotency_and_execution_logs || []).length}
+          </div>
+        </div>`;
+        (h.audit_records || []).forEach(ar => {
+          html += `<div class="dossier-card">
+            <h4>
+              <span>Call: ${escapeHtml(ar.call_id)} (${escapeHtml(ar.model_name)})</span>
+              <span class="badge-prov">${escapeHtml(ar.status)} | ${Number(ar.latency_ms || 0).toFixed(1)} ms</span>
+            </h4>
+            <div style="font-size: 0.75rem; color: #cbd5e1;">
+              <b>clinical_task:</b> ${escapeHtml(ar.clinical_task || 'not_established')} |
+              <b>thinking_level:</b> ${escapeHtml(ar.thinking_level || 'not_established')} |
+              <b>stage:</b> ${escapeHtml(ar.stage)} |
+              <b>report_id:</b> ${ar.report_id ? `<a href="#" style="color: var(--accent);" onclick="openDossierReportDetail('${escapeHtml(ar.report_id)}'); return false;">${escapeHtml(ar.report_id)}</a>` : 'N/A'}
+            </div>
+          </div>`;
+        });
+        body.innerHTML = html;
+      }
+    }
+
+    async function openDossierReportDetail(reportId, version = null) {
+      if (!state.patientId || !state.cycleId || !reportId) return;
+      let url = `/api/v1/admin/audit/patients/${encodeURIComponent(state.patientId)}/cycles/${encodeURIComponent(state.cycleId)}/reports/${encodeURIComponent(reportId)}`;
+      if (version !== null && version !== undefined) {
+        url += `?version=${encodeURIComponent(version)}`;
+      }
+      const res = await apiRequest(url);
+      if (!res.ok) return;
+      const det = await res.json();
+      const box = document.getElementById('dossierReportInspector');
+      const prov = det.provenance || {};
+      const hr = det.human_readable || {};
+      const nva = hr.neon_vs_argon_review || {};
+      const pClass = det.privacy_level === 'client_facing' ? 'badge-client-facing' : 'badge-server-only';
+
+      const verButtons = (det.version_history || []).map(vh => `
+        <button class="btn ${vh.is_selected ? '' : 'btn-secondary'}" style="font-size: 0.7rem; padding: 3px 8px;" onclick="openDossierReportDetail('${escapeHtml(vh.report_id)}', ${vh.version})">
+          v${vh.version}
+        </button>
+      `).join(' ');
+
+      box.innerHTML = `
+        <div class="review-title">${escapeHtml(det.human_title)}</div>
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
+          <span class="badge-privacy ${pClass}">${escapeHtml(det.privacy_badge)}</span>
+          <span class="badge-prov">Раздел ${escapeHtml(det.category_section)} | v${det.version}/${det.total_versions}</span>
+        </div>
+        <div style="display: flex; gap: 4px; align-items: center; flex-wrap: wrap;">
+          <span style="font-size: 0.72rem; color: var(--text-muted);">Версии:</span>
+          ${verButtons}
+        </div>
+        <div class="dossier-card" style="font-size: 0.74rem; line-height: 1.55;">
+          <div style="font-weight: 700; color: var(--accent); margin-bottom: 4px;">Происхождение заключения (AI Provenance)</div>
+          <div><b>Report ID:</b> ${escapeHtml(det.report_id)}</div>
+          <div><b>Записанная модель (ModelReport.model):</b> ${escapeHtml(det.model)}</div>
+          <div><b>Автор черновика (author_model):</b> ${escapeHtml(prov.author_model)}</div>
+          <div><b>Проверено моделью (reviewed_by_model):</b> ${escapeHtml(prov.reviewed_by_model)}</div>
+          <div><b>Скорректировано Главврачом:</b> ${escapeHtml(prov.was_corrected_by_chief_label)}</div>
+          <div><b>Финальный автор (final_author_model):</b> ${escapeHtml(prov.final_author_model)}</div>
+          <div><b>Clinical Task:</b> ${escapeHtml(prov.clinical_task)}</div>
+          <div><b>Thinking Level:</b> ${escapeHtml(prov.thinking_level)}</div>
+          <div><b>Consilium Stage:</b> ${escapeHtml(prov.consilium_stage)}</div>
+          <div><b>Audit Call ID:</b> ${escapeHtml(prov.audit_call_id)}</div>
+        </div>
+        ${(hr.clinical_facts || []).length > 0 ? `
+          <div class="dossier-card">
+            <div style="font-weight: 700; color: #38bdf8; font-size: 0.78rem;">1. Медицинские факты и объективные данные</div>
+            ${(hr.clinical_facts || []).map(f => `<div class="fact-block"><b>${escapeHtml(f.label)}:</b><br>${typeof f.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(f.value, null, 2))}</pre>` : escapeHtml(f.value)}</div>`).join('')}
+          </div>
+        ` : ''}
+        ${(hr.ai_hypotheses || []).length > 0 ? `
+          <div class="dossier-card">
+            <div style="font-weight: 700; color: #fbbf24; font-size: 0.78rem;">2. AI-гипотезы и неопределённости</div>
+            ${(hr.ai_hypotheses || []).map(h => `<div class="hypothesis-block"><b>${escapeHtml(h.label)}:</b><br>${typeof h.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(h.value, null, 2))}</pre>` : escapeHtml(h.value)}</div>`).join('')}
+          </div>
+        ` : ''}
+        ${(hr.clinical_conclusions || []).length > 0 ? `
+          <div class="dossier-card">
+            <div style="font-weight: 700; color: #34d399; font-size: 0.78rem;">3. Клинические заключения и стратегия</div>
+            ${(hr.clinical_conclusions || []).map(c => `<div class="conclusion-block"><b>${escapeHtml(c.label)}:</b><br>${typeof c.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(c.value, null, 2))}</pre>` : escapeHtml(c.value)}</div>`).join('')}
+          </div>
+        ` : ''}
+        ${nva.has_dual_authorship ? `
+          <div class="dossier-card">
+            <div style="font-weight: 700; color: var(--accent); font-size: 0.78rem;">Черновик Neon vs Ревью Главврача Argon</div>
+            <div style="font-size: 0.74rem; margin-top: 4px;"><b>Статус ревью:</b> ${escapeHtml(nva.was_corrected_label)}</div>
+          </div>
+        ` : ''}
+        <details class="tree-node">
+          <summary>Техническая диагностика: Раскрыть исходный JSON</summary>
+          <div class="tree-node-body">
+            <pre style="font-family: var(--font-mono); font-size: 0.72rem; white-space: pre-wrap; word-break: break-all; color: #94a3b8;">${escapeHtml(JSON.stringify(det.raw_json, null, 2))}</pre>
+          </div>
+        </details>
+      `;
+    }
+
+    // --- ATHENA HIERARCHY ("МАТРЁШКА ATHENA": Patient -> Cycle -> Athena -> Week N -> 5 Subsections) ---
+    async function loadAthenaHierarchyTree() {
+      if (!state.patientId || !state.cycleId) return;
+      const url = `/api/v1/admin/audit/patients/${encodeURIComponent(state.patientId)}/cycles/${encodeURIComponent(state.cycleId)}/athena-hierarchy`;
+      const res = await apiRequest(url);
+      if (!res.ok) return;
+      state.athenaHierarchyData = await res.json();
+      renderAthenaHierarchyTree();
+    }
+
+    function renderAthenaHierarchyTree() {
+      const box = document.getElementById('athenaHierarchyTreeContainer');
+      const tree = state.athenaHierarchyData;
+      if (!tree) return;
+
+      let html = `
+        <div class="dossier-card">
+          <h4>
+            <span>🪆 Иерархия Athena: Patient (${escapeHtml(tree.patient_id)}) → Clinical Cycle (${escapeHtml(tree.cycle_id)}) → Athena</span>
+            <span class="badge-ip">Недель: ${tree.total_weeks} | Дубликатов первичных отчётов: ${tree.duplicate_primary_report_instances}</span>
+          </h4>
+        </div>
+      `;
+
+      (tree.weeks || []).forEach(wk => {
+        const cats = wk.categories || {};
+        const order = [
+          ['regular_chat', '1. Regular Chat (Обычный недельный чат)'],
+          ['emergency', '2. Emergency (Экстренные эпизоды и чаты)'],
+          ['weekly_plan_and_goals', '3. Weekly Plan & Goals (Недельный план и цели)'],
+          ['daily_journals', '4. Daily Journals → Day 1 ... Day 7'],
+          ['weekly_summary', '5. Weekly Summary (Итоги недельного консилиума)'],
+        ];
+
+        html += `<details class="tree-node" open>
+          <summary>Week ${wk.week_number} (${escapeHtml(wk.sprint_id)}) — Чат: ${escapeHtml(wk.regular_chat_id)} [${escapeHtml(wk.regular_chat_status)}]</summary>
+          <div class="tree-node-body">`;
+
+        order.forEach(([catKey, catLabel]) => {
+          const catNode = cats[catKey] || { record_count: 0, records: [], metadata: {} };
+          html += `<details class="tree-node">
+            <summary>${escapeHtml(catLabel)} (${catNode.record_count || 0})</summary>
+            <div class="tree-node-body">`;
+
+          if (catKey === 'daily_journals' && catNode.metadata && Array.isArray(catNode.metadata.days)) {
+            catNode.metadata.days.forEach(dayObj => {
+              const dRecs = dayObj.records || [];
+              html += `<details class="tree-node">
+                <summary>${escapeHtml(dayObj.title)} (Записей: ${dRecs.length}${dayObj.has_daily_journal ? ' | Daily Journal ✓' : ''}${dayObj.has_wellness_report ? ' | Wellness ✓' : ''})</summary>
+                <div class="tree-node-body">
+                  ${dRecs.length === 0 ? '<div style="font-size: 0.74rem; color: var(--text-muted);">Нет записей за этот день.</div>' : dRecs.map(r => renderAthenaTreeRecordRow(r)).join('')}
+                </div>
+              </details>`;
+            });
+          } else {
+            const recs = catNode.records || [];
+            html += recs.length === 0
+              ? '<div style="font-size: 0.74rem; color: var(--text-muted);">Записи отсутствуют.</div>'
+              : recs.map(r => renderAthenaTreeRecordRow(r)).join('');
+          }
+
+          html += `</div></details>`;
+        });
+
+        html += `</div></details>`;
+      });
+
+      box.innerHTML = html;
+    }
+
+    function renderAthenaTreeRecordRow(rec) {
+      const pClass = rec.privacy_level === 'client_facing' ? 'badge-client-facing' : 'badge-server-only';
+      const crossBadge = rec.is_cross_week_reference
+        ? `<span class="badge-privacy badge-server-only">CROSS-WEEK REF → Week ${rec.origin_week_number} (${escapeHtml(rec.episode_id)})</span>`
+        : '';
+      const encodedRec = encodeURIComponent(JSON.stringify(rec));
+      return `
+        <div class="fact-block" style="cursor: pointer;" onclick="inspectAthenaTreeRecord('${encodedRec}')">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+            <b>[${escapeHtml(rec.record_kind)}] ${escapeHtml(rec.record_id)}</b>
+            <span>${crossBadge} <span class="badge-privacy ${pClass}">${escapeHtml(rec.privacy_level)}</span></span>
+          </div>
+          <div style="margin-top: 3px; color: #e2e8f0;">${escapeHtml(rec.title_or_summary || '')}</div>
+          <div style="margin-top: 3px; font-size: 0.7rem; color: var(--text-muted);">
+            Дата: ${escapeHtml(rec.created_at_utc || 'N/A')} | Модель: ${escapeHtml(rec.model || 'Athena')}
+            ${rec.chat_id ? ` | chat_id: ${escapeHtml(rec.chat_id)}` : ''}
+            ${rec.episode_id ? ` | episode_id: ${escapeHtml(rec.episode_id)}` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    async function inspectAthenaTreeRecord(encodedRec) {
+      const rec = JSON.parse(decodeURIComponent(encodedRec));
+      const box = document.getElementById('athenaHierarchyRecordInspector');
+      box.innerHTML = `
+        <div class="review-title">Запись Athena: ${escapeHtml(rec.record_kind)}</div>
+        <div class="dossier-card" style="font-size: 0.76rem; line-height: 1.55;">
+          <div><b>Record ID:</b> ${escapeHtml(rec.record_id)}</div>
+          <div><b>Report ID:</b> ${escapeHtml(rec.report_id || 'Встроено в историю чата')}</div>
+          <div><b>Тип отчёта:</b> ${escapeHtml(rec.report_type || 'N/A')} (v${escapeHtml(rec.version || 1)})</div>
+          <div><b>Неделя / День:</b> Неделя ${escapeHtml(rec.week_number)}${rec.calendar_day ? `, День ${rec.calendar_day}` : ''}</div>
+          <div><b>Подраздел:</b> ${escapeHtml(rec.category)}</div>
+          <div><b>Модель:</b> ${escapeHtml(rec.model || 'gemini-4-hydrogen')}</div>
+          <div><b>Уровень доступа:</b> ${escapeHtml(rec.privacy_level)}</div>
+          <div><b>Дата (UTC):</b> ${escapeHtml(rec.created_at_utc || 'N/A')}</div>
+          <div><b>Chat ID:</b> ${escapeHtml(rec.chat_id || 'N/A')}</div>
+          ${rec.episode_id ? `<div><b>Episode ID:</b> ${escapeHtml(rec.episode_id)} (Touched Weeks: ${escapeHtml((rec.touched_weeks || []).join(', '))})</div>` : ''}
+          ${rec.is_cross_week_reference ? `<div class="hypothesis-block"><b>Ссылочная запись на границе недель:</b> указывает на исходный эпизод <b>${escapeHtml(rec.episode_id)}</b> из Недели ${rec.origin_week_number} без дублирования отчёта в SQLite.</div>` : ''}
+          ${rec.goal_id ? `<div><b>Goal ID:</b> ${escapeHtml(rec.goal_id)}</div>` : ''}
+          ${rec.question_id ? `<div><b>Question ID:</b> ${escapeHtml(rec.question_id)}</div>` : ''}
+          ${rec.clinical_log_report_id ? `<div><b>Clinical Log Report ID:</b> ${escapeHtml(rec.clinical_log_report_id)}</div>` : ''}
+          <div class="conclusion-block" style="margin-top: 8px;"><b>Содержимое / Сводка:</b><br>${escapeHtml(rec.title_or_summary || '')}</div>
+        </div>
+      `;
+      if (rec.report_id) {
+        const url = `/api/v1/admin/audit/patients/${encodeURIComponent(state.patientId)}/cycles/${encodeURIComponent(state.cycleId)}/reports/${encodeURIComponent(rec.report_id)}`;
+        const res = await apiRequest(url);
+        if (res.ok) {
+          const det = await res.json();
+          const hr = det.human_readable || {};
+          box.innerHTML += `
+            <div class="dossier-card">
+              <div style="font-weight: 700; color: var(--accent); font-size: 0.78rem; margin-bottom: 6px;">Полный человекочитаемый разбор отчёта</div>
+              ${(hr.clinical_facts || []).map(f => `<div class="fact-block"><b>${escapeHtml(f.label)}:</b><br>${typeof f.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(f.value, null, 2))}</pre>` : escapeHtml(f.value)}</div>`).join('')}
+              ${(hr.ai_hypotheses || []).map(h => `<div class="hypothesis-block"><b>${escapeHtml(h.label)}:</b><br>${typeof h.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(h.value, null, 2))}</pre>` : escapeHtml(h.value)}</div>`).join('')}
+              ${(hr.clinical_conclusions || []).map(c => `<div class="conclusion-block"><b>${escapeHtml(c.label)}:</b><br>${typeof c.value === 'object' ? `<pre style="white-space: pre-wrap; font-size: 0.72rem;">${escapeHtml(JSON.stringify(c.value, null, 2))}</pre>` : escapeHtml(c.value)}</div>`).join('')}
+            </div>
+          `;
+        }
+      }
     }
 
     // --- INFERENCES VIEW ---
@@ -2565,12 +3573,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 @router.get(
     "/admin/audit",
     response_class=HTMLResponse,
-    summary="Clinical AI Audit & Patient Preview Console (Localhost Only)",
+    summary="Clinical AI Audit, Human-Readable Dossier & Patient Preview Console (Localhost Only)",
 )
 @router.get(
     "/admin/audit/ui",
     response_class=HTMLResponse,
     include_in_schema=False,
+)
+@router.get(
+    "/api/v1/admin/audit/dashboard",
+    response_class=HTMLResponse,
+    summary="Human-Readable Clinical Dossier & AI Admin Inspector Dashboard (Localhost Only)",
 )
 def get_audit_dashboard(request: Request) -> HTMLResponse:
     """Renders the single-page HTML administrative inspection and patient preview dashboard."""

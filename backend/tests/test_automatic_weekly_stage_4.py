@@ -238,6 +238,24 @@ def _build_stage_4_mock_gateway(
             "prompt": prompt,
         })
 
+        # 0. Athena Internal Daily Clinical Assessment Scenario (Gemini Flash role -> gemini-4-hydrogen)
+        if "Internal Daily Clinical Assessment Scenario" in prompt or "completed 24-hour observation day" in prompt:
+            assert "gemini-4-hydrogen" in url_path
+            return httpx.Response(
+                200,
+                json=_gemini_envelope(
+                    {
+                        "status": "NORMAL",
+                        "interpretation": "Суточный синтез Афины за завершённое 24-часовое окно.",
+                        "observations": ["бодрость", "прогулка_45_минут"],
+                        "relevant_changes": [],
+                        "contradictions": [],
+                        "uncertainties": [],
+                        "red_flags": False,
+                    }
+                ),
+            )
+
         # 1. Weekly Chief Physician (Gemini Pro / Argon)
         if "You are the Chief Physician" in prompt:
             assert "flash-lite" not in url_path, f"Flash-Lite called during Weekly: {url_path}"
@@ -248,19 +266,19 @@ def _build_stage_4_mock_gateway(
             pro_payload = pro_output_override or _sample_weekly_pro_output()
             return httpx.Response(200, json=_gemini_envelope(pro_payload))
 
-        # 2. Weekly Deputy Chief Physician (Gemini Flash)
+        # 2. Weekly Deputy Chief Physician (Gemini Flash role -> gemini-4-neon)
         if "You are the Head of Department" in prompt or "Deputy Chief Physician" in prompt or "weekly_deputy" in prompt.lower():
             assert "flash-lite" not in url_path, f"Flash-Lite called during Weekly: {url_path}"
-            assert "flash" in url_path
+            assert "gemini-4-neon" in url_path
             if fail_on_step_a and step_a_failures["count"] == 0:
                 step_a_failures["count"] += 1
                 return httpx.Response(503, json={"error": {"message": "Transient Flash Deputy overload"}})
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_flash_output()))
 
-        # 3. Step C: Athena Weekly Wrap-up Message (Gemini Flash)
+        # 3. Step C: Athena Weekly Wrap-up Message (Gemini Flash role -> gemini-4-hydrogen)
         if "Internal Athena Weekly Wrap-up Message Formulation" in prompt:
             assert "flash-lite" not in url_path, f"Flash-Lite called during wrap-up: {url_path}"
-            assert "flash" in url_path
+            assert "gemini-4-hydrogen" in url_path
             if fail_on_step_c and step_c_failures["count"] == 0:
                 step_c_failures["count"] += 1
                 return httpx.Response(503, json={"error": {"message": "Transient Athena wrap-up overload"}})
@@ -273,9 +291,9 @@ def _build_stage_4_mock_gateway(
             }
             return httpx.Response(200, json=_gemini_envelope(wrapup_resp))
 
-        # 4. Step B: Athena Autonomous Weekly Plan Formulation (Gemini Flash)
+        # 4. Step B: Athena Autonomous Weekly Plan Formulation (Gemini Flash role -> gemini-4-hydrogen)
         if "Internal Weekly Plan Formulation Scenario" in prompt:
-            assert "flash" in url_path
+            assert "gemini-4-hydrogen" in url_path
             if fail_on_step_b and step_b_failures["count"] == 0:
                 step_b_failures["count"] += 1
                 return httpx.Response(503, json={"error": {"message": "Transient Athena weekly plan overload"}})
@@ -941,7 +959,7 @@ async def test_14_weekly_cascade_strictly_flash_to_pro_no_eight_lite_models(tmp_
     # Filter calls from Step A (Weekly Consilium)
     weekly_calls = [c for c in calls if ("Deputy Chief Physician" in c["prompt"] or "Head of Department" in c["prompt"]) or "Chief Physician" in c["prompt"]]
     assert len(weekly_calls) == 2
-    assert "flash" in weekly_calls[0]["url_path"] and "flash-lite" not in weekly_calls[0]["url_path"]
+    assert "gemini-4-neon" in weekly_calls[0]["url_path"] and "flash-lite" not in weekly_calls[0]["url_path"]
     assert "argon" in weekly_calls[1]["url_path"] or "pro" in weekly_calls[1]["url_path"]
     # Check that Flash-Lite was never called across all recorded calls
     for c in calls:

@@ -550,10 +550,14 @@ def test_vitals_spike_alert_event_and_mode_2_prompt(isolated_chat_env):
 
 def test_structured_emergency_trigger_detection(isolated_chat_env):
     """
-    Verifies that when model output contains [EMERGENCY_TRIGGER]:
-    1. Response sets `emergency_trigger = True`.
-    2. Sets `emergency_notice`.
-    3. Strips [EMERGENCY_TRIGGER] and [CLINICAL_REPORT] from clean reply.
+    Verifies C5.4-C3-B conversational emergency flow:
+    1. In the regular weekly chat, reporting acute symptoms creates an emergency episode,
+       returns the transfer message and transition contract (`emergency_transition_required=True`,
+       `delay_seconds=5`, `target_chat_id=chat_{cycle_id}_emg_{episode_id}`), and keeps
+       `emergency_trigger=False` on the regular weekly transfer turn.
+    2. In the target Emergency Chat, Emergency Athena (`ATHENA_MODE2_ALERT` HIGH) controls
+       the red emergency banner (`emergency_trigger=True`, `emergency_notice` populated)
+       and strips `[EMERGENCY_TRIGGER]` and `[CLINICAL_REPORT]` from the clean reply.
     """
     client, session, _ = isolated_chat_env
     _, jwt_token = _get_device_jwt_with_scopes(
@@ -574,11 +578,34 @@ def test_structured_emergency_trigger_detection(isolated_chat_env):
     assert resp.status_code == 200
     data = resp.json()
 
-    assert data["emergency_trigger"] is True
-    assert data["emergency_notice"] is not None
-    assert "[EMERGENCY_TRIGGER]" not in data["reply"]
-    assert "[CLINICAL_REPORT]" not in data["reply"]
-    assert "немедленно вызовите скорую помощь" in data["reply"]
+    assert data["emergency_transition_required"] is True
+    assert data["delay_seconds"] == 5
+    assert data["target_chat_id"] is not None and "_emg_" in data["target_chat_id"]
+    assert data["episode_id"] is not None
+    assert data["emergency_trigger"] is False
+    assert (
+        data["reply"]
+        == "I've noticed something that needs closer attention. I'm transferring you to an emergency conversation now."
+    )
+
+    resp_emg = client.post(
+        "/api/v1/client/chat/athena",
+        json={
+            "chat_id": data["target_chat_id"],
+            "message": "Боль в груди продолжается и тяжело дышать",
+        },
+        headers=headers,
+    )
+    assert resp_emg.status_code == 200
+    emg_data = resp_emg.json()
+
+    assert emg_data["chat_id"] == data["target_chat_id"]
+    assert emg_data["chat_type"] == "emergency"
+    assert emg_data["emergency_trigger"] is True
+    assert emg_data["emergency_notice"] is not None
+    assert "[EMERGENCY_TRIGGER]" not in emg_data["reply"]
+    assert "[CLINICAL_REPORT]" not in emg_data["reply"]
+    assert "немедленно вызовите скорую помощь" in emg_data["reply"]
 
 
 def test_acute_vitals_emergency_fail_safe_fallback_when_gemini_unavailable():

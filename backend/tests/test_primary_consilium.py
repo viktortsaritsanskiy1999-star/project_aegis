@@ -329,9 +329,9 @@ async def test_primary_consilium_sequence_context_and_role_separation(db_session
         assert "122/78 mmHg" in recorded_calls[i]["prompt"]
         assert "Sinus rhythm, HR 64 bpm" in recorded_calls[i]["prompt"]
 
-    # Call 8: Deputy Chief Physician (Flash) receives all 8 organ conclusions
+    # Call 8: Deputy Chief Physician (Flash role -> gemini-4-neon) receives all 8 organ conclusions
     flash_call = recorded_calls[8]
-    assert gateway.flash_model in flash_call["url_path"]
+    assert "gemini-4-neon" in flash_call["url_path"]
     assert 'senior analytical module "Synthesis and Control"' in flash_call["prompt"]
     for system_key in SYSTEM_KEYS:
         assert f"--- BLOCK: {system_key.upper()} ---" in flash_call["prompt"]
