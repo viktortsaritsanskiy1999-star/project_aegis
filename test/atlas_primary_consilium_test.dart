@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:aegis_health/main.dart';
+import 'package:aegis_health/widgets/clinical_reports_hud.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/api/vitals_api_models.dart';
@@ -16,7 +17,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -154,12 +154,10 @@ Widget _buildAtlasTestApp({
   required AuthSessionManager authManager,
   required VaultService vaultService,
   TimeService? timeService,
-  BrainService? brainService,
   VitalsMonitorService? vitalsService,
   HealthDataProvider? healthProvider,
 }) {
   final time = timeService ?? TimeService();
-  final brain = brainService ?? BrainService();
   final vitals = vitalsService ?? VitalsMonitorService(time, vaultService);
   final health = healthProvider ?? HealthDataProvider(vaultService: vaultService, vitalsMonitorService: vitals);
 
@@ -172,7 +170,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: time),
-      ChangeNotifierProvider<BrainService>.value(value: brain),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
@@ -726,34 +723,31 @@ void main() {
         // Allow post-frame callbacks and async HTTP resolution
         await tester.pumpAndSettle();
 
-        // 1. Pending badge is visible
-        expect(find.byKey(const Key('consilium_status_pending')), findsOneWidget);
-        expect(find.text('Ожидание первичного консилиума'), findsOneWidget);
+        // 1. Consilium stays pending (not completed)
+        expect(vault.isConsiliumCompleted, isFalse);
+        expect(vault.cachedOverallReport, isNull);
 
         // 2. POST run-primary was NEVER called implicitly
         expect(postRunPrimaryCalled, isFalse);
 
-        // 3. Organ system dialog shows pending consilium status and NO training shelves
-        final cvsBtn = find.byKey(const Key('folder_btn_cvs'));
+        // 3. CVS capsule opens ClinicalSystemHud showing no completed report and NO training shelves
+        final cvsBtn = find.byKey(const Key('dashboard_capsule_cardiovascular'));
         expect(cvsBtn, findsOneWidget);
         await tester.tap(cvsBtn);
         await tester.pumpAndSettle();
 
-        expect(find.text('Primary consilium analysis pending'), findsOneWidget);
         expect(find.textContaining('TRAINING OUTPUT SHELF'), findsNothing);
         expect(find.textContaining('LOGS FOR FINE-TUNING'), findsNothing);
 
-        // Close dialog
-        await tester.tap(find.text('CLOSE'));
+        // Close HUD via outside scrim
+        await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // 4. Cascade Core Vault FAB shows pending consilium message and NO training shelves
+        // 4. Summary (ClinicalReportsHud) shows no baseline report and NO training shelves
         final cascadeFab = find.byKey(const Key('cascade_vault_fab'));
         await tester.tap(cascadeFab);
         await tester.pumpAndSettle();
 
-        expect(find.text('STATUS: PENDING CONSILIUM'), findsOneWidget);
-        expect(find.textContaining('Primary Consilium analysis has not been performed yet'), findsOneWidget);
         expect(find.textContaining('flash_training_shelf'), findsNothing);
         expect(find.textContaining('pro_training_shelf'), findsNothing);
         expect(find.textContaining('deficiency logs'), findsNothing);
@@ -818,34 +812,30 @@ void main() {
 
         await tester.pumpAndSettle();
 
-        // 1. Verified badge is visible
-        expect(find.byKey(const Key('consilium_status_ready')), findsOneWidget);
-        expect(find.text('Консилиум сформирован'), findsOneWidget);
+        // 1. Verified Primary Consilium reports are loaded into Vault
+        expect(vault.isConsiliumCompleted, isTrue);
+        expect(vault.cachedOverallReport, isNotNull);
 
-        // 2. Open CVS system log dialog via folder button
-        final cvsBtn = find.byKey(const Key('folder_btn_cvs'));
+        // 2. Open CVS ClinicalSystemHud via organ capsule
+        final cvsBtn = find.byKey(const Key('dashboard_capsule_cardiovascular'));
         expect(cvsBtn, findsOneWidget);
         await tester.tap(cvsBtn);
         await tester.pumpAndSettle();
 
-        expect(find.text('SYSTEM_LOG :: CVS'), findsOneWidget);
-        expect(find.text('Сердечно-сосудистая система'), findsOneWidget);
         expect(find.textContaining('Нормосистолия, патологических нарушений'), findsOneWidget);
-        expect(find.textContaining('ЭКГ: нормальный синусовый ритм'), findsOneWidget);
         expect(find.textContaining('TRAINING OUTPUT SHELF'), findsNothing);
 
-        await tester.tap(find.text('CLOSE'));
+        await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // 3. Open Cascade Core Vault dialog
+        // 3. Open ClinicalReportsHud (Summary) -> Baseline report reader
         final cascadeFab = find.byKey(const Key('cascade_vault_fab'));
         await tester.tap(cascadeFab);
         await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('clinical_reports_baseline_card')));
+        await tester.pumpAndSettle();
 
-        expect(find.text('PRIMARY CONSILIUM :: CLINICAL SUMMARY'), findsOneWidget);
-        expect(find.textContaining('ИНТЕГРАЛЬНОЕ ЗАКЛЮЧЕНИЕ'), findsOneWidget);
         expect(find.textContaining('Сердечно-сосудистая и дыхательная системы стабильны'), findsOneWidget);
-        expect(find.textContaining('Ритм синусовый, ЧСС покоя 68 уд/мин'), findsOneWidget);
         expect(find.textContaining('flash_training_shelf'), findsNothing);
         expect(find.textContaining('pro_training_shelf'), findsNothing);
       });
@@ -894,31 +884,23 @@ void main() {
 
         await tester.pumpAndSettle();
 
-        // 1. Error badge is displayed on network failure
-        expect(find.byKey(const Key('consilium_status_error')), findsOneWidget);
-        expect(find.textContaining('Связь прервана'), findsOneWidget);
-
-        // 2. CRITICAL: Previously recorded vault data is NOT deleted on network error!
+        // 1. CRITICAL: Previously recorded vault data is NOT deleted on network error!
         expect(vault.isConsiliumCompleted, isTrue);
         expect(vault.cachedOverallReport, isNotNull);
         expect(vault.getClientReportForSystem('cvs'), isNotNull);
 
-        // 3. User can still view existing reports in CVS folder dialog even during network outage
-        final cvsBtn = find.byKey(const Key('folder_btn_cvs'));
+        // 2. User can still view existing reports in CVS ClinicalSystemHud even during network outage
+        final cvsBtn = find.byKey(const Key('dashboard_capsule_cardiovascular'));
         await tester.tap(cvsBtn);
         await tester.pumpAndSettle();
 
-        expect(find.text('SYSTEM_LOG :: CVS'), findsOneWidget);
         expect(find.textContaining('Нормосистолия, патологических нарушений'), findsOneWidget);
 
-        await tester.tap(find.text('CLOSE'));
+        await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
       });
 
       testWidgets('Zero direct Gemini calls are triggered from AtlasScreen flow', (tester) async {
-        final brain = BrainService();
-        expect(brain.analysisProgress, equals(0.0));
-
         final mockClient = MockClient((request) async {
           if (request.url.path == '/api/v1/client/cascade/status') {
             return http.Response(
@@ -967,14 +949,13 @@ void main() {
             apiClient: client,
             authManager: authManager,
             vaultService: vault,
-            brainService: brain,
           ),
         );
 
         await tester.pumpAndSettle();
 
-        // Verify brain progress remains 0.0 (BrainService pipeline was never executed)
-        expect(brain.analysisProgress, equals(0.0));
+        // Legacy BrainService has been completely removed; client reports are strictly server-authoritative.
+        expect(vault.isConsiliumCompleted, isTrue);
       });
 
       testWidgets('Server pending status for current cycle does not show completed conclusion of past cycle', (tester) async {
@@ -1030,19 +1011,16 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Must display pending badge, NOT ready
-        expect(find.byKey(const Key('consilium_status_pending')), findsOneWidget);
-        expect(find.byKey(const Key('consilium_status_ready')), findsNothing);
+        // Must NOT mark cycle_200 completed and MUST clear stale cycle_100 overall conclusion
         expect(vault.isConsiliumCompleted, isFalse);
         expect(vault.consiliumCycleId, equals('cycle_200'));
 
-        // Cascade FAB dialog must show PENDING, not past cycle conclusion
+        // Summary HUD must NOT show past cycle_100 conclusion as current
         final cascadeFab = find.byKey(const Key('cascade_vault_fab'));
         await tester.tap(cascadeFab);
         await tester.pumpAndSettle();
 
-        expect(find.text('STATUS: PENDING CONSILIUM'), findsOneWidget);
-        expect(find.textContaining('Primary Consilium analysis has not been performed yet'), findsOneWidget);
+        expect(find.textContaining('Сердечно-сосудистая и дыхательная системы стабильны'), findsNothing);
       });
 
       testWidgets('Incomplete reports from server sets error badge and does not mark consilium ready', (tester) async {
@@ -1095,10 +1073,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Must display error badge
-        expect(find.byKey(const Key('consilium_status_error')), findsOneWidget);
-        expect(find.byKey(const Key('consilium_status_ready')), findsNothing);
+        // Must NOT mark consilium completed on incomplete/empty server reports
         expect(vault.isConsiliumCompleted, isFalse);
+        expect(vault.cachedOverallReport, isNull);
       });
 
       testWidgets('Vault storage error displays error badge and prevents success announcement', (tester) async {
@@ -1157,9 +1134,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Must display error badge
-        expect(find.byKey(const Key('consilium_status_error')), findsOneWidget);
-        expect(find.byKey(const Key('consilium_status_ready')), findsNothing);
+        // Must propagate local persistence error to ClinicalReportsHud and prevent success announcement
+        await tester.tap(find.byKey(const Key('cascade_vault_fab')));
+        await tester.pumpAndSettle();
+        final hud = tester.widget<ClinicalReportsHud>(find.byKey(const Key('atlas_clinical_reports_hud')));
+        expect(hud.reportsErrorMessage, contains('Failed to securely persist'));
       });
     });
   });

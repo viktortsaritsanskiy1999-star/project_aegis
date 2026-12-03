@@ -208,8 +208,11 @@ void main() {
       await tester.enterText(find.byType(TextField).at(3), '98');  // SpO2
       await tester.pumpAndSettle();
 
-      // Tap Save markers
-      await tester.tap(find.text('Save markers ⌚'));
+      // Tap Save markers / CTA -> confirm Continue without ECG? modal (C4-E.1 PATH B)
+      await tester.tap(find.byKey(const Key('telemetry_save_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('continue_without_ecg_modal')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('ecg_optional_modal_yes_button')));
       await tester.pumpAndSettle();
 
       // Flush queue
@@ -271,7 +274,12 @@ void main() {
       await tester.enterText(find.byType(TextField).at(1), '85');
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Save markers ⌚'));
+      // In C4-E.1, the main CTA requires all 4 numeric vitals, while saveMarkersAndProceed()
+      // supports partial manual submission when invoked programmatically.
+      final state = tester.state<SmartWatchImportScreenState>(
+        find.byType(SmartWatchImportScreen),
+      );
+      await state.saveMarkersAndProceed();
       await tester.pumpAndSettle();
 
       syncQueue.cancelScheduledFlush();
@@ -331,7 +339,7 @@ void main() {
       await tester.enterText(find.byType(TextField).at(3), 'abc'); // invalid SpO2
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Save markers ⌚'));
+      await tester.tap(find.byKey(const Key('telemetry_save_button')));
       await tester.pumpAndSettle();
 
       syncQueue.cancelScheduledFlush();
@@ -378,7 +386,9 @@ void main() {
       await tester.enterText(find.byType(TextField).at(3), '99');
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Save markers ⌚'));
+      await tester.tap(find.byKey(const Key('telemetry_save_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('ecg_optional_modal_yes_button')));
       await tester.pumpAndSettle();
 
       // Since offline, the item must remain safely enqueued in pendingItems
@@ -429,8 +439,14 @@ void main() {
       await tester.pumpAndSettle();
 
       // Patient A enters vitals
+      await tester.enterText(find.byType(TextField).at(0), '120');
+      await tester.enterText(find.byType(TextField).at(1), '80');
       await tester.enterText(find.byType(TextField).at(2), '75'); // Pulse 75
-      await tester.tap(find.text('Save markers ⌚'));
+      await tester.enterText(find.byType(TextField).at(3), '98');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('telemetry_save_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('ecg_optional_modal_yes_button')));
       await tester.pumpAndSettle();
 
       expect(syncQueue.activePatientPendingItems.length, equals(1));

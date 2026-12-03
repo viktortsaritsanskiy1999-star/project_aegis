@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -13,7 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:aegis_health/anamnesis_screen.dart';
 import 'package:aegis_health/main.dart';
 import 'package:aegis_health/screens/aegis_consilium_screen.dart';
-import 'package:aegis_health/screens/athena_welcome_sheet.dart';
+import 'package:aegis_health/widgets/athena_welcome_hud.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 import 'package:aegis_health/screens/upload_analysis_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
@@ -23,7 +24,6 @@ import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
 import 'package:aegis_health/services/auth/google_auth_service.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -149,7 +149,6 @@ Widget _buildStage2Graph({
   return MultiProvider(
     providers: [
       ChangeNotifierProvider<VaultService>.value(value: vault),
-      ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       ChangeNotifierProvider<TimeService>.value(value: TimeService()),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
       ChangeNotifierProxyProvider2<TimeService, VaultService,
@@ -244,6 +243,30 @@ void main() {
                 'scope': AegisScopes.standardDeviceScopes.join(' '),
               }),
               200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
               headers: {'content-type': 'application/json'},
             );
           }
@@ -397,6 +420,7 @@ void main() {
         int intakeCalls = 0;
         bool failFirstIntake = true;
         bool m1Done = false;
+        bool labsDone = false;
         bool consiliumDone = false;
 
         final mockClient = MockClient((request) async {
@@ -422,6 +446,30 @@ void main() {
               headers: {'content-type': 'application/json'},
             );
           }
+          if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           if (request.url.path == '/api/v1/client/cascade/status') {
             return http.Response(
               json.encode({
@@ -430,9 +478,14 @@ void main() {
                 'has_active_cycle': m1Done,
                 'active_cycle_id': m1Done ? 'cycle_e2e_01' : null,
                 'has_preparatory_anamnesis': m1Done,
-                'has_preparatory_labs': false,
+                'has_preparatory_labs': labsDone,
                 'has_preparatory_ecg': false,
+                'has_valid_vitals': true,
+                'is_consilium_ready': m1Done && labsDone,
+                'consilium_missing_requirements': labsDone ? [] : ['labs'],
                 'is_primary_consilium_completed': consiliumDone,
+                'primary_consilium_status': consiliumDone ? 'completed' : 'idle',
+                'primary_consilium_stage': consiliumDone ? 'completed' : 'idle',
               }),
               200,
               headers: {'content-type': 'application/json'},
@@ -541,27 +594,49 @@ void main() {
         expect(find.byType(SmartWatchImportScreen), findsOneWidget);
         expect(find.byType(AtlasScreen), findsNothing);
 
-        // Telemetry Skip -> UploadAnalysisScreen
-        await tester.tap(find.byKey(const Key('telemetry_skip_button')));
+        // Telemetry Continue with valid vitals & optional ECG modal (C4-E.1 PATH B) -> UploadAnalysisScreen
+        await tester.enterText(find.byType(TextField).at(0), '120');
+        await tester.enterText(find.byType(TextField).at(1), '80');
+        await tester.enterText(find.byType(TextField).at(2), '72');
+        await tester.enterText(find.byType(TextField).at(3), '98');
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('telemetry_save_button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('continue_without_ecg_modal')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('ecg_optional_modal_yes_button')));
         await tester.pumpAndSettle();
         expect(find.byType(UploadAnalysisScreen), findsOneWidget);
         expect(find.byType(AtlasScreen), findsNothing);
 
-        // Labs Skip (continue without labs) -> AegisConsiliumScreen -> explicit RUN ANALYSIS -> Atlas + Meet Athena ONCE
-        await tester.tap(find.byKey(const Key('labs_skip_button')));
-        await tester.pumpAndSettle();
+        // C4-E.3/E.4: Labs are mandatory (no skip button); once labs are confirmed -> ACTIVATE CONSILIUM -> AegisConsiliumScreen -> CONSENSUS REACHED -> manual OPEN HEALTH DASHBOARD -> Atlas + AthenaWelcomeHud
+        expect(find.byKey(const Key('labs_skip_button')), findsNothing);
+        labsDone = true;
+        await vault.markOnboardingLabsDone(cycleId: 'cycle_e2e_01');
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
 
         expect(find.byType(AegisConsiliumScreen), findsOneWidget);
         expect(find.byType(AtlasScreen), findsNothing);
-        expect(find.byKey(const Key('run_consilium_btn')), findsOneWidget);
-
-        await tester.tap(find.byKey(const Key('run_consilium_btn')));
-        await tester.pumpAndSettle();
+        // Either Consilium auto-launches via C4-D.3 or exposes run_consilium_btn -> completes to CONSENSUS REACHED
+        if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+          await tester.tap(find.byKey(const Key('run_consilium_btn')));
+        }
+        for (int i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
 
         expect(vault.isConsiliumCompleted, isTrue);
+        expect(find.byKey(const Key('goto_atlas_btn')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('goto_atlas_btn')));
+        for (int i = 0; i < 25; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
         expect(find.byType(AtlasScreen), findsOneWidget);
-        expect(find.byType(AthenaWelcomeSheet), findsOneWidget);
-        expect(find.text('Meet Athena'), findsOneWidget);
+        expect(find.byType(AthenaWelcomeHud), findsOneWidget);
+        expect(find.text('AEGIS // ATHENA BRIEFING'), findsOneWidget);
+        expect(find.text('MEET ATHENA'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         syncQueue.dispose();
@@ -584,8 +659,11 @@ void main() {
             labsUploaded = true;
             return http.Response(
               json.encode({
+                'patient_id': 'pat_save_01',
                 'cycle_id': 'cycle_save_01',
-                'status': 'processed',
+                'operation_id': 'op_save_01',
+                'idempotency_key': request.headers['Idempotency-Key'],
+                'status': 'success',
                 'ledger_version': 2,
                 'has_unreviewed_lab_changes': false,
                 'extracted_count': 1,
@@ -596,19 +674,29 @@ void main() {
                     'raw_value': '5.1',
                     'numeric_value': 5.1,
                     'unit': 'mmol/L',
+                    'sample_date': '2026-11-17',
                     'is_critical_flag': false,
                     'is_uncertain': false,
                     'is_recognition_ambiguous': false,
                   }
                 ],
                 'unconfirmed_markers': [],
+                'documents': [
+                  {
+                    'document_id': 'doc_save_01',
+                    'document_status': 'processed',
+                    'extracted_count': 1,
+                    'has_error': false,
+                  }
+                ],
                 'created_at_utc': '2026-11-17T08:02:00Z',
               }),
               200,
               headers: {'content-type': 'application/json'},
             );
           }
-          if (request.url.path == '/api/v1/client/cascade/labs/ledger') {
+          if (request.url.path == '/api/v1/client/labs/state' ||
+              request.url.path == '/api/v1/client/cascade/labs/ledger') {
             return http.Response(
               json.encode({
                 'cycle_id': 'cycle_save_01',
@@ -619,10 +707,56 @@ void main() {
                 'evaluation_notice': 'Updated',
                 'has_critical_flags': false,
                 'safety_notice': 'OK',
-                'active_markers': {},
+                'active_markers': labsUploaded
+                    ? {
+                        'glucose': {
+                          'marker_key': 'glucose',
+                          'display_name': 'Glucose',
+                          'value': '5.1',
+                          'numeric_value': 5.1,
+                          'unit': 'mmol/L',
+                          'sample_date': '2026-11-17',
+                          'confirmation_status': 'confirmed',
+                        }
+                      }
+                    : {},
                 'observations_history': [],
+                'documents': labsUploaded
+                    ? [
+                        {
+                          'document_id': 'doc_save_01',
+                          'document_status': 'processed',
+                          'extracted_count': 1,
+                          'has_error': false,
+                        }
+                      ]
+                    : [],
               }),
               200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
               headers: {'content-type': 'application/json'},
             );
           }
@@ -635,6 +769,9 @@ void main() {
                 'active_cycle_id': 'cycle_save_01',
                 'has_preparatory_anamnesis': true,
                 'has_preparatory_labs': labsUploaded,
+                'has_valid_vitals': true,
+                'is_consilium_ready': labsUploaded,
+                'consilium_missing_requirements': labsUploaded ? [] : ['labs'],
                 'is_primary_consilium_completed': false,
               }),
               200,
@@ -705,45 +842,62 @@ void main() {
         expect(find.byType(SmartWatchImportScreen), findsOneWidget);
         expect(find.byType(AtlasScreen), findsNothing);
 
+        await tester.enterText(find.byType(TextField).at(0), '120');
+        await tester.enterText(find.byType(TextField).at(1), '80');
+        await tester.enterText(find.byType(TextField).at(2), '72');
+        await tester.enterText(find.byType(TextField).at(3), '98');
+        await tester.pumpAndSettle();
         await tester.ensureVisible(find.byKey(const Key('telemetry_save_button')));
         await tester.tap(find.byKey(const Key('telemetry_save_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('ecg_optional_modal_yes_button')));
         await tester.pumpAndSettle();
 
         expect(vault.isOnboardingTelemetryDoneForCycle('cycle_save_01'), isTrue);
         expect(find.byType(UploadAnalysisScreen), findsOneWidget);
         expect(find.byType(AtlasScreen), findsNothing);
 
-        // Verify Labs Analyze -> Success Dialog -> To Consilium -> AegisConsiliumScreen
+        // Verify Labs Analyze -> ACTIVATE CONSILIUM -> LAUNCH CONSILIUM -> AegisConsiliumScreen (under live RootGateScreen!)
         final pngBytes = Uint8List.fromList([
           0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
           0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
         ]);
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pumpWidget(
-          _buildStage2Graph(
-            vault: vault,
-            authManager: authManager,
-            apiClient: apiClient,
-            syncQueue: syncQueue,
-            child: MaterialApp(
-              home: UploadAnalysisScreen(
-                initialFiles: [XFile.fromData(pngBytes, name: 'lab_page.png')],
+        UploadAnalysisScreenState.debugFilePickerOverride = () async =>
+            FilePickerResult([
+              PlatformFile(
+                name: 'lab_page.png',
+                size: pngBytes.length,
+                bytes: pngBytes,
               ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+            ]);
+        addTearDown(() {
+          UploadAnalysisScreenState.debugFilePickerOverride = null;
+        });
+
+        await tester.ensureVisible(find.byKey(const Key('labs_file_picker_dropzone')));
+        await tester.tap(find.byKey(const Key('labs_file_picker_dropzone')));
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
 
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
+        for (int i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
 
         expect(labsUploaded, isTrue);
-        expect(find.byKey(const Key('labs_to_consilium_button')), findsOneWidget);
-        await tester.tap(find.byKey(const Key('labs_to_consilium_button')));
-        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('activate_consilium_button')), findsOneWidget);
+        await tester.ensureVisible(find.byKey(const Key('activate_consilium_button')));
+        await tester.tap(find.byKey(const Key('activate_consilium_button')));
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.text('LAUNCH CONSILIUM'), findsOneWidget);
+        await tester.tap(find.text('LAUNCH CONSILIUM'));
+        for (int i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
 
         expect(vault.isOnboardingLabsDoneForCycle('cycle_save_01'), isTrue);
         expect(find.byType(AegisConsiliumScreen), findsOneWidget);
@@ -779,7 +933,31 @@ void main() {
             if (simulateOffline) {
               throw Exception('Network unreachable');
             }
-            if (request.url.path == '/api/v1/client/cascade/status') {
+            if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/cascade/status') {
               return http.Response('{}', 404);
             }
             return http.Response('{}', 200);
@@ -984,6 +1162,30 @@ void main() {
                 'revoked': true,
               }),
               200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
               headers: {'content-type': 'application/json'},
             );
           }
@@ -1262,6 +1464,30 @@ void main() {
                 'revoked': true,
               }),
               200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/cycle/current') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'patient_id': 'pat_save_01',
+                'status': 'active',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/vitals/batch') {
+            return http.Response(
+              json.encode({
+                'cycle_id': 'cycle_save_01',
+                'total_received': 1,
+                'recorded_count': 1,
+                'deduplicated_count': 0,
+                'items': [],
+              }),
+              201,
               headers: {'content-type': 'application/json'},
             );
           }

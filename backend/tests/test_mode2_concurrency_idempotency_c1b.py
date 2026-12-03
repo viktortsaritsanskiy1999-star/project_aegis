@@ -839,7 +839,12 @@ async def test_c1b_scenarios_i_and_j_distinct_events_processed_and_full_db_state
 # ==============================================================================
 
 @pytest.mark.anyio
-async def test_c1b_router_concurrent_workout_response_and_crash_recovery(isolated_db: Session):
+async def test_c1b_router_concurrent_workout_response_and_crash_recovery(
+    isolated_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.config import settings as app_settings
+    monkeypatch.setattr(app_settings, "enable_mode2_monitoring", True)
     from app.main import app
     from app.database import get_db
     from app.routers.vitals import get_gemini_gateway, get_server_now_provider

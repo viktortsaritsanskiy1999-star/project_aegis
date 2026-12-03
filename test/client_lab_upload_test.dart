@@ -559,27 +559,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap Analyze button & confirm upload dialog
-      final analyzeBtn = find.text("Analyze 🤖");
+      // Tap Analyze button directly (C4-E.2 starts OCR immediately without Confirm Upload dialog)
+      final analyzeBtn = find.byKey(const Key('labs_analyze_button'));
       expect(analyzeBtn, findsOneWidget);
       await tester.ensureVisible(analyzeBtn);
       await tester.tap(analyzeBtn);
       await tester.pumpAndSettle();
-      expect(find.text("Confirm Upload"), findsOneWidget);
-      await tester.tap(find.text("Upload"));
-      await tester.pumpAndSettle();
 
-      // Dialog must appear with "Processed with Notices"
-      expect(find.text("Processed with Notices"), findsOneWidget);
-
-      // Confirmed indicator count: 1
-      expect(find.text("✅ Confirmed indicators: 1"), findsOneWidget);
-      expect(find.text("Hemoglobin: 145 g/L"), findsOneWidget);
-
-      // Unconfirmed section must explicitly alert that verification is required
-      expect(find.text("Requires Verification (1)"), findsOneWidget);
-      expect(find.textContaining("NOT confirmed in the active ledger history"), findsOneWidget);
-      expect(find.textContaining("Ferritin: 24 (?) (Value partially smudged on paper document)"), findsOneWidget);
+      // Inline C4-E.2 status & Pending Verification card must appear (no popup dialog)
+      expect(find.byKey(const Key('labs_unconfirmed_markers_card')), findsOneWidget);
+      expect(find.text("Pending Verification (1)"), findsOneWidget);
+      expect(find.textContaining("Ferritin: 24"), findsOneWidget);
+      expect(find.textContaining("Value partially smudged on paper document"), findsOneWidget);
+      expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
+      expect(vault.activeLabMarkers.isNotEmpty, isTrue);
+      expect(vault.activeLabMarkers.containsKey('ferritin'), isFalse);
 
       apiClient.close();
       authManager.dispose();
@@ -654,26 +648,23 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Attempt 1: Taps Analyze -> Confirm Upload -> Timeout
-      await tester.ensureVisible(find.text("Analyze 🤖"));
-      await tester.tap(find.text("Analyze 🤖"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
+      // Attempt 1: Taps Analyze -> Timeout
+      await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
+      await tester.tap(find.byKey(const Key('labs_analyze_button')));
       await tester.pumpAndSettle();
 
       expect(intakeAttempts, 1);
       expect(find.textContaining("Upload timed out"), findsOneWidget);
       expect(find.text("Retry Upload"), findsOneWidget);
 
-      // Attempt 2: Tap "Retry Upload" -> Confirm Upload -> Succeeds
+      // Attempt 2: Tap "Retry Upload" -> Succeeds inline
       await tester.ensureVisible(find.text("Retry Upload"));
       await tester.tap(find.text("Retry Upload"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1200));
 
       expect(intakeAttempts, 2);
-      expect(find.text("Success!"), findsOneWidget);
+      expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
 
       apiClient.close();
       authManager.dispose();
@@ -826,10 +817,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text("Analyze 🤖"));
-      await tester.tap(find.text("Analyze 🤖"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
+      await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
+      await tester.tap(find.byKey(const Key('labs_analyze_button')));
       await tester.pumpAndSettle();
 
       expect(find.textContaining("Access denied"), findsOneWidget);
@@ -977,11 +966,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap Analyze -> Confirm Upload -> in flight
-      await tester.ensureVisible(find.text("Analyze 🤖"));
-      await tester.tap(find.text("Analyze 🤖"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
+      // Tap Analyze -> in flight
+      await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
+      await tester.tap(find.byKey(const Key('labs_analyze_button')));
       await tester.pump(); // Advance past setState
       await tester.pump();
 
@@ -1130,23 +1117,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Tap 1: Triggers confirmation dialog then first upload
-      await tester.ensureVisible(find.text("Analyze 🤖"));
-      await tester.tap(find.text("Analyze 🤖"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
+      // Tap 1: Triggers first upload directly
+      await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
+      await tester.tap(find.byKey(const Key('labs_analyze_button')));
       await tester.pump();
       await tester.pump();
 
-      // Button is now showing CircularProgressIndicator and disabled
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      // Vault is now in active scanning state and labs_analyze_button is hidden/locked against duplicate POSTs
+      expect(find.byKey(const Key('lab_vault_state_scanning')), findsOneWidget);
+      expect(find.byKey(const Key('labs_analyze_button')), findsNothing);
       expect(intakeCallCount, 1);
 
-      // Attempt second tap on button area while still in-flight
-      await tester.tap(find.byKey(const Key('labs_analyze_button')), warnIfMissed: false);
-      await tester.pump();
-
-      // Call count remains exactly 1
+      // Call count remains exactly 1 while scanning
+      await tester.pump(const Duration(milliseconds: 50));
       expect(intakeCallCount, 1);
 
       // Resolve the request
@@ -1157,9 +1140,10 @@ void main() {
           headers: {'content-type': 'application/json'},
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1200));
 
-      expect(find.text("Success!"), findsOneWidget);
+      expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
       expect(intakeCallCount, 1);
 
       apiClient.close();
@@ -1236,19 +1220,18 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tap Analyze
-      await tester.ensureVisible(find.text("Analyze 🤖"));
-      await tester.tap(find.text("Analyze 🤖"));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text("Upload"));
-      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
+      await tester.tap(find.byKey(const Key('labs_analyze_button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1200));
 
       // Verify both endpoints were called
       expect(intakeCallCount, 1);
       expect(ledgerCallCount, 1);
 
-      // Invariant: UI does NOT show a false upload error; shows success dialog
-      expect(find.text("Success!"), findsOneWidget);
-      expect(find.text("✅ Confirmed indicators: 2"), findsOneWidget);
+      // Invariant: UI does NOT show a false upload error; transitions cleanly to verified state
+      expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
+      expect(find.textContaining("Upload failed"), findsNothing);
 
       // Invariant: Vault memory contains confirmed markers from intake response fallback
       expect(vault.cachedLabLedgerState, isNotNull);
@@ -1339,22 +1322,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // Scroll to Skip button cleanly and verify callback marks labs skipped
-      final skipBtn = find.byKey(const Key('labs_skip_button'));
-      await tester.ensureVisible(skipBtn);
-      await tester.tap(skipBtn);
-      await tester.pumpAndSettle();
-      expect(vault.isOnboardingLabsDoneForCycle('any'), isFalse); // no active m1 cycle
+      // C4-E.2 / C4-E.4: Skip button is retired (labs are mandatory); ACTIVATE CONSILIUM is rendered
+      expect(find.byKey(const Key('labs_skip_button')), findsNothing);
+      expect(find.byKey(const Key('activate_consilium_button')), findsOneWidget);
 
-      // Scroll to Analyze button and verify Confirm Upload -> real upload callback
+      // Scroll to Analyze button and trigger direct OCR upload without Confirm Upload dialog
       final analyzeBtn = find.byKey(const Key('labs_analyze_button'));
       await tester.ensureVisible(analyzeBtn);
       await tester.tap(analyzeBtn);
-      await tester.pumpAndSettle();
-      expect(find.text("Confirm Upload"), findsOneWidget);
-      await tester.tap(find.text("Upload"));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1200));
       expect(intakeCalls, 1);
+      expect(tester.takeException(), isNull);
 
       apiClient.close();
       authManager.dispose();

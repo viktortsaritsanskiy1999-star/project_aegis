@@ -16,13 +16,14 @@ import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
+import 'package:aegis_health/services/neo_cycle_ui_controller.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vault_storage_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
+import 'package:aegis_health/widgets/neo_cycle_confirmation_hud.dart';
 
 class _InMemoryVaultStorage implements IVaultStorage {
   final Map<String, Map<String, dynamic>> _patientVaults = {};
@@ -315,7 +316,6 @@ Widget _buildFullApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       ChangeNotifierProvider<TimeService>.value(value: timeService),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitalsService),
-      ChangeNotifierProvider<BrainService>.value(value: BrainService()),
       ChangeNotifierProvider<HealthDataProvider>.value(
         value: HealthDataProvider(
           vaultService: vault,
@@ -866,9 +866,19 @@ void main() {
                 'device_id': 'dev_c2c',
                 'has_active_cycle': true,
                 'active_cycle_id': 'cycle_c1',
+                'active_cycle_status': 'active',
                 'has_preparatory_anamnesis': true,
                 'is_primary_consilium_completed': true,
                 'is_neo_reassessment': false,
+                'has_active_referral': true,
+                'referral_status': {
+                  'has_active_referral': true,
+                  'status': 'document_ready',
+                  'document_generation_state': 'ready',
+                  'document_report_id': 'doc_af_1',
+                  'urgency': 'priority',
+                  'target_specialties': ['Cardiology'],
+                },
               }),
               200,
               headers: {'content-type': 'application/json'},
@@ -878,8 +888,23 @@ void main() {
             return http.Response(
               json.encode({
                 'patient_id': 'pat_af',
-                'total_count': 0,
-                'documents': [],
+                'total_count': 1,
+                'documents': [
+                  {
+                    'report_id': 'doc_af_1',
+                    'cycle_id': 'cycle_c1',
+                    'referral_id': 'ref_af_1',
+                    'created_at_utc': '2026-11-19T09:00:00Z',
+                    'report_date': '2026-11-19',
+                    'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+                    'available_formats': ['pdf', 'docx', 'md'],
+                    'summary': 'Specialist summary.',
+                    'urgency': 'priority',
+                    'target_specialties': ['Cardiology'],
+                    'cycle_status': 'active',
+                    'document_version': 1,
+                  },
+                ],
               }),
               200,
               headers: {'content-type': 'application/json'},
@@ -924,7 +949,6 @@ void main() {
               ChangeNotifierProvider<VitalsMonitorService>.value(
                 value: vitalsService,
               ),
-              ChangeNotifierProvider<BrainService>.value(value: BrainService()),
               ChangeNotifierProvider<HealthDataProvider>.value(
                 value: HealthDataProvider(
                   vaultService: vault,
@@ -957,18 +981,15 @@ void main() {
         final Element rootGateElementBefore =
             tester.element(find.byType(RootGateScreen));
 
-        // Open CuratorVaultSheet by tapping center of AtlasScreen silhouette
-        await tester.tapAt(tester.getCenter(find.byType(AtlasScreen)));
+        // Open Start New Cycle? modal from Dashboard floating NEO capsule
+        final capsule = find.byKey(const Key('dashboard_neo_floating_capsule'));
+        expect(capsule, findsOneWidget);
+        await tester.tap(capsule);
         await tester.pumpAndSettle();
-        expect(find.byType(CuratorVaultSheet), findsOneWidget);
+        expect(find.byType(NeoCycleConfirmationHud), findsOneWidget);
 
-        // Tap Update Health Information -> Continue
-        final neoBtn = find.byKey(const Key('update_health_info_placeholder'));
-        await tester.ensureVisible(neoBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(neoBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('update_health_info_continue_btn')));
+        // Tap START NEW CYCLE
+        await tester.tap(find.byKey(const Key('neo_confirmation_start_btn')));
         await tester.pumpAndSettle();
 
         expect(startNeoCalls, equals(1));
@@ -1002,8 +1023,59 @@ void main() {
             startNeoCalls++;
             return completer.future;
           }
+          if (request.url.path == '/api/v1/client/cascade/status') {
+            return http.Response(
+              json.encode({
+                'patient_id': 'pat_d',
+                'device_id': 'dev_c2c',
+                'has_active_cycle': true,
+                'active_cycle_id': 'cycle_c1',
+                'active_cycle_status': 'active',
+                'has_preparatory_anamnesis': true,
+                'is_primary_consilium_completed': true,
+                'is_neo_reassessment': false,
+                'has_active_referral': true,
+                'referral_status': {
+                  'has_active_referral': true,
+                  'status': 'document_ready',
+                  'document_generation_state': 'ready',
+                  'document_report_id': 'doc_d_1',
+                  'urgency': 'priority',
+                  'target_specialties': ['Cardiology'],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/referral/documents') {
+            return http.Response(
+              json.encode({
+                'patient_id': 'pat_d',
+                'total_count': 1,
+                'documents': [
+                  {
+                    'report_id': 'doc_d_1',
+                    'cycle_id': 'cycle_c1',
+                    'referral_id': 'ref_d_1',
+                    'created_at_utc': '2026-11-19T09:00:00Z',
+                    'report_date': '2026-11-19',
+                    'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+                    'available_formats': ['pdf', 'docx', 'md'],
+                    'summary': 'Specialist summary.',
+                    'urgency': 'priority',
+                    'target_specialties': ['Cardiology'],
+                    'cycle_status': 'active',
+                    'document_version': 1,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           return http.Response(
-            json.encode({'patient_id': 'pat_d', 'total_count': 0, 'documents': []}),
+            json.encode({'reports': []}),
             200,
             headers: {'content-type': 'application/json'},
           );
@@ -1022,10 +1094,20 @@ void main() {
           patientId: 'pat_d',
           cycleId: 'cycle_c1',
         );
+        final prefs = await SharedPreferences.getInstance();
+        final neoStore = NeoCycleUiStateStore(prefs: prefs);
+        await neoStore.load();
+
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
 
         await tester.pumpWidget(
           _buildFullApp(
-            home: const Scaffold(body: CuratorVaultSheet()),
+            home: AtlasScreen(
+              debugToolsEnabledOverride: false,
+              customNeoUiStateStore: neoStore,
+            ),
             apiClient: apiClient,
             authManager: auth,
             vault: vault,
@@ -1033,20 +1115,19 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 10 rapid taps on Update Health Information button before pumping settle
-        final btn = find.byKey(const Key('update_health_info_placeholder'));
-        await tester.ensureVisible(btn);
-        await tester.pumpAndSettle();
+        // 10 rapid taps on floating NEO capsule before pumping settle
+        final btn = find.byKey(const Key('dashboard_neo_floating_capsule'));
+        expect(btn, findsOneWidget);
         for (int i = 0; i < 10; i++) {
           await tester.tap(btn, warnIfMissed: false);
         }
         await tester.pumpAndSettle();
 
-        // Exactly 1 confirmation dialog is open
-        expect(find.byType(AlertDialog), findsOneWidget);
+        // Exactly 1 confirmation HUD is open
+        expect(find.byType(NeoCycleConfirmationHud), findsOneWidget);
 
-        // Rapid duplicate taps on Continue button
-        final continueBtn = find.byKey(const Key('update_health_info_continue_btn'));
+        // Rapid duplicate taps on START NEW CYCLE button
+        final continueBtn = find.byKey(const Key('neo_confirmation_start_btn'));
         for (int i = 0; i < 5; i++) {
           await tester.tap(continueBtn, warnIfMissed: false);
         }
@@ -1255,7 +1336,12 @@ void main() {
 
           await tester.pumpWidget(
             _buildFullApp(
-              home: const AtlasScreen(),
+              home: AegisConsiliumScreen(
+                apiClient: apiClient,
+                authSessionManager: auth,
+                vaultService: vault,
+                managedByRootGate: true,
+              ),
               apiClient: apiClient,
               authManager: auth,
               vault: vault,
@@ -1263,10 +1349,10 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
-          await tester.pumpAndSettle();
+          if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+            await tester.tap(find.byKey(const Key('run_consilium_btn')));
+            await tester.pumpAndSettle();
+          }
 
           expect(runPrimaryCalls, equals(0));
           expect(activateNeoCalls, equals(1));
@@ -1357,7 +1443,13 @@ void main() {
 
           await tester.pumpWidget(
             _buildFullApp(
-              home: const AtlasScreen(),
+              home: AegisConsiliumScreen(
+                key: const ValueKey('hk_1'),
+                apiClient: apiClient1,
+                authSessionManager: auth1,
+                vaultService: vault1,
+                managedByRootGate: true,
+              ),
               apiClient: apiClient1,
               authManager: auth1,
               vault: vault1,
@@ -1365,10 +1457,10 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
-          await tester.pumpAndSettle();
+          if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+            await tester.tap(find.byKey(const Key('run_consilium_btn')));
+            await tester.pumpAndSettle();
+          }
 
           expect(runPrimaryKeys.length, equals(1));
           expect(runPrimaryKeys.first, equals('run_primary_cycle_neo_hk'));
@@ -1398,6 +1490,7 @@ void main() {
           await tester.pumpWidget(
             _buildFullApp(
               home: AegisConsiliumScreen(
+                key: const ValueKey('hk_2'),
                 apiClient: apiClient2,
                 authSessionManager: auth2,
                 vaultService: vault2,
@@ -1410,8 +1503,10 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(const Key('run_consilium_btn')));
-          await tester.pumpAndSettle();
+          if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+            await tester.tap(find.byKey(const Key('run_consilium_btn')));
+            await tester.pumpAndSettle();
+          }
 
           expect(runPrimaryKeys.length, equals(2));
           expect(runPrimaryKeys[0], equals('run_primary_cycle_neo_hk'));
@@ -1496,7 +1591,12 @@ void main() {
 
           await tester.pumpWidget(
             _buildFullApp(
-              home: const AtlasScreen(),
+              home: AegisConsiliumScreen(
+                apiClient: apiClient,
+                authSessionManager: auth,
+                vaultService: vault,
+                managedByRootGate: true,
+              ),
               apiClient: apiClient,
               authManager: auth,
               vault: vault,
@@ -1505,9 +1605,7 @@ void main() {
           await tester.pumpAndSettle();
 
           // Part 1: HTTP 422 Quality Gate rejection
-          await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
+          await tester.tap(find.byKey(const Key('run_consilium_btn')));
           await tester.pumpAndSettle();
 
           expect(activateNeoCalls, equals(0));
@@ -1516,9 +1614,12 @@ void main() {
 
           // Part 2: run-primary returned 200, but post-run status is 'incomplete' (not 'prepared')
           rejectWith422 = false;
-          await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
+          final retryBtn = find.byKey(const Key('retry_consilium_btn'));
+          if (retryBtn.evaluate().isNotEmpty) {
+            await tester.tap(retryBtn);
+          } else {
+            await tester.tap(find.byKey(const Key('run_consilium_btn')));
+          }
           await tester.pumpAndSettle();
 
           expect(activateNeoCalls, equals(0));
@@ -1605,7 +1706,12 @@ void main() {
 
           await tester.pumpWidget(
             _buildFullApp(
-              home: const AtlasScreen(),
+              home: AegisConsiliumScreen(
+                apiClient: apiClient,
+                authSessionManager: auth,
+                vaultService: vault,
+                managedByRootGate: true,
+              ),
               apiClient: apiClient,
               authManager: auth,
               vault: vault,
@@ -1613,10 +1719,14 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
-          await tester.pumpAndSettle();
+          if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+            await tester.tap(find.byKey(const Key('run_consilium_btn')));
+            await tester.pumpAndSettle();
+          }
+          if (find.byKey(const Key('retry_consilium_btn')).evaluate().isNotEmpty) {
+            await tester.tap(find.byKey(const Key('retry_consilium_btn')));
+            await tester.pumpAndSettle();
+          }
 
           expect(runPrimaryCalls, equals(0));
           expect(activateNeoCalls, equals(2));
@@ -1775,22 +1885,123 @@ void main() {
         );
 
         // Part 1: Patient switch while Start Neo HTTP call is in-flight
+        bool startNeoStage = true;
+        final mockClientM = MockClient((request) async {
+          if (request.url.path == '/api/v1/cycles/start-neo-reassessment') {
+            return startNeoCompleter.future;
+          }
+          if (request.url.path == '/api/v1/client/cascade/status') {
+            if (startNeoStage) {
+              return http.Response(
+                json.encode({
+                  'patient_id': 'pat_A',
+                  'device_id': 'dev_c2c',
+                  'has_active_cycle': true,
+                  'active_cycle_id': 'cycle_A1',
+                  'active_cycle_status': 'active',
+                  'has_preparatory_anamnesis': true,
+                  'is_primary_consilium_completed': true,
+                  'is_neo_reassessment': false,
+                  'has_active_referral': true,
+                  'referral_status': {
+                    'has_active_referral': true,
+                    'status': 'document_ready',
+                    'document_generation_state': 'ready',
+                    'document_report_id': 'doc_m_1',
+                    'urgency': 'priority',
+                    'target_specialties': ['Cardiology'],
+                  },
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            return http.Response(
+              json.encode({
+                'patient_id': 'pat_A',
+                'device_id': 'dev_c2c',
+                'has_active_cycle': true,
+                'active_cycle_id': 'cycle_A_neo',
+                'has_preparatory_anamnesis': true,
+                'is_primary_consilium_completed': false,
+                'is_neo_reassessment': true,
+                'reassessment_status': 'prepared',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/referral/documents') {
+            return http.Response(
+              json.encode({
+                'patient_id': 'pat_A',
+                'total_count': 1,
+                'documents': [
+                  {
+                    'report_id': 'doc_m_1',
+                    'cycle_id': 'cycle_A1',
+                    'referral_id': 'ref_m_1',
+                    'created_at_utc': '2026-11-19T09:00:00Z',
+                    'report_date': '2026-11-19',
+                    'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+                    'available_formats': ['pdf', 'docx', 'md'],
+                    'summary': 'Specialist summary.',
+                    'urgency': 'priority',
+                    'target_specialties': ['Cardiology'],
+                    'cycle_status': 'active',
+                    'document_version': 1,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/v1/client/cascade/activate-neo') {
+            return activateCompleter.future;
+          }
+          if (request.url.path == '/api/v1/reports/client') {
+            return http.Response(
+              json.encode(_sampleClientReportsJson(cycleId: 'cycle_A_neo')),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(
+            json.encode({'reports': []}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        final apiClientM = AegisApiClient(
+          baseUrl: 'http://127.0.0.1:8080',
+          client: mockClientM,
+        );
+        final prefsM = await SharedPreferences.getInstance();
+        final neoStoreM = NeoCycleUiStateStore(prefs: prefsM);
+        await neoStoreM.load();
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
         await tester.pumpWidget(
           _buildFullApp(
-            home: const Scaffold(body: CuratorVaultSheet()),
-            apiClient: apiClient,
+            home: AtlasScreen(
+              debugToolsEnabledOverride: false,
+              customNeoUiStateStore: neoStoreM,
+            ),
+            apiClient: apiClientM,
             authManager: auth,
             vault: vault,
           ),
         );
         await tester.pumpAndSettle();
 
-        final neoBtn = find.byKey(const Key('update_health_info_placeholder'));
-        await tester.ensureVisible(neoBtn);
-        await tester.pumpAndSettle();
+        final neoBtn = find.byKey(const Key('dashboard_neo_floating_capsule'));
+        expect(neoBtn, findsOneWidget);
         await tester.tap(neoBtn);
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('update_health_info_continue_btn')));
+        await tester.tap(find.byKey(const Key('neo_confirmation_start_btn')));
         await tester.pump();
 
         // Switch to Patient B while Pat A's start-neo-reassessment is in flight!
@@ -1827,7 +2038,8 @@ void main() {
         expect(vault.isNeoReassessment, isFalse);
         expect(vault.consiliumCycleId, isNull);
 
-        // Part 2: Patient switch while Neo Activation is in-flight on AtlasScreen
+        // Part 2: Patient switch while Neo Activation is in-flight on AegisConsiliumScreen
+        startNeoStage = false;
         auth.setSessionForTesting(
           _buildSession('pat_A'),
           status: AuthSessionStatus.authenticated,
@@ -1841,18 +2053,24 @@ void main() {
 
         await tester.pumpWidget(
           _buildFullApp(
-            home: const AtlasScreen(),
-            apiClient: apiClient,
+            home: AegisConsiliumScreen(
+              apiClient: apiClientM,
+              authSessionManager: auth,
+              vaultService: vault,
+              managedByRootGate: true,
+            ),
+            apiClient: apiClientM,
             authManager: auth,
             vault: vault,
           ),
         );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('cascade_vault_fab')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('run_primary_consilium_btn')));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+          await tester.tap(find.byKey(const Key('run_consilium_btn')));
+          await tester.pump();
+        }
 
         // Switch to Patient B while activate-neo is in-flight!
         auth.setSessionForTesting(
@@ -1878,7 +2096,8 @@ void main() {
             headers: {'content-type': 'application/json'},
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
 
         // Patient B's Vault MUST NOT receive Pat A's reports or needsNeoWelcome!
         expect(vault.activePatientId, equals('pat_B'));

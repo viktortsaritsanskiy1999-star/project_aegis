@@ -239,7 +239,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('dim_height_error_badge')), findsNothing);
 
-        // Fill weight 75 and expand Gained weight -> connected Argon subpanel appears
+        // Fill weight 75 -> tapping NEXT without weight change status must block and show dim_weight_change_status_error_badge
         await tester.enterText(
           find.descendant(
             of: find.byKey(const Key('dim_weight_input')),
@@ -247,6 +247,39 @@ void main() {
           ),
           '75',
         );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('dimensions_next_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('STEP 02 / 16 :: DIMENSIONS'), findsOneWidget);
+        expect(
+          find.byKey(const Key('dim_weight_change_status_error_badge')),
+          findsOneWidget,
+        );
+        expect(find.text('REQUIRED // SELECT OPTION'), findsOneWidget);
+
+        // Selecting "Not sure / don't track" ('Unknown') clears error and is accepted as a valid answer
+        await tester.ensureVisible(find.text("Not sure / don't track"));
+        await tester.tap(find.text("Not sure / don't track"));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('dim_weight_change_status_error_badge')),
+          findsNothing,
+        );
+
+        await tester.tap(find.byKey(const Key('dimensions_next_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('STEP 03 / 16 :: NICOTINE'), findsOneWidget);
+        expect(
+          vault.getSystemContext('global')['weight_change_status'],
+          'Unknown',
+        );
+
+        // Return to Step 02 and verify Gained weight subpanel + mandatory sub-fields
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        expect(find.text('STEP 02 / 16 :: DIMENSIONS'), findsOneWidget);
+
         await tester.ensureVisible(find.text('Gained weight'));
         await tester.tap(find.text('Gained weight'));
         await tester.pumpAndSettle();
@@ -269,6 +302,7 @@ void main() {
         expect(find.text('STEP 03 / 16 :: NICOTINE'), findsOneWidget);
         expect(vault.getSystemContext('global')['height'], '180');
         expect(vault.getSystemContext('global')['weight'], '75');
+        expect(vault.getSystemContext('global')['weight_change_status'], 'Gained');
         expect(vault.getSystemContext('global')['weight_change_amount'], 4);
 
         vault.dispose();
@@ -481,13 +515,21 @@ void main() {
         await tester.tap(find.text('Regularly'));
         await tester.pumpAndSettle();
 
-        // Select Conventional cigarettes + Vape simultaneously
+        // Select Conventional cigarettes + Vape simultaneously in Regularly
         await tester.tap(find.text('Conventional cigarettes'));
         await tester.tap(find.text('E-cigarettes / vape'));
         await tester.pumpAndSettle();
 
+        // In Regularly, only '4–6 days a week' and 'Daily' frequencies exist, and Cigarettes per day is mandatory
+        expect(find.text('Less than 1 day a month'), findsNothing);
+        expect(find.text('1–3 days a month'), findsNothing);
+        expect(find.text('1–3 days a week'), findsNothing);
+        expect(find.text('1–4 days a week'), findsNothing);
+        expect(find.text('4–6 days a week'), findsOneWidget);
+        expect(find.text('Daily'), findsOneWidget);
+
         expect(
-          find.text('PARAMETERS // INTAKE QUANTITIES (OPTIONAL)'),
+          find.text('PARAMETERS // INTAKE QUANTITIES'),
           findsOneWidget,
         );
         expect(find.text('Cigarettes per day:'), findsOneWidget);
@@ -614,7 +656,7 @@ void main() {
     );
 
     testWidgets(
-      '5b. Card 3 Nicotine Variant A edge cases: switching Daily -> 4–6 days/wk clears & relaxes requirement, Occasional stays optional, Former clears quantities & keeps quit rule',
+      '5b. Card 3 Nicotine Occasionally vs Regularly rules: Regularly requires Cigarettes per day for both 4–6 days a week and Daily; Occasionally shows 1–4 days a week, hides Cigarettes per day, and switching cleans incompatible state',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -643,9 +685,16 @@ void main() {
         _jumpToPage(tester, 3);
         await tester.pumpAndSettle();
 
-        // 1. Regular + Daily -> error appears -> switch frequency to 4–6 days a week -> error clears & allows proceeding without chip
+        // 1. Regularly: only '4–6 days a week' and 'Daily' are displayed; both require Cigarettes per day
         await tester.tap(find.text('Regularly'));
         await tester.pumpAndSettle();
+        expect(find.text('Less than 1 day a month'), findsNothing);
+        expect(find.text('1–3 days a month'), findsNothing);
+        expect(find.text('1–3 days a week'), findsNothing);
+        expect(find.text('1–4 days a week'), findsNothing);
+        expect(find.text('4–6 days a week'), findsOneWidget);
+        expect(find.text('Daily'), findsOneWidget);
+
         await tester.tap(find.text('Conventional cigarettes'));
         await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('1–3 years'));
@@ -661,18 +710,27 @@ void main() {
           findsOneWidget,
         );
 
+        // Switching to '4–6 days a week' in Regularly STILL requires Cigarettes per day
         await tester.ensureVisible(find.text('4–6 days a week'));
         await tester.tap(find.text('4–6 days a week'));
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const Key('nic_cigarettes_per_day_error_badge')),
-          findsNothing,
-        );
-        expect(
-          find.text('PARAMETERS // INTAKE QUANTITIES (OPTIONAL)'),
+          find.text('PARAMETERS // INTAKE QUANTITIES'),
           findsOneWidget,
         );
 
+        await tester.tap(find.byKey(const Key('nicotine_next_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('STEP 03 / 16 :: NICOTINE'), findsOneWidget);
+        expect(
+          find.byKey(const Key('nic_cigarettes_per_day_error_badge')),
+          findsOneWidget,
+        );
+
+        // Select '11–20' cigarettes per day -> advances cleanly
+        await tester.ensureVisible(find.text('11–20'));
+        await tester.tap(find.text('11–20'));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('nicotine_next_button')));
         await tester.pumpAndSettle();
         expect(find.text('STEP 04 / 16 :: ALCOHOL'), findsOneWidget);
@@ -681,27 +739,58 @@ void main() {
           vault.getSystemContext('global')['nicotine_current_frequency'],
           '4–6 days a week',
         );
-        expect(vault.getSystemContext('global')['nicotine_quantities'], isNull);
+        expect(
+          vault.getSystemContext('global')['nicotine_quantities'],
+          {'cigarettes_per_day': '11–20'},
+        );
 
-        // 2. Occasional + Daily -> Cigarettes per day remains OPTIONAL
+        // 2. Switch to Occasionally -> incompatible frequency ('4–6 days a week') and 'cigarettes_per_day' are cleared;
+        // UI shows 'Less than 1 day a month', '1–3 days a month', '1–4 days a week', and hides '4–6 days a week', 'Daily', and 'Cigarettes per day:'
         await tester.tap(find.byTooltip('Back'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Occasionally'));
         await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text('Daily'));
-        await tester.tap(find.text('Daily'));
+
+        expect(find.text('Less than 1 day a month'), findsOneWidget);
+        expect(find.text('1–3 days a month'), findsOneWidget);
+        expect(find.text('1–4 days a week'), findsOneWidget);
+        expect(find.text('1–3 days a week'), findsNothing);
+        expect(find.text('4–6 days a week'), findsNothing);
+        expect(find.text('Daily'), findsNothing);
+        expect(find.text('Cigarettes per day:'), findsNothing);
+
+        // Tapping NEXT before picking an Occasional frequency blocks with frequency error (proving old '4–6 days a week' was cleared)
+        await tester.tap(find.byKey(const Key('nicotine_next_button')));
         await tester.pumpAndSettle();
-        expect(
-          find.text('PARAMETERS // INTAKE QUANTITIES (OPTIONAL)'),
-          findsOneWidget,
-        );
+        expect(find.byKey(const Key('nic_freq_error_badge')), findsOneWidget);
+
+        await tester.ensureVisible(find.text('1–4 days a week'));
+        await tester.tap(find.text('1–4 days a week'));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('nicotine_next_button')));
         await tester.pumpAndSettle();
         expect(find.text('STEP 04 / 16 :: ALCOHOL'), findsOneWidget);
         expect(vault.getSystemContext('global')['nicotine_status'], 'Occasional');
+        expect(
+          vault.getSystemContext('global')['nicotine_current_frequency'],
+          '1–4 days a week',
+        );
+        expect(
+          vault.getSystemContext('global')['nicotine_freq'],
+          '1–4 days a week',
+        );
         expect(vault.getSystemContext('global')['nicotine_quantities'], isNull);
 
-        // 3. Former smoker with Conventional cigarettes -> original rule (quit_when required, no Cigarettes per day, nicotine_quantities cleared)
+        // 3. Switch back from Occasionally ('1–4 days a week') to Regularly -> incompatible '1–4 days a week' is cleared
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Regularly'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('nicotine_next_button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('nic_freq_error_badge')), findsOneWidget);
+
+        // 4. Former smoker with Conventional cigarettes -> original rule (quit_when required, no Cigarettes per day, nicotine_quantities cleared)
         await tester.tap(find.byTooltip('Back'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Former smoker / user'));

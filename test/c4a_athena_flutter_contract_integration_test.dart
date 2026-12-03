@@ -525,6 +525,7 @@ void main() {
             apiClient: client,
             authManager: auth,
             vaultService: vault,
+            initialChatId: 'athena_chat_${cycleId}_week_2',
           ),
         );
         await tester.pumpAndSettle();
@@ -2778,6 +2779,7 @@ void main() {
             apiClient: client,
             authManager: auth,
             vaultService: vault,
+            initialChatId: week2ChatId,
             emergencyTransitionTickDuration: const Duration(milliseconds: 100),
           ),
         );

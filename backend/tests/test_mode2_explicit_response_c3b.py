@@ -148,7 +148,8 @@ def isolated_db():
 # ==============================================================================
 
 @pytest.mark.anyio
-async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Session):
+async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Session, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc))
     _seed_patient_cycle(isolated_db, "cycle_c3b_1", "pat_c3b_1")
     _seed_patient_cycle(isolated_db, "cycle_c3b_2", "pat_c3b_2")
@@ -546,7 +547,9 @@ async def test_c3b_05_concurrent_batch_and_workout_response_single_episode(
 @pytest.mark.anyio
 async def test_c3b_06_ten_retries_of_explicit_response_without_preexisting_episode(
     isolated_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 14, 0, tzinfo=timezone.utc))
     cycle_id = "cycle_c3b_10retries"
     patient_id = "pat_c3b_10retries"
@@ -716,7 +719,9 @@ async def test_c3b_07_two_independent_server_processes_and_stale_worker_fencing(
 @pytest.mark.anyio
 async def test_c3b_08_09_retry_after_timeout_and_commit_and_payload_conflict(
     isolated_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 16, 0, tzinfo=timezone.utc))
     cycle_id = "cycle_c3b_timeout_commit"
     patient_id = "pat_c3b_timeout_commit"
@@ -825,7 +830,9 @@ async def test_c3b_08_09_retry_after_timeout_and_commit_and_payload_conflict(
 @pytest.mark.anyio
 async def test_c3b_10_session_id_consistency_workout_response_and_workout_finish(
     isolated_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 17, 0, tzinfo=timezone.utc))
     cycle_id = "cycle_c3b_ws"
     patient_id = "pat_c3b_ws"
@@ -910,7 +917,8 @@ async def test_c3b_10_session_id_consistency_workout_response_and_workout_finish
 # ==============================================================================
 
 @pytest.mark.anyio
-async def test_c3b_11_patient_and_cycle_isolation(isolated_db: Session):
+async def test_c3b_11_patient_and_cycle_isolation(isolated_db: Session, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 18, 0, tzinfo=timezone.utc))
     _seed_patient_cycle(isolated_db, "cycle_pat_alpha", "pat_alpha")
     _seed_patient_cycle(isolated_db, "cycle_pat_beta", "pat_beta")
@@ -994,7 +1002,9 @@ async def test_c3b_11_patient_and_cycle_isolation(isolated_db: Session):
 @pytest.mark.anyio
 async def test_c3b_12_legacy_request_format_and_non_deviated_pulse_rejection(
     isolated_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
     clock = MockClock(datetime(2026, 11, 19, 19, 0, tzinfo=timezone.utc))
     cycle_id = "cycle_c3b_legacy"
     patient_id = "pat_c3b_legacy"
@@ -1124,7 +1134,28 @@ async def test_c3b_13_14_15_feature_flag_disabled_by_default_and_no_duplicate_at
             svc = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
             assert svc.get_active_episode(cycle_id) is None
 
-            # Explicit user response via /mode2/workout-response processes the explicit patient turn (1 AI call)
+            # SEC-02: With enable_mode2_monitoring=False, /mode2/workout-response is strictly blocked (403, 0 AI calls)
+            r_explicit_off = await ac.post(
+                "/api/v1/vitals/mode2/workout-response",
+                json={
+                    "cycle_id": cycle_id,
+                    "is_workout": False,
+                    "user_message": "Нет, сижу дома",
+                    "trigger_pulse": 138,
+                    "baseline_pulse": 70,
+                    "spo2": 97,
+                    "measured_at": clock.now().isoformat(),
+                    "idempotency_key": "idem_flag_off_blocked_01",
+                },
+                headers={"Authorization": "Bearer jwt"},
+            )
+            assert r_explicit_off.status_code == 403
+            assert r_explicit_off.json()["detail"]["code"] == "mode2_monitoring_disabled"
+            assert ai_calls == 0
+            assert svc.get_active_episode(cycle_id) is None
+
+            # When enable_mode2_monitoring=True, explicit user response initializes episode cleanly (1 AI call)
+            monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
             r_explicit = await ac.post(
                 "/api/v1/vitals/mode2/workout-response",
                 json={
@@ -1143,6 +1174,7 @@ async def test_c3b_13_14_15_feature_flag_disabled_by_default_and_no_duplicate_at
             assert ai_calls == 1
 
             # Subsequent background /vitals/batch with enable_mode2_monitoring=False STILL makes 0 automatic AI calls
+            monkeypatch.setattr(settings, "enable_mode2_monitoring", False)
             clock.advance(minutes=3)
             r_batch_off_2 = await ac.post(
                 "/api/v1/vitals/batch",

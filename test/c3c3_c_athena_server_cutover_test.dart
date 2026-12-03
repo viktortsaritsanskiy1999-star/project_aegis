@@ -17,7 +17,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -141,7 +140,6 @@ Widget _buildAtlasHarness({
       ChangeNotifierProvider<TimeService>.value(value: timeService),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
-      ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       Provider<AthenaTriggerService>(
         create: (_) => AthenaTriggerService(),
       ),

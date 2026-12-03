@@ -11,19 +11,30 @@ import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vault_storage_service.dart';
+import 'package:aegis_health/widgets/anamnesis_obsidian_ui.dart';
 
 Widget _buildTestApp({
   required VaultService vault,
   required AuthSessionManager authManager,
   required AegisApiClient apiClient,
+  MediaQueryData? mediaQueryOverride,
 }) {
+  final Widget app = MaterialApp(
+    builder: mediaQueryOverride != null
+        ? (context, appChild) => MediaQuery(
+              data: mediaQueryOverride,
+              child: appChild!,
+            )
+        : null,
+    home: AnamnesisScreen(),
+  );
   return MultiProvider(
     providers: [
       ChangeNotifierProvider<VaultService>.value(value: vault),
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
     ],
-    child: MaterialApp(home: AnamnesisScreen()),
+    child: app,
   );
 }
 
@@ -620,6 +631,208 @@ void main() {
         await tester.tap(find.byKey(const Key('nicotine_next_button')));
         await tester.pumpAndSettle();
         expect(find.text('Alcohol'), findsOneWidget);
+
+        vault.dispose();
+        authManager.dispose();
+        apiClient.close();
+      },
+    );
+
+    testWidgets(
+      '6. SAVE & COLLAPSE camera anchoring (Steps 09 & 12) + first-tap CONTINUE smooth error scroll (including tall nested cards & open keyboard)',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() => tester.view.resetDevicePixelRatio());
+
+        final mockClient = MockClient((_) async => http.Response('{}', 200));
+        final apiClient = AegisApiClient(client: mockClient);
+        final authManager = AuthSessionManager(
+          apiClient: apiClient,
+          storage: memoryAuthStorage,
+        );
+        final vault = VaultService(
+          storage: memoryVaultStorage,
+          authSessionManager: authManager,
+        );
+        await vault.initFuture;
+
+        await tester.pumpWidget(
+          _buildTestApp(
+            vault: vault,
+            authManager: authManager,
+            apiClient: apiClient,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // A. STEP 09 — SAVE & COLLAPSE returns viewport smoothly to the collapsed parent card header
+        _jumpToPage(tester, 9);
+        await tester.pumpAndSettle();
+
+        final giScrollable = tester.state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(AnamnesisObsidianStepContainer),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+
+        await tester.tap(find.text('Bloating / Heaviness after meals'));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(find.text('1–3 times a week'));
+        await tester.tap(find.text('1–3 times a week'));
+        await tester.ensureVisible(find.text('For several weeks'));
+        await tester.tap(find.text('For several weeks'));
+        await tester.pumpAndSettle();
+
+        // Scroll down to 'Save and collapse' at the bottom of the subpanel so the parent card header is pushed above the top of the viewport
+        await tester.ensureVisible(find.text('Save and collapse'));
+        await tester.pumpAndSettle();
+        final double beforeSavePixels = giScrollable.position.pixels;
+        expect(beforeSavePixels, greaterThan(200.0));
+        expect(
+          tester.getTopLeft(find.text('Bloating / Heaviness after meals')).dy,
+          lessThan(60.0),
+        );
+
+        await tester.tap(find.text('Save and collapse'));
+        // Verify smooth animated interpolation (no instant jumpTo teleportation at frame 1)
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        final double midCollapsePixels = giScrollable.position.pixels;
+        expect(midCollapsePixels, lessThan(beforeSavePixels));
+        expect(midCollapsePixels, greaterThan(80.0));
+
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Details: 1–3 times a week, For several weeks'),
+          findsOneWidget,
+        );
+        final Rect savedGiSummaryRect = tester.getRect(
+          find.text('Details: 1–3 times a week, For several weeks'),
+        );
+        expect(savedGiSummaryRect.top, greaterThanOrEqualTo(80.0));
+        expect(savedGiSummaryRect.bottom, lessThanOrEqualTo(450.0));
+
+        // B. STEP 09 (Tall Nested Card) — First-tap CONTINUE error scroll keeps error badge visible near top
+        await tester.tap(find.text('Heartburn / Acid taste'));
+        await tester.pumpAndSettle();
+        giScrollable.position.jumpTo(giScrollable.position.maxScrollExtent);
+        await tester.pump();
+        final double giBottomPixels = giScrollable.position.pixels;
+        expect(giBottomPixels, greaterThan(280.0));
+
+        // First tap on NEXT with incomplete Heartburn details -> smoothly scrolls up on the FIRST tap
+        await tester.tap(find.byKey(const Key('gi_next_button')));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        final double giMidErrorScroll = giScrollable.position.pixels;
+        expect(giMidErrorScroll, lessThan(giBottomPixels));
+
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('gi_symptoms_error_badge')),
+          findsOneWidget,
+        );
+        final Rect giBadgeRect = tester.getRect(
+          find.byKey(const Key('gi_symptoms_error_badge')),
+        );
+        // Error badge on tall nested card never remains above the top edge of the screen
+        expect(giBadgeRect.top, greaterThanOrEqualTo(60.0));
+        expect(giBadgeRect.bottom, lessThanOrEqualTo(350.0));
+
+        // C. STEP 06 — First-tap CONTINUE scrolls to lower-half field on the VERY FIRST tap
+        _jumpToPage(tester, 6);
+        await tester.pumpAndSettle();
+        final sleepScrollable = tester.state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(AnamnesisObsidianStepContainer),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(sleepScrollable.position.pixels, 0.0);
+
+        // Fill top 2 cards, leave 3rd card ('Sleep symptoms / disturbances:', sitting in lower half) empty
+        await tester.tap(find.text('7–8 hours'));
+        await tester.tap(find.text('Great'));
+        await tester.pumpAndSettle();
+        expect(sleepScrollable.position.pixels, 0.0);
+
+        // First tap on NEXT -> immediately highlights error AND smoothly scrolls to 3rd card on first tap
+        await tester.tap(find.byKey(const Key('sleep_next_button')));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        final double sleepMidPixels = sleepScrollable.position.pixels;
+        expect(sleepMidPixels, greaterThan(0.0));
+
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('sleep_symptoms_error_badge')),
+          findsOneWidget,
+        );
+        expect(sleepScrollable.position.pixels, greaterThan(sleepMidPixels));
+        final Rect sleepBadgeRect = tester.getRect(
+          find.byKey(const Key('sleep_symptoms_error_badge')),
+        );
+        expect(sleepBadgeRect.top, greaterThanOrEqualTo(70.0));
+        expect(sleepBadgeRect.bottom, lessThanOrEqualTo(320.0));
+
+        // D. STEP 12 (Chronic Conditions) — SAVE & COLLAPSE + Open Keyboard smooth scroll
+        await tester.pumpWidget(
+          _buildTestApp(
+            vault: vault,
+            authManager: authManager,
+            apiClient: apiClient,
+            mediaQueryOverride: const MediaQueryData(
+              size: Size(390, 844),
+              viewInsets: EdgeInsets.only(bottom: 260),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        _jumpToPage(tester, 12);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Heart or blood pressure conditions'));
+        await tester.pumpAndSettle();
+
+        final diagInput = find.widgetWithText(
+          TextField,
+          'e.g. Arterial hypertension, congenital heart defect, arrhythmia',
+        );
+        await tester.ensureVisible(diagInput);
+        await tester.enterText(diagInput, 'Hypertension');
+        await tester.ensureVisible(find.text('Controlled or stable'));
+        await tester.tap(find.text('Controlled or stable'));
+        await tester.ensureVisible(
+          find.text("No, it doesn't currently bother me"),
+        );
+        await tester.tap(find.text("No, it doesn't currently bother me"));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(find.text('Save and collapse'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Save and collapse'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('Hypertension • Controlled or stable'),
+          findsOneWidget,
+        );
+        final Rect chronicSummaryRect = tester.getRect(
+          find.text('Hypertension • Controlled or stable'),
+        );
+        expect(chronicSummaryRect.top, greaterThanOrEqualTo(70.0));
+        expect(chronicSummaryRect.bottom, lessThanOrEqualTo(460.0));
+        expect(tester.takeException(), isNull);
 
         vault.dispose();
         authManager.dispose();

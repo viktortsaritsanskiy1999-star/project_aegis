@@ -18,7 +18,6 @@ import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
@@ -318,7 +317,6 @@ Widget _buildAtlasHarness({
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: timeService),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
-      ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
     ],
     child: const MaterialApp(
@@ -442,12 +440,12 @@ void main() {
         expect(vault.activeWeeklySprintId, equals('sprint_cycle_w_abc_w1'));
         expect(vault.pendingWeeklyOperation, isNull);
 
-        // C: Open Vault dialog -> verify Step A report + honest Step B/C async follow-up notice
-        await tester.tap(find.byKey(const Key('consilium_status_ready')));
+        // C: Open ClinicalReportsHud (Summary) -> verify Step A weekly report is rendered
+        await tester.tap(find.byKey(const Key('cascade_vault_fab')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('clinical_reports_weekly_card_1')));
         await tester.pumpAndSettle();
         expect(find.textContaining('Weekly Step A synthesis for sprint_cycle_w_abc_w1'), findsOneWidget);
-        expect(find.byKey(const Key('weekly_followups_notice')), findsOneWidget);
-        expect(find.textContaining('Step B/C'), findsOneWidget);
       },
     );
 
@@ -830,8 +828,6 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
 
         expect(ocrPostCalls, equals(1));
         expect(find.textContaining('Upload timed out'), findsOneWidget);
@@ -871,7 +867,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(ocrPostCalls, equals(1), reason: 'Recovery must NOT trigger a duplicate OCR POST');
-        expect(find.textContaining('Server LabLedger synchronized (v2, +1 new observation(s))'), findsOneWidget);
+        expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
         expect(vault.pendingLabOcrOperation, isNull);
         expect(vault.activeLabMarkers.containsKey('ferritin'), isTrue);
       },
@@ -989,16 +985,14 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
 
         // Exact MIME preservation
         expect(capturedBody, contains('content-type: application/pdf'));
         expect(capturedBody, contains('content-type: image/jpeg'));
-        // Partial success dialog & Vault confirmation
-        expect(find.text('Processed with Notices'), findsOneWidget);
-        expect(find.textContaining('Confirmed indicators: 1'), findsOneWidget);
-        expect(find.textContaining('Requires Verification (1)'), findsOneWidget);
+        // Inline C4-E.2 Pending Verification card & Vault confirmation
+        expect(find.byKey(const Key('labs_unconfirmed_markers_card')), findsOneWidget);
+        expect(find.byKey(const Key('lab_vault_state_verified')), findsOneWidget);
+        expect(find.textContaining('Pending Verification (1)'), findsOneWidget);
         expect(vault.activeLabMarkers.containsKey('glucose'), isTrue);
         expect(vault.activeLabMarkers.containsKey('tsh'), isFalse);
         expect(vault.pendingLabOcrOperation, isNull);
@@ -1088,8 +1082,6 @@ void main() {
 
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
         await tester.pump();
 
         // Switch back to Patient A while Lab OCR is in-flight
@@ -1389,11 +1381,10 @@ void main() {
         for (int i = 0; i < 10; i++) {
           await tester.tap(analyzeBtn, warnIfMissed: false);
         }
-        await tester.pumpAndSettle();
-        // Exactly 1 confirmation dialog is open
-        expect(find.text('Confirm Upload'), findsOneWidget);
-        await tester.tap(find.text('Upload'));
         await tester.pump();
+        await tester.pump();
+        // Direct upload triggered strictly once; analyze button replaced by scanning lock
+        expect(find.byKey(const Key('lab_vault_state_scanning')), findsOneWidget);
 
         labCompleter.complete(http.Response(
           json.encode({

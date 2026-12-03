@@ -9,7 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:aegis_health/anamnesis_screen.dart';
 import 'package:aegis_health/main.dart';
-import 'package:aegis_health/screens/athena_welcome_sheet.dart';
+import 'package:aegis_health/screens/curator_chat_screen.dart';
+import 'package:aegis_health/widgets/athena_welcome_hud.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
@@ -17,7 +18,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -79,7 +79,6 @@ Widget _buildStage1TestApp({
   return MultiProvider(
     providers: [
       ChangeNotifierProvider<VaultService>.value(value: vault),
-      ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       ChangeNotifierProvider<TimeService>.value(value: TimeService()),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
       ChangeNotifierProxyProvider2<TimeService, VaultService,
@@ -360,9 +359,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byType(AthenaWelcomeSheet), findsNothing);
-        expect(find.text('Meet Athena'), findsNothing);
-        expect(vault.getSystemContext('global')['athena_welcomed'], isNot(true));
+        expect(find.byType(AthenaWelcomeHud), findsNothing);
+        expect(find.text('MEET ATHENA'), findsNothing);
+        expect(vault.hasSeenAthenaBriefing, isFalse);
 
         await tester.pumpWidget(const SizedBox.shrink());
         syncQueue.dispose();
@@ -448,18 +447,31 @@ void main() {
             home: const RootGateScreen(),
           ),
         );
-        await tester.pumpAndSettle();
+        for (int i = 0; i < 22; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
 
         expect(find.byType(AtlasScreen), findsOneWidget);
-        expect(find.byType(AthenaWelcomeSheet), findsOneWidget);
-        expect(find.text('Meet Athena'), findsOneWidget);
-        expect(vault.getSystemContext('global')['athena_welcomed'], isTrue);
+        expect(find.byType(AthenaWelcomeHud), findsOneWidget);
+        expect(find.text('AEGIS // ATHENA BRIEFING'), findsOneWidget);
+        expect(find.text('MEET ATHENA'), findsOneWidget);
+        // C4-G.4: Briefing is mandatory and NOT marked seen until user taps MEET ATHENA
+        expect(vault.hasSeenAthenaBriefing, isFalse);
 
-        // Dismiss sheet cleanly and verify re-mounting AtlasScreen does NOT re-open it
+        // Outside tap must NOT dismiss AthenaWelcomeHud
         await tester.tapAt(const Offset(20, 20));
-        await tester.pumpAndSettle();
-        expect(find.byType(AthenaWelcomeSheet), findsNothing);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(AthenaWelcomeHud), findsOneWidget);
 
+        // Tap MEET ATHENA -> launches CuratorChatScreen and persists hasSeenAthenaBriefing == true
+        await tester.tap(find.byKey(const Key('athena_welcome_meet_btn')));
+        for (int i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.byType(CuratorChatScreen), findsOneWidget);
+        expect(vault.hasSeenAthenaBriefing, isTrue);
+
+        // Re-mounting RootGateScreen opens AtlasScreen cleanly WITHOUT re-showing AthenaWelcomeHud
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpWidget(
           _buildStage1TestApp(
@@ -470,10 +482,12 @@ void main() {
             home: const RootGateScreen(),
           ),
         );
-        await tester.pumpAndSettle();
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
 
         expect(find.byType(AtlasScreen), findsOneWidget);
-        expect(find.byType(AthenaWelcomeSheet), findsNothing);
+        expect(find.byType(AthenaWelcomeHud), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         syncQueue.dispose();
@@ -578,7 +592,7 @@ void main() {
     );
 
     testWidgets(
-      '6. Neo Reassessment (needsNeoWelcome == true) preserves AthenaWelcomeSheet(isNeoReassessment: true)',
+      '6. Neo Reassessment (needsNeoWelcome == true) clears flag cleanly for already-briefed patient without duplicate AthenaWelcomeHud',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -595,6 +609,7 @@ void main() {
           authSessionManager: authManager,
         );
         await vault.initFuture;
+        await vault.markAthenaBriefingSeen();
         vault.setNeedsNeoWelcome(true);
         expect(vault.needsNeoWelcome, isTrue);
 
@@ -614,12 +629,12 @@ void main() {
             home: const AtlasScreen(),
           ),
         );
-        await tester.pumpAndSettle();
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
 
-        expect(find.byType(AthenaWelcomeSheet), findsOneWidget);
-        final sheet =
-            tester.widget<AthenaWelcomeSheet>(find.byType(AthenaWelcomeSheet));
-        expect(sheet.isNeoReassessment, isTrue);
+        expect(find.byType(AtlasScreen), findsOneWidget);
+        expect(find.byType(AthenaWelcomeHud), findsNothing);
         expect(vault.needsNeoWelcome, isFalse);
 
         await tester.pumpWidget(const SizedBox.shrink());

@@ -728,10 +728,13 @@ async def test_15_medical_safety_prompt_instructions(isolated_db: Session):
 # TEST 16: FASTAPI ROUTER ENDPOINTS FOR MODE 2
 # ==============================================================================
 
-def test_16_fastapi_mode2_endpoints(isolated_db: Session):
+def test_16_fastapi_mode2_endpoints(isolated_db: Session, monkeypatch: pytest.MonkeyPatch):
     from fastapi.testclient import TestClient
+    from app.config import settings as app_settings
     from app.main import app
     from app.routers.vitals import get_gemini_gateway, get_server_now_provider
+
+    monkeypatch.setattr(app_settings, "enable_mode2_monitoring", True)
 
     clock = MockClock(datetime(2026, 11, 5, 10, 0, tzinfo=timezone.utc))
     cycle = _seed_cycle_with_pro_thresholds(isolated_db, "cycle_t16", "pat_t16")

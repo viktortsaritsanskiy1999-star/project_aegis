@@ -180,7 +180,11 @@ class MockGeminiGateway(GeminiGateway):
         if response_schema in (SystemAgentOutput, NeoSystemAgentOutput):
             sys_key = "cvs"
             for k, marker in spec_markers.items():
-                if marker in prompt or f"BLOCK: {k.upper()}" in prompt:
+                if (
+                    f'"system_key": "{k}"' in prompt
+                    or f"BLOCK: {k.upper()}" in prompt
+                    or f"specialization is {marker}" in prompt
+                ):
                     sys_key = k
                     break
             data = _sample_neo_specialist_output(sys_key)
@@ -226,6 +230,7 @@ def _seed_neo_cycle_setup(
     db: Session,
     patient_id: str = "p_neo_orch_01",
     cycle_1_id: str = "cyc_01_old",
+    seed_labs: bool = True,
 ) -> tuple[str, str]:
     """
     Sets up a complete two-cycle environment:
@@ -338,6 +343,17 @@ def _seed_neo_cycle_setup(
         spo2=99,
         measured_at=c2_now,
     )
+    if seed_labs:
+        PrimaryConsiliumService(db=db).save_preparatory_ocr_labs(
+            cycle_id=cycle_2_id,
+            shared_labs_table={
+                "hemoglobin": "146 g/L",
+                "ferritin": "48 ng/mL",
+                "creatinine": "80 umol/L",
+                "glucose": "4.9 mmol/L",
+            },
+            created_at=c2_now,
+        )
     db.commit()
 
     return cycle_1_id, cycle_2_id
@@ -822,6 +838,20 @@ async def test_15_baseline_initial_primary_completely_preserved(sqlite_db_sessio
         privacy_level=PrivacyLevel.SERVER_ONLY,
         content=raw_m1,
     )
+    HealthMeasurementRepository(sqlite_db_session).create(
+        cycle_id="cyc_init_bench_01",
+        source="watch_sensor",
+        systolic=120,
+        diastolic=78,
+        pulse=62,
+        spo2=98,
+        measured_at=now,
+    )
+    PrimaryConsiliumService(db=sqlite_db_session).save_preparatory_ocr_labs(
+        cycle_id="cyc_init_bench_01",
+        shared_labs_table={"hemoglobin": "145 g/L", "ferritin": "45 ng/mL"},
+        created_at=now,
+    )
 
     recorded_calls: List[Dict[str, Any]] = []
     gateway = MockGeminiGateway(recorded_calls=recorded_calls)
@@ -832,3 +862,63 @@ async def test_15_baseline_initial_primary_completely_preserved(sqlite_db_sessio
     assert result.mode == ConsiliumMode.INITIAL
     assert len(recorded_calls) == 10
     assert service.is_primary_consilium_completed("cyc_init_bench_01") is True
+
+
+# ==============================================================================
+# TEST 16: NEO PARALLEL OUT-OF-ORDER COMPLETION & UNIQUE AUDIT CALL_IDS
+# ==============================================================================
+
+@pytest.mark.anyio
+async def test_16_neo_parallel_out_of_order_completion_and_unique_call_ids(
+    sqlite_db_session: Session,
+):
+    """
+    Verifies that in NEO_REASSESSMENT mode, all 8 parallel specialists receive
+    8 distinct `audit_call_id`s and accurate system mapping even when tasks
+    complete in reverse order.
+    """
+    _, cycle_2_id = _seed_neo_cycle_setup(
+        sqlite_db_session,
+        patient_id="p_neo_parallel_cid",
+        cycle_1_id="cyc_01_parallel_cid",
+    )
+
+    class OutOfOrderNeoGateway(MockGeminiGateway):
+        async def generate_structured(
+            self,
+            prompt: str,
+            response_schema: Any,
+            model: GeminiModelRole = GeminiModelRole.FLASH,
+            temperature: float = 0.0,
+        ) -> Any:
+            if response_schema == NeoSystemAgentOutput:
+                for idx, k in enumerate(SYSTEM_KEYS):
+                    if f'"system_key": "{k}"' in prompt:
+                        await asyncio.sleep((8 - idx) * 0.003)
+                        break
+            return await super().generate_structured(
+                prompt=prompt,
+                response_schema=response_schema,
+                model=model,
+                temperature=temperature,
+            )
+
+    gateway = OutOfOrderNeoGateway()
+    service = PrimaryConsiliumService(db=sqlite_db_session, gateway=gateway)
+    await service.run_primary_consilium(cycle_id=cycle_2_id)
+
+    report_repo = ModelReportRepository(sqlite_db_session)
+    server_reports = report_repo.list_server_only(cycle_id=cycle_2_id)
+    by_type = {r.report_type: r for r in server_reports}
+
+    seen_call_ids = set()
+    for sys_key in SYSTEM_KEYS:
+        role_val = AegisAgentRole.for_system_key(sys_key).value
+        rep = by_type[role_val]
+        assert rep.content["system_key"] == sys_key
+        assert sys_key.upper() in rep.content["system_logic"]["system_general_shelf"]
+        cid = rep.content.get("audit_call_id")
+        assert isinstance(cid, str) and cid.startswith("call_")
+        seen_call_ids.add(cid)
+
+    assert len(seen_call_ids) == 8

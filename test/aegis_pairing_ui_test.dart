@@ -12,7 +12,6 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:aegis_health/main.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/vitals_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
@@ -877,7 +876,7 @@ void main() {
   // GROUP 3: UI INTEGRATION & LIFECYCLE INVARIANTS (L1–L6)
   // =========================================================================
   group('Stage 5.3C-3B-3B: UI Integration & Lifecycle Invariants (L1–L6)', () {
-    testWidgets('L1: Modal launches seamlessly from VitalsHeaderCard.showQuickEditModal via Aegis Cloud Profile tile',
+    testWidgets('L1: AegisDevicePairingModal.show launches pairing modal cleanly (independent of retired VitalsHeaderCard)',
         (tester) async {
       final harness = await PairingTestHarness.create(
         handler: (req) async => http.Response('{}', 200),
@@ -888,34 +887,26 @@ void main() {
           harness: harness,
           child: Builder(
             builder: (ctx) => ElevatedButton(
-              key: const Key('open_quick_edit_button'),
-              onPressed: () => VitalsHeaderCard.showQuickEditModal(ctx),
-              child: const Text('Open Vitals Sheet'),
+              key: const Key('open_pairing_modal_button'),
+              onPressed: () => AegisDevicePairingModal.show(ctx),
+              child: const Text('Pair Aegis Profile'),
             ),
           ),
         ),
       );
 
-      // Open quick edit sheet
-      await tester.tap(find.byKey(const Key('open_quick_edit_button')));
-      await tester.pumpAndSettle();
-
-      // Find Aegis Cloud Profile tile and its button
-      expect(find.text('Aegis Cloud Profile'), findsOneWidget);
-      expect(find.byKey(const Key('open_pairing_modal_button')), findsOneWidget);
-
-      // Tap Pair on the tile
+      // Launch AegisDevicePairingModal
       await tester.tap(find.byKey(const Key('open_pairing_modal_button')));
       await tester.pumpAndSettle();
 
       // AegisDevicePairingModal is opened
-      expect(find.text('Pair Aegis Profile'), findsOneWidget);
+      expect(find.text('Pair Aegis Profile'), findsWidgets);
       expect(find.byKey(const Key('pairing_code_input')), findsOneWidget);
 
       harness.dispose();
     });
 
-    testWidgets('L2: Smart Watch oval dot reacts dynamically to auth status changes',
+    testWidgets('L2: AuthSessionManager status transitions react dynamically inside AegisDevicePairingModal',
         (tester) async {
       final harness = await PairingTestHarness.create(
         handler: (req) async => http.Response('{}', 200),
@@ -924,18 +915,14 @@ void main() {
       await tester.pumpWidget(
         _wrapWidget(
           harness: harness,
-          child: const VitalsHeaderCard(),
+          child: const AegisDevicePairingModal(),
         ),
       );
 
-      // 1. Unauthenticated state: dot is white24
-      final dotFinder = find.byKey(const Key('vitals_card_auth_dot'));
-      expect(dotFinder, findsOneWidget);
-      Container dotContainer = tester.widget(dotFinder);
-      BoxDecoration deco = dotContainer.decoration as BoxDecoration;
-      expect(deco.color, equals(Colors.white24));
+      // 1. Unauthenticated state shows pairing code entry
+      expect(find.byKey(const Key('pairing_code_input')), findsOneWidget);
 
-      // 2. Transition to authenticated: dot becomes greenAccent
+      // 2. Transition to authenticated shows connected state with patient attribution
       harness.authManager.setSessionForTesting(
         AuthSession(
           accessToken: _buildTestJwt(patientId: 'patient_dot', deviceId: 'dev_dot'),
@@ -950,21 +937,16 @@ void main() {
         status: AuthSessionStatus.authenticated,
       );
       await tester.pump();
+      expect(find.text('Connected & Active'), findsOneWidget);
+      expect(find.textContaining('patient_dot'), findsWidgets);
 
-      dotContainer = tester.widget(dotFinder);
-      deco = dotContainer.decoration as BoxDecoration;
-      expect(deco.color, equals(Colors.greenAccent));
-
-      // 3. Transition to expired: dot becomes amberAccent
+      // 3. Transition to expired reflects expired session status
       harness.authManager.setSessionForTesting(
         harness.authManager.currentSession,
         status: AuthSessionStatus.expired,
       );
       await tester.pump();
-
-      dotContainer = tester.widget(dotFinder);
-      deco = dotContainer.decoration as BoxDecoration;
-      expect(deco.color, equals(Colors.amberAccent));
+      expect(find.text('Session Expired'), findsOneWidget);
 
       harness.dispose();
     });

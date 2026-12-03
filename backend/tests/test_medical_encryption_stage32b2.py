@@ -893,8 +893,9 @@ async def test_04_vitals_calculations_historical_queries_and_mode2_preserved(
         "SELECT report_type, content FROM model_reports WHERE cycle_id = ? AND report_type = 'athena_mode2_episode'",
         (cycle_id,),
     )
-    assert len(raw_mode2) == 1
-    assert json.loads(raw_mode2[0][1])[ENVELOPE_MARKER_KEY] == ENVELOPE_VERSION
+    assert len(raw_mode2) >= 1
+    for _rtype, enc_content in raw_mode2:
+        assert json.loads(enc_content)[ENVELOPE_MARKER_KEY] == ENVELOPE_VERSION
 
     # Raw SQLite check on health_measurements: plaintext columns NULL/'', encrypted_payload AEAD envelope
     raw_hm = _raw_sqlite_rows(

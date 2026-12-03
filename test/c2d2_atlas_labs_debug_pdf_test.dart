@@ -17,14 +17,13 @@ import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vault_storage_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/widgets/debug_time_panel.dart';
-import 'package:aegis_health/widgets/lab_manual_edit_modal.dart';
+import 'package:aegis_health/widgets/uploads_labs_hud.dart';
 import 'package:aegis_health/widgets/workout_session_modal.dart';
 
 final Uint8List _validPdfBytes = Uint8List.fromList(
@@ -175,7 +174,6 @@ Widget _buildAtlasHarness({
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       ChangeNotifierProvider<VaultService>.value(value: vaultService),
-      ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
       ChangeNotifierProvider<TimeService>.value(value: TimeService()),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
@@ -262,28 +260,19 @@ void main() {
       // C: Legacy organ shelf must NOT be fabricated/guessed by Flutter
       expect(vault.getSystemContext('cvs')['labs'], isEmpty);
 
-      // Open CVS organ folder dialog
-      await tester.tap(find.byKey(const Key('folder_btn_cvs')));
+      // Open Uploads & Labs HUD from Dashboard
+      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
       await tester.pumpAndSettle();
+      expect(find.byType(UploadsLabsHud), findsOneWidget);
 
-      // B: Real markers are displayed instead of "Laboratory markers are missing"
+      // B & C: Unclassified markers appear honestly in Other & Specialized without fabricating organ shelves
+      await tester.tap(find.byKey(const Key('uploads_labs_folder_other')));
+      await tester.pumpAndSettle();
       expect(find.textContaining('Laboratory markers are missing'), findsNothing);
-      expect(find.byKey(const Key('shared_lab_ledger_section')), findsOneWidget);
-      // C: Explicitly labeled as unclassified shared ledger, never claimed as CVS-only
-      expect(find.textContaining('SHARED LABORATORY LEDGER (UNCLASSIFIED BY ORGAN)'), findsOneWidget);
       expect(find.textContaining('Glucose (Fasting)'), findsOneWidget);
       expect(find.textContaining('5.4 mmol/L'), findsOneWidget);
       expect(find.textContaining('Ferritin'), findsOneWidget);
       expect(find.textContaining('68 ng/mL'), findsOneWidget);
-
-      await tester.tap(find.text('CLOSE'));
-      await tester.pumpAndSettle();
-
-      // Also visible in Core Vault (STRATUM_2)
-      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('Glucose (Fasting)'), findsOneWidget);
-      expect(find.textContaining('Ferritin'), findsOneWidget);
 
       vault.dispose();
       authManager.dispose();
@@ -381,7 +370,9 @@ void main() {
       expect(vault.activeLabMarkers.containsKey('tsh'), isTrue);
       expect(vault.activeLabMarkers.containsKey('secret_a_marker'), isFalse);
 
-      await tester.tap(find.byKey(const Key('folder_btn_cvs')));
+      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('uploads_labs_folder_other')));
       await tester.pumpAndSettle();
       expect(find.textContaining('TSH Patient B'), findsOneWidget);
       expect(find.textContaining('Patient A Secret Marker'), findsNothing);
@@ -485,21 +476,19 @@ void main() {
       ));
       await tester.pumpAndSettle();
 
-      // Open organ dialog and tap Glucose marker
-      await tester.tap(find.byKey(const Key('folder_btn_cvs')));
+      // Open Uploads & Labs HUD -> Other & Specialized -> inline edit Glucose marker
+      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('uploads_labs_folder_other')));
       await tester.pumpAndSettle();
       expect(find.textContaining('5.2 mmol/L'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('lab_ledger_marker_glucose')));
+      await tester.tap(find.byKey(const Key('uploads_labs_pencil_glucose')));
       await tester.pumpAndSettle();
 
-      // Edit value from 5.2 to 5.9
-      await tester.enterText(find.byType(TextField).first, '5.9');
-      await tester.tap(find.text('Apply changes'));
-      await tester.pumpAndSettle();
-
-      // Confirm dialog
-      await tester.tap(find.text('Apply changes').last);
+      // Edit value from 5.2 to 5.9 and save inline
+      await tester.enterText(find.byKey(const Key('uploads_labs_edit_value_glucose')), '5.9');
+      await tester.tap(find.byKey(const Key('uploads_labs_edit_save_glucose')));
       await tester.pumpAndSettle();
 
       // Verify correction semantics (supersedes existing observation, no new unrelated marker)
@@ -518,9 +507,8 @@ void main() {
       expect(vault.activeLabMarkers['glucose']!.value, equals(5.9));
       expect(vault.labObservationsHistory.length, equals(2));
 
-      // Live Atlas dialog UI reflects 5.9 immediately
+      // Live UploadsLabsHud reflects 5.9 immediately
       expect(find.textContaining('5.9 mmol/L'), findsOneWidget);
-      expect(find.byKey(const Key('shared_lab_ledger_history_count')), findsOneWidget);
 
       vault.dispose();
       authManager.dispose();
@@ -565,38 +553,25 @@ void main() {
         },
       )));
 
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            Provider<AegisApiClient>.value(value: apiClient),
-            ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
-            ChangeNotifierProvider<VaultService>.value(value: vault),
-          ],
-          child: const MaterialApp(
-            home: Scaffold(
-              body: LabManualEditModal(
-                markerKey: 'glucose',
-                displayName: 'Glucose',
-                initialValue: '5.1',
-                initialUnit: 'mmol/L',
-                initialDate: '2026-11-12',
-                observationId: 'obs_glu_orig',
-              ),
-            ),
-          ),
-        ),
-      );
+      await tester.pumpWidget(_buildAtlasHarness(
+        apiClient: apiClient,
+        authManager: authManager,
+        vaultService: vault,
+      ));
       await tester.pumpAndSettle();
 
-      await tester.enterText(find.byType(TextField).first, '9.9');
-      await tester.tap(find.text('Apply changes'));
+      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Apply changes').last);
+      await tester.tap(find.byKey(const Key('uploads_labs_folder_other')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('uploads_labs_pencil_glucose')));
       await tester.pumpAndSettle();
 
-      // Error is displayed and modal stays open
-      expect(find.textContaining('Failed to save'), findsOneWidget);
-      // Local Vault snapshot is 100% preserved and uncorrupted
+      await tester.enterText(find.byKey(const Key('uploads_labs_edit_value_glucose')), '9.9');
+      await tester.tap(find.byKey(const Key('uploads_labs_edit_save_glucose')));
+      await tester.pumpAndSettle();
+
+      // Local Vault snapshot is 100% preserved and uncorrupted on server 500
       expect(vault.cachedLabLedgerState!.ledgerVersion, equals(3));
       expect(vault.activeLabMarkers['glucose']!.value, equals(5.1));
       expect(vault.activeLabMarkers['glucose']!.observationId, equals('obs_glu_orig'));
@@ -827,12 +802,32 @@ void main() {
       final authStorage = InMemoryAuthTokenStorage();
       final vaultStorage = InMemoryVaultStorage();
       final editCompleter = Completer<http.Response>();
+      bool switchedToPatB = false;
 
       final mockClient = MockClient((request) async {
         if (request.url.path == '/api/v1/client/cascade/labs/manual-edit') {
           return editCompleter.future;
         }
         if (request.url.path == '/api/v1/client/labs/state') {
+          if (switchedToPatB) {
+            return http.Response(
+              json.encode(_labLedgerJson(
+                cycleId: 'cycle_pat_b',
+                ledgerVersion: 1,
+                activeMarkers: {
+                  'tsh': _markerJson(
+                    observationId: 'obs_b_tsh',
+                    markerKey: 'tsh',
+                    displayName: 'TSH Patient B',
+                    value: 1.9,
+                    unit: 'mIU/L',
+                  ),
+                },
+              )),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           return http.Response(
             json.encode(_labLedgerJson(
               cycleId: 'cycle_pat_a',
@@ -860,35 +855,40 @@ void main() {
       final vault = VaultService(storage: vaultStorage, authSessionManager: authManager);
       await vault.initFuture;
 
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            Provider<AegisApiClient>.value(value: apiClient),
-            ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
-            ChangeNotifierProvider<VaultService>.value(value: vault),
-          ],
-          child: const MaterialApp(
-            home: Scaffold(
-              body: LabManualEditModal(
-                markerKey: 'glucose',
-                displayName: 'Glucose',
-                initialValue: '5.0',
-                initialUnit: 'mmol/L',
-                observationId: 'obs_a_1',
-              ),
-            ),
+      vault.updateLabLedgerSnapshot(LabLedgerStateResponse.fromJson(_labLedgerJson(
+        cycleId: 'cycle_pat_a',
+        ledgerVersion: 1,
+        activeMarkers: {
+          'glucose': _markerJson(
+            observationId: 'obs_a_1',
+            markerKey: 'glucose',
+            displayName: 'Glucose',
+            value: 5.0,
+            unit: 'mmol/L',
           ),
-        ),
-      );
+        },
+      )));
+
+      await tester.pumpWidget(_buildAtlasHarness(
+        apiClient: apiClient,
+        authManager: authManager,
+        vaultService: vault,
+      ));
       await tester.pumpAndSettle();
 
-      await tester.enterText(find.byType(TextField).first, '7.7');
-      await tester.tap(find.text('Apply changes'));
+      await tester.tap(find.byKey(const Key('anamnesis_vault_fab')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Apply changes').last);
+      await tester.tap(find.byKey(const Key('uploads_labs_folder_other')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('uploads_labs_pencil_glucose')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byKey(const Key('uploads_labs_edit_value_glucose')), '7.7');
+      await tester.tap(find.byKey(const Key('uploads_labs_edit_save_glucose')));
       await tester.pump();
 
       // Switch to Patient B while Patient A's manual edit request is still in-flight
+      switchedToPatB = true;
       authManager.setSessionForTesting(_buildSession('pat_edit_B'), status: AuthSessionStatus.authenticated);
       await tester.pump(const Duration(milliseconds: 20));
       vault.updateLabLedgerSnapshot(
@@ -1049,14 +1049,14 @@ void main() {
 
       // Simple file selection MUST NOT launch OCR automatically
       expect(uploadCalls, equals(0));
+      expect(find.byKey(const Key('staged_file_chip_0')), findsOneWidget);
+      expect(find.byKey(const Key('staged_file_chip_1')), findsOneWidget);
       expect(find.text('lab_report.pdf'), findsOneWidget);
       expect(find.text('page2.jpg'), findsOneWidget);
-      expect(find.byIcon(Icons.picture_as_pdf_outlined), findsOneWidget);
-      expect(find.byIcon(Icons.image_outlined), findsOneWidget);
 
       // M1: User cancels picker (null) -> previously selected queue preserved untouched
       nextPickResult = null;
-      await tester.tap(find.byKey(const Key('labs_file_picker_dropzone')));
+      await tester.tap(find.byKey(const Key('labs_add_more_files_btn')));
       await tester.pumpAndSettle();
       expect(find.text('lab_report.pdf'), findsOneWidget);
       expect(find.text('page2.jpg'), findsOneWidget);
@@ -1065,19 +1065,18 @@ void main() {
       nextPickResult = FilePickerResult([
         PlatformFile(name: 'notes.txt', size: 5, bytes: Uint8List.fromList(utf8.encode('hello'))),
       ]);
-      await tester.tap(find.byKey(const Key('labs_file_picker_dropzone')));
+      await tester.tap(find.byKey(const Key('labs_add_more_files_btn')));
       await tester.pumpAndSettle();
       expect(find.textContaining('Unsupported format'), findsOneWidget);
       expect(find.text('lab_report.pdf'), findsOneWidget);
       expect(find.text('page2.jpg'), findsOneWidget);
       expect(uploadCalls, equals(0));
 
-      // Now confirm and upload -> verify PDF sent with content-type application/pdf (NOT image/jpeg) and JPEG sent with image/jpeg
+      // Now upload directly (C4-E.2 has no Confirm Upload dialog) -> verify PDF sent with application/pdf and JPEG with image/jpeg
       await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
       await tester.tap(find.byKey(const Key('labs_analyze_button')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Upload'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1200));
 
       expect(uploadCalls, equals(1));
       expect(capturedMultipartBody, isNotNull);

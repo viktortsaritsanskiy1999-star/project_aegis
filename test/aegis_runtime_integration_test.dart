@@ -30,7 +30,6 @@ import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
 import 'package:aegis_health/services/vitals_monitor_service.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
 
 /// Test SharedPreferences store supporting intentional failure injection and initial data seeding.
@@ -1147,7 +1146,6 @@ void main() {
         MultiProvider(
           providers: [
             ChangeNotifierProvider<VaultService>(create: (_) => VaultService()),
-            ChangeNotifierProvider<BrainService>(create: (_) => BrainService()),
             ChangeNotifierProvider<TimeService>.value(value: TimeService()),
             Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
             ChangeNotifierProxyProvider2<TimeService, VaultService, VitalsMonitorService>(

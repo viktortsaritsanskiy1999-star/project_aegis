@@ -19,7 +19,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
 import 'package:aegis_health/services/vault_service.dart';
@@ -793,7 +792,6 @@ void main() {
         enforcePatientIsolation: true,
       );
       await syncQueue.init();
-      final brainService = BrainService();
       final athenaService = AthenaTriggerService();
 
       await tester.pumpWidget(
@@ -805,7 +803,6 @@ void main() {
             Provider<AegisApiClient>.value(value: apiClient),
             ChangeNotifierProvider<VitalsMonitorService>.value(value: vitalsMonitor),
             ChangeNotifierProvider<VitalsSyncQueue>.value(value: syncQueue),
-            ChangeNotifierProvider<BrainService>.value(value: brainService),
             Provider<AthenaTriggerService>.value(value: athenaService),
           ],
           child: const MaterialApp(
@@ -852,7 +849,6 @@ void main() {
       syncQueue.dispose();
       vitalsMonitor.dispose();
       athenaService.dispose();
-      brainService.dispose();
       vault.dispose();
       authManager.dispose();
       apiClient.close();

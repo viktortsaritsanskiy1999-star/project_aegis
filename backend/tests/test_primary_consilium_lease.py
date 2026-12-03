@@ -414,15 +414,18 @@ async def test_heartbeat_renewal_keeps_long_run_alive(sqlite_db_session: Session
         idx = call_seq["idx"]
         call_seq["idx"] += 1
         body = json.loads(request.content.decode("utf-8"))
-        w1_calls.append({"index": idx, "prompt": body["contents"][0]["parts"][0]["text"]})
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        w1_calls.append({"index": idx, "prompt": prompt_text})
 
-        # Advance server time by 0.4s per call (total 10 calls * 0.4s = 4.0s > 2.0s initial TTL)
-        clock["now"] = clock["now"] + timedelta(seconds=0.2)
-        await asyncio.sleep(0.02)
-        clock["now"] = clock["now"] + timedelta(seconds=0.2)
-        await asyncio.sleep(0.02)
+        # Advance server time across two heartbeat windows so 8 parallel specialist calls
+        # advance total clock by 8 * 0.30s = 2.4s (> 2.0s initial TTL) while the 0.05s
+        # heartbeat renews the lease mid-flight.
+        clock["now"] = clock["now"] + timedelta(seconds=0.15)
+        await asyncio.sleep(0.06)
+        clock["now"] = clock["now"] + timedelta(seconds=0.15)
+        await asyncio.sleep(0.06)
 
-        # At call index 6, elapsed server time is 7 * 0.4s = 2.8s (> 2.0s initial TTL!)
+        # At call index 6, elapsed server time is >= 2.4s (> 2.0s initial TTL!)
         if idx == 6:
             try:
                 await w2_service.run_primary_consilium(cycle_id=cycle_id)
@@ -430,8 +433,13 @@ async def test_heartbeat_renewal_keeps_long_run_alive(sqlite_db_session: Session
                 w2_errors.append(exc)
 
         if idx < 8:
+            matched_key = SYSTEM_KEYS[idx]
+            for candidate_key in SYSTEM_KEYS:
+                if f'"system_key": "{candidate_key}"' in prompt_text:
+                    matched_key = candidate_key
+                    break
             return httpx.Response(
-                200, json=_gemini_envelope(_sample_system_agent_output(SYSTEM_KEYS[idx]))
+                200, json=_gemini_envelope(_sample_system_agent_output(matched_key))
             )
         if idx == 8:
             return httpx.Response(200, json=_gemini_envelope(_sample_flash_output()))

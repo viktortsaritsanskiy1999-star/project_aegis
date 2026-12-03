@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import asyncio
 import json
 from typing import Any, Dict, List
 import httpx
@@ -16,6 +17,7 @@ from app.schemas.consilium import (
     AegisAgentRole,
     AnamnesisModelOutput,
 )
+from app.services.audit_trail_service import AuditTrailService
 from app.services.consilium_prompts import (
     build_anamnesis_prompt,
     sanitize_blind_anamnesis_context,
@@ -209,9 +211,13 @@ def _build_consilium_mock_gateway(
                 json={"error": {"message": f"Injected failure at call index {idx}"}},
             )
 
-        # Calls 0..7 -> 8 Flash-Lite organ specialists
+        # Calls 0..7 -> 8 Flash-Lite organ specialists (parallel)
         if idx < 8:
             expected_system_key = SYSTEM_KEYS[idx]
+            for candidate_key in SYSTEM_KEYS:
+                if f'"system_key": "{candidate_key}"' in prompt_text:
+                    expected_system_key = candidate_key
+                    break
             return httpx.Response(
                 200,
                 json=_gemini_envelope(_sample_system_agent_output(expected_system_key)),
@@ -748,3 +754,277 @@ async def test_preparatory_role_mismatch_and_client_payload_injection_rejected(
     with pytest.raises(ConsiliumContextMissingError, match="Invalid agent_role"):
         await service.run_primary_consilium(cycle_id=cycle_id)
     assert len(calls) == 0
+
+
+@pytest.mark.anyio
+async def test_parallel_eight_specialists_out_of_order_completion_and_call_id_attribution(
+    db_session,
+    tmp_path,
+):
+    """
+    Verifies parallel execution of the 8 Organ Specialists in INITIAL mode:
+    1. All 8 specialists genuinely execute concurrently in parallel (verified via an
+       8-way in-flight barrier event that only unlocks once all 8 requests are simultaneously active).
+    2. Responses complete in reverse order ('endocrine' first -> 'cvs' last) and are still
+       mapped to the exact matching `system_key` without cross-system contamination.
+    3. Every specialist report, Deputy report, and Chief report receives its own unique,
+       accurately matched `audit_call_id` (never overwritten by shared `gateway.last_call_id`).
+    4. Strict clinical sequence barrier: Deputy Chief Physician never starts before all 8
+       specialists finish, and Chief Physician never starts before Deputy finishes.
+    """
+    cycle_id = "cycle_parallel_8_initial"
+    _seed_preparatory_cycle_context(db_session, cycle_id=cycle_id)
+
+    audit_svc = AuditTrailService(
+        storage_dir=str(tmp_path / "audit_parallel_initial"),
+        enabled=True,
+    )
+
+    in_flight = {"count": 0, "max_seen": 0}
+    all_eight_active = asyncio.Event()
+    timeline: List[str] = []
+    completion_order: List[str] = []
+
+    # Reverse completion delays so 'endocrine' finishes first and 'cvs' finishes last
+    delay_by_key = {
+        sys_key: (8 - idx) * 0.004
+        for idx, sys_key in enumerate(SYSTEM_KEYS)
+    }
+
+    async def parallel_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        url_path = request.url.path
+
+        if "flash-lite" in url_path:
+            matched_key = None
+            for k in SYSTEM_KEYS:
+                if f'"system_key": "{k}"' in prompt_text:
+                    matched_key = k
+                    break
+            assert matched_key is not None, "Organ specialist prompt must include system_key"
+
+            timeline.append(f"specialist_start:{matched_key}")
+            in_flight["count"] += 1
+            if in_flight["count"] > in_flight["max_seen"]:
+                in_flight["max_seen"] = in_flight["count"]
+            if in_flight["count"] == 8:
+                all_eight_active.set()
+
+            try:
+                # Barrier proves all 8 specialist requests are genuinely in-flight simultaneously
+                await asyncio.wait_for(all_eight_active.wait(), timeout=2.0)
+                await asyncio.sleep(delay_by_key[matched_key])
+            finally:
+                in_flight["count"] -= 1
+
+            completion_order.append(matched_key)
+            timeline.append(f"specialist_done:{matched_key}")
+            return httpx.Response(
+                200,
+                json=_gemini_envelope(_sample_system_agent_output(matched_key)),
+            )
+
+        if "gemini-4-neon" in url_path or "flash" in url_path:
+            timeline.append("deputy_start")
+            await asyncio.sleep(0.005)
+            timeline.append("deputy_done")
+            return httpx.Response(200, json=_gemini_envelope(_sample_flash_output()))
+
+        timeline.append("chief_start")
+        await asyncio.sleep(0.005)
+        timeline.append("chief_done")
+        return httpx.Response(200, json=_gemini_envelope(_sample_pro_output()))
+
+    gateway = GeminiGateway(
+        api_key="test-parallel-initial-key",
+        transport=httpx.MockTransport(parallel_handler),
+        audit_service=audit_svc,
+    )
+    service = PrimaryConsiliumService(db=db_session, gateway=gateway)
+
+    result = await service.run_primary_consilium(
+        cycle_id=cycle_id,
+        report_date="2026-10-18",
+    )
+
+    # 1. All 8 specialists were simultaneously in flight
+    assert in_flight["max_seen"] == 8
+    assert result.cycle_id == cycle_id
+
+    # 2. Completion order was reversed (out-of-order relative to SYSTEM_KEYS)
+    assert completion_order == list(reversed(SYSTEM_KEYS))
+
+    # 3. Causal sequence: all 8 specialist_done events precede deputy_start, and deputy_done precedes chief_start
+    deputy_start_idx = timeline.index("deputy_start")
+    deputy_done_idx = timeline.index("deputy_done")
+    chief_start_idx = timeline.index("chief_start")
+    for k in SYSTEM_KEYS:
+        assert timeline.index(f"specialist_done:{k}") < deputy_start_idx
+    assert deputy_done_idx < chief_start_idx
+
+    # 4. Verify each specialist report has its exact system output and unique, matching audit_call_id
+    report_repo = ModelReportRepository(db_session)
+    server_reports = report_repo.list_server_only(cycle_id=cycle_id)
+    by_type = {r.report_type: r for r in server_reports}
+
+    seen_call_ids = set()
+    for sys_key in SYSTEM_KEYS:
+        role_val = AegisAgentRole.for_system_key(sys_key).value
+        assert role_val in by_type
+        rep = by_type[role_val]
+        assert rep.content["system_key"] == sys_key
+        assert (
+            rep.content["system_logic"]["system_general_shelf"]
+            == f"Academic pathophysiological conclusion for {sys_key}."
+        )
+        cid = rep.content.get("audit_call_id")
+        assert isinstance(cid, str) and cid.startswith("call_")
+        seen_call_ids.add(cid)
+
+        # Cross-check AuditTrailService record for this exact call_id
+        audit_rec = audit_svc.get_call(cid)
+        assert audit_rec is not None
+        assert f'"system_key": "{sys_key}"' in (audit_rec.prompt or "")
+        assert audit_rec.clinical_task == "organ_specialist"
+        assert audit_rec.report_id == rep.report_id
+
+    # All 8 specialist call_ids must be distinct
+    assert len(seen_call_ids) == 8
+
+    # Verify Deputy and Chief audit_call_ids are also distinct and properly matched
+    deputy_rep = by_type["deputy_chief_physician_internal"]
+    chief_rep = by_type["chief_physician_internal"]
+    deputy_cid = deputy_rep.content.get("audit_call_id")
+    chief_cid = chief_rep.content.get("audit_call_id")
+    assert deputy_cid and deputy_cid not in seen_call_ids
+    assert chief_cid and chief_cid not in seen_call_ids and chief_cid != deputy_cid
+
+    deputy_audit = audit_svc.get_call(deputy_cid)
+    chief_audit = audit_svc.get_call(chief_cid)
+    assert deputy_audit is not None and deputy_audit.clinical_task == "primary_deputy"
+    assert chief_audit is not None and chief_audit.clinical_task == "primary_chief"
+
+
+@pytest.mark.anyio
+async def test_configurable_specialist_concurrency_and_failure_cancels_remaining_tasks(
+    db_session,
+):
+    """
+    Verifies:
+    1. Configurable `specialist_concurrency` limits simultaneous specialist calls (e.g., max 3).
+    2. When one specialist fails while sibling tasks are still in-flight, remaining tasks are
+       promptly cancelled and awaited, Deputy is never invoked, zero partial reports are saved,
+       and the cross-process lease is safely released.
+    """
+    # Part 1: Bounded concurrency (specialist_concurrency=3)
+    cycle_bounded = "cycle_bounded_concurrency_3"
+    _seed_preparatory_cycle_context(db_session, cycle_id=cycle_bounded)
+
+    active_state = {"current": 0, "max_seen": 0}
+
+    async def bounded_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        url_path = request.url.path
+
+        if "flash-lite" in url_path:
+            active_state["current"] += 1
+            if active_state["current"] > active_state["max_seen"]:
+                active_state["max_seen"] = active_state["current"]
+            try:
+                await asyncio.sleep(0.015)
+            finally:
+                active_state["current"] -= 1
+
+            matched_key = "cvs"
+            for k in SYSTEM_KEYS:
+                if f'"system_key": "{k}"' in prompt_text:
+                    matched_key = k
+                    break
+            return httpx.Response(
+                200,
+                json=_gemini_envelope(_sample_system_agent_output(matched_key)),
+            )
+
+        if "gemini-4-neon" in url_path or "flash" in url_path:
+            return httpx.Response(200, json=_gemini_envelope(_sample_flash_output()))
+        return httpx.Response(200, json=_gemini_envelope(_sample_pro_output()))
+
+    gw_bounded = GeminiGateway(
+        api_key="test-bounded-key",
+        transport=httpx.MockTransport(bounded_handler),
+    )
+    svc_bounded = PrimaryConsiliumService(
+        db=db_session,
+        gateway=gw_bounded,
+        specialist_concurrency=3,
+    )
+    await svc_bounded.run_primary_consilium(cycle_id=cycle_bounded)
+    assert active_state["max_seen"] == 3
+
+    # Part 2: One specialist fails -> remaining slow specialists are cancelled, Deputy never starts
+    cycle_cancel = "cycle_specialist_cancel_safety"
+    _seed_preparatory_cycle_context(db_session, cycle_id=cycle_cancel)
+
+    cancelled_keys: List[str] = []
+    deputy_or_chief_called = {"count": 0}
+
+    async def failing_specialist_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        url_path = request.url.path
+
+        if "flash-lite" in url_path:
+            matched_key = "cvs"
+            for k in SYSTEM_KEYS:
+                if f'"system_key": "{k}"' in prompt_text:
+                    matched_key = k
+                    break
+
+            if matched_key == "nervous":
+                await asyncio.sleep(0.005)
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Injected validation failure in nervous specialist"}},
+                )
+
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                cancelled_keys.append(matched_key)
+                raise
+            return httpx.Response(
+                200,
+                json=_gemini_envelope(_sample_system_agent_output(matched_key)),
+            )
+
+        deputy_or_chief_called["count"] += 1
+        return httpx.Response(200, json=_gemini_envelope(_sample_flash_output()))
+
+    gw_cancel = GeminiGateway(
+        api_key="test-cancel-key",
+        transport=httpx.MockTransport(failing_specialist_handler),
+    )
+    svc_cancel = PrimaryConsiliumService(db=db_session, gateway=gw_cancel)
+
+    with pytest.raises(GeminiValidationError):
+        await svc_cancel.run_primary_consilium(cycle_id=cycle_cancel)
+
+    # Sibling in-flight specialist tasks were cancelled and cleaned up before raising
+    assert len(cancelled_keys) == 7
+    assert "nervous" not in cancelled_keys
+    # Deputy and Chief were NEVER started
+    assert deputy_or_chief_called["count"] == 0
+
+    # Zero client reports and zero partial organ specialist reports were saved
+    report_repo = ModelReportRepository(db_session)
+    assert report_repo.list_client_facing(cycle_id=cycle_cancel) == []
+    remaining_server_types = {
+        r.report_type for r in report_repo.list_server_only(cycle_id=cycle_cancel)
+    }
+    assert remaining_server_types == {
+        PREPARATORY_ANAMNESIS_REPORT_TYPE,
+        PREPARATORY_OCR_REPORT_TYPE,
+        PREPARATORY_ECG_REPORT_TYPE,
+    }

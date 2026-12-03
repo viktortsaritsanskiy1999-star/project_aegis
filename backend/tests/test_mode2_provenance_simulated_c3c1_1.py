@@ -140,6 +140,11 @@ def isolated_db():
 # A & B. EXPLICIT SIMULATED TRIGGER & TEST_CHIP / SIMULATED SOURCE -> 0 GEMINI, 0 EPISODES
 # ==============================================================================
 
+@pytest.fixture(autouse=True)
+def _enable_mode2_for_provenance_tests(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "enable_mode2_monitoring", True)
+
+
 @pytest.mark.anyio
 async def test_c3c1_1_a_b_simulated_and_test_chip_triggers_rejected_with_zero_gemini_calls(
     isolated_db: Session,

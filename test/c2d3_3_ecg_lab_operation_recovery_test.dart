@@ -756,8 +756,6 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
 
         expect(labPostCalls, equals(1));
         final String mintedKey = capturedPostIdemHeaders.first!;
@@ -989,8 +987,6 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
         expect(ocrPostCalls, equals(1));
 
         // 2. Tap Check Server OCR Status -> server has confirmed_count == 0, unconfirmed_markers == [tsh], ledger_version == 1
@@ -999,15 +995,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(ocrPostCalls, equals(1), reason: '0 additional OCR POSTs');
-        // Dialog shows Processed with Notices & unconfirmed marker
-        expect(find.text('Processed with Notices'), findsOneWidget);
+        // Inline C4-E.2 Pending Verification card shows unconfirmed marker (no modal dialog)
+        expect(find.byKey(const Key('labs_unconfirmed_markers_card')), findsOneWidget);
         expect(find.textContaining('TSH (blurred): 4.8'), findsAtLeastNWidgets(1));
         // Unconfirmed marker MUST NOT be automatically written to activeLabMarkers!
         expect(vault1.activeLabMarkers.containsKey('tsh'), isFalse,
             reason: 'Unconfirmed markers must NEVER be auto-written to confirmed LabLedger');
-        // Close dialog to inspect screen & simulate app restart
-        await tester.tap(find.byKey(const Key('labs_to_consilium_button')));
-        await tester.pumpAndSettle();
 
         // Pending operation is preserved in awaiting_user_review state with unconfirmedMarkers
         expect(vault1.pendingLabOcrOperation, isNotNull);
@@ -1296,13 +1289,8 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
-        await tester.pumpAndSettle();
 
         expect(ocrPostCalls, equals(1), reason: 'No automatic retry on partial_success');
-        // Dismiss dialog
-        await tester.tap(find.byKey(const Key('labs_to_consilium_button')));
-        await tester.pumpAndSettle();
 
         // Verify partial batch card shows both succeeded and failed document with error message
         expect(find.byKey(const Key('labs_partial_batch_summary_card')), findsOneWidget);
@@ -1384,8 +1372,6 @@ void main() {
 
         await tester.ensureVisible(find.byKey(const Key('labs_analyze_button')));
         await tester.tap(find.byKey(const Key('labs_analyze_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Upload'));
         await tester.pumpAndSettle();
 
         expect(labPosts, equals(1));

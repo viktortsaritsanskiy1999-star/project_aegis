@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:aegis_health/main.dart';
+import 'package:aegis_health/screens/aegis_consilium_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/api/vitals_api_models.dart';
@@ -16,7 +17,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -208,12 +208,10 @@ Widget _buildAtlasTestApp({
   required AuthSessionManager authManager,
   required VaultService vaultService,
   TimeService? timeService,
-  BrainService? brainService,
   VitalsMonitorService? vitalsService,
   HealthDataProvider? healthProvider,
 }) {
   final time = timeService ?? TimeService();
-  final brain = brainService ?? BrainService();
   final vitals = vitalsService ?? VitalsMonitorService(time, vaultService);
   final health = healthProvider ?? HealthDataProvider(vaultService: vaultService, vitalsMonitorService: vitals);
 
@@ -226,7 +224,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: time),
-      ChangeNotifierProvider<BrainService>.value(value: brain),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
@@ -389,14 +386,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Open Cascade Core Vault dialog
-      expect(find.byKey(const Key('consilium_status_pending')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('consilium_status_pending')));
+      // Summary HUD is read-only and never exposes a weekly trigger when Primary is incomplete
+      await tester.tap(find.byKey(const Key('cascade_vault_fab')));
       await tester.pumpAndSettle();
-
-      // Verify that run_weekly_consilium_btn does NOT exist because Primary is incomplete
       expect(find.byKey(const Key('run_weekly_consilium_btn')), findsNothing);
-      expect(find.byKey(const Key('run_primary_consilium_btn')), findsOneWidget);
+      expect(vault.isConsiliumCompleted, isFalse);
+
+      // Programmatic weekly launch is also strictly blocked before Primary completes
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting();
+      await tester.pumpAndSettle();
+      expect(vault.isWeeklyConsiliumCompleted, isFalse);
+      expect(
+        state.weeklyConsiliumErrorMessageForTesting,
+        contains('Primary Consilium'),
+      );
     });
 
     // -------------------------------------------------------------------------
@@ -496,14 +500,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Badge indicates Primary is completed
-      expect(find.byKey(const Key('consilium_status_ready')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Launch Weekly Consilium
-      expect(find.byKey(const Key('run_weekly_consilium_btn')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('run_weekly_consilium_btn')));
+      // Launch Weekly Consilium via AtlasScreenState harness (Summary UI is read-only)
+      expect(vault.isConsiliumCompleted, isTrue);
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting();
       await tester.pumpAndSettle();
 
       expect(runWeeklyCalls, equals(1));
@@ -700,12 +700,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap ПОВТОРИТЬ WEEKLY
-      expect(find.byKey(const Key('retry_weekly_consilium_btn')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('retry_weekly_consilium_btn')));
+      // Retry existing Weekly period (isNewPeriod: false)
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting(isNewPeriod: false);
       await tester.pumpAndSettle();
 
       // Normal retry strictly targets existing sprint
@@ -816,24 +813,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap СЛЕДУЮЩИЙ СПРИНТ without explicit server-provided targetSprintId
-      expect(find.byKey(const Key('next_weekly_consilium_btn')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('next_weekly_consilium_btn')));
+      // Trigger new week without explicit server-provided targetSprintId
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting(isNewPeriod: true);
       await tester.pumpAndSettle();
 
       // Zero POST calls made: client safely refused to guess sprint_id!
       expect(runWeeklyCalls, equals(0));
-
-      // Re-open dialog to see error explanation
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
       expect(
-        find.textContaining('Next weekly sprint contract unavailable'),
-        findsOneWidget,
+        state.weeklyConsiliumErrorMessageForTesting,
+        contains('Next weekly sprint contract unavailable'),
       );
     });
 
@@ -1130,10 +1119,7 @@ void main() {
       expect(vault.activeWeeklySprintNumber, equals(1));
 
       // Error message reflects network error
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      expect(find.textContaining('Network error:'), findsOneWidget);
+      expect(state.weeklyConsiliumErrorMessageForTesting, contains('Network error:'));
     });
 
     // -------------------------------------------------------------------------
@@ -1220,18 +1206,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Open Cascade Core Vault
-      final badge = find.byKey(const Key('consilium_status_pending'));
-      expect(badge, findsOneWidget);
-      await tester.tap(badge);
+      // Summary HUD is read-only and never exposes a weekly trigger
+      await tester.tap(find.byKey(const Key('cascade_vault_fab')));
       await tester.pumpAndSettle();
-
-      // Weekly launch button must NOT be present!
       expect(find.byKey(const Key('run_weekly_consilium_btn')), findsNothing);
-
-      // Close dialog
-      await tester.tap(find.text('CLOSE'));
-      await tester.pumpAndSettle();
 
       // Even if programmatic trigger is called, server check strictly blocks execution
       final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
@@ -1240,14 +1218,9 @@ void main() {
 
       expect(runWeeklyCalls, equals(0));
       expect(vault.isWeeklyConsiliumCompleted, isFalse);
-
-      // Re-open dialog to verify error explaining requirement
-      await tester.tap(find.byKey(const Key('consilium_status_pending')));
-      await tester.pumpAndSettle();
-
       expect(
-        find.textContaining('Weekly Consilium requires server-confirmed Primary Consilium completion'),
-        findsOneWidget,
+        state.weeklyConsiliumErrorMessageForTesting,
+        contains('Weekly Consilium requires server-confirmed Primary Consilium completion'),
       );
     });
 
@@ -1636,25 +1609,28 @@ void main() {
       await vault.setActivePatientId('patient_primary_safety');
 
       await tester.pumpWidget(
-        _buildAtlasTestApp(
-          apiClient: apiClient,
-          authManager: authManager,
-          vaultService: vault,
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<VaultService>.value(value: vault),
+            ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
+            Provider<AegisApiClient>.value(value: apiClient),
+          ],
+          child: MaterialApp(
+            home: AegisConsiliumScreen(
+              apiClient: apiClient,
+              authSessionManager: authManager,
+              vaultService: vault,
+              managedByRootGate: true,
+            ),
+          ),
         ),
       );
       await tester.pumpAndSettle();
 
-      // Tap pending badge to open Cascade Core Vault dialog
-      final badge = find.byKey(const Key('consilium_status_pending'));
-      expect(badge, findsOneWidget);
-      await tester.tap(badge);
-      await tester.pumpAndSettle();
-
-      // Tap ЗАПУСТИТЬ КОНСИЛИУМ
-      final runBtn = find.byKey(const Key('run_primary_consilium_btn'));
-      expect(runBtn, findsOneWidget);
-      await tester.tap(runBtn);
-      await tester.pumpAndSettle();
+      if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+        await tester.tap(find.byKey(const Key('run_consilium_btn')));
+        await tester.pumpAndSettle();
+      }
 
       expect(runPrimaryCalls, equals(1));
       // Recovery must NOT have loaded reports for cycle_primary_OTHER

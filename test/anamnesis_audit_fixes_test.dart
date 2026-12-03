@@ -77,10 +77,13 @@ void main() {
       await tester.tap(find.text("NEXT"));
       await tester.pumpAndSettle();
 
-      // Card 2: Height 182, Weight 79
+      // Card 2: Height 182, Weight 79, Weight change status: Stable
       expect(find.text("Your Dimensions"), findsOneWidget);
       await tester.enterText(find.byType(TextField).at(0), '182');
       await tester.enterText(find.byType(TextField).at(1), '79');
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text("Weight stayed roughly the same"));
+      await tester.tap(find.text("Weight stayed roughly the same"));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text("NEXT"));
       await tester.tap(find.text("NEXT"));

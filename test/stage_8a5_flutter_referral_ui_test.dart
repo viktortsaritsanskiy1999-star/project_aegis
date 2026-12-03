@@ -6,18 +6,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-import 'package:provider/provider.dart';
-
-import 'package:aegis_health/main.dart';
 import 'package:aegis_health/screens/doctor_document_view_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/api/medical_ai_api_models.dart';
 import 'package:aegis_health/services/api/vitals_api_models.dart';
-import 'package:aegis_health/services/vault_service.dart';
-import 'package:aegis_health/services/time_service.dart';
-import 'package:aegis_health/services/vitals_monitor_service.dart';
-import 'package:aegis_health/widgets/doctor_documents_section.dart';
-import 'package:aegis_health/widgets/referral_banner.dart';
+import 'package:aegis_health/services/neo_cycle_ui_controller.dart';
+import 'package:aegis_health/widgets/clinical_reports_hud.dart';
+import 'package:aegis_health/widgets/neo_cycle_confirmation_hud.dart';
+import 'package:aegis_health/widgets/neo_floating_capsule.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('Stage 8A.5: Client Models & Serialization', () {
@@ -252,197 +249,253 @@ void main() {
     });
   });
 
-  group('Stage 8A.5: ReferralBanner Widget Tests', () {
-    testWidgets('6. Inactive referral renders SizedBox.shrink with 0 banner widgets', (tester) async {
-      const statusInactive = ClientReferralStatus(hasActiveReferral: false, status: 'none');
+  group('Stage 8A.5: NEO Capsule & Document-Ready Trigger Widget Tests (replaces retired ReferralBanner)', () {
+    testWidgets('6. Inactive referral keeps NeoCycleUiState.none with 0 floating capsules', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = NeoCycleUiStateStore(prefs: prefs);
+      await store.load();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ReferralBanner(
-              referralStatus: statusInactive,
-              onOpenSafe: () {},
-            ),
-          ),
-        ),
-      );
-
-      expect(find.byKey(const Key('referral_active_banner')), findsNothing);
-    });
-
-    testWidgets('7. generating_document state displays preparation notice without claiming document is ready', (tester) async {
-      const statusGenerating = ClientReferralStatus(
-        hasActiveReferral: true,
-        status: 'generating_document',
-        documentGenerationState: 'generating',
-      );
-
-      bool safeOpened = false;
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ReferralBanner(
-              referralStatus: statusGenerating,
-              onOpenSafe: () {
-                safeOpened = true;
-              },
-            ),
-          ),
-        ),
-      );
-
-      expect(find.byKey(const Key('referral_active_banner')), findsOneWidget);
-      expect(
-        find.text('An in-person medical consultation has been recommended. Your doctor summary is being prepared.'),
-        findsOneWidget,
-      );
-      // Strictly does NOT claim ready
-      expect(find.text('available in Safe'), findsNothing);
-
-      // Tapping action opens Safe
-      await tester.tap(find.byKey(const Key('referral_banner_action_btn')));
-      await tester.pump();
-      expect(safeOpened, isTrue);
-    });
-
-    testWidgets('8. document_ready state displays availability notice and opens document on tap', (tester) async {
-      const statusReady = ClientReferralStatus(
-        hasActiveReferral: true,
-        status: 'document_ready',
-        documentGenerationState: 'ready',
-        documentReportId: 'doc_ready_999',
-      );
-
-      String? openedDocId;
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ReferralBanner(
-              referralStatus: statusReady,
-              onOpenSafe: () {},
-              onOpenDocument: (id) {
-                openedDocId = id;
-              },
-            ),
-          ),
-        ),
-      );
-
-      expect(find.byKey(const Key('referral_active_banner')), findsOneWidget);
-      expect(
-        find.text('An in-person medical consultation has been recommended. Your doctor summary is available in Safe.'),
-        findsOneWidget,
-      );
-
-      await tester.tap(find.byKey(const Key('referral_banner_action_btn')));
-      await tester.pump();
-      expect(openedDocId, equals('doc_ready_999'));
-    });
-
-    testWidgets('9. visit_confirmed state hides active banner', (tester) async {
-      const statusConfirmed = ClientReferralStatus(
+      const cascadeInactive = ClientCascadeStatusResponse(
+        patientId: 'pat_6',
+        deviceId: 'dev_6',
+        hasActiveCycle: true,
+        activeCycleId: 'cyc_6',
+        activeCycleStatus: 'active',
+        isPrimaryConsiliumCompleted: true,
         hasActiveReferral: false,
-        status: 'visit_confirmed',
-        documentReportId: 'doc_ready_999',
+        referralStatus: ClientReferralStatus(hasActiveReferral: false, status: 'none'),
+      );
+      final res = store.resolveOffer(
+        activePatientId: 'pat_6',
+        cascadeStatus: cascadeInactive,
+        scopedDocuments: const [],
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ReferralBanner(
-              referralStatus: statusConfirmed,
-              onOpenSafe: () {},
-            ),
-          ),
+      expect(res.uiState, equals(NeoCycleUiState.none));
+      expect(res.showDashboardCapsule, isFalse);
+    });
+
+    testWidgets('7. generating_document state stays none without claiming document is ready', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = NeoCycleUiStateStore(prefs: prefs);
+      await store.load();
+
+      const cascadeGenerating = ClientCascadeStatusResponse(
+        patientId: 'pat_7',
+        deviceId: 'dev_7',
+        hasActiveCycle: true,
+        activeCycleId: 'cyc_7',
+        activeCycleStatus: 'active',
+        isPrimaryConsiliumCompleted: true,
+        hasActiveReferral: true,
+        referralStatus: ClientReferralStatus(
+          hasActiveReferral: true,
+          status: 'generating_document',
+          documentGenerationState: 'generating',
         ),
       );
-
-      expect(find.byKey(const Key('referral_active_banner')), findsNothing);
-    });
-  });
-
-  group('Stage 8A.5: DoctorDocumentsSection & Safe UI Tests', () {
-    testWidgets('10. Documents for Your Doctor renders current and historical items with View, PDF, and DOCX actions', (tester) async {
-      final mockClient = MockClient((request) async {
-        final listResponse = {
-          'patient_id': 'pat_safe_test',
-          'total_count': 2,
-          'documents': [
-            {
-              'report_id': 'doc_active_1',
-              'cycle_id': 'cycle_active',
-              'referral_id': 'REF-ACT',
-              'created_at_utc': '2026-11-08T10:00:00Z',
-              'report_date': '2026-11-08',
-              'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
-              'available_formats': ['pdf', 'docx', 'md'],
-              'summary': 'Summary of active observations.',
-              'urgency': 'priority',
-              'target_specialties': ['Cardiology'],
-              'cycle_status': 'active',
-              'document_version': 1,
-            },
-            {
-              'report_id': 'doc_hist_2',
-              'cycle_id': 'cycle_completed',
-              'referral_id': 'REF-HIST',
-              'created_at_utc': '2026-10-10T10:00:00Z',
-              'report_date': '2026-10-10',
-              'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
-              'available_formats': ['pdf', 'docx', 'md'],
-              'summary': 'Summary of past observations.',
-              'urgency': 'routine',
-              'target_specialties': ['Endocrinology'],
-              'cycle_status': 'completed',
-              'document_version': 1,
-            },
-          ],
-        };
-        return http.Response(json.encode(listResponse), 200, headers: {'content-type': 'application/json'});
-      });
-
-      final apiClient = AegisApiClient(
-        baseUrl: 'http://127.0.0.1:8000',
-        tokenProvider: () async => 'jwt_token',
-        client: mockClient,
+      final res = store.resolveOffer(
+        activePatientId: 'pat_7',
+        cascadeStatus: cascadeGenerating,
+        scopedDocuments: const [],
       );
 
+      // Strictly does NOT activate capsule while document is still generating
+      expect(res.uiState, equals(NeoCycleUiState.none));
+      expect(res.showDashboardCapsule, isFalse);
+    });
+
+    testWidgets('8. document_ready state activates NeoFloatingCapsule and triggers callback on tap', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = NeoCycleUiStateStore(prefs: prefs);
+      await store.load();
+
+      const cascadeReady = ClientCascadeStatusResponse(
+        patientId: 'pat_8',
+        deviceId: 'dev_8',
+        hasActiveCycle: true,
+        activeCycleId: 'cyc_8',
+        activeCycleStatus: 'active',
+        isPrimaryConsiliumCompleted: true,
+        hasActiveReferral: true,
+        referralStatus: ClientReferralStatus(
+          hasActiveReferral: true,
+          status: 'document_ready',
+          documentGenerationState: 'ready',
+          documentReportId: 'doc_ready_999',
+        ),
+      );
+      final res = store.resolveOffer(
+        activePatientId: 'pat_8',
+        cascadeStatus: cascadeReady,
+        scopedDocuments: [
+          ClientReferralDocumentItem.fromJson(const {
+            'report_id': 'doc_ready_999',
+            'cycle_id': 'cyc_8',
+            'referral_id': 'ref_8',
+            'created_at_utc': '2026-11-08T10:00:00Z',
+            'report_date': '2026-11-08',
+            'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+            'available_formats': ['pdf', 'docx', 'md'],
+            'summary': 'Summary ready.',
+            'urgency': 'priority',
+            'target_specialties': ['Cardiology'],
+            'cycle_status': 'active',
+            'document_version': 1,
+          }),
+        ],
+      );
+      expect(res.uiState, equals(NeoCycleUiState.floating));
+      expect(res.showDashboardCapsule, isTrue);
+
+      bool capsuleTapped = false;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: SingleChildScrollView(
-              child: DoctorDocumentsSection(
-                apiClient: apiClient,
-                referralStatus: const ClientReferralStatus(
-                  hasActiveReferral: true,
-                  status: 'document_ready',
-                ),
+            body: Center(
+              child: NeoFloatingCapsule(
+                onTap: () => capsuleTapped = true,
               ),
             ),
           ),
         ),
       );
-
-      // Wait for documents to load
       await tester.pumpAndSettle();
 
-      expect(find.text('DOCUMENTS FOR YOUR DOCTOR'), findsOneWidget);
-      expect(find.text('Current Cycle'), findsOneWidget);
-      expect(find.text('Historical'), findsOneWidget);
-      expect(find.text('PRIORITY'), findsOneWidget);
-      expect(find.text('Recommended: Cardiology'), findsOneWidget);
-      expect(find.text('Recommended: Endocrinology'), findsOneWidget);
+      expect(find.text('New clinical cycle ready'), findsOneWidget);
+      await tester.tap(find.byType(NeoFloatingCapsule));
+      await tester.pump();
+      expect(capsuleTapped, isTrue);
+    });
 
-      // Each document has View, PDF, and DOCX buttons
-      expect(find.byKey(const Key('view_doc_doc_active_1')), findsOneWidget);
-      expect(find.byKey(const Key('pdf_doc_doc_active_1')), findsOneWidget);
-      expect(find.byKey(const Key('docx_doc_doc_active_1')), findsOneWidget);
+    testWidgets('9. visit_confirmed state with published document keeps NEO offer accessible in Summary without legacy banner', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = NeoCycleUiStateStore(prefs: prefs);
+      await store.load();
 
-      expect(find.byKey(const Key('view_doc_doc_hist_2')), findsOneWidget);
-      expect(find.byKey(const Key('pdf_doc_doc_hist_2')), findsOneWidget);
-      expect(find.byKey(const Key('docx_doc_doc_hist_2')), findsOneWidget);
+      const cascadeConfirmed = ClientCascadeStatusResponse(
+        patientId: 'pat_9',
+        deviceId: 'dev_9',
+        hasActiveCycle: true,
+        activeCycleId: 'cyc_9',
+        activeCycleStatus: 'active',
+        isPrimaryConsiliumCompleted: true,
+        hasActiveReferral: false,
+        referralStatus: ClientReferralStatus(
+          hasActiveReferral: false,
+          status: 'visit_confirmed',
+          documentGenerationState: 'ready',
+          documentReportId: 'doc_ready_999',
+        ),
+      );
+      final res = store.resolveOffer(
+        activePatientId: 'pat_9',
+        cascadeStatus: cascadeConfirmed,
+        scopedDocuments: [
+          ClientReferralDocumentItem.fromJson(const {
+            'report_id': 'doc_ready_999',
+            'cycle_id': 'cyc_9',
+            'referral_id': 'ref_9',
+            'created_at_utc': '2026-11-08T10:00:00Z',
+            'report_date': '2026-11-08',
+            'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+            'available_formats': ['pdf', 'docx', 'md'],
+            'summary': 'Summary ready.',
+            'urgency': 'priority',
+            'target_specialties': ['Cardiology'],
+            'cycle_status': 'active',
+            'document_version': 1,
+          }),
+        ],
+      );
+
+      expect(res.isOfferActive, isTrue);
+      expect(res.showSummaryNextStep, isTrue);
+      expect(find.byKey(const Key('referral_active_banner')), findsNothing);
+    });
+  });
+
+  group('Stage 8A.5: ClinicalReportsHud Clinical Documents Archive Tests', () {
+    testWidgets('10. ClinicalReportsHud renders current and historical doctor documents with Open and PDF download actions', (tester) async {
+      final docs = [
+        ClientReferralDocumentItem.fromJson(const {
+          'report_id': 'doc_active_1',
+          'cycle_id': 'cycle_active',
+          'referral_id': 'REF-ACT',
+          'created_at_utc': '2026-11-08T10:00:00Z',
+          'report_date': '2026-11-08',
+          'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+          'available_formats': ['pdf', 'docx', 'md'],
+          'summary': 'Summary of active observations.',
+          'urgency': 'priority',
+          'target_specialties': ['Cardiology'],
+          'cycle_status': 'active',
+          'document_version': 1,
+        }),
+        ClientReferralDocumentItem.fromJson(const {
+          'report_id': 'doc_hist_2',
+          'cycle_id': 'cycle_completed',
+          'referral_id': 'REF-HIST',
+          'created_at_utc': '2026-10-10T10:00:00Z',
+          'report_date': '2026-10-10',
+          'title': 'AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR',
+          'available_formats': ['pdf', 'docx', 'md'],
+          'summary': 'Summary of past observations.',
+          'urgency': 'routine',
+          'target_specialties': ['Endocrinology'],
+          'cycle_status': 'completed',
+          'document_version': 1,
+        }),
+      ];
+
+      String? openedId;
+      String? downloadedId;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ClinicalReportsHud(
+              baselineReport: null,
+              isBaselineNeo: false,
+              isLoadingReports: false,
+              weeklyReports: const [],
+              documents: docs,
+              isLoadingDocuments: false,
+              viewedDocumentIds: const {},
+              onCloseComplete: () {},
+              onOpenDocument: (doc) async => openedId = doc.reportId,
+              onDownloadDocumentPdf: (doc) async {
+                downloadedId = doc.reportId;
+                return null;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Clinical Documents sub-view inside ClinicalReportsHud
+      await tester.tap(find.byKey(const Key('clinical_reports_documents_card')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('clinical_doc_row_doc_active_1')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_row_doc_hist_2')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_open_doc_active_1')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_download_doc_active_1')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_open_doc_hist_2')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_download_doc_hist_2')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('clinical_doc_open_doc_active_1')));
+      await tester.pump();
+      expect(openedId, equals('doc_active_1'));
+
+      await tester.tap(find.byKey(const Key('clinical_doc_download_doc_hist_2')));
+      await tester.pump();
+      expect(downloadedId, equals('doc_hist_2'));
     });
 
     testWidgets('11. DoctorDocumentViewScreen renders all 7 clinical sections preserving units and disclaimers', (tester) async {
@@ -519,37 +572,20 @@ void main() {
       expect(find.byKey(const Key('download_docx_btn')), findsOneWidget);
     });
 
-    testWidgets('12. CuratorVaultSheet renders DoctorDocumentsSection, Stage 8B Neo placeholder, and retains separate reset button', (tester) async {
-      final mockClient = MockClient((request) async {
-        final listResponse = {
-          'patient_id': 'pat_safe_test',
-          'total_count': 0,
-          'documents': [],
-        };
-        return http.Response(json.encode(listResponse), 200, headers: {'content-type': 'application/json'});
-      });
-
-      final apiClient = AegisApiClient(
-        baseUrl: 'http://127.0.0.1:8000',
-        tokenProvider: () async => 'jwt_token',
-        client: mockClient,
-      );
-
-      final vaultService = VaultService();
-      final timeService = TimeService();
-      final vitalsService = VitalsMonitorService(timeService, vaultService);
+    testWidgets('12. NeoCycleConfirmationHud replaces retired CuratorVaultSheet NEO entry without destructive reset button', (tester) async {
+      bool started = false;
+      bool closed = false;
 
       await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<VaultService>.value(value: vaultService),
-            ChangeNotifierProvider<TimeService>.value(value: timeService),
-            ChangeNotifierProvider<VitalsMonitorService>.value(value: vitalsService),
-            Provider<AegisApiClient>.value(value: apiClient),
-          ],
-          child: const MaterialApp(
-            home: Scaffold(
-              body: CuratorVaultSheet(),
+        MaterialApp(
+          home: Scaffold(
+            body: NeoCycleConfirmationHud(
+              showMoveToSummary: false,
+              onStartNewCycle: () async {
+                started = true;
+                return null;
+              },
+              onCloseComplete: () => closed = true,
             ),
           ),
         ),
@@ -557,52 +593,29 @@ void main() {
 
       await tester.pumpAndSettle();
 
-      // Check header
-      expect(find.text('CURATOR VAULT :: AEGIS'), findsOneWidget);
+      // Destructive vault reset icon is permanently absent from user-facing NEO UI
+      expect(find.byIcon(Icons.delete_forever_rounded), findsNothing);
+      expect(find.text('Start New Cycle?'), findsOneWidget);
+      expect(find.text('START NEW CYCLE'), findsOneWidget);
+      expect(find.byKey(const Key('neo_confirmation_move_to_summary_btn')), findsNothing);
 
-      // Check delete/reset button remains separate on top right
-      expect(find.byIcon(Icons.delete_forever_rounded), findsOneWidget);
-
-      // Check Documents for Your Doctor section is rendered
-      expect(find.text('DOCUMENTS FOR YOUR DOCTOR'), findsOneWidget);
-
-      // Check Stage 8B Neo placeholder exists and is non-active
-      expect(find.byKey(const Key('update_health_info_placeholder')), findsOneWidget);
-      expect(find.text('Update Health Information'), findsOneWidget);
-      expect(find.text('Future incremental update (Stage 8B). Available after in-person doctor visit.'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('neo_confirmation_cancel_btn')));
+      await tester.pumpAndSettle();
+      expect(closed, isTrue);
+      expect(started, isFalse);
     });
 
-    testWidgets('13. CuratorVaultSheet hides resetVault button in release mode while keeping Update Health Information inactive', (tester) async {
-      final mockClient = MockClient((request) async {
-        final listResponse = {
-          'patient_id': 'pat_safe_release',
-          'total_count': 0,
-          'documents': [],
-        };
-        return http.Response(json.encode(listResponse), 200, headers: {'content-type': 'application/json'});
-      });
-
-      final apiClient = AegisApiClient(
-        baseUrl: 'http://127.0.0.1:8000',
-        tokenProvider: () async => 'jwt_token',
-        client: mockClient,
-      );
-
-      final vaultService = VaultService();
-      final timeService = TimeService();
-      final vitalsService = VitalsMonitorService(timeService, vaultService);
+    testWidgets('13. NeoCycleConfirmationHud from Dashboard exposes Move to Summary alongside START NEW CYCLE and Cancel', (tester) async {
+      bool moved = false;
 
       await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider<VaultService>.value(value: vaultService),
-            ChangeNotifierProvider<TimeService>.value(value: timeService),
-            ChangeNotifierProvider<VitalsMonitorService>.value(value: vitalsService),
-            Provider<AegisApiClient>.value(value: apiClient),
-          ],
-          child: const MaterialApp(
-            home: Scaffold(
-              body: CuratorVaultSheet(debugShowResetButton: false),
+        MaterialApp(
+          home: Scaffold(
+            body: NeoCycleConfirmationHud(
+              showMoveToSummary: true,
+              onStartNewCycle: () async => null,
+              onCloseComplete: () {},
+              onMoveToSummaryCollapsed: () => moved = true,
             ),
           ),
         ),
@@ -610,13 +623,12 @@ void main() {
 
       await tester.pumpAndSettle();
 
-      // Destructive reset button is completely hidden when debugShowResetButton is false (release mode)
       expect(find.byKey(const Key('debug_reset_vault_btn')), findsNothing);
-      expect(find.byIcon(Icons.delete_forever_rounded), findsNothing);
+      expect(find.byKey(const Key('neo_confirmation_move_to_summary_btn')), findsOneWidget);
 
-      // Update Health Information (Neo placeholder) remains present and inactive
-      expect(find.byKey(const Key('update_health_info_placeholder')), findsOneWidget);
-      expect(find.text('Update Health Information'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('neo_confirmation_move_to_summary_btn')));
+      await tester.pumpAndSettle();
+      expect(moved, isTrue);
     });
 
     testWidgets('14. Export security: user cancel writes 0 files, platform error writes 0 temp files and shows error, valid save overwrites placeholder', (tester) async {
@@ -797,38 +809,43 @@ void main() {
       expect(parsedCascade.referralStatus.status, equals('visit_confirmed'));
       expect(parsedCascade.referralStatus.documentReportId, equals('rep_v2_latest'));
 
-      // Step 2: Active banner disappears when status == visit_confirmed, while Safe still lists both documents
-      // and badges only the latest version (v2) as Current Cycle and superseded v1 as Historical.
+      // Step 2: Fetch documents through real AegisApiClient and render in ClinicalReportsHud
+      // verifying both v2 latest and v1 historical remain in the archive after visit_confirmed.
+      final listResp = await apiClient.getReferralDocuments();
+      expect(listResp.documents.length, equals(2));
+
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: SingleChildScrollView(
-              child: Column(
-                children: [
-                  ReferralBanner(
-                    referralStatus: parsedCascade.referralStatus,
-                    onOpenSafe: () {},
-                  ),
-                  DoctorDocumentsSection(
-                    apiClient: apiClient,
-                    referralStatus: parsedCascade.referralStatus,
-                  ),
-                ],
-              ),
+            body: ClinicalReportsHud(
+              baselineReport: null,
+              isBaselineNeo: false,
+              isLoadingReports: false,
+              weeklyReports: const [],
+              documents: listResp.documents,
+              isLoadingDocuments: false,
+              viewedDocumentIds: const {},
+              showNeoNextStep: true,
+              onStartNewCycleTap: () {},
+              onCloseComplete: () {},
+              onOpenDocument: (_) async {},
+              onDownloadDocumentPdf: (_) async => null,
             ),
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      // Active banner is gone
+      // Legacy banner is gone; NEXT STEP card is visible in Summary
       expect(find.byKey(const Key('referral_active_banner')), findsNothing);
+      expect(find.byKey(const Key('clinical_reports_neo_next_step_card')), findsOneWidget);
 
-      // Safe still displays both documents (v2 latest and v1 historical)
-      expect(find.byKey(const Key('doctor_doc_card_rep_v2_latest')), findsOneWidget);
-      expect(find.byKey(const Key('doctor_doc_card_rep_v1_superseded')), findsOneWidget);
-      expect(find.text('Current Cycle'), findsOneWidget);
-      expect(find.text('Historical'), findsOneWidget);
+      // Open Clinical Documents view: both documents (v2 latest and v1 superseded) remain accessible
+      await tester.tap(find.byKey(const Key('clinical_reports_documents_card')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('clinical_doc_row_rep_v2_latest')), findsOneWidget);
+      expect(find.byKey(const Key('clinical_doc_row_rep_v1_superseded')), findsOneWidget);
     });
   });
 }

@@ -10,13 +10,13 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 import 'package:aegis_health/main.dart';
+import 'package:aegis_health/widgets/clinical_reports_hud.dart';
 import 'package:aegis_health/screens/aegis_consilium_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
 import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -128,12 +128,10 @@ Widget _buildConsiliumTestApp({
   required AuthSessionManager authManager,
   required VaultService vaultService,
   TimeService? timeService,
-  BrainService? brainService,
   VitalsMonitorService? vitalsService,
   HealthDataProvider? healthProvider,
 }) {
   final time = timeService ?? TimeService();
-  final brain = brainService ?? BrainService();
   final vitals = vitalsService ?? VitalsMonitorService(time, vaultService);
   final health = healthProvider ?? HealthDataProvider(vaultService: vaultService, vitalsMonitorService: vitals);
 
@@ -145,7 +143,6 @@ Widget _buildConsiliumTestApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: time),
-      ChangeNotifierProvider<BrainService>.value(value: brain),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
@@ -173,7 +170,6 @@ Widget _buildAtlasTestApp({
   required VaultService vaultService,
 }) {
   final time = TimeService();
-  final brain = BrainService();
   final vitals = VitalsMonitorService(time, vaultService);
   final health = HealthDataProvider(vaultService: vaultService, vitalsMonitorService: vitals);
 
@@ -185,7 +181,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: time),
-      ChangeNotifierProvider<BrainService>.value(value: brain),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
@@ -462,11 +457,11 @@ void main() {
       await tester.tap(runBtn);
       await tester.pump(); // Start execution
 
-      // Verified: State is executing
-      expect(find.byKey(const Key('consilium_executing_indicator')), findsOneWidget);
-
-      // Attempt second tap while executing
-      await tester.tap(find.byKey(const Key('consilium_executing_indicator')));
+      // Verified: State is executing (radar active; rapid second tap does not send duplicate POST)
+      expect(find.byKey(const Key('consilium_central_radar')), findsOneWidget);
+      if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+        await tester.tap(find.byKey(const Key('run_consilium_btn')), warnIfMissed: false);
+      }
       await tester.pump();
 
       // Complete the pending HTTP call
@@ -969,35 +964,37 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Zero consilium calls on opening Atlas
+      // Zero consilium calls on opening read-only Atlas
       expect(runPrimaryCalls, equals(0));
-      expect(find.byKey(const Key('consilium_status_pending')), findsOneWidget);
+      expect(vault.isConsiliumCompleted, isFalse);
 
-      // Open Cascade Vault dialog
+      // Summary (ClinicalReportsHud) on Atlas is strictly read-only with ZERO manual consilium trigger buttons
       final cascadeFab = find.byKey(const Key('cascade_vault_fab'));
       expect(cascadeFab, findsOneWidget);
       await tester.tap(cascadeFab);
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('run_primary_consilium_btn')), findsNothing);
+      expect(runPrimaryCalls, equals(0));
 
-      // Verified: dialog shows "STATUS: PENDING CONSILIUM" and context verified
-      expect(find.text('STATUS: PENDING CONSILIUM'), findsOneWidget);
-      expect(find.textContaining('Context verified: ready to launch'), findsOneWidget);
-
-      // Explicit trigger button is present
-      final runAtlasBtn = find.byKey(const Key('run_primary_consilium_btn'));
-      expect(runAtlasBtn, findsOneWidget);
-
-      // User explicitly taps button
-      await tester.tap(runAtlasBtn);
+      // Explicit launch lives on AegisConsiliumScreen
+      await tester.pumpWidget(
+        _buildConsiliumTestApp(
+          apiClient: client,
+          authManager: authManager,
+          vaultService: vault,
+        ),
+      );
       await tester.pumpAndSettle();
 
-      // Consilium executed exactly once with stable atlas key
+      if (find.byKey(const Key('run_consilium_btn')).evaluate().isNotEmpty) {
+        await tester.tap(find.byKey(const Key('run_consilium_btn')));
+        await tester.pumpAndSettle();
+      }
+
+      // Consilium executed exactly once and Vault updated
       expect(runPrimaryCalls, equals(1));
       expect(vault.isConsiliumCompleted, isTrue);
-
-      // Status badge updated to ready
-      expect(find.byKey(const Key('consilium_status_ready')), findsOneWidget);
-      expect(find.text('Консилиум сформирован'), findsOneWidget);
+      expect(find.byKey(const Key('goto_atlas_btn')), findsOneWidget);
     });
 
     // -------------------------------------------------------------------------
@@ -1211,9 +1208,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Must display error badge, NOT success/ready
-      expect(find.byKey(const Key('consilium_status_error')), findsOneWidget);
-      expect(find.byKey(const Key('consilium_status_ready')), findsNothing);
+      // Must propagate local persistence failure to ClinicalReportsHud instead of announcing success
+      await tester.tap(find.byKey(const Key('cascade_vault_fab')));
+      await tester.pumpAndSettle();
+      final hud = tester.widget<ClinicalReportsHud>(find.byKey(const Key('atlas_clinical_reports_hud')));
+      expect(hud.reportsErrorMessage, contains('Failed to securely persist'));
     });
 
     // -------------------------------------------------------------------------

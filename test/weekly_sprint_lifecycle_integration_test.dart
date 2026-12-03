@@ -14,7 +14,6 @@ import 'package:aegis_health/services/athena_trigger_service.dart';
 import 'package:aegis_health/services/auth/auth_models.dart';
 import 'package:aegis_health/services/auth/auth_session_manager.dart';
 import 'package:aegis_health/services/auth/auth_token_storage.dart';
-import 'package:aegis_health/services/brain_service.dart';
 import 'package:aegis_health/services/health_data_provider.dart';
 import 'package:aegis_health/services/sync/vitals_sync_queue.dart';
 import 'package:aegis_health/services/time_service.dart';
@@ -198,12 +197,10 @@ Widget _buildAtlasTestApp({
   required AuthSessionManager authManager,
   required VaultService vaultService,
   TimeService? timeService,
-  BrainService? brainService,
   VitalsMonitorService? vitalsService,
   HealthDataProvider? healthProvider,
 }) {
   final time = timeService ?? TimeService();
-  final brain = brainService ?? BrainService();
   final vitals = vitalsService ?? VitalsMonitorService(time, vaultService);
   final health = healthProvider ?? HealthDataProvider(vaultService: vaultService, vitalsMonitorService: vitals);
 
@@ -216,7 +213,6 @@ Widget _buildAtlasTestApp({
       ChangeNotifierProvider<AuthSessionManager>.value(value: authManager),
       Provider<AegisApiClient>.value(value: apiClient),
       ChangeNotifierProvider<TimeService>.value(value: time),
-      ChangeNotifierProvider<BrainService>.value(value: brain),
       ChangeNotifierProvider<VitalsMonitorService>.value(value: vitals),
       ChangeNotifierProvider<HealthDataProvider>.value(value: health),
       Provider<AthenaTriggerService>(create: (_) => AthenaTriggerService()),
@@ -355,15 +351,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Open consilium summary dialog
-      expect(find.byKey(const Key('consilium_status_ready')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Verify launch button is available
-      final runBtn = find.byKey(const Key('run_weekly_consilium_btn'));
-      expect(runBtn, findsOneWidget);
-      await tester.tap(runBtn);
+      // Trigger Week 1 launch via AtlasScreenState harness (Summary UI is read-only)
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting();
       await tester.pumpAndSettle();
 
       expect(runWeeklyCalls, equals(1));
@@ -461,23 +451,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Open dialog
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap launch button
-      await tester.tap(find.byKey(const Key('run_weekly_consilium_btn')));
+      // Trigger early Week 1 launch -> must be blocked before 168h boundary
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting();
       await tester.pumpAndSettle();
 
       // Zero POST calls made
       expect(runWeeklyCalls, equals(0));
       expect(vault.isWeeklyConsiliumCompleted, isFalse);
-
-      // Re-open dialog to verify error message explaining early launch blocked
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      expect(find.textContaining('Early launch blocked'), findsOneWidget);
+      expect(state.weeklyConsiliumErrorMessageForTesting, contains('Early launch blocked'));
     });
 
     // -------------------------------------------------------------------------
@@ -585,21 +567,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap СЛЕДУЮЩИЙ СПРИНТ
-      await tester.tap(find.byKey(const Key('next_weekly_consilium_btn')));
+      // Trigger Week 2 early launch -> must be blocked before boundary
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting(isNewPeriod: true);
       await tester.pumpAndSettle();
 
       expect(runWeeklyCalls, equals(0));
       expect(vault.activeWeeklySprintId, equals('sprint_cycle_w2_early_w1'));
-
-      // Re-open dialog to verify error explanation
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      expect(find.textContaining('Early launch blocked'), findsOneWidget);
+      expect(state.weeklyConsiliumErrorMessageForTesting, contains('Early launch blocked'));
     });
 
     // -------------------------------------------------------------------------
@@ -720,11 +695,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap СЛЕДУЮЩИЙ СПРИНТ
-      await tester.tap(find.byKey(const Key('next_weekly_consilium_btn')));
+      // Trigger Week 2 launch via AtlasScreenState harness
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting(isNewPeriod: true);
       await tester.pumpAndSettle();
 
       expect(runWeeklyCalls, equals(1));
@@ -849,10 +822,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byKey(const Key('run_weekly_consilium_btn')));
+      // Trigger launch and verify exact server next_sprint_id is passed without guessing
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting();
       await tester.pumpAndSettle();
 
       expect(sentSprintId, equals('sprint_server_authority_custom_42'));
@@ -976,13 +948,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('consilium_status_ready')));
-      await tester.pumpAndSettle();
-
-      // Tap ПОВТОРИТЬ WEEKLY
-      final retryBtn = find.byKey(const Key('retry_weekly_consilium_btn'));
-      expect(retryBtn, findsOneWidget);
-      await tester.tap(retryBtn);
+      // Replay completed Week 1 (isNewPeriod: false) despite can_start_next_sprint == false
+      final state = tester.state<AtlasScreenState>(find.byType(AtlasScreen));
+      await state.runWeeklyConsiliumForTesting(isNewPeriod: false);
       await tester.pumpAndSettle();
 
       // Replay executed successfully despite can_start_next_sprint == false

@@ -186,9 +186,12 @@ Future<void> _loadRealFontsForGoldenRendering() async {
     r'C:\Windows\Fonts\segoeuib.ttf',
     r'C:\Windows\Fonts\segoeuii.ttf',
   ]);
-  await loadFamily('MaterialIcons', const [
-    r'E:\Flutter\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf',
-  ]);
+  final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  if (flutterRoot != null && flutterRoot.isNotEmpty) {
+    await loadFamily('MaterialIcons', [
+      '$flutterRoot${Platform.pathSeparator}bin${Platform.pathSeparator}cache${Platform.pathSeparator}artifacts${Platform.pathSeparator}material_fonts${Platform.pathSeparator}MaterialIcons-Regular.otf',
+    ]);
+  }
 }
 
 void _assertZeroVisibleCuratorStrings(WidgetTester tester) {
@@ -522,6 +525,7 @@ void main() {
             apiClient: client,
             authManager: auth,
             vaultService: vault,
+            initialChatId: 'athena_chat_${cycleId}_week_2',
           ),
         );
         await tester.pumpAndSettle();
