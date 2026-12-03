@@ -587,22 +587,24 @@ void main() {
       );
       expect(headerAfterError.onBack, isNotNull);
 
+      // On STEP 16, PopScope intercepts system Back so it navigates step-by-step
+      // (STEP 16 -> 15 -> 14) instead of popping the whole AnamnesisScreen.
       final popScopeAfterError = tester.widget<PopScope<dynamic>>(
         find.byWidgetPredicate((w) => w is PopScope),
       );
-      expect(popScopeAfterError.canPop, isTrue);
+      expect(popScopeAfterError.canPop, isFalse);
 
       // Tapping Back now navigates to Card 15 (Family History)
       await tester.tap(find.byKey(const Key('anamnesis_header_back_button')));
       await tester.pumpAndSettle();
       expect(find.text('STEP 15 / 16 :: FAMILY HISTORY'), findsOneWidget);
 
-      // System Back now cleanly pops AnamnesisScreen
-      final bool poppedAfterError = await navState.maybePop();
+      // System Back on STEP 15 is handled by PopScope and navigates to Card 14 (Infectious History)
+      final bool handledByRoute = await navState.maybePop();
       await tester.pumpAndSettle();
-      expect(poppedAfterError, isTrue);
-      expect(find.byType(AnamnesisScreen), findsNothing);
-      expect(find.text('Push Anamnesis'), findsOneWidget);
+      expect(handledByRoute, isTrue);
+      expect(find.byType(AnamnesisScreen), findsOneWidget);
+      expect(find.text('STEP 14 / 16 :: INFECTIOUS HISTORY'), findsOneWidget);
 
       h.vault.dispose();
       h.authManager.dispose();

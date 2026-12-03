@@ -398,24 +398,26 @@ void main() {
         );
         expect(find.text('Biological Profile'), findsOneWidget);
 
-        // Deep Obsidian Stage 1 Bio Profile header, Bio-Cyan progress bar, back button, and #070B12 scaffold on Card 1
+        // Deep Obsidian Stage 1 Bio Profile header, Bio-Cyan progress bar, 44x44 back placeholder (no Back button to Age Gate), and #070B12 scaffold on Card 1
         expect(
           find.byKey(const Key('anamnesis_step_progress_bar')),
           findsOneWidget,
         );
         expect(find.text('STEP 01 / 16 :: BIO PROFILE'), findsOneWidget);
-        expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.arrow_back_rounded), findsNothing);
+        expect(
+          find.byKey(const Key('anamnesis_header_back_button')),
+          findsNothing,
+        );
+        final placeholderSize = tester.getSize(
+          find.byKey(const Key('anamnesis_header_back_placeholder')),
+        );
+        expect(placeholderSize, const Size(44, 44));
         final card1Scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
         expect(card1Scaffold.backgroundColor, const Color(0xFF070B12));
 
-        // Navigating back to Page 0 hides progress bar again
-        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const Key('anamnesis_step_progress_bar')),
-          findsNothing,
-        );
-        expect(find.text('Clinical & Age Clearance'), findsOneWidget);
+        // Confirmed Age Gate cannot be re-entered from STEP 01
+        expect(find.text('Clinical & Age Clearance'), findsNothing);
 
         vault.dispose();
         authManager.dispose();

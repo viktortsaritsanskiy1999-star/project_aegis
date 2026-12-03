@@ -182,23 +182,35 @@ class AnamnesisStepHeader extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: Row(
                 children: [
-                  IconButton(
-                    key: const Key('anamnesis_header_back_button'),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
+                  if (stepNumber <= 1)
+                    const SizedBox(
+                      key: Key('anamnesis_header_back_placeholder'),
+                      width: 44,
+                      height: 44,
+                    )
+                  else
+                    SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: IconButton(
+                        key: const Key('anamnesis_header_back_button'),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        icon: Icon(
+                          Icons.arrow_back_rounded,
+                          color: onBack != null
+                              ? AegisAnamnesisTokens.textSecondary
+                              : AegisAnamnesisTokens.textSecondary
+                                  .withValues(alpha: 0.35),
+                          size: 22,
+                        ),
+                        onPressed: onBack,
+                        tooltip: 'Back',
+                      ),
                     ),
-                    icon: Icon(
-                      Icons.arrow_back_rounded,
-                      color: onBack != null
-                          ? AegisAnamnesisTokens.textSecondary
-                          : AegisAnamnesisTokens.textSecondary.withValues(alpha: 0.35),
-                      size: 22,
-                    ),
-                    onPressed: onBack,
-                    tooltip: 'Back',
-                  ),
                   const SizedBox(width: 4),
                   Expanded(
                     child: Padding(

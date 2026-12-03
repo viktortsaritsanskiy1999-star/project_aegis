@@ -1137,10 +1137,11 @@ void main() {
 
       expect(statusCalls, equals(VaultService.defaultM1MaxStatusPolls));
       expect(intakeCalls, equals(1)); // Never auto-restarted!
-      // Screen is UNLOCKED (Back & PopScope restored) and pending op preserved!
+      // Screen is UNLOCKED (on-screen Back restored; on STEP 16 PopScope keeps
+      // canPop=false so system Back steps backward via _previousPage()) and pending op preserved!
       expect(
         tester.widget<PopScope<dynamic>>(find.byWidgetPredicate((w) => w is PopScope)).canPop,
-        isTrue,
+        isFalse,
       );
       expect(
         tester.widget<AnamnesisStepHeader>(find.byType(AnamnesisStepHeader)).onBack,

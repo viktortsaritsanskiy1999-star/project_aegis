@@ -119,11 +119,17 @@ void main() {
         expect(stepLabel.style!.fontSize, 12.5);
         expect(stepLabel.style!.letterSpacing, 1.8);
 
-        final backIcon = tester.widget<Icon>(
-          find.byIcon(Icons.arrow_back_rounded),
+        expect(find.byIcon(Icons.arrow_back_rounded), findsNothing);
+        expect(
+          find.byKey(const Key('anamnesis_header_back_button')),
+          findsNothing,
         );
-        expect(backIcon.size, 22);
-        expect(backIcon.color, const Color(0xFF7E92A6));
+        expect(
+          tester.getSize(
+            find.byKey(const Key('anamnesis_header_back_placeholder')),
+          ),
+          const Size(44, 44),
+        );
 
         expect(
           AnamnesisStepHeader.formatStepLabel(

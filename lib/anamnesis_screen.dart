@@ -1240,7 +1240,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       });
       return;
     }
-    if (_currentPage > 0) {
+    if (_currentPage > 1) {
       _clearError(immediate: true);
       setState(() {
         _clearStage2InlineErrors();
@@ -1596,9 +1596,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 : null));
 
     return PopScope(
-      canPop: !_isSubmitting,
+      canPop: !_isSubmitting && _currentPage <= 1,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop || _isSubmitting) return;
+        if (_currentPage > 1) {
+          _previousPage();
+        }
       },
       child: Scaffold(
       backgroundColor: (_currentPage >= 0 && _currentPage <= 16)
@@ -1618,7 +1621,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     totalSteps: _totalPages - 1,
                     stepName: AnamnesisStepHeader.stepNameForPage(_currentPage),
                     progress: progress,
-                    onBack: _isSubmitting ? null : _previousPage,
+                    onBack: (_isSubmitting || _currentPage <= 1)
+                        ? null
+                        : _previousPage,
                   )
                 else if (_currentPage > 0) ...[
                   LinearProgressIndicator(
