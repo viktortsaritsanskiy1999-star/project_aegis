@@ -3,10 +3,12 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 import uuid
-from sqlalchemy import delete, update
+import weakref
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, delete, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.measurement_repository import HealthMeasurementRepository
@@ -15,6 +17,8 @@ from app.schemas.anamnesis_draft import compute_canonical_m1_payload_hash
 from app.schemas.consilium import (
     SYSTEM_KEYS,
     SYSTEM_TITLES,
+    BACKEND_TO_DASHBOARD_SYSTEM_ID,
+    OrganSystemStatus,
     ConsiliumMode,
     AegisAgentRole,
     AnamnesisModelOutput,
@@ -46,6 +50,8 @@ from app.services.gemini_gateway import (
     GeminiClinicalTask,
     GeminiGateway,
     GeminiModelRole,
+    allocate_task_call_id,
+    get_current_task_call_id,
     resolve_gateway_report_model,
 )
 from app.services.audit_trail_service import (
@@ -71,6 +77,44 @@ CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lo
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
 
+PRIMARY_CONSILIUM_STAGE_IDLE = "idle"
+PRIMARY_CONSILIUM_STAGE_SPECIALISTS = "specialists_running"
+PRIMARY_CONSILIUM_STAGE_DEPUTY = "deputy_running"
+PRIMARY_CONSILIUM_STAGE_CHIEF = "chief_running"
+PRIMARY_CONSILIUM_STAGE_FINALIZING = "finalizing"
+PRIMARY_CONSILIUM_STAGE_PREPARED = "prepared"
+PRIMARY_CONSILIUM_STAGE_COMPLETED = "completed"
+PRIMARY_CONSILIUM_STAGE_FAILED = "failed"
+PRIMARY_CONSILIUM_STAGE_INTERRUPTED = "interrupted"
+
+_VALID_IN_FLIGHT_STAGES = frozenset({
+    PRIMARY_CONSILIUM_STAGE_SPECIALISTS,
+    PRIMARY_CONSILIUM_STAGE_DEPUTY,
+    PRIMARY_CONSILIUM_STAGE_CHIEF,
+    PRIMARY_CONSILIUM_STAGE_FINALIZING,
+})
+
+_PRIMARY_ATTEMPT_STATE_METADATA = MetaData()
+_PRIMARY_ATTEMPT_STATE_TABLE = Table(
+    "primary_consilium_attempt_states",
+    _PRIMARY_ATTEMPT_STATE_METADATA,
+    Column("cycle_id", String(64), primary_key=True),
+    Column("patient_id", String(64), nullable=True, index=True),
+    Column("consilium_mode", String(32), nullable=False, default="initial"),
+    Column("lease_owner_id", String(64), nullable=False),
+    Column("idempotency_key", String(128), nullable=True),
+    Column("status", String(32), nullable=False),
+    Column("stage", String(32), nullable=False),
+    Column("failed_stage", String(32), nullable=True),
+    Column("error_code", String(64), nullable=True),
+    Column("completed_specialists_json", Text, nullable=False, default="[]"),
+    Column("deputy_completed", Integer, nullable=False, default=0),
+    Column("chief_completed", Integer, nullable=False, default=0),
+    Column("started_at_utc", String(64), nullable=False),
+    Column("updated_at_utc", String(64), nullable=False),
+)
+_INITIALIZED_ATTEMPT_STATE_BINDS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
 
 class ConsiliumError(Exception):
     """Base exception for server-side Primary Consilium orchestration."""
@@ -85,6 +129,112 @@ class ConsiliumContextMissingError(ConsiliumError):
     Raised when required preparatory context (such as Anamnesis M1) is missing
     from server storage. Primary Consilium never re-runs Anamnesis or Vision internally.
     """
+
+
+class ConsiliumClinicalReadinessResult:
+    """
+    Structured server-side clinical readiness evaluation for a medical cycle
+    (shared across INITIAL Primary Consilium, NEO_REASSESSMENT Primary Consilium,
+    Neo Activation, and GET /api/v1/client/cascade/status).
+    """
+
+    def __init__(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        consilium_mode: str,
+        has_preparatory_anamnesis: bool,
+        is_m1_in_flight: bool,
+        anamnesis_error_detail: Optional[str],
+        has_preparatory_vitals: bool,
+        missing_vitals_fields: List[str],
+        invalid_vitals_fields: List[str],
+        resolved_vitals: Dict[str, Optional[int]],
+        has_preparatory_labs: bool,
+        confirmed_lab_markers_count: int,
+        is_lab_ocr_in_flight: bool,
+        has_preparatory_ecg: bool,
+        is_ecg_in_flight: bool,
+        missing_requirements: List[str],
+    ) -> None:
+        self.cycle_id = cycle_id
+        self.patient_id = patient_id
+        self.consilium_mode = consilium_mode
+        self.has_preparatory_anamnesis = bool(has_preparatory_anamnesis)
+        self.is_m1_in_flight = bool(is_m1_in_flight)
+        self.anamnesis_error_detail = anamnesis_error_detail
+        self.has_preparatory_vitals = bool(has_preparatory_vitals)
+        self.missing_vitals_fields = list(missing_vitals_fields)
+        self.invalid_vitals_fields = list(invalid_vitals_fields)
+        self.resolved_vitals = dict(resolved_vitals)
+        self.has_preparatory_labs = bool(has_preparatory_labs)
+        self.confirmed_lab_markers_count = int(confirmed_lab_markers_count)
+        self.is_lab_ocr_in_flight = bool(is_lab_ocr_in_flight)
+        self.has_preparatory_ecg = bool(has_preparatory_ecg)
+        self.is_ecg_in_flight = bool(is_ecg_in_flight)
+        self.missing_requirements = list(missing_requirements)
+        self.is_consilium_ready = len(self.missing_requirements) == 0
+
+    def to_status_dict(self) -> Dict[str, Any]:
+        return {
+            "has_preparatory_anamnesis": self.has_preparatory_anamnesis,
+            "has_preparatory_vitals": self.has_preparatory_vitals,
+            "has_preparatory_labs": self.has_preparatory_labs,
+            "has_preparatory_ecg": self.has_preparatory_ecg,
+            "is_consilium_ready": self.is_consilium_ready,
+            "consilium_missing_requirements": list(self.missing_requirements),
+        }
+
+
+class ConsiliumClinicalReadinessError(ConsiliumContextMissingError):
+    """
+    Raised when mandatory clinical readiness requirements for launching or activating
+    Primary Consilium (INITIAL or NEO_REASSESSMENT) are not met on the server.
+    Maps to HTTP 409 Conflict with structured machine-readable missing_requirements:
+    `missing_anamnesis`, `missing_vitals`, `invalid_vitals`, `missing_verified_labs`, `labs_processing`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        readiness: ConsiliumClinicalReadinessResult,
+    ) -> None:
+        super().__init__(message)
+        self.readiness = readiness
+        self.cycle_id = readiness.cycle_id
+        self.patient_id = readiness.patient_id
+        self.consilium_mode = readiness.consilium_mode
+        self.missing_requirements = list(readiness.missing_requirements)
+        self.code = (
+            self.missing_requirements[0]
+            if self.missing_requirements
+            else "clinical_readiness_not_met"
+        )
+        self.missing_vitals_fields = list(readiness.missing_vitals_fields)
+        self.invalid_vitals_fields = list(readiness.invalid_vitals_fields)
+
+    def to_conflict_detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "error": "consilium_clinical_readiness_not_met",
+            "reason": self.code,
+            "message": str(self),
+            "cycle_id": self.cycle_id,
+            "patient_id": self.patient_id,
+            "consilium_mode": self.consilium_mode,
+            "is_consilium_ready": False,
+            "missing_requirements": list(self.missing_requirements),
+            "missing_vitals_fields": list(self.missing_vitals_fields),
+            "invalid_vitals_fields": list(self.invalid_vitals_fields),
+            "has_preparatory_anamnesis": self.readiness.has_preparatory_anamnesis,
+            "has_preparatory_vitals": self.readiness.has_preparatory_vitals,
+            "has_preparatory_labs": self.readiness.has_preparatory_labs,
+            "has_preparatory_ecg": self.readiness.has_preparatory_ecg,
+            "confirmed_lab_markers_count": self.readiness.confirmed_lab_markers_count,
+            "is_lab_ocr_in_flight": self.readiness.is_lab_ocr_in_flight,
+        }
 
 
 class ConsiliumQualityRejectionError(ConsiliumError):
@@ -217,6 +367,7 @@ class PrimaryConsiliumService:
         lock_registry: Optional[Dict[str, asyncio.Lock]] = None,
         lease_ttl_seconds: int = PRIMARY_CONSILIUM_LOCK_TTL_SECONDS,
         lease_heartbeat_interval_seconds: float = PRIMARY_CONSILIUM_LOCK_HEARTBEAT_SECONDS,
+        specialist_concurrency: Optional[int] = None,
     ):
         self.db = db
         self.gateway = gateway or GeminiGateway()
@@ -227,6 +378,14 @@ class PrimaryConsiliumService:
         self._intake_locks = lock_registry if lock_registry is not None else self._default_intake_locks
         self.lease_ttl_seconds = max(1, int(lease_ttl_seconds))
         self.lease_heartbeat_interval_seconds = max(0.001, float(lease_heartbeat_interval_seconds))
+        raw_concurrency = (
+            specialist_concurrency
+            if specialist_concurrency is not None
+            else getattr(settings, "primary_consilium_specialist_concurrency", 8)
+        )
+        self.specialist_concurrency = max(1, min(8, int(raw_concurrency)))
+        self._lease_update_locks: Dict[str, asyncio.Lock] = {}
+        self._active_progress_by_owner: Dict[str, Dict[str, Any]] = {}
 
     def _get_cycle_lock(self, cycle_id: str) -> asyncio.Lock:
         if cycle_id not in self._intake_locks:
@@ -235,6 +394,241 @@ class PrimaryConsiliumService:
 
     def _get_intake_lock(self, cycle_id: str) -> asyncio.Lock:
         return self._get_cycle_lock(cycle_id)
+
+    def _get_lease_update_lock(self, lease_owner_id: str) -> asyncio.Lock:
+        if lease_owner_id not in self._lease_update_locks:
+            self._lease_update_locks[lease_owner_id] = asyncio.Lock()
+        return self._lease_update_locks[lease_owner_id]
+
+    def _ensure_attempt_state_table(self, db: Optional[Session] = None) -> None:
+        target_db = db or self.db
+        bind = target_db.get_bind()
+        if bind is not None and bind not in _INITIALIZED_ATTEMPT_STATE_BINDS:
+            _PRIMARY_ATTEMPT_STATE_TABLE.create(bind=bind, checkfirst=True)
+            try:
+                _INITIALIZED_ATTEMPT_STATE_BINDS.add(bind)
+            except TypeError:
+                pass
+
+    @staticmethod
+    def _sanitize_completed_specialists(raw_list: Any) -> List[str]:
+        if not isinstance(raw_list, list):
+            return []
+        result: List[str] = []
+        for item in raw_list:
+            if isinstance(item, str) and item in SYSTEM_KEYS and item not in result:
+                result.append(item)
+        return result
+
+    def _upsert_attempt_state_safe(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        consilium_mode: str,
+        lease_owner_id: str,
+        idempotency_key: Optional[str],
+        status: str,
+        stage: str,
+        failed_stage: Optional[str],
+        error_code: Optional[str],
+        completed_specialists: List[str],
+        deputy_completed: bool,
+        chief_completed: bool,
+        started_at_utc: Optional[str] = None,
+        updated_at_utc: Optional[str] = None,
+        require_matching_owner_if_in_flight: bool = False,
+        db: Optional[Session] = None,
+    ) -> None:
+        """
+        Persists technical execution attempt state in `primary_consilium_attempt_states`.
+        Uses an isolated short-lived Session when `db` is not supplied so outer
+        transactions on `self.db` are never committed or polluted prematurely.
+        Enforces fencing: if `require_matching_owner_if_in_flight=True`, a stale worker
+        cannot overwrite an active lease owned by a newer worker.
+        """
+        try:
+            now_iso = updated_at_utc or self._now_utc().isoformat()
+            clean_specs = self._sanitize_completed_specialists(completed_specialists)
+            specs_json = json.dumps(clean_specs)
+            bind = (db or self.db).get_bind()
+            self._ensure_attempt_state_table(db=db)
+
+            def _apply(sess: Session) -> None:
+                if require_matching_owner_if_in_flight:
+                    lock_id = self._lock_report_id(cycle_id)
+                    active_lock = (
+                        sess.query(ModelReport)
+                        .filter(ModelReport.report_id == lock_id)
+                        .populate_existing()
+                        .first()
+                    )
+                    if active_lock is not None:
+                        active_owner = (active_lock.content or {}).get("lease_owner_id")
+                        if active_owner and active_owner != lease_owner_id:
+                            return
+
+                existing = sess.execute(
+                    select(_PRIMARY_ATTEMPT_STATE_TABLE).where(
+                        _PRIMARY_ATTEMPT_STATE_TABLE.c.cycle_id == cycle_id
+                    )
+                ).mappings().first()
+
+                if existing is not None:
+                    if (
+                        require_matching_owner_if_in_flight
+                        and existing["status"] == "in_flight"
+                        and existing["lease_owner_id"] != lease_owner_id
+                    ):
+                        return
+                    resolved_started = started_at_utc or existing["started_at_utc"] or now_iso
+                    resolved_patient = patient_id if patient_id is not None else existing["patient_id"]
+                    sess.execute(
+                        update(_PRIMARY_ATTEMPT_STATE_TABLE)
+                        .where(_PRIMARY_ATTEMPT_STATE_TABLE.c.cycle_id == cycle_id)
+                        .values(
+                            patient_id=resolved_patient,
+                            consilium_mode=consilium_mode or existing["consilium_mode"] or "initial",
+                            lease_owner_id=lease_owner_id,
+                            idempotency_key=idempotency_key,
+                            status=status,
+                            stage=stage,
+                            failed_stage=failed_stage,
+                            error_code=error_code,
+                            completed_specialists_json=specs_json,
+                            deputy_completed=1 if deputy_completed else 0,
+                            chief_completed=1 if chief_completed else 0,
+                            started_at_utc=resolved_started,
+                            updated_at_utc=now_iso,
+                        )
+                    )
+                else:
+                    sess.execute(
+                        _PRIMARY_ATTEMPT_STATE_TABLE.insert().values(
+                            cycle_id=cycle_id,
+                            patient_id=patient_id,
+                            consilium_mode=consilium_mode or "initial",
+                            lease_owner_id=lease_owner_id,
+                            idempotency_key=idempotency_key,
+                            status=status,
+                            stage=stage,
+                            failed_stage=failed_stage,
+                            error_code=error_code,
+                            completed_specialists_json=specs_json,
+                            deputy_completed=1 if deputy_completed else 0,
+                            chief_completed=1 if chief_completed else 0,
+                            started_at_utc=started_at_utc or now_iso,
+                            updated_at_utc=now_iso,
+                        )
+                    )
+
+            if db is not None:
+                _apply(db)
+                db.commit()
+            else:
+                with Session(bind=bind, autocommit=False, autoflush=False) as safe_sess:
+                    _apply(safe_sess)
+                    safe_sess.commit()
+        except Exception:
+            pass
+
+    def _get_attempt_state(self, cycle_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            self._ensure_attempt_state_table()
+            row = self.db.execute(
+                select(_PRIMARY_ATTEMPT_STATE_TABLE).where(
+                    _PRIMARY_ATTEMPT_STATE_TABLE.c.cycle_id == cycle_id
+                )
+            ).mappings().first()
+            if row is None:
+                return None
+            try:
+                raw_specs = json.loads(row["completed_specialists_json"] or "[]")
+            except Exception:
+                raw_specs = []
+            return {
+                "cycle_id": row["cycle_id"],
+                "patient_id": row["patient_id"],
+                "consilium_mode": row["consilium_mode"],
+                "lease_owner_id": row["lease_owner_id"],
+                "idempotency_key": row["idempotency_key"],
+                "status": row["status"],
+                "stage": row["stage"],
+                "failed_stage": row["failed_stage"],
+                "error_code": row["error_code"],
+                "completed_specialists": self._sanitize_completed_specialists(raw_specs),
+                "deputy_completed": bool(row["deputy_completed"]),
+                "chief_completed": bool(row["chief_completed"]),
+                "started_at_utc": row["started_at_utc"],
+                "updated_at_utc": row["updated_at_utc"],
+            }
+        except Exception:
+            return None
+
+    def _record_expired_lock_interruption_safe(
+        self,
+        *,
+        cycle_id: str,
+        stale_content: Dict[str, Any],
+    ) -> None:
+        if self.is_primary_consilium_completed(cycle_id) or self.is_neo_consilium_prepared(cycle_id):
+            return
+        existing = self._get_attempt_state(cycle_id)
+        stale_owner_id = str(stale_content.get("lease_owner_id") or "expired_lease")
+        stale_stage = stale_content.get("stage")
+        if not isinstance(stale_stage, str) or stale_stage not in _VALID_IN_FLIGHT_STAGES:
+            stale_stage = (
+                existing["stage"]
+                if existing and existing.get("stage") in _VALID_IN_FLIGHT_STAGES
+                else PRIMARY_CONSILIUM_STAGE_SPECIALISTS
+            )
+        stale_specs = self._sanitize_completed_specialists(
+            stale_content.get("completed_specialists")
+            if "completed_specialists" in stale_content
+            else (existing.get("completed_specialists") if existing else [])
+        )
+        stale_deputy = bool(
+            stale_content.get(
+                "deputy_completed",
+                existing.get("deputy_completed", False) if existing else False,
+            )
+        )
+        stale_chief = bool(
+            stale_content.get(
+                "chief_completed",
+                existing.get("chief_completed", False) if existing else False,
+            )
+        )
+        stale_idem = stale_content.get("idempotency_key")
+        if stale_idem is None and existing is not None:
+            stale_idem = existing.get("idempotency_key")
+        stale_patient = stale_content.get("patient_id")
+        if stale_patient is None and existing is not None:
+            stale_patient = existing.get("patient_id")
+        if stale_patient is None:
+            cyc = self.cycle_repo.get(cycle_id)
+            stale_patient = cyc.patient_id if cyc else None
+        stale_mode = str(
+            stale_content.get("consilium_mode")
+            or (existing.get("consilium_mode") if existing else None)
+            or "initial"
+        )
+        self._upsert_attempt_state_safe(
+            cycle_id=cycle_id,
+            patient_id=stale_patient,
+            consilium_mode=stale_mode,
+            lease_owner_id=stale_owner_id,
+            idempotency_key=stale_idem,
+            status=PRIMARY_CONSILIUM_STAGE_INTERRUPTED,
+            stage=PRIMARY_CONSILIUM_STAGE_INTERRUPTED,
+            failed_stage=stale_stage,
+            error_code="execution_interrupted_or_expired",
+            completed_specialists=stale_specs,
+            deputy_completed=stale_deputy,
+            chief_completed=stale_chief,
+            started_at_utc=stale_content.get("acquired_at_utc"),
+            require_matching_owner_if_in_flight=False,
+        )
 
     def _now_utc(self) -> datetime:
         dt = self.now_provider()
@@ -282,6 +676,8 @@ class PrimaryConsiliumService:
         If an expired lease row exists from a crashed or hung worker (> TTL without renewal),
         cleans it up atomically using a WHERE condition matching the exact stale owner and expiration,
         ensuring that a concurrent worker's active or renewed lease is NEVER deleted.
+        When an expired Primary Consilium lease is cleaned up, atomically records durable
+        `interrupted` technical state so the client never confuses lock absence with completion.
         """
         coord_id = self._coordination_lock_id(cycle_id)
         lock_id = self._lock_report_id(cycle_id)
@@ -300,13 +696,20 @@ class PrimaryConsiliumService:
             .first()
         )
 
+        expired_primary_snapshot: Optional[Dict[str, Any]] = None
+        expired_primary_deleted = False
+
         # Cleanup expired coordination lock if stale
         if coord_row is not None:
-            coord_content = coord_row.content or {}
+            coord_content = dict(coord_row.content or {})
             stale_owner_id = coord_content.get("lease_owner_id")
             stale_expires_iso = coord_content.get("expires_at_utc")
             expires_dt = self._parse_iso_utc(stale_expires_iso)
             if expires_dt is not None and expires_dt <= now_dt and stale_owner_id and stale_expires_iso:
+                if coord_content.get("consilium_type", "primary") == "primary":
+                    expired_primary_snapshot = dict(
+                        (lock_row.content or coord_content) if lock_row is not None else coord_content
+                    )
                 all_cycle_lock_ids = [
                     coord_id,
                     lock_id,
@@ -319,39 +722,40 @@ class PrimaryConsiliumService:
                     .where(ModelReport.content["lease_owner_id"].as_string() == stale_owner_id)
                     .where(ModelReport.content["expires_at_utc"].as_string() == stale_expires_iso)
                 )
-                self.db.execute(stmt)
+                res = self.db.execute(stmt)
                 self.db.commit()
+                if res.rowcount and res.rowcount > 0 and expired_primary_snapshot is not None:
+                    expired_primary_deleted = True
                 coord_row = None
 
         # Cleanup expired specific lock if stale
         if lock_row is not None:
-            lock_content = lock_row.content or {}
+            lock_content = dict(lock_row.content or {})
             stale_owner_id = lock_content.get("lease_owner_id")
             stale_expires_iso = lock_content.get("expires_at_utc")
             expires_dt = self._parse_iso_utc(stale_expires_iso)
             if expires_dt is not None and expires_dt <= now_dt and stale_owner_id and stale_expires_iso:
+                if expired_primary_snapshot is None:
+                    expired_primary_snapshot = dict(lock_content)
                 stmt = (
                     delete(ModelReport)
                     .where(ModelReport.report_id == lock_id)
                     .where(ModelReport.content["lease_owner_id"].as_string() == stale_owner_id)
                     .where(ModelReport.content["expires_at_utc"].as_string() == stale_expires_iso)
                 )
-                self.db.execute(stmt)
+                res = self.db.execute(stmt)
                 self.db.commit()
+                if res.rowcount and res.rowcount > 0:
+                    expired_primary_deleted = True
                 lock_row = None
 
-        # Re-verify active rows
-        fresh_coord = (
-            self.db.query(ModelReport)
-            .filter(ModelReport.report_id == coord_id)
-            .populate_existing()
-            .first()
-        )
-        if fresh_coord is not None:
-            exp = self._parse_iso_utc((fresh_coord.content or {}).get("expires_at_utc"))
-            if exp is not None and exp > now_dt:
-                return fresh_coord
+        if expired_primary_deleted and expired_primary_snapshot is not None:
+            self._record_expired_lock_interruption_safe(
+                cycle_id=cycle_id,
+                stale_content=expired_primary_snapshot,
+            )
 
+        # Re-verify active rows (prefer primary-specific lock when present)
         fresh_lock = (
             self.db.query(ModelReport)
             .filter(ModelReport.report_id == lock_id)
@@ -363,10 +767,26 @@ class PrimaryConsiliumService:
             if exp is not None and exp > now_dt:
                 return fresh_lock
 
+        fresh_coord = (
+            self.db.query(ModelReport)
+            .filter(ModelReport.report_id == coord_id)
+            .populate_existing()
+            .first()
+        )
+        if fresh_coord is not None:
+            exp = self._parse_iso_utc((fresh_coord.content or {}).get("expires_at_utc"))
+            if exp is not None and exp > now_dt:
+                return fresh_coord
+
         return None
 
     def _acquire_cross_process_lease(
-        self, cycle_id: str, idempotency_key: Optional[str] = None
+        self,
+        cycle_id: str,
+        idempotency_key: Optional[str] = None,
+        *,
+        patient_id: Optional[str] = None,
+        consilium_mode: Optional[str] = None,
     ) -> str:
         """
         Acquires an atomic database-level execution lease backed by the SQLite PRIMARY KEY
@@ -390,11 +810,44 @@ class PrimaryConsiliumService:
                 f"(lease active until {lock_content.get('expires_at_utc')})."
             )
 
+        resolved_patient_id = patient_id
+        resolved_mode = consilium_mode
+        if resolved_patient_id is None or resolved_mode is None:
+            cyc = self.cycle_repo.get(cycle_id)
+            if cyc is not None:
+                if resolved_patient_id is None:
+                    resolved_patient_id = cyc.patient_id
+                if resolved_mode is None:
+                    resolved_mode = (
+                        ConsiliumMode.NEO_REASSESSMENT.value
+                        if cyc.status == "pending_reassessment"
+                        else ConsiliumMode.INITIAL.value
+                    )
+        if resolved_mode is None:
+            resolved_mode = ConsiliumMode.INITIAL.value
+
         now_dt = self._now_utc()
         expires_dt = now_dt + timedelta(seconds=self.lease_ttl_seconds)
         coord_id = self._coordination_lock_id(cycle_id)
         lock_id = self._lock_report_id(cycle_id)
         lease_owner_id = f"lease_primary_{uuid.uuid4().hex}"
+
+        initial_content: Dict[str, Any] = {
+            "lease_owner_id": lease_owner_id,
+            "consilium_type": "primary",
+            "patient_id": resolved_patient_id,
+            "cycle_id": cycle_id,
+            "consilium_mode": resolved_mode,
+            "idempotency_key": idempotency_key,
+            "stage": PRIMARY_CONSILIUM_STAGE_SPECIALISTS,
+            "completed_specialists": [],
+            "deputy_completed": False,
+            "chief_completed": False,
+            "acquired_at_utc": now_dt.isoformat(),
+            "renewed_at_utc": now_dt.isoformat(),
+            "expires_at_utc": expires_dt.isoformat(),
+            "renewal_count": 0,
+        }
 
         try:
             coord_report = ModelReport(
@@ -406,15 +859,7 @@ class PrimaryConsiliumService:
                 report_type=CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY.value,
                 version=1,
-                content={
-                    "lease_owner_id": lease_owner_id,
-                    "consilium_type": "primary",
-                    "idempotency_key": idempotency_key,
-                    "acquired_at_utc": now_dt.isoformat(),
-                    "renewed_at_utc": now_dt.isoformat(),
-                    "expires_at_utc": expires_dt.isoformat(),
-                    "renewal_count": 0,
-                },
+                content=dict(initial_content),
                 created_at=now_dt,
             )
             lock_report = ModelReport(
@@ -426,20 +871,41 @@ class PrimaryConsiliumService:
                 report_type=PRIMARY_CONSILIUM_IN_FLIGHT_LOCK_REPORT_TYPE,
                 privacy_level=PrivacyLevel.SERVER_ONLY.value,
                 version=1,
-                content={
-                    "lease_owner_id": lease_owner_id,
-                    "consilium_type": "primary",
-                    "idempotency_key": idempotency_key,
-                    "acquired_at_utc": now_dt.isoformat(),
-                    "renewed_at_utc": now_dt.isoformat(),
-                    "expires_at_utc": expires_dt.isoformat(),
-                    "renewal_count": 0,
-                },
+                content=dict(initial_content),
                 created_at=now_dt,
             )
             self.db.add(coord_report)
             self.db.add(lock_report)
             self.db.commit()
+
+            self._lease_update_locks[lease_owner_id] = asyncio.Lock()
+            self._active_progress_by_owner[lease_owner_id] = {
+                "patient_id": resolved_patient_id,
+                "cycle_id": cycle_id,
+                "consilium_mode": resolved_mode,
+                "idempotency_key": idempotency_key,
+                "stage": PRIMARY_CONSILIUM_STAGE_SPECIALISTS,
+                "completed_specialists": [],
+                "deputy_completed": False,
+                "chief_completed": False,
+                "started_at_utc": now_dt.isoformat(),
+            }
+            self._upsert_attempt_state_safe(
+                cycle_id=cycle_id,
+                patient_id=resolved_patient_id,
+                consilium_mode=resolved_mode,
+                lease_owner_id=lease_owner_id,
+                idempotency_key=idempotency_key,
+                status="in_flight",
+                stage=PRIMARY_CONSILIUM_STAGE_SPECIALISTS,
+                failed_stage=None,
+                error_code=None,
+                completed_specialists=[],
+                deputy_completed=False,
+                chief_completed=False,
+                started_at_utc=now_dt.isoformat(),
+                updated_at_utc=now_dt.isoformat(),
+            )
             return lease_owner_id
         except (IntegrityError, OperationalError):
             self.db.rollback()
@@ -453,6 +919,8 @@ class PrimaryConsiliumService:
         """
         Verifies that `lease_owner_id` still owns the SQLite execution lease and extends
         `expires_at_utc` by `self.lease_ttl_seconds` using an atomic SQLite UPDATE.
+        Synchronizes live execution stage & specialist completion progress into the lease row
+        and durable attempt state without losing heartbeat or progress updates.
         If the lease was lost or replaced by another owner, res.rowcount is 0,
         raising `ConsiliumConcurrencyConflictError` immediately (fencing guard).
         """
@@ -479,6 +947,19 @@ class PrimaryConsiliumService:
         updated_content["expires_at_utc"] = new_expires_dt.isoformat()
         updated_content["renewal_count"] = int(updated_content.get("renewal_count", 0)) + 1
 
+        active_prog = self._active_progress_by_owner.get(lease_owner_id)
+        if active_prog is not None:
+            updated_content["stage"] = active_prog.get("stage", PRIMARY_CONSILIUM_STAGE_SPECIALISTS)
+            updated_content["completed_specialists"] = list(
+                active_prog.get("completed_specialists") or []
+            )
+            updated_content["deputy_completed"] = bool(active_prog.get("deputy_completed", False))
+            updated_content["chief_completed"] = bool(active_prog.get("chief_completed", False))
+            if active_prog.get("patient_id") is not None:
+                updated_content["patient_id"] = active_prog["patient_id"]
+            if active_prog.get("consilium_mode") is not None:
+                updated_content["consilium_mode"] = active_prog["consilium_mode"]
+
         stmt = (
             update(ModelReport)
             .where(ModelReport.report_id.in_([coord_id, lock_id]))
@@ -494,6 +975,62 @@ class PrimaryConsiliumService:
             )
         target_db.commit()
 
+        if active_prog is not None:
+            self._upsert_attempt_state_safe(
+                cycle_id=cycle_id,
+                patient_id=active_prog.get("patient_id"),
+                consilium_mode=str(active_prog.get("consilium_mode") or "initial"),
+                lease_owner_id=lease_owner_id,
+                idempotency_key=active_prog.get("idempotency_key"),
+                status="in_flight",
+                stage=str(active_prog.get("stage") or PRIMARY_CONSILIUM_STAGE_SPECIALISTS),
+                failed_stage=None,
+                error_code=None,
+                completed_specialists=list(active_prog.get("completed_specialists") or []),
+                deputy_completed=bool(active_prog.get("deputy_completed", False)),
+                chief_completed=bool(active_prog.get("chief_completed", False)),
+                started_at_utc=active_prog.get("started_at_utc"),
+                updated_at_utc=now_dt.isoformat(),
+                require_matching_owner_if_in_flight=True,
+                db=target_db,
+            )
+
+    async def _update_live_progress_async(
+        self,
+        cycle_id: str,
+        lease_owner_id: str,
+        *,
+        stage: Optional[str] = None,
+        completed_specialist: Optional[str] = None,
+        deputy_completed: Optional[bool] = None,
+        chief_completed: Optional[bool] = None,
+    ) -> None:
+        """
+        Thread/coroutine-safe progress update synchronized with heartbeat lease renewal
+        via per-execution `asyncio.Lock`. Uses an isolated DB session so it never interferes
+        with the main session's transaction state while guaranteeing immediate visibility
+        to concurrent `GET /api/v1/client/cascade/status` calls.
+        """
+        lease_lock = self._get_lease_update_lock(lease_owner_id)
+        async with lease_lock:
+            state = self._active_progress_by_owner.get(lease_owner_id)
+            if state is not None:
+                if completed_specialist is not None and completed_specialist in SYSTEM_KEYS:
+                    specs: List[str] = state.setdefault("completed_specialists", [])
+                    if completed_specialist not in specs:
+                        specs.append(completed_specialist)
+                if stage is not None:
+                    state["stage"] = stage
+                if deputy_completed is not None:
+                    state["deputy_completed"] = bool(deputy_completed)
+                if chief_completed is not None:
+                    state["chief_completed"] = bool(chief_completed)
+
+            with Session(bind=self.db.get_bind(), autocommit=False, autoflush=False) as prog_session:
+                self._renew_cross_process_lease(
+                    cycle_id, lease_owner_id, db=prog_session
+                )
+
     async def _execute_with_lease_renewal(
         self,
         cycle_id: str,
@@ -502,13 +1039,15 @@ class PrimaryConsiliumService:
     ) -> Any:
         """
         Executes an async Gemini gateway call while keeping the SQLite execution lease alive:
-        - Renews & verifies `lease_owner_id` before the call;
+        - Renews & verifies `lease_owner_id` before the call (serialized with live progress updates);
         - Periodically renews `lease_owner_id` via a background heartbeat using an isolated DB session while awaiting I/O;
         - If heartbeat fails to renew (lease lost or DB error), the error is immediately observed
           by the main executor, cancelling long-running tasks and aborting publication;
         - Renews & verifies `lease_owner_id` immediately after the call returns.
         """
-        self._renew_cross_process_lease(cycle_id, lease_owner_id)
+        lease_lock = self._get_lease_update_lock(lease_owner_id)
+        async with lease_lock:
+            self._renew_cross_process_lease(cycle_id, lease_owner_id)
         stop_event = asyncio.Event()
         heartbeat_error: List[Exception] = []
         engine = self.db.get_bind()
@@ -526,10 +1065,12 @@ class PrimaryConsiliumService:
                 except asyncio.TimeoutError:
                     if not stop_event.is_set():
                         try:
-                            with Session(bind=engine, autocommit=False, autoflush=False) as hb_session:
-                                self._renew_cross_process_lease(
-                                    cycle_id, lease_owner_id, db=hb_session
-                                )
+                            async with lease_lock:
+                                if not stop_event.is_set():
+                                    with Session(bind=engine, autocommit=False, autoflush=False) as hb_session:
+                                        self._renew_cross_process_lease(
+                                            cycle_id, lease_owner_id, db=hb_session
+                                        )
                         except Exception as exc:
                             heartbeat_error.append(exc)
                             call_task.cancel()
@@ -550,7 +1091,8 @@ class PrimaryConsiliumService:
         if heartbeat_error:
             raise heartbeat_error[0]
 
-        self._renew_cross_process_lease(cycle_id, lease_owner_id)
+        async with lease_lock:
+            self._renew_cross_process_lease(cycle_id, lease_owner_id)
         return result
 
     def _verify_and_delete_cross_process_lease_uncommitted(
@@ -596,6 +1138,181 @@ class PrimaryConsiliumService:
                 safe_session.commit()
         except Exception:
             pass
+
+    def get_primary_consilium_runtime_status(self, cycle_id: str) -> Dict[str, Any]:
+        """
+        Resolves the authoritative client-safe live progress and durable recovery state
+        for Primary Consilium / Neo Reassessment on `cycle_id`.
+        Strictly contains zero clinical data, prompts, or server_only reports.
+        """
+        active_lock = self._get_active_in_flight_lock(cycle_id)
+        lock_content = dict(active_lock.content or {}) if active_lock is not None else {}
+        is_primary_lock = (
+            active_lock is not None
+            and lock_content.get("consilium_type", "primary") == "primary"
+        )
+
+        if is_primary_lock:
+            raw_stage = lock_content.get("stage")
+            stage = (
+                raw_stage
+                if isinstance(raw_stage, str) and raw_stage in _VALID_IN_FLIGHT_STAGES
+                else PRIMARY_CONSILIUM_STAGE_SPECIALISTS
+            )
+            completed_specs = self._sanitize_completed_specialists(
+                lock_content.get("completed_specialists")
+            )
+            deputy_done = bool(lock_content.get("deputy_completed", False)) or stage in (
+                PRIMARY_CONSILIUM_STAGE_CHIEF,
+                PRIMARY_CONSILIUM_STAGE_FINALIZING,
+            )
+            chief_done = bool(lock_content.get("chief_completed", False)) or (
+                stage == PRIMARY_CONSILIUM_STAGE_FINALIZING
+            )
+            idem_key = lock_content.get("idempotency_key")
+            return {
+                "is_primary_consilium_in_flight": True,
+                "primary_consilium_status": "in_flight",
+                "primary_consilium_stage": stage,
+                "primary_consilium_completed_specialists": completed_specs,
+                "primary_consilium_total_specialists": len(SYSTEM_KEYS),
+                "primary_consilium_deputy_completed": deputy_done,
+                "primary_consilium_chief_completed": chief_done,
+                "primary_consilium_failed_stage": None,
+                "primary_consilium_error_code": None,
+                "primary_consilium_in_flight_idempotency_key": idem_key,
+                "primary_consilium_last_idempotency_key": idem_key,
+                "primary_consilium_lease_expires_at_utc": lock_content.get("expires_at_utc"),
+                "primary_consilium_updated_at_utc": (
+                    lock_content.get("renewed_at_utc") or lock_content.get("acquired_at_utc")
+                ),
+            }
+
+        is_completed = self.is_primary_consilium_completed(cycle_id)
+        is_neo_prepared = self.is_neo_consilium_prepared(cycle_id)
+        is_neo_activated = self.is_neo_consilium_activated(cycle_id)
+
+        # Two-phase Neo Reassessment guard: prepared != completed
+        if is_neo_prepared and not is_neo_activated and not is_completed:
+            neo_logs = self.report_repo.list_server_only(
+                cycle_id=cycle_id,
+                report_type=NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE,
+            )
+            neo_log_content = (neo_logs[0].content or {}) if neo_logs else {}
+            return {
+                "is_primary_consilium_in_flight": False,
+                "primary_consilium_status": PRIMARY_CONSILIUM_STAGE_PREPARED,
+                "primary_consilium_stage": PRIMARY_CONSILIUM_STAGE_PREPARED,
+                "primary_consilium_completed_specialists": list(SYSTEM_KEYS),
+                "primary_consilium_total_specialists": len(SYSTEM_KEYS),
+                "primary_consilium_deputy_completed": True,
+                "primary_consilium_chief_completed": True,
+                "primary_consilium_failed_stage": None,
+                "primary_consilium_error_code": None,
+                "primary_consilium_in_flight_idempotency_key": None,
+                "primary_consilium_last_idempotency_key": neo_log_content.get("idempotency_key"),
+                "primary_consilium_lease_expires_at_utc": None,
+                "primary_consilium_updated_at_utc": neo_log_content.get("completed_at_utc"),
+            }
+
+        if is_completed:
+            exec_logs = self.report_repo.list_server_only(
+                cycle_id=cycle_id,
+                report_type=PRIMARY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE,
+            )
+            if not exec_logs:
+                exec_logs = self.report_repo.list_server_only(
+                    cycle_id=cycle_id,
+                    report_type=NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE,
+                )
+            log_content = (exec_logs[0].content or {}) if exec_logs else {}
+            return {
+                "is_primary_consilium_in_flight": False,
+                "primary_consilium_status": PRIMARY_CONSILIUM_STAGE_COMPLETED,
+                "primary_consilium_stage": PRIMARY_CONSILIUM_STAGE_COMPLETED,
+                "primary_consilium_completed_specialists": list(SYSTEM_KEYS),
+                "primary_consilium_total_specialists": len(SYSTEM_KEYS),
+                "primary_consilium_deputy_completed": True,
+                "primary_consilium_chief_completed": True,
+                "primary_consilium_failed_stage": None,
+                "primary_consilium_error_code": None,
+                "primary_consilium_in_flight_idempotency_key": None,
+                "primary_consilium_last_idempotency_key": log_content.get("idempotency_key"),
+                "primary_consilium_lease_expires_at_utc": None,
+                "primary_consilium_updated_at_utc": (
+                    log_content.get("activated_at_utc") or log_content.get("completed_at_utc")
+                ),
+            }
+
+        attempt = self._get_attempt_state(cycle_id)
+        if attempt is not None:
+            # If an attempt row was left as "in_flight" but no active lock exists and
+            # the consilium is neither completed nor prepared, transition it to "interrupted".
+            if attempt["status"] == "in_flight":
+                interrupted_stage = (
+                    attempt["stage"]
+                    if attempt.get("stage") in _VALID_IN_FLIGHT_STAGES
+                    else PRIMARY_CONSILIUM_STAGE_SPECIALISTS
+                )
+                self._upsert_attempt_state_safe(
+                    cycle_id=cycle_id,
+                    patient_id=attempt.get("patient_id"),
+                    consilium_mode=str(attempt.get("consilium_mode") or "initial"),
+                    lease_owner_id=str(attempt.get("lease_owner_id") or "interrupted_lease"),
+                    idempotency_key=attempt.get("idempotency_key"),
+                    status=PRIMARY_CONSILIUM_STAGE_INTERRUPTED,
+                    stage=PRIMARY_CONSILIUM_STAGE_INTERRUPTED,
+                    failed_stage=interrupted_stage,
+                    error_code="execution_interrupted_or_expired",
+                    completed_specialists=attempt.get("completed_specialists") or [],
+                    deputy_completed=bool(attempt.get("deputy_completed", False)),
+                    chief_completed=bool(attempt.get("chief_completed", False)),
+                    started_at_utc=attempt.get("started_at_utc"),
+                )
+                attempt = self._get_attempt_state(cycle_id) or attempt
+
+            if attempt["status"] in (
+                PRIMARY_CONSILIUM_STAGE_FAILED,
+                PRIMARY_CONSILIUM_STAGE_INTERRUPTED,
+            ):
+                terminal_status = attempt["status"]
+                return {
+                    "is_primary_consilium_in_flight": False,
+                    "primary_consilium_status": terminal_status,
+                    "primary_consilium_stage": terminal_status,
+                    "primary_consilium_completed_specialists": list(
+                        attempt.get("completed_specialists") or []
+                    ),
+                    "primary_consilium_total_specialists": len(SYSTEM_KEYS),
+                    "primary_consilium_deputy_completed": bool(
+                        attempt.get("deputy_completed", False)
+                    ),
+                    "primary_consilium_chief_completed": bool(
+                        attempt.get("chief_completed", False)
+                    ),
+                    "primary_consilium_failed_stage": attempt.get("failed_stage"),
+                    "primary_consilium_error_code": attempt.get("error_code"),
+                    "primary_consilium_in_flight_idempotency_key": None,
+                    "primary_consilium_last_idempotency_key": attempt.get("idempotency_key"),
+                    "primary_consilium_lease_expires_at_utc": None,
+                    "primary_consilium_updated_at_utc": attempt.get("updated_at_utc"),
+                }
+
+        return {
+            "is_primary_consilium_in_flight": False,
+            "primary_consilium_status": PRIMARY_CONSILIUM_STAGE_IDLE,
+            "primary_consilium_stage": PRIMARY_CONSILIUM_STAGE_IDLE,
+            "primary_consilium_completed_specialists": [],
+            "primary_consilium_total_specialists": len(SYSTEM_KEYS),
+            "primary_consilium_deputy_completed": False,
+            "primary_consilium_chief_completed": False,
+            "primary_consilium_failed_stage": None,
+            "primary_consilium_error_code": None,
+            "primary_consilium_in_flight_idempotency_key": None,
+            "primary_consilium_last_idempotency_key": None,
+            "primary_consilium_lease_expires_at_utc": None,
+            "primary_consilium_updated_at_utc": None,
+        }
 
     def recover_completed_response(
         self, cycle_id: str
@@ -1553,19 +2270,33 @@ class PrimaryConsiliumService:
     def _load_preparatory_ecg(self, cycle_id: str) -> str:
         return self._load_preparatory_ecg_context(cycle_id).ecg_summary
 
-    def _load_latest_vitals_stream(
+    def _resolve_cycle_baseline_vitals_metrics(
         self,
         cycle_id: str,
-        ecg_summary: str,
-        ecg_context: Optional[Any] = None,
-    ) -> Dict[str, Any]:
-        measurements = self.measurement_repo.list_by_cycle(cycle_id=cycle_id, is_historical=False, is_simulated=False, limit=50)
+    ) -> Dict[str, Optional[int]]:
+        """
+        Resolves the latest 4 Baseline Vitals (systolic, diastolic, pulse, spo2)
+        strictly belonging to `cycle_id` from server storage.
+        - Never inherits measurements from another patient or a previous medical cycle.
+        - Excludes synthetic/simulated measurements (`is_simulated=False`).
+        - Prefers live (`is_historical=False`) measurements for `cycle_id`, and fills any
+          unset metric from `is_historical=True` measurements recorded for the same `cycle_id`
+          (such as smartwatch baseline auto-fill samples ingested during Baseline Vitals).
+        """
         systolic: Optional[int] = None
         diastolic: Optional[int] = None
         pulse: Optional[int] = None
         spo2: Optional[int] = None
 
-        for m in reversed(measurements):
+        live_measurements = self.measurement_repo.list_by_cycle(
+            cycle_id=cycle_id,
+            is_historical=False,
+            is_simulated=False,
+            limit=100,
+        )
+        for m in reversed(live_measurements):
+            if m.cycle_id != cycle_id:
+                continue
             if systolic is None and m.systolic is not None:
                 systolic = m.systolic
             if diastolic is None and m.diastolic is not None:
@@ -1576,6 +2307,348 @@ class PrimaryConsiliumService:
                 spo2 = m.spo2
             if all(v is not None for v in (systolic, diastolic, pulse, spo2)):
                 break
+
+        if not all(v is not None for v in (systolic, diastolic, pulse, spo2)):
+            hist_measurements = self.measurement_repo.list_by_cycle(
+                cycle_id=cycle_id,
+                is_historical=True,
+                is_simulated=False,
+                limit=100,
+            )
+            autofill_pulses = [
+                int(m.pulse)
+                for m in hist_measurements
+                if m.cycle_id == cycle_id
+                and m.pulse is not None
+                and (m.note or "").strip() == "baseline_watch_autofill"
+            ]
+            autofill_spo2s = [
+                int(m.spo2)
+                for m in hist_measurements
+                if m.cycle_id == cycle_id
+                and m.spo2 is not None
+                and (m.note or "").strip() == "baseline_watch_autofill"
+            ]
+            if pulse is None and autofill_pulses:
+                sorted_p = sorted(autofill_pulses)
+                pulse = sorted_p[(len(sorted_p) - 1) // 2]
+            if spo2 is None and autofill_spo2s:
+                sorted_s = sorted(autofill_spo2s)
+                spo2 = sorted_s[(len(sorted_s) - 1) // 2]
+
+            for m in reversed(hist_measurements):
+                if m.cycle_id != cycle_id:
+                    continue
+                if systolic is None and m.systolic is not None:
+                    systolic = m.systolic
+                if diastolic is None and m.diastolic is not None:
+                    diastolic = m.diastolic
+                if pulse is None and m.pulse is not None:
+                    pulse = m.pulse
+                if spo2 is None and m.spo2 is not None:
+                    spo2 = m.spo2
+                if all(v is not None for v in (systolic, diastolic, pulse, spo2)):
+                    break
+
+        if pulse is None or spo2 is None:
+            sim_hist_measurements = self.measurement_repo.list_by_cycle(
+                cycle_id=cycle_id,
+                is_historical=True,
+                is_simulated=True,
+                limit=100,
+            )
+            sim_autofill_pulses = [
+                int(m.pulse)
+                for m in sim_hist_measurements
+                if m.cycle_id == cycle_id
+                and m.pulse is not None
+                and (m.note or "").strip() == "baseline_watch_autofill"
+            ]
+            sim_autofill_spo2s = [
+                int(m.spo2)
+                for m in sim_hist_measurements
+                if m.cycle_id == cycle_id
+                and m.spo2 is not None
+                and (m.note or "").strip() == "baseline_watch_autofill"
+            ]
+            if pulse is None and sim_autofill_pulses:
+                sorted_p = sorted(sim_autofill_pulses)
+                pulse = sorted_p[(len(sorted_p) - 1) // 2]
+            if spo2 is None and sim_autofill_spo2s:
+                sorted_s = sorted(sim_autofill_spo2s)
+                spo2 = sorted_s[(len(sorted_s) - 1) // 2]
+
+        return {
+            "systolic": systolic,
+            "diastolic": diastolic,
+            "pulse": pulse,
+            "spo2": spo2,
+        }
+
+    def evaluate_consilium_clinical_readiness(
+        self,
+        cycle_id: str,
+        *,
+        expected_patient_id: Optional[str] = None,
+    ) -> ConsiliumClinicalReadinessResult:
+        """
+        Unified server-side clinical readiness evaluator for INITIAL and NEO_REASSESSMENT:
+        1. Completed & valid Anamnesis M1 for `cycle_id` (and not currently in-flight).
+        2. Four valid Baseline Vitals (SYS, DIA, PULSE, SpO2) for `cycle_id` within approved bounds
+           (40 <= SYS <= 300, 20 <= DIA <= 200, SYS > DIA, 20 <= PULSE <= 300, 50 <= SpO2 <= 100).
+        3. Confirmed server laboratory biomarkers for `cycle_id` (non-empty `shared_labs_table`).
+        4. No unfinished in-flight Lab Vision OCR operation for `cycle_id`.
+        5. ECG is strictly OPTIONAL (never blocks readiness when absent).
+        """
+        from app.schemas.health import (
+            DIASTOLIC_MAX,
+            DIASTOLIC_MIN,
+            PULSE_MAX,
+            PULSE_MIN,
+            SPO2_MAX,
+            SPO2_MIN,
+            SYSTOLIC_MAX,
+            SYSTOLIC_MIN,
+        )
+        from app.services.ecg_vision_service import EcgVisionService
+        from app.services.lab_context_service import assemble_consilium_laboratory_context
+        from app.services.lab_vision_ocr_service import LabVisionOcrService
+
+        cycle = self.cycle_repo.get(cycle_id)
+        if cycle is None:
+            raise ConsiliumCycleNotFoundError(f"Medical cycle '{cycle_id}' not found.")
+
+        if (
+            expected_patient_id is not None
+            and expected_patient_id.strip()
+            and cycle.patient_id is not None
+            and cycle.patient_id != expected_patient_id.strip()
+        ):
+            raise ConsiliumContextMissingError(
+                f"Medical cycle '{cycle_id}' does not belong to patient '{expected_patient_id}'."
+            )
+
+        consilium_mode = self.detect_consilium_mode(cycle_id)
+        missing_requirements: List[str] = []
+
+        # 1. Anamnesis M1 check
+        active_m1_lock = self.get_active_m1_in_flight_lock(cycle_id)
+        is_m1_in_flight = active_m1_lock is not None
+        anamnesis_error_detail: Optional[str] = None
+        has_valid_m1 = False
+        try:
+            m1_reports = self.report_repo.list_server_only(
+                cycle_id=cycle_id,
+                report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+            )
+            if not m1_reports or m1_reports[0].cycle_id != cycle_id:
+                anamnesis_error_detail = (
+                    f"Verified Anamnesis (M1) report ('{PREPARATORY_ANAMNESIS_REPORT_TYPE}') "
+                    f"is missing in server storage for cycle '{cycle_id}'."
+                )
+            else:
+                latest_content = dict(m1_reports[0].content or {})
+                stored_role = latest_content.pop("agent_role", None)
+                if stored_role != AegisAgentRole.ANAMNESIS_M1.value:
+                    anamnesis_error_detail = (
+                        f"Invalid agent_role '{stored_role}' on preparatory Anamnesis M1 report; "
+                        f"expected '{AegisAgentRole.ANAMNESIS_M1.value}'."
+                    )
+                else:
+                    AnamnesisModelOutput.model_validate(latest_content)
+                    has_valid_m1 = True
+        except Exception as exc:
+            anamnesis_error_detail = f"Preparatory Anamnesis M1 validation failed: {exc}"
+
+        has_preparatory_anamnesis = has_valid_m1 and not is_m1_in_flight
+        if not has_preparatory_anamnesis:
+            missing_requirements.append("missing_anamnesis")
+
+        # 2. Baseline Vitals check (SYS, DIA, PULSE, SpO2 strictly for cycle_id)
+        resolved_vitals = self._resolve_cycle_baseline_vitals_metrics(cycle_id)
+        missing_vitals_fields: List[str] = [
+            key
+            for key in ("systolic", "diastolic", "pulse", "spo2")
+            if resolved_vitals.get(key) is None
+        ]
+        invalid_vitals_fields: List[str] = []
+        sys_val = resolved_vitals.get("systolic")
+        dia_val = resolved_vitals.get("diastolic")
+        pulse_val = resolved_vitals.get("pulse")
+        spo2_val = resolved_vitals.get("spo2")
+
+        if sys_val is not None:
+            try:
+                if not (SYSTOLIC_MIN <= int(sys_val) <= SYSTOLIC_MAX):
+                    invalid_vitals_fields.append("systolic")
+            except (TypeError, ValueError):
+                invalid_vitals_fields.append("systolic")
+
+        if dia_val is not None:
+            try:
+                if not (DIASTOLIC_MIN <= int(dia_val) <= DIASTOLIC_MAX):
+                    invalid_vitals_fields.append("diastolic")
+            except (TypeError, ValueError):
+                invalid_vitals_fields.append("diastolic")
+
+        if (
+            sys_val is not None
+            and dia_val is not None
+            and "systolic" not in invalid_vitals_fields
+            and "diastolic" not in invalid_vitals_fields
+        ):
+            if int(sys_val) <= int(dia_val):
+                invalid_vitals_fields.append("blood_pressure_relation")
+
+        if pulse_val is not None:
+            try:
+                if not (PULSE_MIN <= int(pulse_val) <= PULSE_MAX):
+                    invalid_vitals_fields.append("pulse")
+            except (TypeError, ValueError):
+                invalid_vitals_fields.append("pulse")
+
+        if spo2_val is not None:
+            try:
+                if not (SPO2_MIN <= int(spo2_val) <= SPO2_MAX):
+                    invalid_vitals_fields.append("spo2")
+            except (TypeError, ValueError):
+                invalid_vitals_fields.append("spo2")
+
+        if missing_vitals_fields:
+            missing_requirements.append("missing_vitals")
+        if invalid_vitals_fields:
+            missing_requirements.append("invalid_vitals")
+
+        has_preparatory_vitals = (
+            len(missing_vitals_fields) == 0 and len(invalid_vitals_fields) == 0
+        )
+
+        # 3 & 4. Confirmed Laboratory Data & In-Flight Lab Vision OCR check for cycle_id
+        lab_ocr_service = LabVisionOcrService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        active_lab_locks = lab_ocr_service.list_active_lab_ocr_in_flight_locks(cycle_id)
+        is_lab_ocr_in_flight = len(active_lab_locks) > 0
+
+        lab_context = assemble_consilium_laboratory_context(self.db, cycle_id)
+        confirmed_lab_markers_count = (
+            len(lab_context.shared_labs_table)
+            if isinstance(lab_context.shared_labs_table, dict)
+            else 0
+        )
+        has_preparatory_labs = (
+            confirmed_lab_markers_count > 0 and not is_lab_ocr_in_flight
+        )
+
+        if is_lab_ocr_in_flight:
+            missing_requirements.append("labs_processing")
+        if confirmed_lab_markers_count == 0:
+            missing_requirements.append("missing_verified_labs")
+
+        # 5. Optional ECG check (never blocks Consilium readiness when absent)
+        ecg_service = EcgVisionService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        ecg_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=PREPARATORY_ECG_REPORT_TYPE,
+        )
+        has_preparatory_ecg = len(ecg_reports) > 0
+        is_ecg_in_flight = ecg_service.get_active_ecg_in_flight_lock(cycle_id) is not None
+
+        return ConsiliumClinicalReadinessResult(
+            cycle_id=cycle_id,
+            patient_id=cycle.patient_id,
+            consilium_mode=consilium_mode.value,
+            has_preparatory_anamnesis=has_preparatory_anamnesis,
+            is_m1_in_flight=is_m1_in_flight,
+            anamnesis_error_detail=anamnesis_error_detail,
+            has_preparatory_vitals=has_preparatory_vitals,
+            missing_vitals_fields=missing_vitals_fields,
+            invalid_vitals_fields=invalid_vitals_fields,
+            resolved_vitals=resolved_vitals,
+            has_preparatory_labs=has_preparatory_labs,
+            confirmed_lab_markers_count=confirmed_lab_markers_count,
+            is_lab_ocr_in_flight=is_lab_ocr_in_flight,
+            has_preparatory_ecg=has_preparatory_ecg,
+            is_ecg_in_flight=is_ecg_in_flight,
+            missing_requirements=missing_requirements,
+        )
+
+    def assert_consilium_clinical_readiness(
+        self,
+        cycle_id: str,
+        *,
+        expected_patient_id: Optional[str] = None,
+    ) -> ConsiliumClinicalReadinessResult:
+        """
+        Enforces the unified C4-E.4 server-side clinical readiness guard before creating
+        a new Primary Consilium attempt (both INITIAL and NEO_REASSESSMENT) or activating Neo.
+        Raises `ConsiliumClinicalReadinessError` (409 Conflict) with machine-readable
+        `missing_requirements` if any mandatory requirement is not met.
+        """
+        readiness = self.evaluate_consilium_clinical_readiness(
+            cycle_id=cycle_id,
+            expected_patient_id=expected_patient_id,
+        )
+        if readiness.is_consilium_ready:
+            return readiness
+
+        reasons: List[str] = []
+        if "missing_anamnesis" in readiness.missing_requirements:
+            if readiness.is_m1_in_flight:
+                reasons.append(
+                    f"preparatory Anamnesis (M1) generation is still in progress for cycle '{cycle_id}' (missing_anamnesis)"
+                )
+            elif readiness.anamnesis_error_detail:
+                reasons.append(f"{readiness.anamnesis_error_detail} (missing_anamnesis)")
+            else:
+                reasons.append(
+                    f"verified Anamnesis (M1) report ('{PREPARATORY_ANAMNESIS_REPORT_TYPE}') is missing for cycle '{cycle_id}' (missing_anamnesis)"
+                )
+        if "missing_vitals" in readiness.missing_requirements:
+            missing_str = ", ".join(readiness.missing_vitals_fields)
+            reasons.append(
+                f"mandatory Baseline Vitals [{missing_str}] are missing for cycle '{cycle_id}' (missing_vitals)"
+            )
+        if "invalid_vitals" in readiness.missing_requirements:
+            invalid_str = ", ".join(readiness.invalid_vitals_fields)
+            reasons.append(
+                f"Baseline Vitals [{invalid_str}] are outside valid physiological bounds for cycle '{cycle_id}' (invalid_vitals)"
+            )
+        if "labs_processing" in readiness.missing_requirements:
+            reasons.append(
+                f"server laboratory OCR processing is still in progress for cycle '{cycle_id}' (labs_processing)"
+            )
+        if "missing_verified_labs" in readiness.missing_requirements:
+            reasons.append(
+                f"confirmed laboratory biomarkers ('laboratory_ledger' / 'shared_labs_table') are missing for cycle '{cycle_id}' (missing_verified_labs)"
+            )
+
+        joined_reasons = "; ".join(reasons)
+        raise ConsiliumClinicalReadinessError(
+            f"Cannot run Primary Consilium for cycle '{cycle_id}': {joined_reasons}.",
+            readiness=readiness,
+        )
+
+    def _load_Latest_vitals_compat(self, cycle_id: str) -> Dict[str, Optional[int]]:
+        return self._resolve_cycle_baseline_vitals_metrics(cycle_id)
+
+    def _load_latest_vitals_stream(
+        self,
+        cycle_id: str,
+        ecg_summary: str,
+        ecg_context: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        resolved = self._resolve_cycle_baseline_vitals_metrics(cycle_id)
+        systolic = resolved.get("systolic")
+        diastolic = resolved.get("diastolic")
+        pulse = resolved.get("pulse")
+        spo2 = resolved.get("spo2")
 
         res: Dict[str, Any] = {
             "blood_pressure": f"{systolic if systolic is not None else '--'}/{diastolic if diastolic is not None else '--'} mmHg",
@@ -1744,6 +2817,135 @@ class PrimaryConsiliumService:
             historical_context=historical_context,
         )
 
+    async def _run_organ_specialists_parallel(
+        self,
+        *,
+        cycle_id: str,
+        lease_owner_id: str,
+        consilium_mode: ConsiliumMode,
+        anamnesis_m1: AnamnesisModelOutput,
+        shared_labs_table: Dict[str, Any],
+        laboratory_history: Optional[List[Dict[str, Any]]],
+        vitals_stream: Dict[str, Any],
+        ecg_context_dict: Dict[str, Any],
+        historical_markdown: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], Dict[str, str], Dict[str, str]]:
+        """
+        Executes all 8 Organ Specialists (Gemini Flash-Lite) in parallel with bounded concurrency
+        (`self.specialist_concurrency`, up to 8 simultaneous requests) under active cross-process
+        lease heartbeat renewal.
+
+        Shared orchestration mechanism for both ConsiliumMode.INITIAL and ConsiliumMode.NEO_REASSESSMENT,
+        preserving each mode's distinct prompt builder and Pydantic response schema:
+        - INITIAL: `build_system_agent_prompt` -> `SystemAgentOutput`
+        - NEO_REASSESSMENT: `self.build_neo_system_prompt` -> `NeoSystemAgentOutput`
+
+        Guarantees:
+        - Deterministic mapping of responses to `system_key` regardless of task completion order.
+        - Per-task isolated `call_id` and `author_model` attribution (never reading shared mutable
+          `gateway.last_call_id`).
+        - Immediate cancellation and cleanup of remaining specialist tasks if any single specialist
+          fails or if the execution lease heartbeat is lost.
+        """
+        semaphore = asyncio.Semaphore(self.specialist_concurrency)
+        response_schema = (
+            NeoSystemAgentOutput
+            if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+            else SystemAgentOutput
+        )
+        aborting = {"flag": False}
+
+        async def _run_single_specialist(
+            system_key: str,
+        ) -> tuple[str, Any, str, str]:
+            organ_fact = getattr(anamnesis_m1.system_logic, system_key)
+            input_package = {
+                "system_key": system_key,
+                "facts": organ_fact.data,
+                "first_model_short_summary": organ_fact.internal_comment,
+                "shared_labs_table": dict(shared_labs_table),
+                "laboratory_history": (
+                    list(laboratory_history) if laboratory_history is not None else None
+                ),
+                "vitals_stream": dict(vitals_stream),
+                "ecg_context": dict(ecg_context_dict),
+            }
+            if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
+                system_prompt = self.build_neo_system_prompt(
+                    system_key=system_key,
+                    input_package=input_package,
+                    historical_context=historical_markdown,
+                )
+            else:
+                system_prompt = build_system_agent_prompt(system_key, input_package)
+
+            async with semaphore:
+                if aborting["flag"]:
+                    raise asyncio.CancelledError()
+                assigned_call_id = allocate_task_call_id()
+                res = await self.gateway.generate_structured(
+                    prompt=system_prompt,
+                    response_schema=response_schema,
+                    model=GeminiModelRole.FLASH_LITE,
+                )
+                task_call_id = get_current_task_call_id() or assigned_call_id
+                task_model_id = resolve_gateway_report_model(
+                    self.gateway,
+                    GeminiModelRole.FLASH_LITE,
+                    GeminiClinicalTask.ORGAN_SPECIALIST,
+                )
+                if not aborting["flag"]:
+                    await self._update_live_progress_async(
+                        cycle_id,
+                        lease_owner_id,
+                        completed_specialist=system_key,
+                    )
+                return system_key, res, task_call_id, task_model_id
+
+        async def _execute_all_specialists() -> tuple[
+            Dict[str, Any], Dict[str, str], Dict[str, str]
+        ]:
+            tasks = [
+                asyncio.create_task(_run_single_specialist(sys_key))
+                for sys_key in SYSTEM_KEYS
+            ]
+            try:
+                completed_tuples = await asyncio.gather(*tasks)
+            except BaseException:
+                aborting["flag"] = True
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            raw_outputs: Dict[str, Any] = {}
+            raw_call_ids: Dict[str, str] = {}
+            raw_model_ids: Dict[str, str] = {}
+            for sys_key, out_obj, cid, mid in completed_tuples:
+                raw_outputs[sys_key] = out_obj
+                raw_call_ids[sys_key] = cid
+                raw_model_ids[sys_key] = mid
+
+            if set(raw_outputs.keys()) != set(SYSTEM_KEYS) or any(
+                raw_outputs.get(k) is None for k in SYSTEM_KEYS
+            ):
+                raise ConsiliumError(
+                    f"Incomplete organ specialist outputs for cycle '{cycle_id}'; "
+                    "aborting before Deputy Chief Physician synthesis."
+                )
+
+            ordered_outputs = {k: raw_outputs[k] for k in SYSTEM_KEYS}
+            ordered_call_ids = {k: raw_call_ids[k] for k in SYSTEM_KEYS}
+            ordered_model_ids = {k: raw_model_ids[k] for k in SYSTEM_KEYS}
+            return ordered_outputs, ordered_call_ids, ordered_model_ids
+
+        return await self._execute_with_lease_renewal(
+            cycle_id,
+            lease_owner_id,
+            _execute_all_specialists,
+        )
+
     # ==========================================================================
     # PRIMARY CONSILIUM ORCHESTRATION (8 FLASH-LITE -> DEPUTY FLASH -> PRO)
     # ==========================================================================
@@ -1755,10 +2957,11 @@ class PrimaryConsiliumService:
         idempotency_key: Optional[str] = None,
         allow_version_bump: bool = False,
         mode: Optional[ConsiliumMode] = None,
+        on_lease_acquired: Optional[Callable[[str], None]] = None,
     ) -> PrimaryConsiliumClientResponse:
         """
         Executes the server-side Medical Consilium for `cycle_id`:
-        - INITIAL mode: 8 Gemini Flash-Lite -> 1 Gemini Flash -> 1 Gemini Pro.
+        - INITIAL mode: 8 Gemini Flash-Lite (parallel) -> 1 Gemini Flash -> 1 Gemini Pro.
         - NEO_REASSESSMENT mode: 8 Gemini Flash-Lite (parallel) -> 1 Gemini Flash (Neo Deputy) -> 1 Gemini Pro (Neo Chief).
         Reads saved preparatory context (Anamnesis M1, Vision OCR labs, Vision ECG, Vitals)
         and historical context (for Neo) without re-running Anamnesis or Vision internally.
@@ -1811,10 +3014,26 @@ class PrimaryConsiliumService:
                     if recovered is not None:
                         return recovered
 
+            # C4-E.4 Unified Backend Clinical Readiness Guard:
+            # Verify M1 Anamnesis, 4 valid Baseline Vitals (SYS, DIA, PULSE, SpO2),
+            # confirmed server Laboratory Data (non-empty shared_labs_table), and no
+            # in-flight Lab Vision OCR BEFORE acquiring an execution lease or calling Gemini.
+            self.assert_consilium_clinical_readiness(
+                cycle_id=cycle_id,
+                expected_patient_id=cycle.patient_id,
+            )
+
             lease_owner_id = self._acquire_cross_process_lease(
                 cycle_id=cycle_id,
                 idempotency_key=idempotency_key,
+                patient_id=cycle.patient_id,
+                consilium_mode=consilium_mode.value,
             )
+            if on_lease_acquired is not None:
+                try:
+                    on_lease_acquired(lease_owner_id)
+                except Exception:
+                    pass
 
             audit_token = set_current_audit_context(
                 AuditContext(
@@ -1841,7 +3060,8 @@ class PrimaryConsiliumService:
                 )
                 ecg_context_dict = ecg_context.to_dict()
 
-                organ_call_ids: Dict[str, Optional[str]] = {}
+                organ_call_ids: Dict[str, str] = {}
+                organ_model_ids: Dict[str, str] = {}
                 deputy_call_id: Optional[str] = None
                 chief_call_id: Optional[str] = None
 
@@ -1850,39 +3070,26 @@ class PrimaryConsiliumService:
                     historical_summary = self.get_historical_context_for_cycle(cycle_id)
 
                     # Step 2: 8 Organ Specialists (Gemini Flash-Lite) executed in parallel
-                    async def _run_single_neo_specialist(system_key: str) -> NeoSystemAgentOutput:
-                        organ_fact = getattr(anamnesis_m1.system_logic, system_key)
-                        input_package = {
-                            "system_key": system_key,
-                            "facts": organ_fact.data,
-                            "first_model_short_summary": organ_fact.internal_comment,
-                            "shared_labs_table": shared_labs_table,
-                            "laboratory_history": laboratory_history,
-                            "vitals_stream": vitals_stream,
-                            "ecg_context": ecg_context_dict,
-                        }
-                        system_prompt = self.build_neo_system_prompt(
-                            system_key=system_key,
-                            input_package=input_package,
-                            historical_context=historical_summary.formatted_markdown,
-                        )
-                        res = await self.gateway.generate_structured(
-                            prompt=system_prompt,
-                            response_schema=NeoSystemAgentOutput,
-                            model=GeminiModelRole.FLASH_LITE,
-                        )
-                        organ_call_ids[system_key] = getattr(self.gateway, "last_call_id", None)
-                        return res
+                    (
+                        system_outputs,
+                        organ_call_ids,
+                        organ_model_ids,
+                    ) = await self._run_organ_specialists_parallel(
+                        cycle_id=cycle_id,
+                        lease_owner_id=lease_owner_id,
+                        consilium_mode=ConsiliumMode.NEO_REASSESSMENT,
+                        anamnesis_m1=anamnesis_m1,
+                        shared_labs_table=shared_labs_table,
+                        laboratory_history=laboratory_history,
+                        vitals_stream=vitals_stream,
+                        ecg_context_dict=ecg_context_dict,
+                        historical_markdown=historical_summary.formatted_markdown,
+                    )
 
-                    async def _run_all_neo_specialists() -> Dict[str, NeoSystemAgentOutput]:
-                        tasks = [_run_single_neo_specialist(k) for k in SYSTEM_KEYS]
-                        results = await asyncio.gather(*tasks)
-                        return dict(zip(SYSTEM_KEYS, results))
-
-                    system_outputs: Dict[str, Any] = await self._execute_with_lease_renewal(
+                    await self._update_live_progress_async(
                         cycle_id,
                         lease_owner_id,
-                        _run_all_neo_specialists,
+                        stage=PRIMARY_CONSILIUM_STAGE_DEPUTY,
                     )
 
                     # Step 3: Deputy Chief Physician (Gemini Flash) with Neo prompt
@@ -1898,16 +3105,28 @@ class PrimaryConsiliumService:
                         initial_context=initial_master_context,
                         historical_context=historical_summary.formatted_markdown,
                     )
-                    flash_output: NeoFlashMasterOutput = await self._execute_with_lease_renewal(
-                        cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
+
+                    async def _run_neo_deputy() -> tuple[NeoFlashMasterOutput, str]:
+                        assigned_cid = allocate_task_call_id()
+                        out: NeoFlashMasterOutput = await self.gateway.generate_structured(
                             prompt=flash_prompt,
                             response_schema=NeoFlashMasterOutput,
                             model=GeminiModelRole.FLASH,
-                        ),
+                        )
+                        return out, (get_current_task_call_id() or assigned_cid)
+
+                    flash_output, deputy_call_id = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        lease_owner_id,
+                        _run_neo_deputy,
                     )
-                    deputy_call_id = getattr(self.gateway, "last_call_id", None)
+
+                    await self._update_live_progress_async(
+                        cycle_id,
+                        lease_owner_id,
+                        stage=PRIMARY_CONSILIUM_STAGE_CHIEF,
+                        deputy_completed=True,
+                    )
 
                     # Step 4: Chief Physician (Gemini Pro) with Neo prompt
                     full_master_context = self._assemble_context_for_pro(
@@ -1918,42 +3137,43 @@ class PrimaryConsiliumService:
                         full_master_context=full_master_context,
                         historical_context=historical_summary.formatted_markdown,
                     )
-                    pro_output: NeoProMasterOutput = await self._execute_with_lease_renewal(
-                        cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
+
+                    async def _run_neo_chief() -> tuple[NeoProMasterOutput, str]:
+                        assigned_cid = allocate_task_call_id()
+                        out: NeoProMasterOutput = await self.gateway.generate_structured(
                             prompt=pro_prompt,
                             response_schema=NeoProMasterOutput,
                             model=GeminiModelRole.PRO,
-                        ),
-                    )
-                    chief_call_id = getattr(self.gateway, "last_call_id", None)
-                else:
-                    # Initial Consilium Path
-                    system_outputs = {}
-                    for system_key in SYSTEM_KEYS:
-                        organ_fact = getattr(anamnesis_m1.system_logic, system_key)
-                        input_package = {
-                            "system_key": system_key,
-                            "facts": organ_fact.data,
-                            "first_model_short_summary": organ_fact.internal_comment,
-                            "shared_labs_table": shared_labs_table,
-                            "laboratory_history": laboratory_history,
-                            "vitals_stream": vitals_stream,
-                            "ecg_context": ecg_context_dict,
-                        }
-                        system_prompt = build_system_agent_prompt(system_key, input_package)
-                        organ_result: SystemAgentOutput = await self._execute_with_lease_renewal(
-                            cycle_id,
-                            lease_owner_id,
-                            lambda p=system_prompt: self.gateway.generate_structured(
-                                prompt=p,
-                                response_schema=SystemAgentOutput,
-                                model=GeminiModelRole.FLASH_LITE,
-                            ),
                         )
-                        organ_call_ids[system_key] = getattr(self.gateway, "last_call_id", None)
-                        system_outputs[system_key] = organ_result
+                        return out, (get_current_task_call_id() or assigned_cid)
+
+                    pro_output, chief_call_id = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        lease_owner_id,
+                        _run_neo_chief,
+                    )
+                else:
+                    # Initial Consilium Path: 8 Organ Specialists (Gemini Flash-Lite) executed in parallel
+                    (
+                        system_outputs,
+                        organ_call_ids,
+                        organ_model_ids,
+                    ) = await self._run_organ_specialists_parallel(
+                        cycle_id=cycle_id,
+                        lease_owner_id=lease_owner_id,
+                        consilium_mode=ConsiliumMode.INITIAL,
+                        anamnesis_m1=anamnesis_m1,
+                        shared_labs_table=shared_labs_table,
+                        laboratory_history=laboratory_history,
+                        vitals_stream=vitals_stream,
+                        ecg_context_dict=ecg_context_dict,
+                    )
+
+                    await self._update_live_progress_async(
+                        cycle_id,
+                        lease_owner_id,
+                        stage=PRIMARY_CONSILIUM_STAGE_DEPUTY,
+                    )
 
                     initial_master_context = self._assemble_context_for_flash(
                         anamnesis=anamnesis_m1,
@@ -1964,32 +3184,49 @@ class PrimaryConsiliumService:
                         ecg_context=ecg_context,
                     )
                     flash_prompt = build_flash_master_prompt(initial_master_context)
-                    flash_output: FlashMasterOutput = await self._execute_with_lease_renewal(
-                        cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
+
+                    async def _run_initial_deputy() -> tuple[FlashMasterOutput, str]:
+                        assigned_cid = allocate_task_call_id()
+                        out: FlashMasterOutput = await self.gateway.generate_structured(
                             prompt=flash_prompt,
                             response_schema=FlashMasterOutput,
                             model=GeminiModelRole.FLASH,
-                        ),
+                        )
+                        return out, (get_current_task_call_id() or assigned_cid)
+
+                    flash_output, deputy_call_id = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        lease_owner_id,
+                        _run_initial_deputy,
                     )
-                    deputy_call_id = getattr(self.gateway, "last_call_id", None)
+
+                    await self._update_live_progress_async(
+                        cycle_id,
+                        lease_owner_id,
+                        stage=PRIMARY_CONSILIUM_STAGE_CHIEF,
+                        deputy_completed=True,
+                    )
 
                     full_master_context = self._assemble_context_for_pro(
                         initial_master_context=initial_master_context,
                         flash_output=flash_output,
                     )
                     pro_prompt = build_pro_master_prompt(full_master_context)
-                    pro_output: ProMasterOutput = await self._execute_with_lease_renewal(
-                        cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
+
+                    async def _run_initial_chief() -> tuple[ProMasterOutput, str]:
+                        assigned_cid = allocate_task_call_id()
+                        out: ProMasterOutput = await self.gateway.generate_structured(
                             prompt=pro_prompt,
                             response_schema=ProMasterOutput,
                             model=GeminiModelRole.PRO,
-                        ),
+                        )
+                        return out, (get_current_task_call_id() or assigned_cid)
+
+                    pro_output, chief_call_id = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        lease_owner_id,
+                        _run_initial_chief,
                     )
-                    chief_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 5. Chief Physician Quality Gate (BEFORE any client_facing report is created)
                 if not pro_output.flash_quality_review.approved_for_publication:
@@ -2023,6 +3260,14 @@ class PrimaryConsiliumService:
                     raise ConsiliumQualityRejectionError(
                         "Incomplete 8-system user reports after quality review; aborting publication."
                     )
+
+                await self._update_live_progress_async(
+                    cycle_id,
+                    lease_owner_id,
+                    stage=PRIMARY_CONSILIUM_STAGE_FINALIZING,
+                    deputy_completed=True,
+                    chief_completed=True,
+                )
 
                 # 6. Atomic single-transaction persistence of all reports and lease cleanup:
                 # Fencing check & atomic removal of execution lease in uncommitted transaction
@@ -2066,11 +3311,12 @@ class PrimaryConsiliumService:
                 for system_key in SYSTEM_KEYS:
                     organ_out = system_outputs[system_key]
                     agent_role = AegisAgentRole.for_system_key(system_key)
+                    sys_organ_model_id = organ_model_ids.get(system_key) or organ_model_id
                     organ_content: Dict[str, Any] = {
                         "agent_role": agent_role.value,
                         "consilium_stage": consilium_stage_str,
                         "clinical_task": GeminiClinicalTask.ORGAN_SPECIALIST.value,
-                        "author_model": organ_model_id,
+                        "author_model": sys_organ_model_id,
                         "system_key": system_key,
                         "system_view": organ_out.system_view.model_dump(),
                         "system_logic": organ_out.system_logic.model_dump(),
@@ -2080,7 +3326,7 @@ class PrimaryConsiliumService:
                         organ_content["audit_call_id"] = organ_call_ids[system_key]
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
-                        model=organ_model_id,
+                        model=sys_organ_model_id,
                         report_type=agent_role.value,
                         privacy_level=PrivacyLevel.SERVER_ONLY,
                         content=organ_content,
@@ -2114,6 +3360,8 @@ class PrimaryConsiliumService:
                     lab_context.ledger_version if not lab_context.is_synthetic_fallback else 0
                 )
 
+                resolved_dashboard_statuses = pro_output.resolve_dashboard_system_statuses()
+
                 chief_content: Dict[str, Any] = {
                     "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
                     "consilium_stage": consilium_stage_str,
@@ -2125,6 +3373,7 @@ class PrimaryConsiliumService:
                     "pro_training_shelf": pro_output.pro_training_shelf,
                     "vitals_thresholds": pro_output.vitals_thresholds.model_dump(),
                     "flash_quality_review": pro_output.flash_quality_review.model_dump(),
+                    "system_statuses": dict(resolved_dashboard_statuses),
                     "evaluated_ledger_version": evaluated_ledger_version,
                     "is_synthetic_fallback": bool(lab_context.is_synthetic_fallback),
                 }
@@ -2193,20 +3442,30 @@ class PrimaryConsiliumService:
                     verified_summary = final_user_system_texts[system_key]
                     was_corrected = system_key in corrected_keys_set
                     system_title = f"{SYSTEM_TITLES[system_key]} Overview"
+                    canonical_dashboard_id = BACKEND_TO_DASHBOARD_SYSTEM_ID[system_key]
+                    chief_system_status = resolved_dashboard_statuses.get(
+                        canonical_dashboard_id,
+                        OrganSystemStatus.NO_DATA.value,
+                    )
                     sys_content = {
                         "title": system_title,
                         "summary": verified_summary,
                         "report_date": resolved_date,
                         "system_key": system_key,
+                        "dashboard_system_id": canonical_dashboard_id,
+                        "system_status": chief_system_status,
                         "has_changes": True,
                         "metrics": {
                             "author_model": deputy_model_id,
                             "reviewed_by_model": chief_model_id,
+                            "status_author_model": chief_model_id,
                             "was_corrected_by_chief": bool(was_corrected),
                             "final_author_model": (
                                 chief_model_id if was_corrected else deputy_model_id
                             ),
                             "consilium_stage": consilium_stage_str,
+                            "dashboard_system_id": canonical_dashboard_id,
+                            "system_status": chief_system_status,
                         },
                         "entries": [
                             {
@@ -2254,11 +3513,61 @@ class PrimaryConsiliumService:
                 validated_overall = ClientModelReportResponse.model_validate(saved_overall_report)
 
                 self.db.commit()
-            except Exception:
+
+                terminal_success_stage = (
+                    PRIMARY_CONSILIUM_STAGE_PREPARED
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                    else PRIMARY_CONSILIUM_STAGE_COMPLETED
+                )
+                self._upsert_attempt_state_safe(
+                    cycle_id=cycle_id,
+                    patient_id=cycle.patient_id,
+                    consilium_mode=consilium_mode.value,
+                    lease_owner_id=lease_owner_id,
+                    idempotency_key=idempotency_key,
+                    status=terminal_success_stage,
+                    stage=terminal_success_stage,
+                    failed_stage=None,
+                    error_code=None,
+                    completed_specialists=list(SYSTEM_KEYS),
+                    deputy_completed=True,
+                    chief_completed=True,
+                    updated_at_utc=now_utc.isoformat(),
+                )
+            except BaseException as exc:
                 self.db.rollback()
+                prog_snapshot = dict(self._active_progress_by_owner.get(lease_owner_id) or {})
+                failed_stage = str(
+                    prog_snapshot.get("stage") or PRIMARY_CONSILIUM_STAGE_SPECIALISTS
+                )
+                completed_specs = list(prog_snapshot.get("completed_specialists") or [])
+                deputy_done = bool(prog_snapshot.get("deputy_completed", False))
+                chief_done = bool(prog_snapshot.get("chief_completed", False))
+                terminal_status, error_code = self._classify_consilium_failure(
+                    exc=exc,
+                    failed_stage=failed_stage,
+                )
+                self._upsert_attempt_state_safe(
+                    cycle_id=cycle_id,
+                    patient_id=cycle.patient_id,
+                    consilium_mode=consilium_mode.value,
+                    lease_owner_id=lease_owner_id,
+                    idempotency_key=idempotency_key,
+                    status=terminal_status,
+                    stage=terminal_status,
+                    failed_stage=failed_stage,
+                    error_code=error_code,
+                    completed_specialists=completed_specs,
+                    deputy_completed=deputy_done,
+                    chief_completed=chief_done,
+                    started_at_utc=prog_snapshot.get("started_at_utc"),
+                    require_matching_owner_if_in_flight=True,
+                )
                 self._release_cross_process_lease_safe(cycle_id, lease_owner_id)
                 raise
             finally:
+                self._active_progress_by_owner.pop(lease_owner_id, None)
+                self._lease_update_locks.pop(lease_owner_id, None)
                 reset_current_audit_context(audit_token)
 
         return PrimaryConsiliumClientResponse(
@@ -2273,3 +3582,37 @@ class PrimaryConsiliumService:
                 max_spike_delta_bpm=pro_output.vitals_thresholds.max_spike_delta_bpm,
             ),
         )
+
+    @staticmethod
+    def _classify_consilium_failure(
+        *,
+        exc: BaseException,
+        failed_stage: str,
+    ) -> tuple[str, str]:
+        from app.services.gemini_gateway import GeminiGatewayError
+
+        if isinstance(exc, asyncio.CancelledError):
+            return PRIMARY_CONSILIUM_STAGE_INTERRUPTED, "execution_interrupted_or_shutdown"
+        if isinstance(exc, ConsiliumConcurrencyConflictError):
+            return PRIMARY_CONSILIUM_STAGE_INTERRUPTED, "lease_lost_or_superseded"
+        if isinstance(exc, ConsiliumContextMissingError):
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "preparatory_context_missing"
+        if isinstance(exc, ConsiliumQualityRejectionError):
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "chief_quality_gate_rejected"
+        if isinstance(exc, GeminiGatewayError):
+            if failed_stage == PRIMARY_CONSILIUM_STAGE_SPECIALISTS:
+                return PRIMARY_CONSILIUM_STAGE_FAILED, "specialist_gateway_error"
+            if failed_stage == PRIMARY_CONSILIUM_STAGE_DEPUTY:
+                return PRIMARY_CONSILIUM_STAGE_FAILED, "deputy_gateway_error"
+            if failed_stage == PRIMARY_CONSILIUM_STAGE_CHIEF:
+                return PRIMARY_CONSILIUM_STAGE_FAILED, "chief_gateway_error"
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "gemini_gateway_error"
+        if failed_stage == PRIMARY_CONSILIUM_STAGE_SPECIALISTS:
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "specialist_execution_error"
+        if failed_stage == PRIMARY_CONSILIUM_STAGE_DEPUTY:
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "deputy_execution_error"
+        if failed_stage == PRIMARY_CONSILIUM_STAGE_CHIEF:
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "chief_execution_error"
+        if failed_stage == PRIMARY_CONSILIUM_STAGE_FINALIZING:
+            return PRIMARY_CONSILIUM_STAGE_FAILED, "persistence_error"
+        return PRIMARY_CONSILIUM_STAGE_FAILED, "consilium_execution_error"

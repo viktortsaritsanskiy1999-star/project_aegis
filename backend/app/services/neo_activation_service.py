@@ -42,7 +42,10 @@ from app.services.gemini_gateway import (
 from app.services.primary_consilium_service import (
     ConsiliumError,
     ConsiliumCycleNotFoundError,
+    ConsiliumClinicalReadinessError,
     PrimaryConsiliumService,
+    PREPARATORY_ANAMNESIS_REPORT_TYPE,
+    PREPARATORY_OCR_REPORT_TYPE,
     NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE,
     NEO_CYCLE_LINEAGE_REPORT_TYPE,
     SYSTEM_KEYS,
@@ -66,7 +69,17 @@ class NeoActivationError(ConsiliumError):
 
 class NeoActivationPreconditionError(NeoActivationError):
     """Raised when one of the 12 mandatory activation pre-conditions fails."""
-    pass
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflict_detail: Optional[Dict[str, Any]] = None,
+        error_code: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.conflict_detail = conflict_detail
+        self.error_code = error_code
 
 
 class NeoActivationCycleNotFoundError(NeoActivationError, ConsiliumCycleNotFoundError):
@@ -360,6 +373,39 @@ class NeoConsiliumActivationService:
             raise NeoActivationPreconditionError(
                 f"Cycle '{cycle_id}' is active but Neo Consilium was never marked activated."
             )
+
+        # C4-E.4 Clinical Readiness Guard on Neo Activation:
+        # When the Neo cycle was prepared via PrimaryConsiliumService (or has preparatory records),
+        # verify that cycle-bound Anamnesis M1, 4 valid Baseline Vitals, and confirmed Laboratory
+        # biomarkers are intact for `cycle_id` and not inherited from a prior cycle.
+        if not is_already_activated:
+            has_any_preparatory_artifact = bool(
+                "evaluated_ledger_version" in exec_content
+                or self.report_repo.list_server_only(
+                    cycle_id=cycle_id,
+                    report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+                )
+                or self.report_repo.list_server_only(
+                    cycle_id=cycle_id,
+                    report_type=PREPARATORY_OCR_REPORT_TYPE,
+                )
+                or self.report_repo.list_server_only(
+                    cycle_id=cycle_id,
+                    report_type="laboratory_ledger",
+                )
+            )
+            if has_any_preparatory_artifact:
+                try:
+                    self.primary_service.assert_consilium_clinical_readiness(
+                        cycle_id=cycle_id,
+                        expected_patient_id=cycle.patient_id,
+                    )
+                except ConsiliumClinicalReadinessError as exc:
+                    raise NeoActivationPreconditionError(
+                        str(exc),
+                        conflict_detail=exc.to_conflict_detail(),
+                        error_code=exc.code,
+                    ) from exc
 
         # Condition 8: 8 specialists, Deputy, and Chief reports exist under cycle_id
         for sk in SYSTEM_KEYS:

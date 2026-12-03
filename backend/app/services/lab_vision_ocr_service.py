@@ -1580,12 +1580,14 @@ class LabVisionOcrService:
         stage1_extractions: List[VisionOcrPageExtraction],
         flash_reconciliation: VisionOcrReconciliationOutput,
     ) -> VisionOcrReconciliationOutput:
-        # 1. Index all Stage 1 markers by unique row_id
+        # 1. Index all Stage 1 markers by unique row_id (along with page section_name context)
         s1_rows: Dict[str, VisionOcrMarkerItem] = {}
+        s1_row_sections: Dict[str, Optional[str]] = {}
         for pe in stage1_extractions:
             for m in pe.markers:
                 if m.row_id:
                     s1_rows[m.row_id] = m
+                    s1_row_sections[m.row_id] = pe.section_name
 
         accounted_row_ids: set[str] = set()
         validated_markers: List[VisionOcrMarkerItem] = []
@@ -1642,6 +1644,24 @@ class LabVisionOcrService:
             if primary_s1.reference_range and not rm.reference_range:
                 rm.reference_range = primary_s1.reference_range
 
+            # Preserve / recover canonical category_id (always apply specimen-first page_section check)
+            from app.schemas.lab_categories import LabCategoryId, classify_lab_marker_category
+
+            page_section = s1_row_sections.get(valid_source_ids[0])
+            candidate_cat = (
+                primary_s1.category_id
+                if (rm.category_id == LabCategoryId.OTHER and primary_s1.category_id != LabCategoryId.OTHER)
+                else rm.category_id
+            )
+            rm.category_id = classify_lab_marker_category(
+                marker_key=rm.marker_key,
+                display_name=rm.original_name,
+                explicit_category=candidate_cat,
+                legacy_category=rm.category or primary_s1.category,
+                section_name=page_section,
+            )
+            rm.category = rm.category_id.value
+
             rm.source_row_ids = valid_source_ids
             validated_markers.append(rm)
 
@@ -1649,9 +1669,19 @@ class LabVisionOcrService:
         all_s1_ids = list(s1_rows.keys())
         missing_ids = [rid for rid in all_s1_ids if rid not in accounted_row_ids]
 
+        from app.schemas.lab_categories import classify_lab_marker_category as _classify_cat
+
         for missing_id in missing_ids:
             s1_marker = s1_rows[missing_id]
             restored = s1_marker.model_copy(deep=True)
+            restored.category_id = _classify_cat(
+                marker_key=restored.marker_key,
+                display_name=restored.original_name,
+                explicit_category=restored.category_id,
+                legacy_category=restored.category,
+                section_name=s1_row_sections.get(missing_id),
+            )
+            restored.category = restored.category_id.value
             restored.requires_user_verification = True
             restored.is_uncertain = True
             omission_note = "Restored by Python safety check: omitted during Flash reconciliation"
@@ -2589,7 +2619,8 @@ class LabVisionOcrService:
                                 "sample_date": marker.sample_date,
                                 "reference_range": ref_dict,
                                 "is_critical_flag": marker.is_critical_flag,
-                                "category": marker.category,
+                                "category_id": marker.category_id.value,
+                                "category": marker.category_id.value,
                                 "is_uncertain": marker.is_uncertain,
                                 "uncertainty_note": marker.uncertainty_note,
                                 "is_recognition_ambiguous": marker.is_recognition_ambiguous,
@@ -2653,6 +2684,7 @@ class LabVisionOcrService:
                                         uncertainty_note=marker.uncertainty_note,
                                         is_recognition_ambiguous=marker.is_recognition_ambiguous,
                                         study_id=doc_metadata.order_id,
+                                        category_id=marker.category_id,
                                     )
                                 )
 
@@ -2666,6 +2698,7 @@ class LabVisionOcrService:
                                 "numeric_value": marker.numeric_value,
                                 "unit": marker.unit,
                                 "sample_date": marker.sample_date,
+                                "category_id": marker.category_id.value,
                                 "reference_range": (
                                     marker.reference_range.model_dump()
                                     if marker.reference_range
@@ -2828,7 +2861,16 @@ class LabVisionOcrService:
                                     now_dt=now_dt,
                                 )
 
-                            is_meaningful = ledger_version > prev_ledger_version
+                            # Meaningful change only if initial ledger was created or active_markers actually changed
+                            # (prevents rejected older/same-date OCR re-uploads over user corrections from resetting debounce)
+                            active_changed = (
+                                prev_ledger_version == 0
+                                or (
+                                    mutations
+                                    and updated_state.active_markers != current_ledger_state.active_markers
+                                )
+                            )
+                            is_meaningful = (ledger_version > prev_ledger_version) and active_changed
                             pending_doc_ids = [
                                 d.document_id
                                 for d in existing_by_hash.values()

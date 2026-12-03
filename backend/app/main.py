@@ -23,7 +23,9 @@ from app.routers import (
     client_referral_router,
     admin_audit_router,
     client_anamnesis_draft_router,
+    client_wellness_router,
 )
+from app.routers.client_cascade import shutdown_active_primary_consilium_tasks
 from app.services.clinical_automation_service import ClinicalAutomationWorker
 
 
@@ -75,6 +77,11 @@ async def lifespan(app: FastAPI):
             enable_wellness_daily=getattr(
                 app.state, "enable_wellness_daily", settings.enable_wellness_daily
             ),
+            enable_wellness_user_finalization=getattr(
+                app.state,
+                "enable_wellness_user_finalization",
+                settings.enable_wellness_user_finalization,
+            ),
             enable_automatic_weekly=getattr(
                 app.state, "enable_automatic_weekly", settings.enable_automatic_weekly
             ),
@@ -87,6 +94,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await shutdown_active_primary_consilium_tasks()
         if worker is not None:
             await worker.stop()
             app.state.automation_worker = None
@@ -114,3 +122,4 @@ app.include_router(client_chat_router)
 app.include_router(client_referral_router)
 app.include_router(admin_audit_router)
 app.include_router(client_anamnesis_draft_router)
+app.include_router(client_wellness_router)

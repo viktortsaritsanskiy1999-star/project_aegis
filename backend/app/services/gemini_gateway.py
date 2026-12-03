@@ -78,11 +78,48 @@ _DEPUTY_CLINICAL_TASKS: Tuple[GeminiClinicalTask, ...] = (
     GeminiClinicalTask.LAB_REVISION_DEPUTY,
 )
 
-# Per-coroutine contextvar tracking the exact HTTP model ID resolved per clinical task,
-# preventing concurrent async tasks sharing a GeminiGateway instance from overwriting each other's attribution.
+# Per-coroutine contextvars tracking the exact HTTP model ID, call_id, and usage diagnostics
+# per async task, preventing concurrent tasks sharing a GeminiGateway instance from overwriting
+# each other's attribution.
 _CTX_LAST_RESOLVED_MODELS_BY_TASK: contextvars.ContextVar[Optional[Dict[GeminiClinicalTask, str]]] = (
     contextvars.ContextVar("aegis_ctx_last_resolved_models_by_task", default=None)
 )
+_CTX_REQUESTED_CALL_ID: contextvars.ContextVar[Optional[str]] = (
+    contextvars.ContextVar("aegis_ctx_requested_call_id", default=None)
+)
+_CTX_LAST_CALL_ID: contextvars.ContextVar[Optional[str]] = (
+    contextvars.ContextVar("aegis_ctx_last_call_id", default=None)
+)
+_CTX_LAST_CALL_IDS_BY_TASK: contextvars.ContextVar[Optional[Dict[GeminiClinicalTask, str]]] = (
+    contextvars.ContextVar("aegis_ctx_last_call_ids_by_task", default=None)
+)
+_CTX_LAST_RESOLVED_MODEL: contextvars.ContextVar[Optional[str]] = (
+    contextvars.ContextVar("aegis_ctx_last_resolved_model", default=None)
+)
+_CTX_LAST_DIAGNOSTIC_INFO: contextvars.ContextVar[Optional[str]] = (
+    contextvars.ContextVar("aegis_ctx_last_diagnostic_info", default=None)
+)
+
+
+def allocate_task_call_id(explicit_call_id: Optional[str] = None) -> str:
+    """
+    Allocates a unique call_id for the current async task/coroutine context and binds it
+    in `_CTX_REQUESTED_CALL_ID` and `_CTX_LAST_CALL_ID` so the next `GeminiGateway` call
+    within this coroutine uses this exact call_id without relying on shared mutable state.
+    """
+    cid = (
+        explicit_call_id.strip()
+        if isinstance(explicit_call_id, str) and explicit_call_id.strip()
+        else f"call_{uuid.uuid4().hex}"
+    )
+    _CTX_REQUESTED_CALL_ID.set(cid)
+    _CTX_LAST_CALL_ID.set(cid)
+    return cid
+
+
+def get_current_task_call_id() -> Optional[str]:
+    """Returns the call_id isolated to the current coroutine/task context."""
+    return _CTX_LAST_CALL_ID.get()
 
 # Authoritative C5.3-C Task-to-Model Default Assignment Matrix
 C5_3C_DEFAULT_TASK_MODELS: Dict[GeminiClinicalTask, str] = {
@@ -278,8 +315,9 @@ class GeminiGateway:
             self.audit_service = get_audit_trail_service()
         else:
             self.audit_service = None
-        self.last_call_id: Optional[str] = None
-        self.last_resolved_model: Optional[str] = None
+        self._last_call_id: Optional[str] = None
+        self._last_resolved_model: Optional[str] = None
+        self._last_diagnostic_info: Optional[str] = None
         self.last_resolved_models_by_task: Dict[GeminiClinicalTask, str] = {}
         self.last_call_ids_by_task: Dict[GeminiClinicalTask, str] = {}
         self.usage_records: List[Dict[str, Any]] = []
@@ -288,6 +326,50 @@ class GeminiGateway:
             raise GeminiConfigurationError("max_retries must be at least 1.")
         if self.timeout_seconds <= 0:
             raise GeminiConfigurationError("timeout_seconds must be positive.")
+
+    @property
+    def last_call_id(self) -> Optional[str]:
+        ctx_cid = _CTX_LAST_CALL_ID.get()
+        if ctx_cid is not None:
+            return ctx_cid
+        return self._last_call_id
+
+    @last_call_id.setter
+    def last_call_id(self, value: Optional[str]) -> None:
+        self._last_call_id = value
+        _CTX_LAST_CALL_ID.set(value)
+
+    @property
+    def last_resolved_model(self) -> Optional[str]:
+        ctx_mod = _CTX_LAST_RESOLVED_MODEL.get()
+        if ctx_mod is not None:
+            return ctx_mod
+        return self._last_resolved_model
+
+    @last_resolved_model.setter
+    def last_resolved_model(self, value: Optional[str]) -> None:
+        self._last_resolved_model = value
+        _CTX_LAST_RESOLVED_MODEL.set(value)
+
+    def _resolve_or_create_call_id(self, call_id: Optional[str] = None) -> str:
+        """
+        Deterministically resolves or generates a unique call_id for the current coroutine,
+        consuming any pre-allocated `_CTX_REQUESTED_CALL_ID` and binding `_CTX_LAST_CALL_ID`
+        in the coroutine's isolated context.
+        """
+        if isinstance(call_id, str) and call_id.strip():
+            resolved = call_id.strip()
+            _CTX_REQUESTED_CALL_ID.set(None)
+        else:
+            requested = _CTX_REQUESTED_CALL_ID.get()
+            if isinstance(requested, str) and requested.strip():
+                resolved = requested.strip()
+                _CTX_REQUESTED_CALL_ID.set(None)
+            else:
+                resolved = f"call_{uuid.uuid4().hex}"
+        self._last_call_id = resolved
+        _CTX_LAST_CALL_ID.set(resolved)
+        return resolved
 
     def is_audit_enabled(self) -> bool:
         """Checks if clinical audit logging is active."""
@@ -321,7 +403,8 @@ class GeminiGateway:
         if ctx:
             ctx.last_call_id = call_id
             if hasattr(ctx, "call_ids") and ctx.call_ids is not None:
-                ctx.call_ids.append(call_id)
+                if call_id not in ctx.call_ids:
+                    ctx.call_ids.append(call_id)
             if self.audit_service:
                 ctx.audit_service = self.audit_service
 
@@ -356,6 +439,10 @@ class GeminiGateway:
         )
         if isinstance(resolved_task, GeminiClinicalTask):
             self.last_call_ids_by_task[resolved_task] = call_id
+            prev_cid_map = _CTX_LAST_CALL_IDS_BY_TASK.get()
+            new_cid_map = dict(prev_cid_map) if prev_cid_map is not None else {}
+            new_cid_map[resolved_task] = call_id
+            _CTX_LAST_CALL_IDS_BY_TASK.set(new_cid_map)
 
         record = AuditRecord(
             call_id=call_id,
@@ -1203,9 +1290,8 @@ class GeminiGateway:
             "x-goog-api-key": api_key,
         }
 
-        if call_id is None:
-            call_id = f"call_{uuid.uuid4().hex}"
-        self.last_call_id = call_id
+        call_id = self._resolve_or_create_call_id(call_id)
+        _CTX_LAST_DIAGNOSTIC_INFO.set(None)
         start_time = time.perf_counter()
 
         backoff = self.initial_backoff_seconds
@@ -1332,6 +1418,10 @@ class GeminiGateway:
                     new_ctx_map = dict(prev_ctx_map) if prev_ctx_map is not None else {}
                     new_ctx_map[resolved_task] = resolved_model
                     _CTX_LAST_RESOLVED_MODELS_BY_TASK.set(new_ctx_map)
+                    prev_cid_map = _CTX_LAST_CALL_IDS_BY_TASK.get()
+                    new_cid_map = dict(prev_cid_map) if prev_cid_map is not None else {}
+                    new_cid_map[resolved_task] = call_id
+                    _CTX_LAST_CALL_IDS_BY_TASK.set(new_cid_map)
                 latency_ms = (time.perf_counter() - start_time) * 1000.0
                 ctx = audit_context or get_current_audit_context()
 
@@ -1351,6 +1441,7 @@ class GeminiGateway:
                         f"total={tot_tok}, cached={cached_tok}, finish_reason={finish_reason}"
                     )
                     self._last_diagnostic_info = diagnostic_info
+                    _CTX_LAST_DIAGNOSTIC_INFO.set(diagnostic_info)
                     if not hasattr(self, "usage_records") or self.usage_records is None:
                         self.usage_records = []
                     rec = {
@@ -1457,8 +1548,7 @@ class GeminiGateway:
             )
             return self.parse_json_object(raw_text)
 
-        call_id = f"call_{uuid.uuid4().hex}"
-        self.last_call_id = call_id
+        call_id = self._resolve_or_create_call_id()
         start_time = time.perf_counter()
         ctx = audit_context or get_current_audit_context()
 
@@ -1535,7 +1625,7 @@ class GeminiGateway:
             schema_name=None,
             validation_error=None,
             latency_ms=latency_ms,
-            diagnostic_log=getattr(self, "_last_diagnostic_info", None),
+            diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
             clinical_task=eff_task,
         )
         return parsed
@@ -1580,8 +1670,7 @@ class GeminiGateway:
                     f"Model response failed structured schema validation for {response_schema.__name__}: {val_err}"
                 ) from val_err
 
-        call_id = f"call_{uuid.uuid4().hex}"
-        self.last_call_id = call_id
+        call_id = self._resolve_or_create_call_id()
         start_time = time.perf_counter()
         ctx = audit_context or get_current_audit_context()
 
@@ -1682,7 +1771,7 @@ class GeminiGateway:
             schema_name=response_schema.__name__,
             validation_error=None,
             latency_ms=latency_ms,
-            diagnostic_log=getattr(self, "_last_diagnostic_info", None),
+            diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
             clinical_task=eff_task,
         )
         return validated

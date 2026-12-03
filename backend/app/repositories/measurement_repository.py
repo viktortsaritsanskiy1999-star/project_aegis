@@ -409,13 +409,19 @@ class HealthMeasurementRepository:
         is_historical: Optional[bool] = None,
         is_simulated: Optional[bool] = None,
         limit: int = 1000,
+        measured_at_gte: Optional[datetime] = None,
+        measured_at_lt: Optional[datetime] = None,
     ) -> List[HealthMeasurement]:
         """
-        Retrieves the latest measurements for a cycle within the specified limit,
-        while strictly returning them in chronological (measured_at asc) order.
+        Retrieves measurements for a cycle within optional [measured_at_gte, measured_at_lt)
+        SQL window bounds and limit, strictly returning them in chronological (measured_at asc) order.
         Filters out historical or simulated data when requested.
         """
         stmt = select(HealthMeasurement).where(HealthMeasurement.cycle_id == cycle_id)
+        if measured_at_gte is not None:
+            stmt = stmt.where(HealthMeasurement.measured_at >= self._normalize_dt(measured_at_gte))
+        if measured_at_lt is not None:
+            stmt = stmt.where(HealthMeasurement.measured_at < self._normalize_dt(measured_at_lt))
         if is_historical is not None:
             stmt = stmt.where(HealthMeasurement.is_historical == is_historical)
         if is_simulated is not None:

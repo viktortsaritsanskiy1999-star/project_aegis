@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import math
 import re
 import threading
@@ -10,6 +11,8 @@ import uuid
 from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("aegis.lab_revision")
 
 from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
@@ -43,6 +46,12 @@ from app.schemas.consilium import (
     is_dimensionless_marker,
     are_lab_values_equivalent,
     to_decimal,
+)
+from app.schemas.lab_categories import (
+    LabCategoryId,
+    build_lab_category_catalog,
+    classify_lab_marker_category,
+    coerce_lab_category_id,
 )
 from app.schemas.privacy import PrivacyLevel
 from app.schemas.reports import ClientModelReportResponse
@@ -264,7 +273,22 @@ class LabRevisionConsiliumService:
         active_markers: Dict[str, Dict[str, Any]] = {}
 
         if isinstance(raw_confirmed_list, list) and raw_confirmed_list:
-            for idx, raw_entry in enumerate(raw_confirmed_list, start=1):
+            # Sort chronologically by valid sample_date ascending (undated entries preserve relative order last)
+            def _seed_sort_key(pair: Tuple[int, Dict[str, Any]]) -> Tuple[int, str, int]:
+                orig_idx, entry_dict = pair
+                raw_d = entry_dict.get("sample_date") if isinstance(entry_dict, dict) else None
+                norm_d, valid_d = normalize_lab_date(raw_d) if raw_d else (None, False)
+                if valid_d and norm_d:
+                    return (0, norm_d, orig_idx)
+                return (1, "", orig_idx)
+
+            ordered_confirmed = [
+                item
+                for _, item in sorted(enumerate(raw_confirmed_list), key=_seed_sort_key)
+                if isinstance(item, dict)
+            ]
+
+            for idx, raw_entry in enumerate(ordered_confirmed, start=1):
                 marker_key = self._normalize_marker_key(str(raw_entry.get("marker_key", "")))
                 display_name = str(raw_entry.get("display_name") or marker_key).strip()
                 obs_id = f"obs_{marker_key}_v1_{idx}"
@@ -298,6 +322,13 @@ class LabRevisionConsiliumService:
                     if not unc_note or "Missing unit of measurement" not in unc_note:
                         unc_note = f"{unc_note}; Missing unit of measurement for numeric value on laboratory report" if unc_note else "Missing unit of measurement for numeric value on laboratory report"
 
+                resolved_category = classify_lab_marker_category(
+                    marker_key=marker_key,
+                    display_name=display_name,
+                    explicit_category=raw_entry.get("category_id"),
+                    legacy_category=raw_entry.get("category"),
+                )
+
                 entry = LabObservationEntry(
                     observation_id=obs_id,
                     marker_key=marker_key,
@@ -317,10 +348,19 @@ class LabRevisionConsiliumService:
                     is_recognition_ambiguous=bool(raw_entry.get("is_recognition_ambiguous", False)),
                     recorded_at=recorded_at,
                     study_id=raw_entry.get("study_id") or raw_entry.get("order_id"),
+                    category_id=resolved_category,
                 )
                 dumped = entry.model_dump()
                 observations_history.append(dumped)
-                active_markers[marker_key] = dumped
+                if (
+                    prior_active is None
+                    or prior_active.get("sample_date") is None
+                    or (
+                        sample_date is not None
+                        and str(sample_date) >= str(prior_active.get("sample_date", ""))
+                    )
+                ):
+                    active_markers[marker_key] = dumped
         else:
             for idx, (raw_key, raw_entry) in enumerate(raw_table.items(), start=1):
                 marker_key = self._normalize_marker_key(str(raw_key))
@@ -350,6 +390,8 @@ class LabRevisionConsiliumService:
                         if not unc_note or "Missing unit of measurement" not in unc_note:
                             unc_note = f"{unc_note}; Missing unit of measurement for numeric value on laboratory report" if unc_note else "Missing unit of measurement for numeric value on laboratory report"
                     is_rec_amb = bool(raw_entry.get("is_recognition_ambiguous", False))
+                    raw_cat_id = raw_entry.get("category_id")
+                    raw_legacy_cat = raw_entry.get("category")
                 else:
                     val = raw_entry
                     num_val, resolved_unit = self._parse_numeric_and_unit(val, None)
@@ -359,6 +401,15 @@ class LabRevisionConsiliumService:
                     is_unc = True
                     unc_note = "Missing specimen collection date on laboratory report"
                     is_rec_amb = False
+                    raw_cat_id = None
+                    raw_legacy_cat = None
+
+                resolved_category = classify_lab_marker_category(
+                    marker_key=marker_key,
+                    display_name=display_name,
+                    explicit_category=raw_cat_id,
+                    legacy_category=raw_legacy_cat,
+                )
 
                 entry = LabObservationEntry(
                     observation_id=obs_id,
@@ -379,6 +430,7 @@ class LabRevisionConsiliumService:
                     is_recognition_ambiguous=is_rec_amb,
                     recorded_at=recorded_at,
                     study_id=raw_entry.get("study_id") or raw_entry.get("order_id") if isinstance(raw_entry, dict) else None,
+                    category_id=resolved_category,
                 )
                 dumped = entry.model_dump()
                 observations_history.append(dumped)
@@ -441,6 +493,155 @@ class LabRevisionConsiliumService:
 
         return get_last_evaluated_ledger_version(self.db, cycle_id)
 
+    @staticmethod
+    def _safe_deserialize_observation(
+        raw_item: Any,
+        *,
+        fallback_obs_id: str,
+        fallback_marker_key: Optional[str],
+        fallback_recorded_at: str,
+    ) -> Optional[LabObservationEntry]:
+        """
+        Backward-compatible deserializer for stored `LabObservationEntry` payloads.
+        Prevents silent marker loss or crashes when historical encrypted DB rows lack new fields
+        or contain legacy extra keys.
+        """
+        if isinstance(raw_item, LabObservationEntry):
+            return raw_item
+        if not isinstance(raw_item, dict):
+            return None
+
+        allowed_fields = set(LabObservationEntry.model_fields.keys())
+        cleaned: Dict[str, Any] = {}
+        extra_keys: List[str] = []
+        for k, v in raw_item.items():
+            if k in allowed_fields:
+                cleaned[k] = v
+            else:
+                extra_keys.append(k)
+
+        if extra_keys:
+            logger.debug(
+                "Stripped %d unknown legacy key(s) during laboratory observation deserialization.",
+                len(extra_keys),
+            )
+
+        # Preserve legacy 'category' hint if category_id was not stored
+        if cleaned.get("category_id") is None and "category" in raw_item:
+            cleaned["category_id"] = raw_item.get("category")
+
+        cleaned.setdefault("observation_id", fallback_obs_id)
+        if not str(cleaned.get("observation_id") or "").strip() or len(str(cleaned.get("observation_id")).strip()) < 3:
+            cleaned["observation_id"] = fallback_obs_id
+        if fallback_marker_key and not str(cleaned.get("marker_key") or "").strip():
+            cleaned["marker_key"] = fallback_marker_key
+        if not str(cleaned.get("display_name") or "").strip():
+            cleaned["display_name"] = str(cleaned.get("marker_key") or fallback_marker_key or "unknown")
+        if not str(cleaned.get("recorded_at") or "").strip():
+            cleaned["recorded_at"] = fallback_recorded_at
+
+        # Sanitize reference_range if stored in a malformed shape
+        if "reference_range" in cleaned and cleaned["reference_range"] is not None:
+            if not isinstance(cleaned["reference_range"], (dict, LabReferenceRange)):
+                cleaned["reference_range"] = None
+
+        try:
+            return LabObservationEntry.model_validate(cleaned)
+        except Exception as exc:
+            logger.warning(
+                "Retrying laboratory observation deserialization after %s (marker_key_len=%d).",
+                type(exc).__name__,
+                len(str(cleaned.get("marker_key") or "")),
+            )
+            # Second-chance minimal recovery so a valid biomarker is never silently lost
+            cleaned["category_id"] = None
+            cleaned["reference_range"] = None
+            cleaned["event_type"] = LabEventType.INITIAL
+            try:
+                return LabObservationEntry.model_validate(cleaned)
+            except Exception as exc2:
+                logger.error(
+                    "Unable to deserialize corrupted laboratory observation record: %s",
+                    type(exc2).__name__,
+                )
+                return None
+
+    def _collect_cycle_ocr_category_hints(
+        self, cycle_id: str
+    ) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
+        """
+        Scans ALL `preparatory_vision_ocr` reports for `cycle_id` (zero-AI, read-only)
+        and returns a map of normalized marker_key -> (legacy_category_str, section_name).
+        Used for deterministic read-time category backfill of historical records without re-OCR.
+        """
+        hints: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        try:
+            ocr_reports = self.report_repo.list_server_only(
+                cycle_id=cycle_id,
+                report_type=PREPARATORY_OCR_REPORT_TYPE,
+            )
+        except Exception:
+            return hints
+
+        for rep in ocr_reports:
+            content = rep.content or {}
+            # 1. Inspect reconciled markers[] and unconfirmed_markers[]
+            for list_key in ("markers", "confirmed_observations", "unconfirmed_markers"):
+                items = content.get(list_key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    mk = self._normalize_marker_key(str(item.get("marker_key") or ""))
+                    if not mk or mk in hints:
+                        continue
+                    cat_hint = item.get("category_id") or item.get("category")
+                    sec_hint = item.get("section_name")
+                    if cat_hint or sec_hint:
+                        hints[mk] = (
+                            str(cat_hint) if cat_hint is not None else None,
+                            str(sec_hint) if sec_hint is not None else None,
+                        )
+            # 2. Inspect shared_labs_table
+            shared_tbl = content.get("shared_labs_table")
+            if isinstance(shared_tbl, dict):
+                for raw_k, entry in shared_tbl.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    mk = self._normalize_marker_key(str(raw_k))
+                    if not mk or mk in hints:
+                        continue
+                    cat_hint = entry.get("category_id") or entry.get("category")
+                    if cat_hint:
+                        hints[mk] = (str(cat_hint), None)
+
+        return hints
+
+    @staticmethod
+    def _ensure_observation_category_backfilled(
+        obs: LabObservationEntry,
+        ocr_hints: Dict[str, Tuple[Optional[str], Optional[str]]],
+    ) -> LabObservationEntry:
+        """
+        Read-time deterministic backfill: guarantees every observation returned by
+        `get_lab_ledger_state()` carries a canonical `LabCategoryId` without rewriting DB rows.
+        """
+        if obs.category_id is not None and obs.category_id != LabCategoryId.OTHER:
+            return obs
+        hint_cat, hint_section = ocr_hints.get(obs.marker_key, (None, None))
+        resolved = classify_lab_marker_category(
+            marker_key=obs.marker_key,
+            display_name=obs.display_name,
+            explicit_category=obs.category_id,
+            legacy_category=hint_cat,
+            section_name=hint_section,
+            respect_explicit_other=(obs.category_id == LabCategoryId.OTHER and obs.is_user_corrected),
+        )
+        if obs.category_id == resolved:
+            return obs
+        return obs.model_copy(update={"category_id": resolved})
+
     def get_lab_ledger_state(
         self, cycle_id: str, commit: bool = True
     ) -> LabLedgerStateResponse:
@@ -466,40 +667,51 @@ class LabRevisionConsiliumService:
                 safety_notice=MEDICAL_SAFETY_COOLDOWN_NOTICE,
                 active_markers={},
                 observations_history=[],
+                category_catalog=build_lab_category_catalog(),
             )
 
         content = latest_ledger_report.content or {}
         ledger_version = int(content.get("ledger_version", latest_ledger_report.version))
         raw_active = content.get("active_markers") or {}
         raw_history = content.get("observations_history") or []
+        fallback_rec_at = content.get("recorded_at") or self._now_utc().isoformat()
 
-        active_markers = {}
+        # Collect OCR hints across all cycle OCR reports only if any record needs read-time backfill
+        needs_backfill = False
+        for v in raw_active.values():
+            if isinstance(v, dict) and (not v.get("category_id") or v.get("category_id") == "other"):
+                needs_backfill = True
+                break
+        if not needs_backfill:
+            for item in raw_history:
+                if isinstance(item, dict) and (not item.get("category_id") or item.get("category_id") == "other"):
+                    needs_backfill = True
+                    break
+        ocr_hints = self._collect_cycle_ocr_category_hints(cycle_id) if needs_backfill else {}
+
+        active_markers: Dict[str, LabObservationEntry] = {}
         for k, v in raw_active.items():
-            if isinstance(v, dict):
-                v_copy = dict(v)
-                v_copy.setdefault("observation_id", f"obs_{k}")
-                v_copy.setdefault("display_name", k)
-                v_copy.setdefault("recorded_at", content.get("recorded_at") or self._now_utc().isoformat())
-                try:
-                    active_markers[k] = LabObservationEntry.model_validate(v_copy)
-                except Exception:
-                    pass
-            elif isinstance(v, LabObservationEntry):
-                active_markers[k] = v
+            obs = self._safe_deserialize_observation(
+                v,
+                fallback_obs_id=f"obs_{k}",
+                fallback_marker_key=k,
+                fallback_recorded_at=fallback_rec_at,
+            )
+            if obs is not None:
+                active_markers[k] = self._ensure_observation_category_backfilled(obs, ocr_hints)
 
-        observations_history = []
-        for item in raw_history:
-            if isinstance(item, dict):
-                item_copy = dict(item)
-                item_copy.setdefault("observation_id", f"obs_hist_{len(observations_history)}")
-                item_copy.setdefault("display_name", item_copy.get("marker_key", "unknown"))
-                item_copy.setdefault("recorded_at", content.get("recorded_at") or self._now_utc().isoformat())
-                try:
-                    observations_history.append(LabObservationEntry.model_validate(item_copy))
-                except Exception:
-                    pass
-            elif isinstance(item, LabObservationEntry):
-                observations_history.append(item)
+        observations_history: List[LabObservationEntry] = []
+        for idx, item in enumerate(raw_history):
+            obs = self._safe_deserialize_observation(
+                item,
+                fallback_obs_id=f"obs_hist_{idx}",
+                fallback_marker_key=(item.get("marker_key") if isinstance(item, dict) else None),
+                fallback_recorded_at=fallback_rec_at,
+            )
+            if obs is not None:
+                observations_history.append(
+                    self._ensure_observation_category_backfilled(obs, ocr_hints)
+                )
 
         has_unreviewed = ledger_version > last_evaluated_ver
         has_critical = any(obs.is_critical_flag for obs in active_markers.values())
@@ -754,6 +966,12 @@ class LabRevisionConsiliumService:
                                     h_item["superseded_by_observation_id"] = obs_id
                             active_map.pop(marker_key, None)
 
+                            inv_category = (
+                                mut.category_id
+                                or coerce_lab_category_id(prior_active.get("category_id") if prior_active else None)
+                                or classify_lab_marker_category(marker_key=marker_key, display_name=display_name)
+                            )
+
                             inv_entry = LabObservationEntry(
                                 observation_id=obs_id,
                                 marker_key=marker_key,
@@ -776,6 +994,7 @@ class LabRevisionConsiliumService:
                                 uncertainty_note=prior_active.get("uncertainty_note") if prior_active else mut.uncertainty_note,
                                 is_recognition_ambiguous=prior_active.get("is_recognition_ambiguous", False) if prior_active else mut.is_recognition_ambiguous,
                                 recorded_at=now_iso,
+                                category_id=inv_category,
                             )
                             history_list.append(inv_entry.model_dump())
                             continue
@@ -834,6 +1053,24 @@ class LabRevisionConsiliumService:
                                 is_unc = True
                                 unc_note = f"{unc_note}; Missing unit of measurement for numeric value on laboratory report" if unc_note else "Missing unit of measurement for numeric value on laboratory report"
 
+                            resolved_corr_category = (
+                                mut.category_id
+                                if ("category_id" in mut.model_fields_set and mut.category_id is not None)
+                                else (
+                                    coerce_lab_category_id(superseded_obs.get("category_id"))
+                                    or coerce_lab_category_id(prior_active.get("category_id") if prior_active else None)
+                                    or classify_lab_marker_category(
+                                        marker_key=marker_key,
+                                        display_name=display_name,
+                                    )
+                                )
+                            )
+                            resolved_study_id = (
+                                mut.study_id
+                                if ("study_id" in mut.model_fields_set and mut.study_id is not None)
+                                else superseded_obs.get("study_id")
+                            )
+
                             corr_entry = LabObservationEntry(
                                 observation_id=obs_id,
                                 marker_key=marker_key,
@@ -852,8 +1089,9 @@ class LabRevisionConsiliumService:
                                 uncertainty_note=unc_note,
                                 is_recognition_ambiguous=mut.is_recognition_ambiguous,
                                 recorded_at=now_iso,
-                                study_id=mut.study_id,
+                                study_id=resolved_study_id,
                                 is_user_corrected=mut.is_user_corrected,
+                                category_id=resolved_corr_category,
                             )
                             dumped_corr = corr_entry.model_dump()
                             history_list.append(dumped_corr)
@@ -895,6 +1133,48 @@ class LabRevisionConsiliumService:
                             is_unc = True
                             unc_note = f"{unc_note}; Missing unit of measurement for numeric value on laboratory report" if unc_note else "Missing unit of measurement for numeric value on laboratory report"
 
+                        prior_cat = coerce_lab_category_id(
+                            prior_active.get("category_id") if prior_active else None
+                        )
+                        if mut.category_id is not None and (
+                            mut.category_id != LabCategoryId.OTHER or mut.is_user_corrected
+                        ):
+                            resolved_new_category = mut.category_id
+                        elif prior_cat is not None and prior_cat != LabCategoryId.OTHER:
+                            resolved_new_category = prior_cat
+                        else:
+                            resolved_new_category = classify_lab_marker_category(
+                                marker_key=marker_key,
+                                display_name=display_name,
+                                explicit_category=mut.category_id,
+                                respect_explicit_other=mut.is_user_corrected,
+                            )
+
+                        # Determine whether this new/OCR observation should become active:
+                        # - If prior_active was manually corrected by the user (`is_user_corrected=True`)
+                        #   and incoming is non-user OCR (`mut.is_user_corrected=False`):
+                        #   protect the user's correction from same-date, older-date, or undated OCR re-uploads!
+                        #   A genuine newer study with a strictly later sample_date (> prior_date) MAY become active.
+                        prior_is_user_corrected = bool(
+                            prior_active.get("is_user_corrected", False) if prior_active else False
+                        )
+                        prior_date = prior_active.get("sample_date") if prior_active else None
+                        if prior_active is None:
+                            should_activate = True
+                        elif prior_is_user_corrected and not mut.is_user_corrected:
+                            if resolved_date is None:
+                                should_activate = False
+                            elif prior_date is None:
+                                should_activate = True
+                            else:
+                                should_activate = str(resolved_date) > str(prior_date)
+                        else:
+                            should_activate = (
+                                prior_date is None
+                                or resolved_date is None
+                                or str(resolved_date) >= str(prior_date)
+                            )
+
                         new_entry = LabObservationEntry(
                             observation_id=obs_id,
                             marker_key=marker_key,
@@ -906,8 +1186,8 @@ class LabRevisionConsiliumService:
                             reference_range=resolved_ref,
                             event_type=effective_event,
                             supersedes_observation_id=None,
-                            correction_reason=None,
-                            is_active=True,
+                            correction_reason=mut.correction_reason,
+                            is_active=should_activate,
                             is_critical_flag=crit,
                             is_uncertain=is_unc,
                             uncertainty_note=unc_note,
@@ -915,15 +1195,11 @@ class LabRevisionConsiliumService:
                             recorded_at=now_iso,
                             study_id=mut.study_id,
                             is_user_corrected=mut.is_user_corrected,
+                            category_id=resolved_new_category,
                         )
                         dumped_new = new_entry.model_dump()
                         history_list.append(dumped_new)
-                        if (
-                            prior_active is None
-                            or prior_active.get("sample_date") is None
-                            or resolved_date is None
-                            or str(resolved_date) >= str(prior_active.get("sample_date", ""))
-                        ):
+                        if should_activate:
                             active_map[marker_key] = dumped_new
 
                     # If all mutations were exact active duplicates and no changes were made:
@@ -988,7 +1264,7 @@ class LabRevisionConsiliumService:
         return (
             ref_a.low != ref_b.low
             or ref_a.high != ref_b.high
-            or (ref_a.text or "") != (ref_a.text or "")
+            or (ref_a.text or "") != (ref_b.text or "")
         )
 
     def _get_ledger_active_markers_by_version(
@@ -1002,12 +1278,22 @@ class LabRevisionConsiliumService:
             privacy_level=PrivacyLevel.SERVER_ONLY,
         )
         for r in versions:
-            ver = int((r.content or {}).get("ledger_version", r.version))
+            content = r.content or {}
+            ver = int(content.get("ledger_version", r.version))
             if ver == target_version:
-                raw_active = (r.content or {}).get("active_markers") or {}
-                return {
-                    k: LabObservationEntry.model_validate(v) for k, v in raw_active.items()
-                }
+                raw_active = content.get("active_markers") or {}
+                fallback_rec_at = content.get("recorded_at") or self._now_utc().isoformat()
+                result: Dict[str, LabObservationEntry] = {}
+                for k, v in raw_active.items():
+                    obs = self._safe_deserialize_observation(
+                        v,
+                        fallback_obs_id=f"obs_{k}",
+                        fallback_marker_key=k,
+                        fallback_recorded_at=fallback_rec_at,
+                    )
+                    if obs is not None:
+                        result[k] = obs
+                return result
         return {}
 
     def _get_ledger_history_by_version(
@@ -1021,10 +1307,22 @@ class LabRevisionConsiliumService:
             privacy_level=PrivacyLevel.SERVER_ONLY,
         )
         for r in versions:
-            ver = int((r.content or {}).get("ledger_version", r.version))
+            content = r.content or {}
+            ver = int(content.get("ledger_version", r.version))
             if ver == target_version:
-                raw_hist = (r.content or {}).get("observations_history") or []
-                return [LabObservationEntry.model_validate(item) for item in raw_hist]
+                raw_hist = content.get("observations_history") or []
+                fallback_rec_at = content.get("recorded_at") or self._now_utc().isoformat()
+                result: List[LabObservationEntry] = []
+                for idx, item in enumerate(raw_hist):
+                    obs = self._safe_deserialize_observation(
+                        item,
+                        fallback_obs_id=f"obs_hist_{idx}",
+                        fallback_marker_key=(item.get("marker_key") if isinstance(item, dict) else None),
+                        fallback_recorded_at=fallback_rec_at,
+                    )
+                    if obs is not None:
+                        result.append(obs)
+                return result
         return []
 
     def compute_laboratory_diff(

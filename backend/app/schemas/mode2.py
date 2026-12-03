@@ -262,6 +262,7 @@ class Mode2EpisodeSummaryResponse(BaseModel):
     episode_id: str
     cycle_id: str
     session_id: Optional[str] = None
+    emergency_chat_id: Optional[str] = None
     status: str
     started_at_utc: str
     closed_at_utc: Optional[str] = None

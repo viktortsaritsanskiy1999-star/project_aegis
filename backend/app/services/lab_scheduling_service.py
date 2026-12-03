@@ -608,9 +608,17 @@ class LabSchedulingService:
                 meaningful_changes.append(f"Added new marker '{mut.marker_key}' with value {mut.value}")
                 continue
 
-            # Compare value, unit, sample_date, and reference_range
-            mut_num, resolved_unit = self.lab_revision_service._parse_numeric_and_unit(mut.value, mut.unit)
-            effective_unit = resolved_unit or mut.unit
+            # Compare value, unit, sample_date, reference_range, and category_id
+            if "unit" not in mut.model_fields_set:
+                mut_num, resolved_unit = self.lab_revision_service._parse_numeric_and_unit(
+                    mut.value, prior.unit
+                )
+                effective_unit = resolved_unit or prior.unit
+            else:
+                mut_num, resolved_unit = self.lab_revision_service._parse_numeric_and_unit(
+                    mut.value, mut.unit
+                )
+                effective_unit = resolved_unit if mut.unit is not None else None
             is_same_val = are_lab_values_equivalent(
                 prior.value,
                 prior.numeric_value,
@@ -619,16 +627,27 @@ class LabSchedulingService:
                 mut_num,
                 effective_unit,
             )
-            is_same_date = (prior.sample_date or "").strip() == (mut.sample_date or "").strip()
+            if "sample_date" in mut.model_fields_set:
+                is_same_date = (prior.sample_date or "").strip() == (mut.sample_date or "").strip()
+            else:
+                is_same_date = True
 
-            ref_differ = self.lab_revision_service._reference_ranges_differ(
-                prior.reference_range, mut.reference_range
+            if "reference_range" in mut.model_fields_set and mut.reference_range is not None:
+                ref_differ = self.lab_revision_service._reference_ranges_differ(
+                    prior.reference_range, mut.reference_range
+                )
+            else:
+                ref_differ = False
+
+            category_differ = (
+                "category_id" in mut.model_fields_set
+                and mut.category_id is not None
+                and prior.category_id != mut.category_id
             )
 
-            if not is_same_val or not is_same_date or ref_differ:
+            if not is_same_val or not is_same_date or ref_differ or category_differ:
                 meaningful_changes.append(
-                    f"Modified marker '{mut.marker_key}': {prior.value} -> {mut.value} "
-                    f"(unit: {mut.unit}, date: {mut.sample_date})"
+                    f"Modified marker '{mut.marker_key}'"
                 )
 
         if not meaningful_changes:
@@ -643,17 +662,37 @@ class LabSchedulingService:
                 summary="No meaningful changes detected; laboratory ledger remains unchanged.",
             )
 
-        # MEANINGFUL_CHANGE: apply user corrections to ledger
+        # MEANINGFUL_CHANGE: apply user corrections or manual marker additions to ledger
         prepared_mutations: List[LabMarkerMutationItem] = []
         for mut in mutations:
-            mut_dict = mut.model_dump()
+            mut_dict = mut.model_dump(exclude_unset=True)
             mut_dict["is_user_corrected"] = True
             norm_key = normalize_marker_slug(mut.marker_key)
             prior = active_markers.get(norm_key)
             if prior is not None:
-                mut_dict["event_type"] = LabEventType.CORRECTION
-                mut_dict["supersedes_observation_id"] = prior.observation_id
-                mut_dict["correction_reason"] = mut.correction_reason or "Manual user edit"
+                is_distinct_new_dated_study = (
+                    mut.event_type == LabEventType.NEW_STUDY
+                    and mut.sample_date is not None
+                    and prior.sample_date is not None
+                    and mut.sample_date != prior.sample_date
+                )
+                if is_distinct_new_dated_study:
+                    mut_dict["event_type"] = LabEventType.NEW_STUDY
+                    mut_dict["correction_reason"] = (
+                        mut.correction_reason or "New dated study added by patient"
+                    )
+                else:
+                    mut_dict["event_type"] = LabEventType.CORRECTION
+                    mut_dict["supersedes_observation_id"] = prior.observation_id
+                    mut_dict["correction_reason"] = (
+                        mut.correction_reason or "Manual user edit"
+                    )
+            else:
+                mut_dict.setdefault(
+                    "event_type",
+                    LabEventType.INITIAL if ledger_state.ledger_version == 0 else LabEventType.NEW_STUDY,
+                )
+                mut_dict["correction_reason"] = mut.correction_reason or "Manually added by patient"
             prepared_mutations.append(LabMarkerMutationItem.model_validate(mut_dict))
 
         updated_state = self.lab_revision_service.upsert_laboratory_markers(
@@ -797,17 +836,26 @@ class LabSchedulingService:
             norm_key = normalize_marker_slug(marker.marker_key)
             prior = active_markers.get(norm_key)
 
-            # Invariant 5: Protection for user-corrected values
+            # Invariant 5: Date-aware protection for user-corrected values:
+            # Older, same-date, or undated OCR re-uploads cannot overwrite a user correction;
+            # genuine newer real studies (strictly later sample_date) ARE allowed to become active.
             if (
                 prior is not None
                 and getattr(prior, "is_user_corrected", False)
                 and not is_correction
             ):
-                logger.info(
-                    "Skipping OCR overwrite of user-corrected marker '%s' (active value: %s)",
-                    norm_key, prior.value
+                incoming_date = marker.sample_date
+                prior_date = prior.sample_date
+                is_strictly_newer_study = (
+                    incoming_date is not None
+                    and (prior_date is None or str(incoming_date) > str(prior_date))
                 )
-                continue
+                if not is_strictly_newer_study:
+                    logger.info(
+                        "Preserving user-corrected marker '%s' against non-newer OCR re-upload.",
+                        norm_key,
+                    )
+                    continue
 
             if prior is not None and is_correction:
                 event_type = LabEventType.CORRECTION
@@ -836,6 +884,7 @@ class LabSchedulingService:
                     is_recognition_ambiguous=marker.is_recognition_ambiguous,
                     study_id=doc_metadata.order_id,
                     is_user_corrected=False,
+                    category_id=marker.category_id,
                 )
             )
 

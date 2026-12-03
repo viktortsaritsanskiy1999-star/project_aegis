@@ -71,6 +71,7 @@ class AutomationJobType(str, Enum):
     DAILY_PLANNED_QUESTION = "daily_planned_question"
     DAILY_JOURNAL_CLOSURE = "daily_journal_closure"
     WELLNESS_DAILY = "wellness_daily"
+    WELLNESS_USER_FINALIZATION = "wellness_user_finalization"
     WEEKLY_CONSILIUM_A = "weekly_consilium_step_a"
     WEEKLY_CONSILIUM_B = "weekly_consilium_step_b"
     WEEKLY_CONSILIUM_C = "weekly_consilium_step_c"
@@ -139,6 +140,7 @@ class ClinicalAutomationService:
         enable_weekly_plan: bool = False,
         enable_server_daily_questions: bool = False,
         enable_wellness_daily: bool = False,
+        enable_wellness_user_finalization: bool = False,
         enable_automatic_weekly: bool = False,
         enable_lab_revision: bool = False,
     ):
@@ -153,6 +155,7 @@ class ClinicalAutomationService:
         self.enable_weekly_plan = enable_weekly_plan
         self.enable_server_daily_questions = enable_server_daily_questions
         self.enable_wellness_daily = enable_wellness_daily
+        self.enable_wellness_user_finalization = enable_wellness_user_finalization
         self.enable_automatic_weekly = enable_automatic_weekly
         self.enable_lab_revision = enable_lab_revision
 
@@ -243,6 +246,8 @@ class ClinicalAutomationService:
             return f"athena_daily_journal_{clean_cycle}_w1_d1"
         if resolved_type == AutomationJobType.WELLNESS_DAILY:
             return f"wellness_daily_{clean_cycle}_w1_d1"
+        if resolved_type == AutomationJobType.WELLNESS_USER_FINALIZATION:
+            return f"wellness_user_finalization_{clean_cycle}_w1_d1"
         if resolved_type == AutomationJobType.WEEKLY_CONSILIUM_A:
             return f"weekly_consilium_step_a_{clean_cycle}_w1"
         if resolved_type == AutomationJobType.WEEKLY_CONSILIUM_B:
@@ -357,8 +362,14 @@ class ClinicalAutomationService:
                     f"Cannot enqueue daily journal closure for cycle '{clean_cycle}': "
                     "schedule anchor T0 has not been established yet."
                 )
-        elif resolved_type == AutomationJobType.WELLNESS_DAILY:
-            if not self.primary_service.is_primary_consilium_completed(clean_cycle):
+        elif resolved_type in (
+            AutomationJobType.WELLNESS_DAILY,
+            AutomationJobType.WELLNESS_USER_FINALIZATION,
+        ):
+            if not (
+                self.primary_service.is_primary_consilium_completed(clean_cycle)
+                or self.primary_service.is_neo_consilium_activated(clean_cycle)
+            ):
                 raise ConsiliumContextMissingError(
                     f"Cannot enqueue daily wellness processing for cycle '{clean_cycle}': "
                     "manual Primary Consilium has not been completed yet."
@@ -899,7 +910,10 @@ class ClinicalAutomationService:
         effective_patient_id = (patient_id or cycle.patient_id or "").strip()
         if not effective_patient_id:
             return None
-        if not self.primary_service.is_primary_consilium_completed(clean_cycle):
+        if not (
+            self.primary_service.is_primary_consilium_completed(clean_cycle)
+            or self.primary_service.is_neo_consilium_activated(clean_cycle)
+        ):
             return None
         if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
             return None
@@ -909,6 +923,47 @@ class ClinicalAutomationService:
             patient_id=effective_patient_id,
             cycle_id=clean_cycle,
             job_type=AutomationJobType.WELLNESS_DAILY,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+            next_attempt_at_utc=next_attempt_at_utc,
+        )
+
+    def enqueue_wellness_user_finalization(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        calendar_week: int,
+        calendar_day: int,
+        next_attempt_at_utc: Optional[str] = None,
+        max_attempts: int = DEFAULT_JOB_MAX_ATTEMPTS,
+    ) -> Optional[AutomationJobRecord]:
+        """
+        Enqueues completed-day User Wellness Report finalization (`wellness_user_finalization`).
+        Strictly requires active cycle, Primary/NEO completion, and schedule anchor T0.
+        """
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return None
+        cycle = self.cycle_repo.get(clean_cycle)
+        if cycle is None or cycle.status != "active":
+            return None
+        effective_patient_id = (patient_id or cycle.patient_id or "").strip()
+        if not effective_patient_id:
+            return None
+        if not (
+            self.primary_service.is_primary_consilium_completed(clean_cycle)
+            or self.primary_service.is_neo_consilium_activated(clean_cycle)
+        ):
+            return None
+        if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
+            return None
+
+        idempotency_key = f"wellness_user_finalization_{clean_cycle}_w{calendar_week}_d{calendar_day}"
+        return self.enqueue_or_get_job(
+            patient_id=effective_patient_id,
+            cycle_id=clean_cycle,
+            job_type=AutomationJobType.WELLNESS_USER_FINALIZATION,
             idempotency_key=idempotency_key,
             max_attempts=max_attempts,
             next_attempt_at_utc=next_attempt_at_utc,
@@ -1771,6 +1826,23 @@ class ClinicalAutomationService:
                             )
                             if w_job is not None:
                                 discovered.append(w_job)
+
+            # Discover completed-day User Wellness Report finalizations ONLY when explicitly enabled
+            if self.enable_wellness_user_finalization:
+                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
+                if anchor_dt is not None:
+                    completed_user_days = self.wellness_service.get_completed_pending_user_wellness_windows(
+                        cycle.cycle_id, as_of=self._now_utc()
+                    )
+                    for w, d in completed_user_days:
+                        uf_job = self.enqueue_wellness_user_finalization(
+                            cycle_id=cycle.cycle_id,
+                            patient_id=cycle.patient_id,
+                            calendar_week=w,
+                            calendar_day=d,
+                        )
+                        if uf_job is not None:
+                            discovered.append(uf_job)
 
             # Stage 8A.2: Discover unfinished Referral Document Generation (Flash -> Pro) for active cycles
             if self.weekly_service.needs_referral_document_generation(cycle.cycle_id):
@@ -2645,7 +2717,10 @@ class ClinicalAutomationService:
                 "cycle_status": cycle.status,
             }
 
-        if not self.primary_service.is_primary_consilium_completed(job.cycle_id):
+        if not (
+            self.primary_service.is_primary_consilium_completed(job.cycle_id)
+            or self.primary_service.is_neo_consilium_activated(job.cycle_id)
+        ):
             raise ConsiliumContextMissingError(
                 f"Cannot execute daily wellness processing for cycle '{job.cycle_id}': "
                 "manual Primary Consilium is not completed."
@@ -2699,6 +2774,80 @@ class ClinicalAutomationService:
             "calendar_week": cal_week,
             "calendar_day": cal_day,
             "has_interpretation": report.interpretation is not None,
+        }
+
+    async def _execute_wellness_user_finalization(
+        self, job: AutomationJobRecord
+    ) -> Dict[str, Any]:
+        """
+        Executes completed-day User Wellness Report finalization (`wellness_user_finalization`).
+        Strictly refuses to finalize incomplete days; idempotent across repeated worker ticks.
+        """
+        cycle = self.cycle_repo.get(job.cycle_id)
+        if cycle is None or cycle.patient_id != job.patient_id:
+            raise ConsiliumCycleNotFoundError(
+                f"Active cycle '{job.cycle_id}' not found for patient '{job.patient_id}'."
+            )
+        if cycle.status != "active":
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+                "cycle_status": cycle.status,
+            }
+        if not (
+            self.primary_service.is_primary_consilium_completed(job.cycle_id)
+            or self.primary_service.is_neo_consilium_activated(job.cycle_id)
+        ):
+            raise ConsiliumContextMissingError(
+                f"Cannot execute user wellness finalization for cycle '{job.cycle_id}': "
+                "manual Primary Consilium is not completed."
+            )
+        if self.weekly_service.find_schedule_anchor_timestamp(job.cycle_id) is None:
+            raise ConsiliumContextMissingError(
+                f"Cannot execute user wellness finalization for cycle '{job.cycle_id}': "
+                "schedule anchor T0 has not been established yet."
+            )
+
+        m = re.search(r'_w(\d+)_d(\d+)$', job.idempotency_key)
+        if not m:
+            raise ValueError(
+                f"Invalid wellness user finalization idempotency key format '{job.idempotency_key}'."
+            )
+        cal_week = int(m.group(1))
+        cal_day = int(m.group(2))
+
+        from app.schemas.wellness import WellnessDayStatus
+
+        try:
+            user_rep, is_new, day_status = await self.wellness_service.finalize_user_wellness_for_day(
+                cycle_id=job.cycle_id,
+                calendar_week=cal_week,
+                calendar_day=cal_day,
+                as_of=self._now_utc(),
+            )
+        except ConsiliumCycleInactiveError:
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+            }
+
+        if day_status == WellnessDayStatus.FAILED_RETRYABLE:
+            raise GeminiGatewayError(
+                f"User wellness finalization for cycle '{job.cycle_id}' w{cal_week} d{cal_day} "
+                "failed with retryable error; scheduling automatic retry."
+            )
+        if day_status == WellnessDayStatus.PENDING:
+            raise GeminiGatewayError(
+                f"User wellness finalization for cycle '{job.cycle_id}' w{cal_week} d{cal_day} "
+                "is not yet ready (24-hour observation window still pending); deferring retry."
+            )
+
+        return {
+            "reused_existing": not is_new,
+            "calendar_week": cal_week,
+            "calendar_day": cal_day,
+            "day_status": day_status.value,
+            "has_user_report": user_rep is not None,
         }
 
     async def _execute_weekly_consilium_a(
@@ -2787,30 +2936,45 @@ class ClinicalAutomationService:
                         calendar_day=day_num,
                         as_of=now_dt,
                     )
-                j_key = f"daily_journal_{job.cycle_id}_w{week_num}_d{day_num}"
-                j_job = self.get_job(
+                j_key = f"athena_daily_journal_{job.cycle_id}_w{week_num}_d{day_num}"
+                j_id, _ = self.compute_job_identifiers(
                     job.cycle_id,
                     AutomationJobType.DAILY_JOURNAL_CLOSURE,
                     j_key,
                 )
-                if j_job is not None and j_job.status in (
-                    AutomationJobStatus.PENDING,
-                    AutomationJobStatus.RETRYABLE_FAILURE,
-                ):
-                    now_iso = self._now_utc().isoformat()
-                    j_job.status = AutomationJobStatus.COMPLETED
-                    j_job.completed_at_utc = now_iso
-                    j_job.updated_at_utc = now_iso
-                    j_job.lease_owner = None
-                    j_job.lease_expires_at_utc = None
-                    j_job.result_metadata = {
-                        "journal_id": f"journal_{job.cycle_id}_w{week_num}_d{day_num}",
-                        "calendar_week": week_num,
-                        "calendar_day": day_num,
-                        "reused_existing": True,
-                        "closed_during_weekly_consilium_a": True,
-                    }
-                    self.db.commit()
+                j_row = (
+                    self.db.query(ModelReport)
+                    .filter(ModelReport.report_id == j_id)
+                    .populate_existing()
+                    .first()
+                )
+                if j_row is not None:
+                    j_content = dict(j_row.content or {})
+                    if j_content.get("status") in (
+                        AutomationJobStatus.PENDING.value,
+                        AutomationJobStatus.RETRYABLE_FAILURE.value,
+                    ):
+                        now_iso = self._now_utc().isoformat()
+                        j_content["status"] = AutomationJobStatus.COMPLETED.value
+                        j_content["updated_at_utc"] = now_iso
+                        j_content["lease_owner_id"] = None
+                        j_content["lease_expires_at_utc"] = None
+                        j_content["result_metadata"] = {
+                            "journal_id": f"journal_{job.cycle_id}_w{week_num}_d{day_num}",
+                            "calendar_week": week_num,
+                            "calendar_day": day_num,
+                            "reused_existing": True,
+                            "closed_during_weekly_consilium_a": True,
+                        }
+                        new_ver = int(j_row.version or 1) + 1
+                        j_row.content = j_content
+                        j_row.version = new_ver
+                        self.db.execute(
+                            update(ModelReport)
+                            .where(ModelReport.report_id == j_row.report_id)
+                            .values(content=j_content, version=new_ver)
+                        )
+                        self.db.commit()
 
         sprint_id = f"sprint_{job.cycle_id}_w{week_num}"
         core_idem = f"weekly_consilium_core_{job.cycle_id}_w{week_num}"
@@ -3254,6 +3418,12 @@ class ClinicalAutomationService:
                     lease_owner_id,
                     lambda: self._execute_wellness_daily(claimed),
                 )
+            elif claimed.job_type == AutomationJobType.WELLNESS_USER_FINALIZATION:
+                result_meta = await self._execute_with_job_lease_renewal(
+                    claimed.job_id,
+                    lease_owner_id,
+                    lambda: self._execute_wellness_user_finalization(claimed),
+                )
             elif claimed.job_type == AutomationJobType.WEEKLY_CONSILIUM_A:
                 result_meta = await self._execute_with_job_lease_renewal(
                     claimed.job_id,
@@ -3391,6 +3561,7 @@ class ClinicalAutomationWorker:
         enable_weekly_plan: bool = False,
         enable_server_daily_questions: bool = False,
         enable_wellness_daily: bool = False,
+        enable_wellness_user_finalization: bool = False,
         enable_automatic_weekly: bool = False,
         enable_lab_revision: bool = False,
     ):
@@ -3406,6 +3577,7 @@ class ClinicalAutomationWorker:
         self.enable_weekly_plan = enable_weekly_plan
         self.enable_server_daily_questions = enable_server_daily_questions
         self.enable_wellness_daily = enable_wellness_daily
+        self.enable_wellness_user_finalization = enable_wellness_user_finalization
         self.enable_automatic_weekly = enable_automatic_weekly
         self.enable_lab_revision = enable_lab_revision
 
@@ -3453,6 +3625,7 @@ class ClinicalAutomationWorker:
                     enable_weekly_plan=self.enable_weekly_plan,
                     enable_server_daily_questions=self.enable_server_daily_questions,
                     enable_wellness_daily=self.enable_wellness_daily,
+                    enable_wellness_user_finalization=self.enable_wellness_user_finalization,
                     enable_automatic_weekly=self.enable_automatic_weekly,
                     enable_lab_revision=self.enable_lab_revision,
                 )

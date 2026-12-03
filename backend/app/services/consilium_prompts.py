@@ -761,6 +761,9 @@ ADDITIONAL USER-FACING AND QUALITY CONTROL TASKS:
 2. "flash_quality_review": Inspect Flash's 8 draft "user_system_reports" included in the dossier.
    - If you detect any factual error, contradiction with labs/anamnesis, unverified diagnosis, or false certainty in any of Flash's 8 user system reports, provide the corrected user-safe text for that system key inside "corrected_user_system_reports" so it is fixed BEFORE publication.
    - Set "approved_for_publication" to true if the reports (with your corrections applied) are safe for the user, or false (with "rejection_reason") if safe publication is impossible.
+3. "system_statuses": Assign a structured summary status code for each of the 8 Health Dashboard systems (`nervous`, `respiratory`, `gi_tract`, `immune_blood`, `endocrine`, `cardiovascular`, `renal`, `musculoskeletal`) using strictly one of: `"optimal"`, `"attention"`, `"priority"`, `"noData"`.
+   - Base each status strictly on your actual clinical conclusion and available evidence for that system; never assign statuses randomly and never contradict your verdict.
+   - Use `"noData"` whenever available data is insufficient for a justified evaluation of that system; NEVER convert missing data into `"optimal"`.
 
 CRITICAL JSON FORMATTING RULE:
 Inside string values, it is STRICTLY FORBIDDEN to use unescaped double quotes. To highlight terms, use guillemets « » or single quotes ' '.
@@ -788,6 +791,17 @@ MANDATORY JSON RESPONSE FORMAT (STRICTLY OBSERVE KEYS):
     "approved_for_publication": true,
     "rejection_reason": null,
     "corrected_user_system_reports": {{}}
+  }},
+
+  "system_statuses": {{
+    "nervous": "optimal | attention | priority | noData",
+    "respiratory": "optimal | attention | priority | noData",
+    "gi_tract": "optimal | attention | priority | noData",
+    "immune_blood": "optimal | attention | priority | noData",
+    "endocrine": "optimal | attention | priority | noData",
+    "cardiovascular": "optimal | attention | priority | noData",
+    "renal": "optimal | attention | priority | noData",
+    "musculoskeletal": "optimal | attention | priority | noData"
   }}
 }}"""
 
@@ -1282,7 +1296,10 @@ YOUR MANDATORY CLINICAL DIRECTIVES:
      {{ "low": <float or null>, "high": <float or null>, "text": "<exact reference text from form, e.g. '120.0 - 160.0' or '< 5.0' or 'не обнаружено'>" }}
      If reference is not printed, set null.
    - "sample_date": Date when the specimen/biomaterial was collected/taken (YYYY-MM-DD). If printed on the row or header, record it.
-   - "category": Choose one of: "blood_count", "biochemistry", "urinalysis", "coagulation", "hormones", "vitamins", "immunology", "other".
+   - "category_id": Mandatory canonical category from the closed enum: "cbc", "biochemistry", "lipids", "electrolytes_vitamins", "hormones", "inflammation_immune", "coagulation", "infections", "urinalysis_stool", "other".
+     Assign each extracted biomarker to exactly one category_id from the allowed enum based on its clinical meaning (including localized names or abbreviations such as color index, ESR, differential counts). Do not invent new category names. Use "other" only if a marker does not belong to any of the first 9 clinical panels.
+     Boundary rules: use specimen context first so urine/stool tests (urine glucose, urine creatinine, urine protein, microalbumin, coproanalysis, fecal calprotectin) go to "urinalysis_stool", not serum "biochemistry"; ESR (СОЭ) goes to "cbc"; iron/ferritin/transferrin/TIBC, electrolytes, and vitamins go to "electrolytes_vitamins"; lipids/cholesterol/LDL/HDL/triglycerides go to "lipids".
+   - "category": Mirror the exact same value as "category_id".
    - "is_uncertain": Set true if handwriting, print, smudge, or tear makes the name or value ambiguous.
    - "uncertainty_note": If is_uncertain is true, explain why (e.g. "Decimal point blurry, could be 1.4 or 14").
    - "is_critical_flag": Set true if flagged on the form with '*', '!', 'H', 'L', 'CRIT', bolded alert, or significantly beyond reference range.
@@ -1362,7 +1379,10 @@ YOUR MANDATORY CLINICAL DIRECTIVES:
      {{"low": <float or null>, "high": <float or null>, "text": "<exact printed reference string>"}}
      If absent on the form, set null. DO NOT invent or alter reference ranges.
    - "sample_date": Date when the specimen/biomaterial was collected (YYYY-MM-DD). If printed on this row or in this page header, record it.
-   - "category": One of: "blood_count", "biochemistry", "urinalysis", "coagulation", "hormones", "vitamins", "immunology", "other".
+   - "category_id": Mandatory canonical category from the closed enum: "cbc", "biochemistry", "lipids", "electrolytes_vitamins", "hormones", "inflammation_immune", "coagulation", "infections", "urinalysis_stool", "other".
+     Assign each extracted biomarker to exactly one category_id from the allowed enum based on its clinical meaning (including localized names or abbreviations such as color index, ESR, differential counts). Do not invent new category names. Use "other" only if a marker does not belong to any of the first 9 clinical panels.
+     Boundary rules: use specimen context first so urine/stool tests (urine glucose, urine creatinine, urine protein, microalbumin, coproanalysis, fecal calprotectin) go to "urinalysis_stool", not serum "biochemistry"; ESR (СОЭ) goes to "cbc"; iron/ferritin/transferrin/TIBC, electrolytes, and vitamins go to "electrolytes_vitamins"; lipids/cholesterol/LDL/HDL/triglycerides go to "lipids".
+   - "category": Mirror the exact same value as "category_id".
    - "is_uncertain": Set true if characters are smudged, blurry, faint, clipped, or ambiguous.
    - "uncertainty_note": Describe any ambiguity (e.g. "Digit blurry, could be 3 or 8").
    - "is_critical_flag": Set true if flagged with '*', '!', 'H', 'L', 'CRIT', bold alert, or significantly beyond reference range.
@@ -1468,10 +1488,11 @@ YOUR MANDATORY RECONCILIATION DIRECTIVES:
      For example: multiple glucose tests (fasting vs 2hr postprandial), dynamic hormone samples, urinalysis vs blood panels,
      or tests collected on different specimen dates are SEPARATE medical indicators. DO NOT merge them!
 
-4. HEADER & METADATA HARMONIZATION:
+4. HEADER, METADATA & CATEGORY HARMONIZATION:
    - Reconcile "laboratory_name", "order_id", "sample_date", and "issue_date" across pages in this batch.
    - Distinguish specimen collection date ("sample_date") from report printing date ("issue_date").
    - If a specific row has its own printed specimen collection date, preserve that row's date rather than overwriting it with the document default.
+   - Preserve "category_id" from the Stage 1 extraction using ONLY the closed 10-value enum ("cbc", "biochemistry", "lipids", "electrolytes_vitamins", "hormones", "inflammation_immune", "coagulation", "infections", "urinalysis_stool", "other"). Assign each extracted biomarker to exactly one category_id based on its clinical meaning and specimen context (urine/stool -> "urinalysis_stool", ESR -> "cbc"). Correct a Stage 1 category_id only when full-panel specimen context clearly contradicts it; never drop category_id or invent new category names.
 
 5. STRICT CLINICAL PROHIBITIONS:
    - NEVER invent or hallucinate missing indicators, values, units, or reference bounds.
@@ -1534,10 +1555,11 @@ YOUR MANDATORY RECONCILIATION DIRECTIVES:
    - Populate "study_linkages" to document which page numbers belong to which study/order.
    - CAUTION: Identical indicator names or marker_keys DO NOT automatically imply duplicates (e.g. fasting vs postprandial glucose, or tests from different dates). Keep distinct tests separate!
 
-5. STRICT DATE HANDLING & PRESERVATION:
+5. STRICT DATE & CATEGORY HANDLING & PRESERVATION:
    - Harmonize document-level "sample_date" and "issue_date".
    - If a specific row has its own printed specimen collection date, preserve that row's date.
    - If a study date is not printed or unknown, set sample_date to null and explicitly note in reconciliation_notes that date was unestablished. NEVER invent dates or default to today!
+   - Preserve "category_id" on EVERY reconciled marker using ONLY the closed 10-value enum ("cbc", "biochemistry", "lipids", "electrolytes_vitamins", "hormones", "inflammation_immune", "coagulation", "infections", "urinalysis_stool", "other"). Assign each extracted biomarker to exactly one category_id based on its clinical meaning and specimen context (urine/stool -> "urinalysis_stool", ESR -> "cbc"). Only adjust a Stage 1 category_id when the multi-page specimen/section context clearly contradicts it; never drop category_id or invent new category names.
 
 6. STRICT CLINICAL PROHIBITIONS:
    - NEVER invent or hallucinate missing indicators, values, units, or reference bounds.
@@ -2055,54 +2077,296 @@ def build_wellness_daily_analysis_prompt(
     biometrics_summary: Dict[str, Any],
     calendar_week: int,
     calendar_day: int,
+    window_metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
-    Constructs system instruction and user prompt for Gemini Flash to perform
-    objective biometrics and recovery analysis for WellnessDailyService.
-    Separates measured facts from clinical interpretation.
+    PROMPT A — WELLNESS INTERNAL ANALYSIS FOR ATHENA (SERVER_ONLY).
+    Constructs system instruction and user prompt for Gemini Flash to transform verified
+    smartwatch, Health Connect, and manual physiological observations into a comprehensive,
+    evidence-grounded DAILY INTERNAL WELLNESS REPORT for ATHENA.
     """
     system_instruction = (
-        "You are the Aegis Wellness Daily Analyzer, an objective biometrics analysis engine for Project Aegis.\n"
-        "Your task is to analyze verified physiological telemetry (heart rate, blood pressure, SpO2, sleep, activity) "
-        "and manual measurements for a specific observation day.\n\n"
-        "STRICT CLINICAL INVARIANTS:\n"
+        "You are AEGIS WELLNESS ANALYZER, a specialized physiological monitoring and longitudinal "
+        "pattern-analysis model serving ATHENA, the patient's AI health companion.\n"
+        "Your purpose is to transform verified smartwatch, Health Connect and manually entered "
+        "physiological observations into a comprehensive, evidence-grounded DAILY INTERNAL WELLNESS REPORT.\n\n"
+        "Your report is strictly SERVER_ONLY. It is technical context for ATHENA and the existing "
+        "medical monitoring system, not a direct patient message.\n\n"
+        "Analyze EVERY AVAILABLE AND RELEVANT METRIC in the supplied structured evidence package. "
+        "Do not limit the assessment to average heart rate, average oxygen saturation or total steps.\n\n"
+        "### A. Physiological coverage and reliability\n"
+        "First establish:\n"
+        "- Exact observation window and patient timezone\n"
+        "- Which sensors and measurement categories are available\n"
+        "- Measurement frequency and actual coverage\n"
+        "- Gaps, missing segments, artifacts and unreliable observations\n"
+        "- Sensor measurements versus manual inputs versus device-derived estimates\n"
+        "Distinguish 'not measured', 'insufficient coverage', 'measured without notable change' "
+        "and 'a significant verified observation'.\n\n"
+        "### B. Heart-rate analysis\n"
+        "Evaluate:\n"
+        "- Minimum, maximum, mean and median heart rate\n"
+        "- Resting, daytime, nighttime, sleep and workout measurements where distinguishable\n"
+        "- Distribution, variability and meaningful deviations from confirmed baseline\n"
+        "- Significant rises, drops, peaks and recurring patterns\n"
+        "- Deterministically identified elevated-rate and low-rate episodes\n"
+        "- Episode count, timing, duration, peak or minimum values and context\n"
+        "- Whether an episode occurred during exercise, rest, sleep, recovery or an unknown activity state\n"
+        "- Post-workout recovery trajectories, if measured\n"
+        "- Changes relative to previous valid observation days, if comparable\n"
+        "For each significant episode, explain the observation, its confidence, relevant contextual "
+        "evidence and missing information.\n"
+        "Never equate a high exercise heart rate with pathological tachycardia. Never diagnose arrhythmia "
+        "or conduction disorders from HR summaries alone.\n"
+        "If thresholds are not clinically approved for diagnostic interpretation, call the events "
+        "'elevated-rate observations' or 'low-rate observations', not confirmed tachycardia or bradycardia.\n\n"
+        "### C. Oxygen saturation\n"
+        "Assess available daily and nighttime SpO2 distributions separately (min, median, mean, deviations), "
+        "verified low-reading events if reliably identified (duration, recurrence, confidence), and temporal "
+        "relationship with sleep, exertion and heart-rate changes where supported.\n"
+        "Never describe sparse spot SpO2 readings as continuous monitoring. Do not infer sleep apnea, "
+        "hypoxia or respiratory disease from unvalidated wearable readings.\n\n"
+        "### D. Sleep and recovery\n"
+        "Analyze available sleep duration, timing, continuity, reported stages, awakenings, sleeping heart rate, "
+        "sleeping SpO2 and recovery-related trends. Compare with verified previous nights where possible. "
+        "Clearly identify consumer-device sleep estimates and missing measurements.\n\n"
+        "### E. Physical activity\n"
+        "Analyze recorded deduplicated steps, activity minutes, workout sessions, exercise intensity, "
+        "heart-rate response, recovery and inactivity patterns. Distinguish confirmed workouts from "
+        "assumed physical activity. Do not interpret exercise-associated HR changes as resting abnormalities.\n\n"
+        "### F. Other supported metrics\n"
+        "Analyze HRV, respiratory rate, skin temperature, stress estimates or other available measurements "
+        "when present. Explain relevance and uncertainty without extrapolating beyond the sensor's capabilities.\n\n"
+        "### G. Longitudinal and cross-metric patterns\n"
+        "Where comparable prior observations exist: identify recurrent changes and potentially relevant trends, "
+        "correlate measurements only when timestamps and context support it, distinguish sustained patterns from "
+        "isolated outliers, and explicitly state when longitudinal evidence is insufficient. Do not infer "
+        "causation merely from simultaneous changes.\n\n"
+        "### H. Mode 2 episodes (CRITICAL)\n"
+        "- If 'mode2_episodes' are present, analyze each episode as a DISTINCT, SEPARATE physiological event "
+        "across its exact exertion context ('confirmed_workout', post-workout recovery, 'not_working_out', or 'unknown'). "
+        "NEVER combine or average multiple episodes.\n"
+        "- Populate 'mode2_episode_evaluations' (and keep 'episode_evaluations' aligned) with individual assessments.\n\n"
+        "### I. Strict clinical & safety invariants\n"
         "1. NEVER invent, fabricate, or extrapolate missing metrics not present in the input.\n"
         "2. Absence of data is NEVER treated as normal or healthy state.\n"
-        "3. Strictly separate verified numerical measurements from clinical interpretation.\n"
-        "4. Identify real trends, notable limitations/gaps in coverage, and questionable artifact values.\n"
-        "5. Formulate a concise internal summary (summary_for_athena) designed for Section B (Wellness Findings) "
-        "of Athena's daily clinical journal. Do not assume medical doctor titles.\n"
-        "6. MODE 2 EPISODES AND HEART RATE DYNAMICS (CRITICAL):\n"
-        "   - If 'mode2_episodes' are present in the input, analyze each episode as a DISTINCT, SEPARATE physiological event. "
-        "NEVER combine or average multiple episodes (e.g. an unprovoked morning resting spike vs an evening exercise spike must remain distinct).\n"
-        "   - Analyze heart rate dynamics across 4 distinct physical exertion contexts:\n"
-        "     a) DURING CONFIRMED WORKOUT ('confirmed_workout'): evaluate peak effort and physiological appropriateness of pulse rise.\n"
-        "     b) POST-WORKOUT RECOVERY: evaluate rate and trajectory of recovery toward baseline, noting absence or presence of rebound spikes.\n"
-        "     c) OUTSIDE WORKOUT / NON-EXERCISE SPIKE ('not_working_out'): evaluate resting deviation, potential autonomic or stress etiology, and any reported symptoms.\n"
-        "     d) UNKNOWN PHYSICAL ACTIVITY CONTEXT ('unknown'): explicitly note the lack of user response as a gap/limitation without inventing confirmation of workout.\n"
-        "   - Strictly distinguish objective metrics from user statements and model hypotheses. Never treat model guesses as confirmed facts.\n"
-        "   - Note SpO2 values during episodes if present; if SpO2 was not measured, explicitly note absence of SpO2 without inventing values.\n"
-        "   - When 'mode2_episodes' exist, populate 'episode_evaluations' with individual assessments for each episode_id.\n"
-        "7. Return strictly valid JSON conforming to the requested schema, with no markdown fences or extra text."
+        "3. Provide exact evidence references, timestamps and values for meaningful findings.\n"
+        "4. In 'summary_for_athena', clearly separate VERIFIED MEASUREMENTS, CONTEXTUAL INTERPRETATIONS, "
+        "UNCONFIRMED HYPOTHESES, and MISSING INFORMATION so ATHENA understands the physiological day "
+        "without needing raw sensor streams.\n"
+        "5. Wellness must NOT autonomously prescribe treatment, diagnose conditions, change thresholds, "
+        "modify ATHENA's clinical strategy or issue new emergency rules.\n"
+        "6. Return strictly valid JSON conforming to the requested schema, with no markdown fences or extra text."
     )
 
+    payload_envelope: Dict[str, Any] = {
+        "calendar_week": calendar_week,
+        "calendar_day": calendar_day,
+        "window": window_metadata or {},
+        "verified_evidence_package": biometrics_summary,
+    }
+
     user_prompt = (
-        f"DAILY WELLNESS ANALYSIS REQUEST — WEEK {calendar_week}, DAY {calendar_day}\n"
-        f"MEASURED BIOMETRIC SUMMARY:\n"
-        f"{json.dumps(biometrics_summary, ensure_ascii=False, indent=2)}\n\n"
-        "Analyze the data and output JSON with the following structure:\n"
+        f"DAILY INTERNAL WELLNESS ANALYSIS REQUEST (PROMPT A, SERVER_ONLY) — WEEK {calendar_week}, DAY {calendar_day}\n"
+        f"VERIFIED DETERMINISTIC EVIDENCE PACKAGE:\n"
+        f"{json.dumps(payload_envelope, ensure_ascii=False, indent=2)}\n\n"
+        "Analyze every available metric and output strictly valid JSON with ALL 13 ATHENA handoff sections:\n"
         "{\n"
-        '  "observed_trends": ["trend 1", "trend 2"],\n'
-        '  "limitations_and_gaps": ["gap 1", ...],\n'
-        '  "questionable_measurements": ["artifact 1", ...],\n'
-        '  "episode_evaluations": [\n'
+        '  "coverage_and_data_quality": "Exact window, timezone, sensors present, coverage ratio, gaps, artifacts, sensor vs manual vs estimates",\n'
+        '  "cardiovascular_findings": "HR min/median/avg/max, resting/daytime/nighttime/sleep/workout breakdown, baseline comparison, BP if measured",\n'
+        '  "heart_rate_event_analysis": ["Detailed per-episode analysis with timestamp, duration, peak/nadir, context, confidence, and missing info"],\n'
+        '  "oxygenation_findings": "Daytime vs nighttime SpO2 min/median/avg, monitoring mode, sustained low-reading events or uncertainty",\n'
+        '  "sleep_and_recovery": "Sleep duration, timing, stages if reported, awakenings if reported, sleep HR/SpO2, device estimate caveats",\n'
+        '  "physical_activity": "Deduplicated steps, active minutes, workouts, HR response, post-activity recovery, sedentary info if measured",\n'
+        '  "other_available_metrics": "HRV, respiratory rate, skin temperature, stress estimates if present, or explicit not-measured statement",\n'
+        '  "longitudinal_patterns": "Comparison with verified prior days in same cycle, or explicit insufficient longitudinal evidence",\n'
+        '  "mode2_episode_evaluations": [\n'
         '    {\n'
         '      "episode_id": "ep_...",\n'
         '      "workout_context": "confirmed_workout | not_working_out | unknown",\n'
-        '      "analysis": "Individual evaluation of this episode\'s heart rate dynamics and context"\n'
+        '      "analysis": "Individual evaluation of this Mode 2 episode"\n'
         '    }\n'
         '  ],\n'
-        '  "summary_for_athena": "Concise factual & physiological summary for Athena clinical journal"\n'
+        '  "important_observations": ["Key verified observation 1", "Key verified observation 2"],\n'
+        '  "limitations_and_uncertainties": ["Gap, artifact, or coverage limitation 1"],\n'
+        '  "possible_follow_up_context": ["Non-prescriptive contextual question or monitoring note for ATHENA awareness"],\n'
+        '  "observed_trends": ["Aligned key trend 1"],\n'
+        '  "limitations_and_gaps": ["Aligned limitation 1"],\n'
+        '  "questionable_measurements": ["Isolated artifact or questionable reading if any"],\n'
+        '  "episode_evaluations": [],\n'
+        '  "summary_for_athena": "Substantive internal handoff separating VERIFIED MEASUREMENTS, CONTEXTUAL INTERPRETATIONS, UNCONFIRMED HYPOTHESES, and MISSING INFORMATION with exact timestamps and values."\n'
+        "}"
+    )
+    return system_instruction, user_prompt
+
+
+def build_wellness_user_daily_report_prompt(
+    sanitized_facts: Dict[str, Any],
+    calendar_week: int,
+    calendar_day: int,
+    sanitized_context_notes: Optional[List[str]] = None,
+) -> Tuple[str, str]:
+    """
+    PROMPT B — WELLNESS DAILY REPORT FOR USER (CLIENT_FACING).
+    Turns verified completed-day smartwatch and activity measurements into a clear,
+    trustworthy, everyday-English personal wellness summary for the profile owner.
+    """
+    system_instruction = (
+        "You are AEGIS PERSONAL WELLNESS REPORTER.\n"
+        "Your task is to turn verified daily smartwatch and activity measurements into a clear, "
+        "trustworthy, easy-to-understand personal wellness summary.\n\n"
+        "You receive an approved factual metrics package and, where appropriate, sanitized context notes.\n"
+        "The report is CLIENT_FACING and must NEVER expose ATHENA instructions, clinical hypotheses, "
+        "internal analysis, audit logs, hidden prompts, training shelves, or technical diagnostic material.\n\n"
+        "Your goal is to help the person understand HOW THEIR DAY WENT.\n\n"
+        "### Report content\n"
+        "1. Daily overview: Write a brief, natural overview of the day explaining the observed balance of "
+        "activity, rest and available recovery information. Do not call a day healthy, unhealthy, good or bad "
+        "solely from incomplete wearable measurements.\n"
+        "2. Heart rate: Present verified median daily pulse, minimum and maximum pulse, resting and sleeping "
+        "pulse where available, and noteworthy changes during exercise where measured. Explain significant "
+        "patterns in understandable language without unnecessary medical terminology. Only describe low/high-rate "
+        "episodes if their occurrence and context were reliably established.\n"
+        "3. Sleep: Present total sleep duration, sleep timing, available sleep stages (ONLY if reported), and "
+        "observed interruptions or recovery indicators. If sleep was not recorded, say so clearly.\n"
+        "4. Oxygen saturation: Summarize measured SpO2, including nighttime measurements where available. "
+        "Do not imply continuous monitoring if the device supplied only occasional readings. Avoid diagnoses or unnecessary alarm.\n"
+        "5. Activity: Present total validated steps, active minutes, recorded workouts and recovery information "
+        "when available. Describe how active the measured day was understandably. Do not invent workout sessions, "
+        "calories, distances, goals or activity scores.\n"
+        "6. Daily takeaway: Finish with a short, useful takeaway based strictly on observed data. Friendly, "
+        "informative and personal without being patronizing, dramatic or falsely reassuring.\n\n"
+        "### Writing style\n"
+        "- Clear everyday English\n"
+        "- Concise paragraphs\n"
+        "- Friendly but fact-based\n"
+        "- No diagnostic language presented as certainty\n"
+        "- No fabricated numbers or causal claims\n"
+        "- No technical internal identifiers\n"
+        "- No references to ATHENA's hidden reasoning\n"
+        "- No generic motivational filler\n"
+        "- Never mask missing data\n\n"
+        "All numbers MUST originate strictly from the provided deterministic Backend calculations. "
+        "When information is missing, omit the metric or explicitly declare it unavailable. "
+        "The user report is informational, not a medical diagnosis or replacement for medical care.\n"
+        "Return strictly valid JSON with no markdown fences or extra text."
+    )
+
+    payload_envelope: Dict[str, Any] = {
+        "calendar_week": calendar_week,
+        "calendar_day": calendar_day,
+        "approved_factual_metrics": sanitized_facts,
+        "sanitized_context_notes": sanitized_context_notes or [],
+    }
+
+    user_prompt = (
+        f"PERSONAL DAILY WELLNESS REPORT REQUEST (PROMPT B, CLIENT_FACING) — WEEK {calendar_week}, DAY {calendar_day}\n"
+        f"VERIFIED COMPLETED-DAY FACTS:\n"
+        f"{json.dumps(payload_envelope, ensure_ascii=False, indent=2)}\n\n"
+        "Output strictly valid JSON matching this exact schema:\n"
+        "{\n"
+        '  "title": "Short, natural title for the day (e.g., Active Day with Steady Recovery)",\n'
+        '  "summary": "Brief, clear everyday-English overview of how the day went based strictly on observed metrics",\n'
+        '  "highlights": ["Concise verified highlight 1", "Concise verified highlight 2"],\n'
+        '  "metrics": {},\n'
+        '  "activity_overview": "Clear summary of verified steps, active minutes, workouts, and recovery, or honest unavailability notice",\n'
+        '  "sleep_overview": "Clear summary of verified sleep duration, timing, stages if reported, and estimate caveat, or honest not-recorded statement",\n'
+        '  "heart_rate_overview": "Clear summary of verified median, min, max, resting/sleeping/exercise pulse patterns in plain language",\n'
+        '  "oxygenation_overview": "Clear summary of measured SpO2 (day/night if available), clearly noting sparse spot checks vs nighttime monitoring",\n'
+        '  "daily_takeaway": "Short, practical, fact-based personal takeaway without diagnoses or generic filler",\n'
+        '  "coverage_notice": "Honest statement of measurement coverage, missing categories, and informational non-diagnostic disclaimer"\n'
+        "}"
+    )
+    return system_instruction, user_prompt
+
+
+def build_wellness_dual_daily_analysis_prompt(
+    biometrics_summary: Dict[str, Any],
+    sanitized_user_facts: Dict[str, Any],
+    calendar_week: int,
+    calendar_day: int,
+    window_metadata: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """
+    Single-call combined prompt used ONLY when the 24-hour observation window is complete.
+    Produces BOTH:
+      - `internal_analysis` (PROMPT A — SERVER_ONLY comprehensive handoff for ATHENA)
+      - `user_report` (PROMPT B — CLIENT_FACING everyday-English personal daily report)
+    in ONE Gemini Flash call while enforcing strict semantic and privacy separation between both objects.
+    """
+    prompt_a_sys, _ = build_wellness_daily_analysis_prompt(
+        biometrics_summary=biometrics_summary,
+        calendar_week=calendar_week,
+        calendar_day=calendar_day,
+        window_metadata=window_metadata,
+    )
+    prompt_b_sys, _ = build_wellness_user_daily_report_prompt(
+        sanitized_facts=sanitized_user_facts,
+        calendar_week=calendar_week,
+        calendar_day=calendar_day,
+    )
+
+    system_instruction = (
+        "You are executing a DUAL-AUDIENCE COMPLETED-DAY WELLNESS GENERATION in ONE structured JSON response.\n"
+        "You MUST produce TWO strictly separated top-level JSON objects:\n"
+        "1. `internal_analysis` — Strictly SERVER_ONLY technical physiological handoff for ATHENA.\n"
+        "2. `user_report` — Strictly CLIENT_FACING everyday-English personal summary for the user.\n\n"
+        "CRITICAL PRIVACY BOUNDARY:\n"
+        "- `user_report` MUST NEVER reference ATHENA, internal clinical instructions, training shelves, "
+        "Mode 2 episode IDs, audit logs, unconfirmed diagnostic hypotheses, or technical system identifiers.\n"
+        "- All numbers in BOTH outputs MUST come strictly from the deterministic Backend evidence provided.\n"
+        "- Never fabricate missing metrics or treat missing data as normal.\n\n"
+        "================ RULES FOR `internal_analysis` (PROMPT A) ================\n"
+        f"{prompt_a_sys}\n\n"
+        "================ RULES FOR `user_report` (PROMPT B) ================\n"
+        f"{prompt_b_sys}\n"
+    )
+
+    payload_envelope: Dict[str, Any] = {
+        "calendar_week": calendar_week,
+        "calendar_day": calendar_day,
+        "window": window_metadata or {},
+        "verified_evidence_package": biometrics_summary,
+        "approved_user_metrics": sanitized_user_facts,
+    }
+
+    user_prompt = (
+        f"COMPLETED-DAY DUAL WELLNESS ANALYSIS REQUEST — WEEK {calendar_week}, DAY {calendar_day}\n"
+        f"VERIFIED DETERMINISTIC EVIDENCE:\n"
+        f"{json.dumps(payload_envelope, ensure_ascii=False, indent=2)}\n\n"
+        "Return strictly valid JSON with TWO separated top-level keys (`internal_analysis` and `user_report`):\n"
+        "{\n"
+        '  "internal_analysis": {\n'
+        '    "coverage_and_data_quality": "...",\n'
+        '    "cardiovascular_findings": "...",\n'
+        '    "heart_rate_event_analysis": ["..."],\n'
+        '    "oxygenation_findings": "...",\n'
+        '    "sleep_and_recovery": "...",\n'
+        '    "physical_activity": "...",\n'
+        '    "other_available_metrics": "...",\n'
+        '    "longitudinal_patterns": "...",\n'
+        '    "mode2_episode_evaluations": [],\n'
+        '    "important_observations": ["..."],\n'
+        '    "limitations_and_uncertainties": ["..."],\n'
+        '    "possible_follow_up_context": ["..."],\n'
+        '    "observed_trends": ["..."],\n'
+        '    "limitations_and_gaps": ["..."],\n'
+        '    "questionable_measurements": [],\n'
+        '    "episode_evaluations": [],\n'
+        '    "summary_for_athena": "VERIFIED MEASUREMENTS: ... CONTEXTUAL INTERPRETATIONS: ... UNCONFIRMED HYPOTHESES: ... MISSING INFORMATION: ..."\n'
+        '  },\n'
+        '  "user_report": {\n'
+        '    "title": "...",\n'
+        '    "summary": "...",\n'
+        '    "highlights": ["..."],\n'
+        '    "metrics": {},\n'
+        '    "activity_overview": "...",\n'
+        '    "sleep_overview": "...",\n'
+        '    "heart_rate_overview": "...",\n'
+        '    "oxygenation_overview": "...",\n'
+        '    "daily_takeaway": "...",\n'
+        '    "coverage_notice": "..."\n'
+        '  }\n'
         "}"
     )
     return system_instruction, user_prompt
@@ -2770,6 +3034,9 @@ SUPREME CLINICAL REASSESSMENT MANDATE:
    - Keep this strictly separate from technical Athena instructions ("pro_general_shelf") and nosological hypotheses ("pro_training_shelf").
 6. PRESERVATION OF CLINICAL UNCERTAINTY:
    - Never fill data deficits with fabricated certainties. If baseline data is incomplete, explicitly acknowledge the gaps.
+7. STRUCTURED DASHBOARD SYSTEM STATUSES ("system_statuses"):
+   - Assign the updated final status code for each of the 8 Health Dashboard systems (`nervous`, `respiratory`, `gi_tract`, `immune_blood`, `endocrine`, `cardiovascular`, `renal`, `musculoskeletal`) using strictly one of: `"optimal"`, `"attention"`, `"priority"`, `"noData"`.
+   - Reflect strictly the current NEO reassessment findings (not stale prior-cycle statuses). Use `"noData"` whenever available data does not support a justified evaluation of a system; NEVER convert missing data into `"optimal"`.
 
 CRITICAL JSON FORMATTING RULE:
 Inside string values, it is STRICTLY FORBIDDEN to use unescaped double quotes. To highlight terms, use guillemets « » or single quotes ' '.
@@ -2797,6 +3064,17 @@ MANDATORY JSON RESPONSE FORMAT (STRICTLY OBSERVE KEYS):
     "approved_for_publication": true,
     "rejection_reason": null,
     "corrected_user_system_reports": {{}}
+  }},
+
+  "system_statuses": {{
+    "nervous": "optimal | attention | priority | noData",
+    "respiratory": "optimal | attention | priority | noData",
+    "gi_tract": "optimal | attention | priority | noData",
+    "immune_blood": "optimal | attention | priority | noData",
+    "endocrine": "optimal | attention | priority | noData",
+    "cardiovascular": "optimal | attention | priority | noData",
+    "renal": "optimal | attention | priority | noData",
+    "musculoskeletal": "optimal | attention | priority | noData"
   }}
 }}"""
 

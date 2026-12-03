@@ -330,6 +330,11 @@ class AuditTrailService:
                 )
                 envelope = svc.encrypt_json(record.model_dump(), context=ctx)
                 payload_str = json.dumps(envelope, ensure_ascii=False, indent=2)
+            elif settings.require_data_encryption:
+                raise EncryptionError(
+                    "AEGIS_REQUIRE_DATA_ENCRYPTION is enabled, but audit trail encryption keys are missing; "
+                    "refusing silent plaintext fallback."
+                )
             else:
                 payload_str = record.model_dump_json(indent=2)
 

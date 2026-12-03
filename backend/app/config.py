@@ -373,6 +373,13 @@ class Settings(BaseSettings):
         default="high",
         alias="AEGIS_GEMINI_REFERRAL_CHIEF_THINKING_LEVEL",
     )
+    # Primary Consilium Organ Specialists Parallel Concurrency (up to 8 Gemini Flash-Lite specialists)
+    primary_consilium_specialist_concurrency: int = Field(
+        default=8,
+        ge=1,
+        le=8,
+        alias="AEGIS_PRIMARY_CONSILIUM_SPECIALIST_CONCURRENCY",
+    )
     # Laboratory Vision OCR v2 Cascade Configuration (Gemini 3.5 Flash-Lite + Gemini 3.8 Flash)
     lab_ocr_max_batch_size: int = Field(
         default=6,
@@ -443,6 +450,12 @@ class Settings(BaseSettings):
     enable_wellness_daily: bool = Field(
         default=False,
         alias="AEGIS_ENABLE_WELLNESS_DAILY",
+    )
+    # Completed-day User Wellness Report finalization flag (disabled by default;
+    # prevents extra paid Gemini calls in production until explicitly approved)
+    enable_wellness_user_finalization: bool = Field(
+        default=False,
+        alias="AEGIS_ENABLE_WELLNESS_USER_FINALIZATION",
     )
     # Stage 4 Automatic Weekly Consilium automation flag (C3-E.H: autonomous weekly consilium enabled)
     enable_automatic_weekly: bool = Field(

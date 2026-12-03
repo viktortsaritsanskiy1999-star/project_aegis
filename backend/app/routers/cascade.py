@@ -180,6 +180,12 @@ async def run_primary_consilium_endpoint(
         ConsiliumConcurrencyConflictError,
         ReportVersionConflictError,
     ) as exc:
+        if hasattr(exc, "to_conflict_detail"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.to_conflict_detail(),
+                headers={"X-Aegis-Error-Code": getattr(exc, "code", "clinical_readiness_not_met")},
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
@@ -272,6 +278,12 @@ async def run_weekly_consilium_endpoint(
         ConsiliumConcurrencyConflictError,
         ReportVersionConflictError,
     ) as exc:
+        if hasattr(exc, "to_conflict_detail"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.to_conflict_detail(),
+                headers={"X-Aegis-Error-Code": getattr(exc, "code", "clinical_readiness_not_met")},
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
@@ -417,6 +429,12 @@ async def run_lab_revision_consilium_endpoint(
         ConsiliumConcurrencyConflictError,
         ReportVersionConflictError,
     ) as exc:
+        if hasattr(exc, "to_conflict_detail"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.to_conflict_detail(),
+                headers={"X-Aegis-Error-Code": getattr(exc, "code", "clinical_readiness_not_met")},
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),

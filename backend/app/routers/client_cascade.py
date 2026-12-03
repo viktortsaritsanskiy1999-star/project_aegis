@@ -1,5 +1,6 @@
+import asyncio
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 from fastapi import (
     APIRouter,
     Depends,
@@ -63,6 +64,7 @@ from app.services.primary_consilium_service import (
     ConsiliumError,
     ConsiliumCycleNotFoundError,
     ConsiliumContextMissingError,
+    ConsiliumClinicalReadinessError,
     ConsiliumQualityRejectionError,
     ConsiliumAnamnesisLockedError,
     ConsiliumConcurrencyConflictError,
@@ -176,8 +178,11 @@ class ClientCascadeStatusResponse(BaseModel):
     has_active_cycle: bool
     active_cycle_id: Optional[str] = None
     has_preparatory_anamnesis: bool = False
+    has_preparatory_vitals: bool = False
     has_preparatory_labs: bool = False
     has_preparatory_ecg: bool = False
+    is_consilium_ready: bool = False
+    consilium_missing_requirements: List[str] = Field(default_factory=list)
     is_primary_consilium_completed: bool = False
     has_unreviewed_lab_changes: bool = False
     current_weekly_sprint_id: Optional[str] = None
@@ -198,6 +203,7 @@ class ClientCascadeStatusResponse(BaseModel):
     is_neo_reassessment: bool = False
     reassessment_status: Optional[str] = None
     active_cycle_status: Optional[str] = None
+    previous_cycle_id: Optional[str] = None
     is_m1_in_flight: bool = False
     preparatory_anamnesis_version: Optional[int] = None
     preparatory_anamnesis_payload_hash: Optional[str] = None
@@ -221,6 +227,36 @@ class ClientCascadeStatusResponse(BaseModel):
     in_flight_lab_ocr_document_fingerprint: Optional[str] = None
     in_flight_lab_ocr_idempotency_key: Optional[str] = None
     lab_ocr_lease_expires_at_utc: Optional[str] = None
+    is_primary_consilium_in_flight: bool = False
+    primary_consilium_status: Literal[
+        "idle",
+        "in_flight",
+        "prepared",
+        "completed",
+        "failed",
+        "interrupted",
+    ] = "idle"
+    primary_consilium_stage: Literal[
+        "idle",
+        "specialists_running",
+        "deputy_running",
+        "chief_running",
+        "finalizing",
+        "prepared",
+        "completed",
+        "failed",
+        "interrupted",
+    ] = "idle"
+    primary_consilium_completed_specialists: List[str] = Field(default_factory=list)
+    primary_consilium_total_specialists: int = 8
+    primary_consilium_deputy_completed: bool = False
+    primary_consilium_chief_completed: bool = False
+    primary_consilium_failed_stage: Optional[str] = None
+    primary_consilium_error_code: Optional[str] = None
+    primary_consilium_in_flight_idempotency_key: Optional[str] = None
+    primary_consilium_last_idempotency_key: Optional[str] = None
+    primary_consilium_lease_expires_at_utc: Optional[str] = None
+    primary_consilium_updated_at_utc: Optional[str] = None
 
 
 class ClientWeeklyConsiliumRunRequest(BaseModel):
@@ -443,8 +479,15 @@ def get_client_cascade_status(
     ecg_lease_expires = ecg_lock_content.get("expires_at_utc") if is_ecg_in_flight else None
     lab_ocr_service = LabVisionOcrService(db=db, gateway=gateway, now_provider=now_provider)
     ocr_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_OCR_REPORT_TYPE)
-    ledger_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=LABORATORY_LEDGER_REPORT_TYPE)
-    has_labs = len(ledger_reports) > 0 or len(ocr_reports) > 0
+    readiness = primary_service.evaluate_consilium_clinical_readiness(
+        cycle_id,
+        expected_patient_id=session.patient_id,
+    )
+    has_m1 = readiness.has_preparatory_anamnesis
+    has_vitals = readiness.has_preparatory_vitals
+    has_labs = readiness.has_preparatory_labs
+    is_consilium_ready = readiness.is_consilium_ready
+    consilium_missing_requirements = list(readiness.missing_requirements)
     latest_ocr_rep = ocr_reports[0] if ocr_reports else None
     latest_ocr_content = (latest_ocr_rep.content or {}) if latest_ocr_rep is not None else {}
     labs_ocr_version = latest_ocr_rep.version if latest_ocr_rep is not None else None
@@ -460,6 +503,7 @@ def get_client_cascade_status(
     in_flight_lab_idem = lab_lock_content.get("idempotency_key") if is_lab_ocr_in_flight else None
     lab_ocr_lease_expires = lab_lock_content.get("expires_at_utc") if is_lab_ocr_in_flight else None
     is_completed = primary_service.is_primary_consilium_completed(cycle_id)
+    primary_runtime = primary_service.get_primary_consilium_runtime_status(cycle_id)
 
     ledger_state = lab_service.get_lab_ledger_state(cycle_id)
     has_unreviewed = ledger_state.has_unreviewed_lab_changes
@@ -498,10 +542,13 @@ def get_client_cascade_status(
     latest_curator_msg_id = athena_service.get_latest_curator_message_id(cycle_id)
 
     is_neo = active_cycle.status == "pending_reassessment"
-    if not is_neo:
-        lineage_reps = report_repo.list_server_only(cycle_id=cycle_id, report_type="neo_cycle_lineage")
-        if lineage_reps:
-            is_neo = True
+    lineage_reps = report_repo.list_server_only(cycle_id=cycle_id, report_type="neo_cycle_lineage")
+    previous_cycle_id: Optional[str] = None
+    if lineage_reps:
+        is_neo = True
+        raw_prev = (lineage_reps[0].content or {}).get("previous_cycle_id")
+        if isinstance(raw_prev, str) and raw_prev.strip():
+            previous_cycle_id = raw_prev.strip()
     if is_neo:
         if primary_service.is_neo_consilium_activated(cycle_id):
             reassess_status = "activated"
@@ -518,8 +565,11 @@ def get_client_cascade_status(
         has_active_cycle=True,
         active_cycle_id=cycle_id,
         has_preparatory_anamnesis=has_m1,
+        has_preparatory_vitals=has_vitals,
         has_preparatory_labs=has_labs,
         has_preparatory_ecg=has_ecg,
+        is_consilium_ready=is_consilium_ready,
+        consilium_missing_requirements=consilium_missing_requirements,
         is_primary_consilium_completed=is_completed,
         has_unreviewed_lab_changes=has_unreviewed,
         current_weekly_sprint_id=weekly_state.current_weekly_sprint_id,
@@ -540,6 +590,7 @@ def get_client_cascade_status(
         is_neo_reassessment=is_neo,
         reassessment_status=reassess_status,
         active_cycle_status=active_cycle.status,
+        previous_cycle_id=previous_cycle_id,
         is_m1_in_flight=is_m1_in_flight,
         preparatory_anamnesis_version=m1_version,
         preparatory_anamnesis_payload_hash=m1_payload_hash,
@@ -563,6 +614,7 @@ def get_client_cascade_status(
         in_flight_lab_ocr_document_fingerprint=in_flight_lab_doc_fp,
         in_flight_lab_ocr_idempotency_key=in_flight_lab_idem,
         lab_ocr_lease_expires_at_utc=lab_ocr_lease_expires,
+        **primary_runtime,
     )
 
 
@@ -678,11 +730,6 @@ async def submit_client_lab_document_intake(
         "unreviewed laboratory changes flag, and operation-level OCR recovery metadata "
         "(including unconfirmed markers and per-document technical status)."
     ),
-)
-@router.get(
-    "/cascade/labs/state",
-    response_model=LabLedgerStateResponse,
-    include_in_schema=False,
 )
 def get_client_lab_ledger_state(
     operation_id: Optional[str] = Query(default=None, max_length=128),
@@ -961,6 +1008,52 @@ def get_client_latest_ecg(
     )
 
 
+class _PrimaryBackgroundTaskEntry:
+    def __init__(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        idempotency_key: Optional[str],
+        task: "asyncio.Task[PrimaryConsiliumClientResponse]",
+    ) -> None:
+        self.cycle_id = cycle_id
+        self.patient_id = patient_id
+        self.idempotency_key = idempotency_key
+        self.task = task
+
+
+_ACTIVE_PRIMARY_CONSILIUM_TASKS: Dict[str, _PrimaryBackgroundTaskEntry] = {}
+_PRIMARY_TASK_LAUNCH_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_primary_task_launch_lock(cycle_id: str) -> asyncio.Lock:
+    if cycle_id not in _PRIMARY_TASK_LAUNCH_LOCKS:
+        _PRIMARY_TASK_LAUNCH_LOCKS[cycle_id] = asyncio.Lock()
+    return _PRIMARY_TASK_LAUNCH_LOCKS[cycle_id]
+
+
+async def shutdown_active_primary_consilium_tasks() -> None:
+    """
+    Safely cancels and awaits any in-process Primary Consilium background tasks
+    owned by this worker process during server shutdown/restart.
+    Each cancelled task rolls back its own session, records durable `interrupted`
+    state, and releases ONLY its own `lease_owner_id` lock row (never deleting
+    leases owned by other worker processes).
+    """
+    active_entries = list(_ACTIVE_PRIMARY_CONSILIUM_TASKS.values())
+    if not active_entries:
+        return
+    tasks_to_cancel = [
+        entry.task for entry in active_entries if not entry.task.done()
+    ]
+    for task in tasks_to_cancel:
+        task.cancel()
+    if tasks_to_cancel:
+        await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+    _ACTIVE_PRIMARY_CONSILIUM_TASKS.clear()
+
+
 @router.post(
     "/cascade/run-primary",
     response_model=PrimaryConsiliumClientResponse,
@@ -968,7 +1061,9 @@ def get_client_latest_ecg(
     description=(
         "If Primary Consilium was already concluded, safely recovers completed "
         "client-facing reports without repeating Gemini calls (`X-Aegis-Idempotent-Replay: true`). "
-        "Fresh executions are protected by cross-process SQLite lease, heartbeat renewal, and fencing."
+        "Fresh executions run in a server background task with an independent SQLAlchemy Session "
+        "protected by cross-process SQLite lease, heartbeat renewal, and fencing, continuing safely "
+        "even if the mobile HTTP connection drops mid-flight."
     ),
 )
 async def run_client_primary_consilium(
@@ -991,41 +1086,170 @@ async def run_client_primary_consilium(
         gateway=gateway,
         now_provider=now_provider,
     )
+    target_cycle_id = cycle.cycle_id
+    target_patient_id = cycle.patient_id
+    app_state = request.app.state
+    clean_idempotency_key = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        else None
+    )
 
-    def _enqueue_and_notify_post_primary() -> None:
+    def _enqueue_and_notify_post_primary(target_db: Session) -> None:
         try:
-            automation_service.enqueue_post_primary_init(
-                cycle_id=cycle.cycle_id,
-                patient_id=cycle.patient_id,
+            auto_svc = (
+                automation_service
+                if target_db is db
+                else ClinicalAutomationService(
+                    db=target_db,
+                    gateway=gateway,
+                    now_provider=now_provider,
+                )
             )
-            worker = getattr(request.app.state, "automation_worker", None)
+            auto_svc.enqueue_post_primary_init(
+                cycle_id=target_cycle_id,
+                patient_id=target_patient_id,
+            )
+            worker = getattr(app_state, "automation_worker", None)
             if worker is not None and hasattr(worker, "notify"):
                 worker.notify()
         except Exception:
             pass
 
     # 1. Result Recovery Guard: If Primary Consilium is completed or Neo is prepared, recover existing reports immediately
-    if service.is_primary_consilium_completed(cycle.cycle_id) or service.is_neo_consilium_prepared(cycle.cycle_id):
-        recovered = service.recover_completed_response(cycle.cycle_id)
+    if service.is_primary_consilium_completed(target_cycle_id) or service.is_neo_consilium_prepared(target_cycle_id):
+        recovered = service.recover_completed_response(target_cycle_id)
         if recovered is not None:
             if recovered.mode == ConsiliumMode.INITIAL:
-                _enqueue_and_notify_post_primary()
+                _enqueue_and_notify_post_primary(db)
             response.headers["X-Aegis-Idempotent-Replay"] = "true"
             return recovered
 
-    # 2. Protected Execution under distributed SQLite lease and fencing
+    # 2. Background Execution & In-Flight Deduplication under distributed SQLite lease and fencing
     try:
-        result = await service.run_primary_consilium(
-            cycle_id=cycle.cycle_id,
-            idempotency_key=idempotency_key,
-        )
-        if result.mode == ConsiliumMode.INITIAL:
-            _enqueue_and_notify_post_primary()
+        launch_lock = _get_primary_task_launch_lock(target_cycle_id)
+        target_task: Optional["asyncio.Task[PrimaryConsiliumClientResponse]"] = None
+        is_idempotent_join = False
+
+        async with launch_lock:
+            db.expire_all()
+            if service.is_primary_consilium_completed(target_cycle_id) or service.is_neo_consilium_prepared(target_cycle_id):
+                recovered = service.recover_completed_response(target_cycle_id)
+                if recovered is not None:
+                    if recovered.mode == ConsiliumMode.INITIAL:
+                        _enqueue_and_notify_post_primary(db)
+                    response.headers["X-Aegis-Idempotent-Replay"] = "true"
+                    return recovered
+
+            existing_entry = _ACTIVE_PRIMARY_CONSILIUM_TASKS.get(target_cycle_id)
+            if existing_entry is not None and not existing_entry.task.done():
+                if (
+                    clean_idempotency_key is not None
+                    and existing_entry.idempotency_key == clean_idempotency_key
+                ):
+                    target_task = existing_entry.task
+                    is_idempotent_join = True
+                else:
+                    active_lock = service._get_active_in_flight_lock(target_cycle_id)
+                    expires_iso = (
+                        (active_lock.content or {}).get("expires_at_utc")
+                        if active_lock is not None
+                        else None
+                    )
+                    raise ConsiliumConcurrencyConflictError(
+                        f"Primary Consilium for cycle '{target_cycle_id}' is currently in progress"
+                        + (f" (lease active until {expires_iso})." if expires_iso else ".")
+                    )
+            else:
+                active_lock = service._get_active_in_flight_lock(target_cycle_id)
+                if active_lock is not None:
+                    lock_content = active_lock.content or {}
+                    consilium_type = lock_content.get("consilium_type", "primary")
+                    prefix = (
+                        "Primary Consilium"
+                        if consilium_type == "primary"
+                        else (
+                            "Lab-Revision Consilium"
+                            if consilium_type == "lab_revision"
+                            else "Weekly Consilium"
+                        )
+                    )
+                    raise ConsiliumConcurrencyConflictError(
+                        f"{prefix} for cycle '{target_cycle_id}' is currently in progress "
+                        f"(lease active until {lock_content.get('expires_at_utc')})."
+                    )
+
+                # C4-E.4 Unified Backend Clinical Readiness Guard:
+                # Validate M1 Anamnesis, 4 valid Baseline Vitals (SYS, DIA, PULSE, SpO2),
+                # confirmed server Laboratory Data (non-empty shared_labs_table), and no
+                # in-flight Lab Vision OCR BEFORE spawning background task or acquiring lease.
+                service.assert_consilium_clinical_readiness(
+                    cycle_id=target_cycle_id,
+                    expected_patient_id=target_patient_id,
+                )
+
+                bind = db.get_bind()
+                started_event = asyncio.Event()
+
+                async def _run_background_primary_consilium() -> PrimaryConsiliumClientResponse:
+                    try:
+                        with Session(bind=bind, autocommit=False, autoflush=False) as bg_db:
+                            bg_service = PrimaryConsiliumService(
+                                db=bg_db,
+                                gateway=gateway,
+                                now_provider=now_provider,
+                            )
+                            res = await bg_service.run_primary_consilium(
+                                cycle_id=target_cycle_id,
+                                idempotency_key=clean_idempotency_key,
+                                on_lease_acquired=lambda _owner: started_event.set(),
+                            )
+                            if res.mode == ConsiliumMode.INITIAL:
+                                _enqueue_and_notify_post_primary(bg_db)
+                            return res
+                    finally:
+                        started_event.set()
+
+                bg_task: "asyncio.Task[PrimaryConsiliumClientResponse]" = asyncio.create_task(
+                    _run_background_primary_consilium()
+                )
+                entry = _PrimaryBackgroundTaskEntry(
+                    cycle_id=target_cycle_id,
+                    patient_id=target_patient_id,
+                    idempotency_key=clean_idempotency_key,
+                    task=bg_task,
+                )
+                _ACTIVE_PRIMARY_CONSILIUM_TASKS[target_cycle_id] = entry
+
+                def _on_done(t: "asyncio.Task[Any]") -> None:
+                    cur = _ACTIVE_PRIMARY_CONSILIUM_TASKS.get(target_cycle_id)
+                    if cur is not None and cur.task is t:
+                        _ACTIVE_PRIMARY_CONSILIUM_TASKS.pop(target_cycle_id, None)
+                    if not t.cancelled():
+                        try:
+                            t.exception()
+                        except Exception:
+                            pass
+
+                bg_task.add_done_callback(_on_done)
+                await started_event.wait()
+                target_task = bg_task
+
+        assert target_task is not None
+        result = await asyncio.shield(target_task)
+        if is_idempotent_join:
+            response.headers["X-Aegis-Idempotent-Replay"] = "true"
         return result
     except ConsiliumCycleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+        ) from exc
+    except ConsiliumClinicalReadinessError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
         ) from exc
     except ConsiliumContextMissingError as exc:
         raise HTTPException(
@@ -1222,6 +1446,12 @@ async def run_client_weekly_consilium(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
+    except ConsiliumClinicalReadinessError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.to_conflict_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
+        ) from exc
     except ConsiliumContextMissingError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1341,6 +1571,17 @@ async def activate_client_neo_consilium(
             detail=GENERIC_CYCLE_ACCESS_DENIED_DETAIL,
         )
     except NeoActivationPreconditionError as exc:
+        if getattr(exc, "conflict_detail", None) is not None:
+            headers = (
+                {"X-Aegis-Error-Code": exc.error_code}
+                if getattr(exc, "error_code", None)
+                else None
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.conflict_detail,
+                headers=headers,
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),

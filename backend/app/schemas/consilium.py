@@ -6,6 +6,16 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from app.schemas.reports import ClientModelReportResponse
+from app.schemas.lab_categories import (
+    LAB_CATEGORY_DISPLAY_NAMES,
+    LAB_CATEGORY_ORDER,
+    LabCategoryDescriptor,
+    LabCategoryId,
+    build_lab_category_catalog,
+    classify_lab_marker_category,
+    coerce_lab_category_id,
+    map_legacy_category_alias,
+)
 
 SYSTEM_KEYS: tuple[str, ...] = (
     "cvs",
@@ -28,6 +38,63 @@ SYSTEM_TITLES: Dict[str, str] = {
     "immune": "Immune and Blood",
     "endocrine": "Endocrine",
 }
+
+DASHBOARD_SYSTEM_IDS: tuple[str, ...] = (
+    "nervous",
+    "respiratory",
+    "gi_tract",
+    "immune_blood",
+    "endocrine",
+    "cardiovascular",
+    "renal",
+    "musculoskeletal",
+)
+
+BACKEND_TO_DASHBOARD_SYSTEM_ID: Dict[str, str] = {
+    "cvs": "cardiovascular",
+    "gi_tract": "gi_tract",
+    "respiratory": "respiratory",
+    "nervous": "nervous",
+    "musculoskeletal": "musculoskeletal",
+    "kidneys": "renal",
+    "immune": "immune_blood",
+    "endocrine": "endocrine",
+}
+
+DASHBOARD_TO_BACKEND_SYSTEM_KEY: Dict[str, str] = {
+    v: k for k, v in BACKEND_TO_DASHBOARD_SYSTEM_ID.items()
+}
+
+
+class OrganSystemStatus(str, Enum):
+    """
+    Structured clinical status code assigned by Chief Physician (Argon)
+    for each of the 8 Health Dashboard organ systems.
+    """
+    OPTIMAL = "optimal"
+    ATTENTION = "attention"
+    PRIORITY = "priority"
+    NO_DATA = "noData"
+
+    @classmethod
+    def coerce(cls, raw: Any) -> "OrganSystemStatus":
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, str):
+            raise ValueError(f"Invalid system status type: {type(raw).__name__}")
+        normalized = raw.strip().lower().replace("-", "_")
+        mapping = {
+            "optimal": cls.OPTIMAL,
+            "attention": cls.ATTENTION,
+            "priority": cls.PRIORITY,
+            "nodata": cls.NO_DATA,
+            "no_data": cls.NO_DATA,
+        }
+        if normalized not in mapping:
+            raise ValueError(
+                f"Invalid system status '{raw}'. Allowed: optimal, attention, priority, noData."
+            )
+        return mapping[normalized]
 
 
 class ConsiliumMode(str, Enum):
@@ -984,6 +1051,54 @@ class ProFlashQualityReview(BaseModel):
         return cleaned
 
 
+class ChiefSystemStatusesMap(BaseModel):
+    """
+    Structured 8-system clinical status verdict assigned by Chief Physician (Argon).
+    Uses canonical Health Dashboard OrganSystemId keys; accepts legacy backend
+    organ key aliases (`cvs`, `kidneys`, `immune`) during deserialization while
+    forbidding arbitrary extra keys. Missing systems fail closed to `noData`.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    nervous: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    respiratory: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    gi_tract: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    immune_blood: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    endocrine: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    cardiovascular: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    renal: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+    musculoskeletal: OrganSystemStatus = Field(default=OrganSystemStatus.NO_DATA)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_system_keys_and_values(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            raise ValueError("system_statuses must be a dictionary of organ system statuses.")
+        normalized: Dict[str, Any] = {}
+        for raw_key, raw_val in data.items():
+            clean_key = str(raw_key).strip().lower().replace("-", "_")
+            canonical_key = BACKEND_TO_DASHBOARD_SYSTEM_ID.get(clean_key, clean_key)
+            if canonical_key not in DASHBOARD_SYSTEM_IDS:
+                raise ValueError(
+                    f"Invalid system key '{raw_key}' in system_statuses. "
+                    f"Allowed: {DASHBOARD_SYSTEM_IDS}"
+                )
+            normalized[canonical_key] = OrganSystemStatus.coerce(raw_val)
+        return normalized
+
+    def to_canonical_dict(self) -> Dict[str, str]:
+        return {
+            sys_id: getattr(self, sys_id).value
+            for sys_id in DASHBOARD_SYSTEM_IDS
+        }
+
+    def status_for_backend_key(self, backend_key: str) -> str:
+        canonical = BACKEND_TO_DASHBOARD_SYSTEM_ID.get(backend_key, backend_key)
+        if canonical in DASHBOARD_SYSTEM_IDS:
+            return getattr(self, canonical).value
+        return OrganSystemStatus.NO_DATA.value
+
+
 class ProMasterOutput(BaseModel):
     """
     Structured output contract for Chief Physician (chief_physician):
@@ -992,6 +1107,7 @@ class ProMasterOutput(BaseModel):
     - pro_training_shelf (server_only supreme clinical synthesis & cascade audit)
     - user_overall_report (client_facing overall wellness report for Vault)
     - flash_quality_review (quality control & deterministic corrections for Flash's 8 user reports)
+    - system_statuses (optional backward-compatible Chief 8-system status map for Health Dashboard)
     """
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -1000,6 +1116,16 @@ class ProMasterOutput(BaseModel):
     pro_training_shelf: str = Field(..., min_length=1)
     user_overall_report: ProUserOverallReport
     flash_quality_review: ProFlashQualityReview = Field(default_factory=ProFlashQualityReview)
+    system_statuses: Optional[ChiefSystemStatusesMap] = Field(default=None)
+
+    def resolve_dashboard_system_statuses(self) -> Dict[str, str]:
+        """
+        Returns canonical 8-system status map (`optimal` / `attention` / `priority` / `noData`).
+        Strictly fails closed to `noData` when Chief did not provide structured statuses.
+        """
+        if self.system_statuses is None:
+            return {sys_id: OrganSystemStatus.NO_DATA.value for sys_id in DASHBOARD_SYSTEM_IDS}
+        return self.system_statuses.to_canonical_dict()
 
 
 # =====================================================================
@@ -1694,6 +1820,19 @@ class LabObservationEntry(BaseModel):
     recorded_at: str = Field(..., min_length=1, max_length=64)
     study_id: Optional[str] = Field(default=None, max_length=128)
     is_user_corrected: bool = Field(default=False)
+    category_id: Optional[LabCategoryId] = Field(default=None)
+
+    @field_validator("category_id", mode="before")
+    @classmethod
+    def parse_category_id(cls, v: Any) -> Optional[LabCategoryId]:
+        if v is None:
+            return None
+        if isinstance(v, LabCategoryId):
+            return v
+        cleaned = str(v).strip()
+        if not cleaned:
+            return None
+        return coerce_lab_category_id(cleaned) or map_legacy_category_alias(cleaned)
 
     @field_validator("marker_key", mode="before")
     @classmethod
@@ -1737,6 +1876,19 @@ class LabMarkerMutationItem(BaseModel):
     is_recognition_ambiguous: bool = Field(default=False)
     study_id: Optional[str] = Field(default=None, max_length=128)
     is_user_corrected: bool = Field(default=False)
+    category_id: Optional[LabCategoryId] = Field(default=None)
+
+    @field_validator("category_id", mode="before")
+    @classmethod
+    def parse_category_id(cls, v: Any) -> Optional[LabCategoryId]:
+        if v is None:
+            return None
+        if isinstance(v, LabCategoryId):
+            return v
+        cleaned = str(v).strip()
+        if not cleaned:
+            return None
+        return coerce_lab_category_id(cleaned) or map_legacy_category_alias(cleaned) or LabCategoryId.OTHER
 
     @field_validator("marker_key", mode="before")
     @classmethod
@@ -1841,6 +1993,9 @@ class LabLedgerStateResponse(BaseModel):
     latest_ocr_markers: List["VisionOcrMarkerItem"] = Field(default_factory=list)
     matched_ocr_operation_found: Optional[bool] = Field(default=None)
     documents: List[LabDocumentStatusSummary] = Field(default_factory=list)
+    category_catalog: List[LabCategoryDescriptor] = Field(
+        default_factory=build_lab_category_catalog
+    )
 
 
 class LabDiffItem(BaseModel):
@@ -2120,6 +2275,7 @@ class VisionOcrMarkerItem(BaseModel):
     unit: Optional[str] = Field(default=None, max_length=64)
     reference_range: Optional[LabReferenceRange] = None
     sample_date: Optional[str] = Field(default=None, max_length=32)
+    category_id: LabCategoryId = Field(default=LabCategoryId.OTHER)
     category: Optional[str] = Field(default="other", max_length=64)
     is_uncertain: bool = Field(default=False)
     uncertainty_note: Optional[str] = Field(default=None, max_length=256)
@@ -2159,6 +2315,20 @@ class VisionOcrMarkerItem(BaseModel):
     @classmethod
     def capture_initial_recognition_ambiguity(cls, data: Any) -> Any:
         if isinstance(data, dict):
+            data = dict(data)
+            # Non-throwing category_id harmonization (supports canonical 10-enum + legacy 8-category/Mock strings)
+            raw_cat_id = data.get("category_id")
+            raw_legacy_cat = data.get("category")
+            resolved_cat = classify_lab_marker_category(
+                marker_key=str(data.get("marker_key") or ""),
+                display_name=str(data.get("original_name") or ""),
+                explicit_category=raw_cat_id,
+                legacy_category=str(raw_legacy_cat) if raw_legacy_cat is not None else None,
+            )
+            data["category_id"] = resolved_cat
+            if raw_legacy_cat is None or not str(raw_legacy_cat).strip():
+                data["category"] = resolved_cat.value
+
             raw_val = str(data.get("raw_value") or "").strip()
             num_val = data.get("numeric_value")
 
