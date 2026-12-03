@@ -60,3 +60,15 @@ backend/backend/
 test/Synthetic_Patient_001/
 backend/audit_logs/
 audit_logs/
+backups/
+backend/backups/
+
+# Local development mock launchers, benchmark archives, prompt registry, and raw design references
+AEGIS_COMPLETE_AI_PROMPT_REGISTRY.md
+AEGIS_C5_blind_benchmark_6_cases.zip
+C5_benchmark_results/
+start_aegis_mock.ps1
+stop_aegis_mock.ps1
+reset_aegis_mock.ps1
+design_references/
+aegis_health_dashboard_final_design_engineering_spec .md
