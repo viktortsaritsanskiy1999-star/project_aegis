@@ -39,6 +39,7 @@ import 'services/api/wellness_api_models.dart';
 import 'services/auth/auth_session_manager.dart';
 import 'services/sync/vitals_sync_queue.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
+import 'widgets/aegis_shutters.dart';
 import 'screens/doctor_document_view_screen.dart';
 import 'prototypes/aegis_splash_hologram_prototype.dart';
 
@@ -3035,28 +3036,45 @@ class AtlasScreenState extends State<AtlasScreen>
   }
 
   /// Executes the protected server-backed NEO reassessment flow via the shared
-  /// [NeoCycleStartCoordinator] (Pre-Reset VitalsSyncQueue & Vault flush barriers,
-  /// `startNeoReassessment()`, draft recovery, SyncQueue cycle resolution, and
-  /// clean return to existing `RootGateScreen`).
+  /// [NeoCycleStartCoordinator] wrapped in [AegisShutters.transition] so HUD
+  /// modals close and hydrated STEP 01 / 16 mounts cleanly behind closed shutters.
   Future<String?> _handleStartNewClinicalCycle() async {
     // Invalidate any in-flight previous-cycle status/reports/documents fetches so they
     // cannot complete mid-transition and overwrite the new NEO cycle in VaultService.
     ++_consiliumFetchEpoch;
     ++_clinicalDocumentsFetchEpoch;
-    final result = await _neoStartCoordinator.startNewCycle(
+    final NeoCycleStartResult result = await _neoStartCoordinator.startNewCycle(
       context: context,
       onNavigateToRootGate: _navigateAfterNeoStart,
+      runCommitTransition: (Future<NeoCycleStartResult> Function() commit) async {
+        NeoCycleStartResult? commitResult;
+        await AegisShutters.transition<void>(
+          context,
+          onClosed: () async {
+            commitResult = await commit();
+            if (!mounted) return;
+            if (commitResult != null && commitResult!.success) {
+              final String? sourceCycle = commitResult!.previousCycleId ??
+                  _latestCascadeStatus?.activeCycleId;
+              setState(() {
+                _isNeoConfirmationHudOpen = false;
+                _neoConfirmationShowMoveToSummary = false;
+                _isClinicalReportsHudOpen = false;
+                _completedNeoSourceCycleId = sourceCycle;
+              });
+            } else if (commitResult != null && commitResult!.abortedByFence) {
+              setState(() {
+                _isNeoConfirmationHudOpen = false;
+                _neoConfirmationShowMoveToSummary = false;
+              });
+            }
+          },
+        );
+        return commitResult ?? const NeoCycleStartResult.abortedByFence();
+      },
     );
     if (!mounted) return null;
     if (result.success) {
-      final String? sourceCycle =
-          result.previousCycleId ?? _latestCascadeStatus?.activeCycleId;
-      setState(() {
-        _isNeoConfirmationHudOpen = false;
-        _neoConfirmationShowMoveToSummary = false;
-        _isClinicalReportsHudOpen = false;
-        _completedNeoSourceCycleId = sourceCycle;
-      });
       return null;
     }
     if (result.abortedByFence) {
@@ -3082,8 +3100,10 @@ class AtlasScreenState extends State<AtlasScreen>
                   ?.toInt() ??
               1;
       navigator.pushReplacement(
-        MaterialPageRoute(
-          builder: (context) => AnamnesisScreen(
+        PageRouteBuilder<void>(
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+          pageBuilder: (context, _, _) => AnamnesisScreen(
             initialPage: savedPage.clamp(1, 16),
             managedByRootGate: false,
           ),

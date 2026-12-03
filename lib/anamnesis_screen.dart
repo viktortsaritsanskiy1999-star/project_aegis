@@ -9,8 +9,10 @@ import 'services/api/aegis_api_client.dart';
 import 'services/auth/auth_session_manager.dart';
 import 'services/vault_service.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
+import 'widgets/aegis_shutters.dart';
 import 'widgets/anamnesis_error_banner.dart';
 import 'widgets/anamnesis_obsidian_ui.dart';
+import 'widgets/returning_cycle_banner.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 
 class AnamnesisScreen extends StatefulWidget {
@@ -54,6 +56,10 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   bool _hasNavigatedAfterSubmit = false;
   bool _isScreenDisposed = false;
   bool _hasCheckedPendingM1OnMount = false;
+  bool _bannerDismissed = false;
+  bool _hasShownReturningBannerOnCycle = false;
+  bool _isKeepingPreviousAnamnesis = false;
+  String? _lastSeenReturningCycleId;
   String? _m1RecoveryNoticeMessage;
   int? _lastSeenEpoch;
   String? _lastSeenPatientId;
@@ -322,23 +328,35 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     super.didChangeDependencies();
     final vault = Provider.of<VaultService>(context, listen: true);
     final bool isInitialDependencies = _lastSeenEpoch == null;
+    final String? activeNeoCycleId =
+        vault.isNeoReassessment ? vault.consiliumCycleId?.trim() : null;
+    final bool returningCycleChanged =
+        _lastSeenReturningCycleId != activeNeoCycleId;
     final patientOrEpochChanged =
         _lastSeenPatientId != vault.activePatientId ||
-        (_lastSeenEpoch != null && _lastSeenEpoch != vault.sessionEpoch);
+        (_lastSeenEpoch != null && _lastSeenEpoch != vault.sessionEpoch) ||
+        (!isInitialDependencies && returningCycleChanged);
     bool shouldCheckRestoredPage = false;
     if (patientOrEpochChanged) {
       _hasCheckedPendingM1OnMount = false;
       _m1RecoveryNoticeMessage = null;
+      _bannerDismissed = !vault.isReturningCycleBannerEligible;
+      _hasShownReturningBannerOnCycle = vault.isReturningCycleBannerEligible;
+      _isKeepingPreviousAnamnesis = false;
       final int resetPage =
-          isInitialDependencies ? (widget.initialPage ?? 0).clamp(0, _totalPages - 1) : 0;
+          isInitialDependencies ? (widget.initialPage ?? 0).clamp(0, _totalPages - 1) : (activeNeoCycleId != null ? 1 : 0);
       _resetLocalState(targetPage: resetPage);
       _restoreLocalStateFromVault(vault);
       shouldCheckRestoredPage = !isInitialDependencies || widget.initialPage == null;
     } else if (_lastSeenHydrationRevision == null ||
         _lastSeenHydrationRevision != vault.hydrationRevision) {
       _restoreLocalStateFromVault(vault);
+      if (!vault.isReturningCycleBannerEligible) {
+        _bannerDismissed = true;
+      }
       shouldCheckRestoredPage = true;
     }
+    _lastSeenReturningCycleId = activeNeoCycleId;
     if (!_hasCheckedPendingM1OnMount && vault.isPatientVaultReady) {
       _hasCheckedPendingM1OnMount = true;
       if (vault.hasPendingM1Submission) {
@@ -507,9 +525,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     final global = vault.getSystemContext('global');
     if (global.isEmpty) return;
     if (_selectedGender == null && global['gender'] != null) {
-      final g = global['gender'].toString().toLowerCase();
-      if (g == 'male') _selectedGender = 'm';
-      if (g == 'female') _selectedGender = 'f';
+      final g = global['gender'].toString().trim().toLowerCase();
+      if (g == 'male' || g == 'm' || g == 'мужской' || g == 'м') {
+        _selectedGender = 'm';
+      }
+      if (g == 'female' || g == 'f' || g == 'женский' || g == 'ж') {
+        _selectedGender = 'f';
+      }
     }
     if (_customInputController.text.isEmpty && global['age'] != null) {
       _customInputController.text = global['age'].toString();
@@ -573,7 +595,22 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       _weightConfirmedUnusual = true;
     }
     if (_weightChangeStatus == null && global['weight_change_status'] != null) {
-      _weightChangeStatus = global['weight_change_status'].toString();
+      final wc = global['weight_change_status'].toString().trim();
+      final wcLower = wc.toLowerCase();
+      if (wcLower == 'стабильный' ||
+          wcLower == 'stable' ||
+          wcLower == 'weight stayed roughly the same') {
+        _weightChangeStatus = 'Stable';
+      } else if (wcLower == 'gained' || wcLower == 'gained weight') {
+        _weightChangeStatus = 'Gained';
+      } else if (wcLower == 'lost' || wcLower == 'lost weight') {
+        _weightChangeStatus = 'Lost';
+      } else if (wcLower == 'unknown' ||
+          wcLower == "not sure / don't track") {
+        _weightChangeStatus = 'Unknown';
+      } else {
+        _weightChangeStatus = wc;
+      }
     }
     if (_weightChangeAmountController.text.isEmpty && global['weight_change_amount'] != null) {
       _weightChangeAmountController.text = global['weight_change_amount'].toString();
@@ -665,14 +702,29 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
             _legacyAlcoholVolMap[vs] ?? vs;
       });
     }
-    if (_alcoholCommentController.text.isEmpty && (global['alcohol_comment'] != null || global['text_alcohol'] != null)) {
-      _alcoholCommentController.text = (global['alcohol_comment'] ?? global['text_alcohol']).toString();
+    if (_alcoholCommentController.text.isEmpty &&
+        (global['alcohol_comment'] != null ||
+            global['user_text_alcohol'] != null ||
+            global['text_alcohol'] != null)) {
+      _alcoholCommentController.text =
+          (global['alcohol_comment'] ??
+                  global['user_text_alcohol'] ??
+                  global['text_alcohol'])
+              .toString();
     }
     if (_substanceTypes.isEmpty && global['substance_types'] is List) {
       _substanceTypes.addAll((global['substance_types'] as List).map((e) {
-        final s = e.toString();
+        final s = e.toString().trim();
+        if (s.toLowerCase() == 'none of the above' || s.toLowerCase() == 'none') {
+          return 'None';
+        }
         return _legacySubstanceTypeMap[s] ?? s;
       }));
+    } else if (_substanceTypes.isEmpty && global['spec_factors'] != null) {
+      final sf = global['spec_factors'].toString().trim().toLowerCase();
+      if (sf == 'none' || sf == 'none of the above') {
+        _substanceTypes.add('None');
+      }
     }
     if (_substanceLastUse == null && global['substance_last_use'] != null) {
       final lu = global['substance_last_use'].toString();
@@ -822,6 +874,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     // Stage 4: Chronic Conditions
     if (_chronicCategories.isEmpty && global['chronic_categories'] is List) {
       _chronicCategories.addAll((global['chronic_categories'] as List).map((e) => e.toString()));
+    } else if (_chronicCategories.isEmpty && global['chronic_diseases'] != null) {
+      final cd = global['chronic_diseases'].toString().trim().toLowerCase();
+      if (cd == 'none' || cd == 'none of the above') {
+        _chronicCategories.add('None of the above');
+      }
     }
     if (_chronicConditionDetails.isEmpty && global['chronic_condition_details'] is Map) {
       (global['chronic_condition_details'] as Map).forEach((k, v) {
@@ -854,6 +911,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     // Stage 4: Recent Events
     if (_recentEvents.isEmpty && global['recent_events'] is List) {
       _recentEvents.addAll((global['recent_events'] as List).map((e) => e.toString()));
+    } else if (_recentEvents.isEmpty && global['recent_illness'] != null) {
+      final ri = global['recent_illness'].toString().trim().toLowerCase();
+      if (ri == 'none' || ri == 'none of the above') {
+        _recentEvents.add('None of the above');
+      }
     }
     if (_recentEventDetails.isEmpty && global['recent_event_details'] is Map) {
       (global['recent_event_details'] as Map).forEach((k, v) {
@@ -875,6 +937,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     // Stage 4: Infectious Disease History
     if (_infectiousHistoryStatus == null && global['infectious_history_status'] != null) {
       _infectiousHistoryStatus = global['infectious_history_status'].toString();
+    } else if (_infectiousHistoryStatus == null && global['critical_infections'] != null) {
+      final ci = global['critical_infections'].toString().trim().toLowerCase();
+      if (ci == 'none' || ci == 'no' || ci == 'no chronic infections (negative)') {
+        _infectiousHistoryStatus =
+            'I have not been diagnosed with any of these infections';
+      }
     }
     if (_infectiousDiagnosed.isEmpty && global['infectious_diagnosed'] is List) {
       _infectiousDiagnosed.addAll((global['infectious_diagnosed'] as List).map((e) => e.toString()));
@@ -894,6 +962,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     // Stage 5: Family History & Heredity
     if (_familyHistoryStatus == null && global['family_history_status'] != null) {
       _familyHistoryStatus = global['family_history_status'].toString();
+    } else if (_familyHistoryStatus == null && global['heredity_risks'] != null) {
+      final hr = global['heredity_risks'].toString().trim().toLowerCase();
+      if (hr == 'none' || hr == 'no') {
+        _familyHistoryStatus = 'No, as far as I know';
+      }
     }
     if (_familyRelatives.isEmpty && global['family_history_relatives'] is List) {
       _familyRelatives.addAll((global['family_history_relatives'] as List).map((e) => e.toString()));
@@ -919,6 +992,11 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     // Stage 5: Medications, Vitamins & Supplements
     if (_medicationsStatus == null && global['medications_status'] != null) {
       _medicationsStatus = global['medications_status'].toString();
+    } else if (_medicationsStatus == null && global['medications'] != null) {
+      final md = global['medications'].toString().trim().toLowerCase();
+      if (md == 'none' || md == 'no') {
+        _medicationsStatus = 'No';
+      }
     }
     if (_medicationCategories.isEmpty && global['medication_categories'] is List) {
       _medicationCategories.addAll((global['medication_categories'] as List).map((e) => e.toString()));
@@ -2520,11 +2598,264 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       ]);
     }
 
+    if (vault.isReturningCycleBannerEligible) {
+      setState(() {
+        _bannerDismissed = true;
+      });
+      unawaited(vault.dismissReturningCycleBanner(syncToServer: false));
+    }
+
     _nextPage();
   }
 
-  Widget _stepBioProfile() {
+  void _handleReturningBannerEdit() {
+    try {
+      HapticFeedback.selectionClick();
+    } catch (_) {}
+    FocusScope.of(context).unfocus();
+    if (_bannerDismissed) return;
+    setState(() {
+      _bannerDismissed = true;
+    });
     final vault = context.read<VaultService>();
+    AegisApiClient? apiClient;
+    AuthSessionManager? auth;
+    try {
+      apiClient = Provider.of<AegisApiClient>(context, listen: false);
+    } catch (_) {}
+    try {
+      auth = Provider.of<AuthSessionManager>(context, listen: false);
+    } catch (_) {}
+    unawaited(
+      vault.dismissReturningCycleBanner(
+        apiClient: apiClient,
+        authSessionManager: auth,
+        syncToServer: true,
+      ),
+    );
+  }
+
+  Future<void> _handleReturningBannerKeep() async {
+    try {
+      HapticFeedback.selectionClick();
+    } catch (_) {}
+    FocusScope.of(context).unfocus();
+    if (_isSubmitting || _isKeepingPreviousAnamnesis || _hasNavigatedAfterSubmit) {
+      return;
+    }
+
+    final vault = context.read<VaultService>();
+
+    // Validate STEP 01 fields first so any in-place STEP 01 edit is persisted & validated.
+    final bool bioValid = _selectedGender != null &&
+        _validateBioAgeError() == null &&
+        (_selectedGender != 'f' ||
+            (_pregnancyStatus != null &&
+                _breastfeedingStatus != null &&
+                ((_pregnancyStatus != 'Yes' && _pregnancyStatus != 'possible') ||
+                    (_pregnancyTrimester != null &&
+                        _validateBioPregnancyWeeksError() == null))));
+    if (bioValid) {
+      final int age =
+          num.parse(_customInputController.text.replaceAll(',', '.').trim())
+              .toInt();
+      vault.saveAnamnesis('gender', _selectedGender == 'm' ? 'Male' : 'Female');
+      vault.saveAnamnesis('age', age.toString());
+      if (age >= 100) {
+        vault.saveAnamnesis('age_confirmed_unusual', true);
+      } else {
+        vault.removeAnamnesisKeys(['age_confirmed_unusual']);
+      }
+      if (_selectedGender == 'f') {
+        vault.saveAnamnesis('pregnancy_status', _pregnancyStatus);
+        if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') &&
+            _pregnancyTrimester != null) {
+          vault.saveAnamnesis('pregnancy_trimester', _pregnancyTrimester);
+        } else {
+          vault.removeAnamnesisKeys(['pregnancy_trimester']);
+        }
+        if ((_pregnancyStatus == 'Yes' || _pregnancyStatus == 'possible') &&
+            _pregnancyWeeksController.text.trim().isNotEmpty) {
+          vault.saveAnamnesis(
+            'pregnancy_weeks',
+            num.parse(
+              _pregnancyWeeksController.text.replaceAll(',', '.').trim(),
+            ),
+          );
+        } else {
+          vault.removeAnamnesisKeys(['pregnancy_weeks']);
+        }
+        vault.saveAnamnesis('breastfeeding_status', _breastfeedingStatus);
+      } else {
+        vault.removeAnamnesisKeys([
+          'pregnancy_status',
+          'pregnancy_trimester',
+          'pregnancy_weeks',
+          'breastfeeding_status',
+        ]);
+      }
+    }
+
+    // Validate ALL mandatory fields across all 16 cards (never bypass validation).
+    if (!bioValid || vault.buildAnamnesisAnswers() == null) {
+      setState(() {
+        _bannerDismissed = true;
+      });
+      AegisApiClient? apiClient;
+      AuthSessionManager? auth;
+      try {
+        apiClient = Provider.of<AegisApiClient>(context, listen: false);
+      } catch (_) {}
+      try {
+        auth = Provider.of<AuthSessionManager>(context, listen: false);
+      } catch (_) {}
+      unawaited(
+        vault.dismissReturningCycleBanner(
+          apiClient: apiClient,
+          authSessionManager: auth,
+          syncToServer: true,
+        ),
+      );
+      _showError(
+        'Some required anamnesis fields need review before continuing. Please check your prefilled answers below.',
+      );
+      return;
+    }
+
+    AuthSessionManager? auth;
+    AegisApiClient? apiClient;
+    try {
+      auth = Provider.of<AuthSessionManager?>(context, listen: false);
+    } catch (_) {}
+    try {
+      apiClient = Provider.of<AegisApiClient?>(context, listen: false);
+    } catch (_) {}
+
+    if (auth == null || !auth.isAuthenticated) {
+      _showError(
+        'Session expired or device not paired. Please re-authenticate to continue.',
+      );
+      return;
+    }
+    if (apiClient == null) {
+      _showError('API client unavailable. Draft saved securely.');
+      return;
+    }
+
+    final String? capturedPatientId = vault.activePatientId;
+    final int capturedEpoch = vault.sessionEpoch;
+    _clearError(immediate: true);
+    setState(() {
+      _isSubmitting = true;
+      _isKeepingPreviousAnamnesis = true;
+      _m1RecoveryNoticeMessage = null;
+    });
+
+    AnamnesisSyncResult? syncResult;
+    Object? syncError;
+    try {
+      await AegisShutters.transition<void>(
+        context,
+        onClosed: () async {
+          try {
+            await vault.flushPendingWrites(patientId: capturedPatientId);
+            if (_isScreenDisposed ||
+                vault.activePatientId != capturedPatientId ||
+                vault.sessionEpoch != capturedEpoch) {
+              return;
+            }
+            syncResult = await vault.syncAnamnesisToServer(
+              apiClient: apiClient!,
+              authSessionManager: auth,
+              shouldContinuePolling: () =>
+                  !_isScreenDisposed &&
+                  vault.activePatientId == capturedPatientId &&
+                  vault.sessionEpoch == capturedEpoch,
+            );
+            if (syncResult != null &&
+                syncResult!.isSuccess &&
+                vault.activePatientId == capturedPatientId &&
+                vault.sessionEpoch == capturedEpoch) {
+              await vault.dismissReturningCycleBanner(syncToServer: false);
+              if (!_hasNavigatedAfterSubmit) {
+                _hasNavigatedAfterSubmit = true;
+                widget.onM1Completed?.call();
+                if (!widget.managedByRootGate && mounted) {
+                  Navigator.of(context).pushReplacement(
+                    PageRouteBuilder<void>(
+                      transitionDuration: Duration.zero,
+                      reverseTransitionDuration: Duration.zero,
+                      pageBuilder: (_, _, _) =>
+                          const SmartWatchImportScreen(),
+                    ),
+                  );
+                }
+              }
+            }
+          } catch (e) {
+            syncError = e;
+          }
+        },
+      );
+
+      if (!mounted ||
+          _isScreenDisposed ||
+          vault.activePatientId != capturedPatientId ||
+          vault.sessionEpoch != capturedEpoch) {
+        return;
+      }
+
+      if (syncError != null) {
+        _showError(
+          'Error: $syncError. Draft saved securely. Please retry.',
+        );
+      } else if (syncResult != null && !syncResult!.isSuccess) {
+        final AnamnesisSyncResult res = syncResult!;
+        if (res.status == AnamnesisSyncStatus.inFlight ||
+            res.status == AnamnesisSyncStatus.uncertain) {
+          _clearError(immediate: true);
+          setState(() {
+            _m1RecoveryNoticeMessage = res.errorMessage ??
+                'Server is still analyzing your anamnesis. Your submission is saved safely.';
+          });
+        } else if (res.status == AnamnesisSyncStatus.offline) {
+          _showError(
+            'Connection timeout or network failure. Draft saved securely. Tap Keep to retry.',
+          );
+        } else if (res.status == AnamnesisSyncStatus.insufficientScopes) {
+          _showError(
+            "Access denied: session lacks 'cascade:intake' scope. Please re-pair device.",
+          );
+        } else if (res.status == AnamnesisSyncStatus.unauthorized) {
+          _showError(
+            'Session expired or device not paired. Please re-authenticate.',
+          );
+        } else {
+          _showError(
+            res.errorMessage ?? 'Synchronization failed. Draft saved securely.',
+          );
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSubmitting = false;
+          _isKeepingPreviousAnamnesis = false;
+        });
+      }
+    }
+  }
+
+  Widget _stepBioProfile() {
+    final vault = context.watch<VaultService>();
+    final bool isReturningCycle = vault.isReturningCycleBannerEligible;
+    if (isReturningCycle && !_bannerDismissed) {
+      _hasShownReturningBannerOnCycle = true;
+    }
+    final bool showReturningBanner =
+        _currentPage == 1 && isReturningCycle && !_bannerDismissed;
+    final bool mountReturningBannerSlot =
+        _currentPage == 1 && (showReturningBanner || _hasShownReturningBannerOnCycle);
     final isUnusualAge = () {
       final val = num.tryParse(_customInputController.text.replaceAll(',', '.').trim());
       return val != null && val >= 100 && val <= 120;
@@ -2534,6 +2865,15 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       title: 'Biological Profile',
       subtitle:
           '«Where shall we start? Gender and age determine your baseline health metrics.»',
+      headerBannerVisible: showReturningBanner,
+      headerBanner: mountReturningBannerSlot
+          ? ReturningCycleBanner(
+              visible: showReturningBanner,
+              isBusy: _isSubmitting || _isKeepingPreviousAnamnesis,
+              onKeepAndSkip: _handleReturningBannerKeep,
+              onEdit: _handleReturningBannerEdit,
+            )
+          : null,
       bottomBar: AnamnesisObsidianActionButton(
         buttonKey: const Key('bio_profile_next_button'),
         label: 'NEXT',
@@ -2610,6 +2950,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 controller: _customInputController,
                 caption: 'AGE (18–99)',
                 hintText: 'Age (18-99)',
+                autofocus: false,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 hasError: _bioAgeError != null,
                 onChanged: (_) {

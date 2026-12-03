@@ -273,12 +273,16 @@ class AnamnesisObsidianStepContainer extends StatelessWidget {
     required this.subtitle,
     required this.children,
     this.bottomBar,
+    this.headerBanner,
+    this.headerBannerVisible = false,
   });
 
   final String title;
   final String subtitle;
   final List<Widget> children;
   final Widget? bottomBar;
+  final Widget? headerBanner;
+  final bool headerBannerVisible;
 
   @override
   Widget build(BuildContext context) {
@@ -357,7 +361,15 @@ class AnamnesisObsidianStepContainer extends StatelessWidget {
                           height: 1.4,
                         ),
                       ),
-                      const SizedBox(height: 24),
+                      if (headerBanner != null) ...[
+                        headerBanner!,
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 240),
+                          curve: Curves.easeOutCubic,
+                          height: headerBannerVisible ? 0 : 24,
+                        ),
+                      ] else
+                        const SizedBox(height: 24),
                       ...children,
                     ],
                   ),
@@ -510,6 +522,7 @@ class AnamnesisSectionCard extends StatelessWidget {
     this.errorText,
     this.errorBadgeKey,
     this.flashOnError = true,
+    this.autofocus = false,
   });
 
   final String? title;
@@ -520,6 +533,7 @@ class AnamnesisSectionCard extends StatelessWidget {
   final String? errorText;
   final Key? errorBadgeKey;
   final bool flashOnError;
+  final bool autofocus;
 
   @override
   Widget build(BuildContext context) {
@@ -1018,6 +1032,7 @@ class AnamnesisObsidianInputWell extends StatefulWidget {
     this.errorText,
     this.errorBadgeKey,
     this.flashOnError = true,
+    this.autofocus = false,
   });
 
   final TextEditingController controller;
@@ -1033,6 +1048,7 @@ class AnamnesisObsidianInputWell extends StatefulWidget {
   final String? errorText;
   final Key? errorBadgeKey;
   final bool flashOnError;
+  final bool autofocus;
 
   @override
   State<AnamnesisObsidianInputWell> createState() =>
@@ -1131,6 +1147,7 @@ class _AnamnesisObsidianInputWellState
                 TextField(
                   controller: widget.controller,
                   focusNode: _focusNode,
+                  autofocus: widget.autofocus,
                   keyboardType: widget.keyboardType,
                   textInputAction: isMultiline
                       ? TextInputAction.newline

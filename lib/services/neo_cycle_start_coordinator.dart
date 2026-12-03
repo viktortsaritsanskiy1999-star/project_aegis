@@ -55,6 +55,13 @@ typedef NeoNavigateToRootGateCallback = void Function(
   VaultService vault,
 );
 
+/// Optional visual transition wrapper (e.g. `AegisShutters.transition`) used to
+/// execute the local Vault transition and route swap behind closed shutters
+/// AFTER server confirmation succeeds.
+typedef NeoCommitTransitionRunner = Future<NeoCycleStartResult> Function(
+  Future<NeoCycleStartResult> Function() commit,
+);
+
 /// Single reusable coordinator for launching a New Clinical Cycle (NEO reassessment).
 ///
 /// Extracted verbatim from the battle-tested `CuratorVaultSheet._showUpdateHealthInfoDialog`
@@ -77,6 +84,7 @@ class NeoCycleStartCoordinator {
   Future<NeoCycleStartResult> startNewCycle({
     required BuildContext context,
     required NeoNavigateToRootGateCallback onNavigateToRootGate,
+    NeoCommitTransitionRunner? runCommitTransition,
   }) async {
     if (_isStarting) {
       return const NeoCycleStartResult.abortedByFence();
@@ -219,64 +227,105 @@ class NeoCycleStartCoordinator {
         );
       }
 
-      // 4. Transition local Vault cleanly (archives previous cycle & preserves all PDFs).
-      // Under RootGateScreen, this notifies RootGate to swap AtlasScreen -> AnamnesisScreen.
-      final bool prepared = await vault.prepareForNeoReassessment(
-        newCycleId: cleanNewCycleId,
-        previousCycleId: neoResponse.previousCycleId,
-        serverDraftVersion: neoResponse.draftVersion,
-        expectedPatientId: patientId,
-      );
-      if (!prepared || !isSessionFenceIntact()) {
+      // 3b. Ensure server-authoritative prefilled answers are fetched BEFORE
+      // transitioning Vault (so STEP 01 never renders an empty intermediate frame).
+      Map<String, dynamic> prefilledAnswers =
+          Map<String, dynamic>.from(neoResponse.prefilledAnswers);
+      String? prefillSourceCycleId = neoResponse.prefillSourceCycleId;
+      bool returningBannerDismissed = neoResponse.returningBannerDismissed;
+      AnamnesisDraftResponse? preFetchedServerDraft;
+
+      if ((prefilledAnswers.isEmpty && neoResponse.prefillStatus != 'empty_source') ||
+          neoResponse.draftVersion > 0) {
+        try {
+          final fetched = await apiClient.getAnamnesisDraft();
+          if (!isSessionFenceIntact()) {
+            return const NeoCycleStartResult.abortedByFence();
+          }
+          preFetchedServerDraft = fetched;
+          if (fetched.exists && !fetched.isFinalized && fetched.answers.isNotEmpty) {
+            prefilledAnswers = Map<String, dynamic>.from(fetched.answers);
+            prefillSourceCycleId ??= fetched.prefilledFromCycleId;
+            returningBannerDismissed =
+                returningBannerDismissed || fetched.returningBannerDismissed;
+          }
+        } catch (_) {
+          // Non-fatal: AnamnesisScreen / RootGate also reconciles server draft.
+        }
+      }
+
+      // 4–7. Commit local Vault transition, reconcile edited draft metadata,
+      // refresh VitalsSyncQueue scope, and navigate to RootGate/Anamnesis.
+      // Executed inside [runCommitTransition] (Aegis Shutters) when provided so
+      // HUD modals close and hydrated STEP 01 / 16 mounts behind closed shutters.
+      Future<NeoCycleStartResult> performCommit() async {
         if (!isSessionFenceIntact()) {
           return const NeoCycleStartResult.abortedByFence();
         }
-        return const NeoCycleStartResult.failure(
-          'Unable to prepare local assessment state. Your data has been preserved. Please retry.',
+        final bool prepared = await vault.prepareForNeoReassessment(
+          newCycleId: cleanNewCycleId,
+          previousCycleId: neoResponse.previousCycleId,
+          serverDraftVersion: neoResponse.draftVersion,
+          prefilledAnswers: prefilledAnswers,
+          prefillSourceCycleId: prefillSourceCycleId,
+          returningBannerDismissed: returningBannerDismissed,
+          expectedPatientId: patientId,
+        );
+        if (!prepared || !isSessionFenceIntact()) {
+          if (!isSessionFenceIntact()) {
+            return const NeoCycleStartResult.abortedByFence();
+          }
+          return const NeoCycleStartResult.failure(
+            'Unable to prepare local assessment state. Your data has been preserved. Please retry.',
+          );
+        }
+
+        // 5. Reconcile already-edited NEO draft metadata if draftVersion > 0.
+        if (neoResponse.draftVersion > 0 && vault.draftClientSequence == 0) {
+          try {
+            final serverDraft =
+                preFetchedServerDraft ?? await apiClient.getAnamnesisDraft();
+            if (!isSessionFenceIntact()) {
+              return const NeoCycleStartResult.abortedByFence();
+            }
+            await vault.reconcileServerAnamnesisDraft(
+              serverDraft,
+              expectedPatientId: patientId,
+            );
+            if (!isSessionFenceIntact()) {
+              return const NeoCycleStartResult.abortedByFence();
+            }
+          } catch (_) {
+            // Non-fatal: anamnesis screen also reconciles server draft on mount.
+          }
+        }
+
+        // 6. Refresh VitalsSyncQueue active cycle scope (must run even if RootGate already swapped AtlasScreen)
+        if (syncQueue != null && isSessionFenceIntact()) {
+          try {
+            await syncQueue.resolveActiveCycle(force: true);
+          } catch (_) {}
+        }
+
+        if (!isSessionFenceIntact()) {
+          return const NeoCycleStartResult.abortedByFence();
+        }
+
+        // 7. Return cleanly to existing RootGateScreen (or standalone test fallback) when still mounted
+        if (context.mounted) {
+          onNavigateToRootGate(context, vault);
+        }
+
+        return NeoCycleStartResult.success(
+          newCycleId: cleanNewCycleId,
+          previousCycleId: neoResponse.previousCycleId,
         );
       }
 
-      // 5. Best-effort server draft recovery when server returned an already-edited NEO draft.
-      // Uses session fence (NOT context.mounted) so RootGate swapping AtlasScreen out
-      // never aborts draft reconciliation or SyncQueue cycle resolution.
-      if (neoResponse.draftVersion > 0 && vault.draftClientSequence == 0) {
-        try {
-          final serverDraft = await apiClient.getAnamnesisDraft();
-          if (!isSessionFenceIntact()) {
-            return const NeoCycleStartResult.abortedByFence();
-          }
-          await vault.reconcileServerAnamnesisDraft(
-            serverDraft,
-            expectedPatientId: patientId,
-          );
-          if (!isSessionFenceIntact()) {
-            return const NeoCycleStartResult.abortedByFence();
-          }
-        } catch (_) {
-          // Non-fatal: anamnesis screen also reconciles server draft on mount.
-        }
+      if (runCommitTransition != null && context.mounted) {
+        return await runCommitTransition(performCommit);
       }
-
-      // 6. Refresh VitalsSyncQueue active cycle scope (must run even if RootGate already swapped AtlasScreen)
-      if (syncQueue != null && isSessionFenceIntact()) {
-        try {
-          await syncQueue.resolveActiveCycle(force: true);
-        } catch (_) {}
-      }
-
-      if (!isSessionFenceIntact()) {
-        return const NeoCycleStartResult.abortedByFence();
-      }
-
-      // 7. Return cleanly to existing RootGateScreen (or standalone test fallback) when still mounted
-      if (context.mounted) {
-        onNavigateToRootGate(context, vault);
-      }
-
-      return NeoCycleStartResult.success(
-        newCycleId: cleanNewCycleId,
-        previousCycleId: neoResponse.previousCycleId,
-      );
+      return await performCommit();
     } finally {
       _isStarting = false;
     }

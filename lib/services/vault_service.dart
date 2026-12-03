@@ -1382,10 +1382,12 @@ class VaultService extends ChangeNotifier {
           ? _pendingConsiliumOperation
           : null;
 
-  // Stage 8B: Neo Reassessment State
+  // Stage 8B / NEO-03: Neo Reassessment State
   bool _isNeoReassessment = false;
   bool _needsNeoWelcome = false;
   String? _neoPreviousCycleId;
+  String? _neoReturningBannerDismissedCycleId;
+  String? _neoPrefillSourceCycleId;
   final Map<String, List<Map<String, String>>> _archivedChatHistoryByCycle = {};
 
   // C4-G.4: Per-patient persisted Athena Briefing & First Dashboard Reveal state
@@ -1396,6 +1398,59 @@ class VaultService extends ChangeNotifier {
   bool get isNeoReassessment => _isNeoReassessment;
   bool get needsNeoWelcome => _needsNeoWelcome;
   String? get neoPreviousCycleId => _neoPreviousCycleId;
+  String? get neoReturningBannerDismissedCycleId =>
+      _neoReturningBannerDismissedCycleId;
+  String? get neoPrefillSourceCycleId => _neoPrefillSourceCycleId;
+
+  /// Authoritative returning-cycle eligibility for the NEO-03 Returning Cycle Banner
+  /// on STEP 01 / 16. Strictly false on initial onboarding, after any decision
+  /// (Keep/Edit/NEXT) in this cycle, or once M1/Consilium is finalized.
+  bool get isReturningCycleBannerEligible {
+    final String? activeCycle = _consiliumCycleId?.trim();
+    if (!_isNeoReassessment || _isConsiliumCompleted || isAnamnesisSynced) {
+      return false;
+    }
+    if (activeCycle == null || activeCycle.isEmpty) {
+      return false;
+    }
+    if (_neoReturningBannerDismissedCycleId == activeCycle) {
+      return false;
+    }
+    if (_draftServerVersion != null && _draftServerVersion! > 0) {
+      return false;
+    }
+    if (_draftClientSequence > 0 || _draftConfirmedCard > 0) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Persists the user's dismissal of the Returning Cycle Banner for the current
+  /// patient & cycle locally and optionally synchronizes the decision to Backend
+  /// via the existing `PUT /api/v1/client/anamnesis/draft` pipeline.
+  Future<void> dismissReturningCycleBanner({
+    AegisApiClient? apiClient,
+    AuthSessionManager? authSessionManager,
+    bool syncToServer = true,
+  }) async {
+    final String? activeCycle = _consiliumCycleId?.trim();
+    if (activeCycle == null || activeCycle.isEmpty) return;
+    if (_neoReturningBannerDismissedCycleId != activeCycle) {
+      _neoReturningBannerDismissedCycleId = activeCycle;
+      await _persist();
+      notifyListeners();
+    }
+    if (syncToServer &&
+        _isNeoReassessment &&
+        !isAnamnesisSynced &&
+        _draftClientSequence == 0) {
+      await enqueueConfirmedAnamnesisDraftSync(
+        completedCard: _draftConfirmedCard,
+        apiClient: apiClient,
+        authSessionManager: authSessionManager,
+      );
+    }
+  }
   Map<String, List<Map<String, String>>> get archivedChatHistoryByCycle =>
       Map.unmodifiable(_archivedChatHistoryByCycle);
 
@@ -2558,6 +2613,8 @@ class VaultService extends ChangeNotifier {
     _isNeoReassessment = false;
     _needsNeoWelcome = false;
     _neoPreviousCycleId = null;
+    _neoReturningBannerDismissedCycleId = null;
+    _neoPrefillSourceCycleId = null;
     _archivedChatHistoryByCycle.clear();
     _hasSeenAthenaBriefing = false;
     _hasCompletedFirstDashboardReveal = false;
@@ -3152,6 +3209,10 @@ class VaultService extends ChangeNotifier {
     _isNeoReassessment = loadedData['is_neo_reassessment'] == true;
     _needsNeoWelcome = loadedData['needs_neo_welcome'] == true;
     _neoPreviousCycleId = loadedData['neo_previous_cycle_id'] as String?;
+    _neoReturningBannerDismissedCycleId =
+        loadedData['neo_returning_banner_dismissed_cycle_id'] as String?;
+    _neoPrefillSourceCycleId =
+        loadedData['neo_prefill_source_cycle_id'] as String?;
     _viewedReferralDocumentIds.clear();
     final rawViewedDocs = loadedData['viewed_referral_document_ids'];
     if (rawViewedDocs is List) {
@@ -3245,6 +3306,9 @@ class VaultService extends ChangeNotifier {
       'has_seen_athena_briefing': _hasSeenAthenaBriefing,
       'has_completed_first_dashboard_reveal': _hasCompletedFirstDashboardReveal,
       'neo_previous_cycle_id': _neoPreviousCycleId,
+      'neo_returning_banner_dismissed_cycle_id':
+          _neoReturningBannerDismissedCycleId,
+      'neo_prefill_source_cycle_id': _neoPrefillSourceCycleId,
       'archived_chat_history_by_cycle': _archivedChatHistoryByCycle,
       'anamnesis_sync': {
         'status': _anamnesisSyncStatus.name,
@@ -4244,6 +4308,27 @@ class VaultService extends ChangeNotifier {
     final bool isLocalPristine = _draftClientSequence == 0 &&
         localPayload.keys.every(pristineDraftKeys.contains);
 
+    if (serverDraft.isReturningCycle) {
+      final String? serverCycleId = serverDraft.cycleId?.trim();
+      if (serverCycleId != null &&
+          serverCycleId.isNotEmpty &&
+          !_isConsiliumCompleted) {
+        _isNeoReassessment = true;
+        if (_consiliumCycleId == null || _consiliumCycleId!.isEmpty) {
+          _consiliumCycleId = serverCycleId;
+        }
+      }
+      if (serverDraft.returningBannerDismissed &&
+          serverCycleId != null &&
+          serverCycleId.isNotEmpty) {
+        _neoReturningBannerDismissedCycleId = serverCycleId;
+      }
+      if (serverDraft.prefilledFromCycleId != null &&
+          serverDraft.prefilledFromCycleId!.trim().isNotEmpty) {
+        _neoPrefillSourceCycleId = serverDraft.prefilledFromCycleId!.trim();
+      }
+    }
+
     // Freshly initialized empty Neo server draft (draft_version == 0, empty answers):
     // align server version without wiping age_confirmation or raising a false conflict.
     if (serverDraft.answers.isEmpty && serverDraft.draftVersion == 0) {
@@ -4282,12 +4367,20 @@ class VaultService extends ChangeNotifier {
       return;
     }
 
+    final Map<String, dynamic> normalizedServerAnswers =
+        Map<String, dynamic>.from(serverDraft.answers);
+    if (localPayload['age_confirmation'] == 'Confirmed' &&
+        !normalizedServerAnswers.containsKey('age_confirmation')) {
+      normalizedServerAnswers['age_confirmation'] = 'Confirmed';
+    }
+
     final String localMedicalHash =
         computeCanonicalDraftMedicalAnswersHash(localPayload);
     final String serverMedicalHash =
-        computeCanonicalDraftMedicalAnswersHash(serverDraft.answers);
+        computeCanonicalDraftMedicalAnswersHash(normalizedServerAnswers);
 
     if (localHash == serverHash || localMedicalHash == serverMedicalHash) {
+      final bool wasFreshLocalSequence = _draftClientSequence == 0;
       _draftServerVersion = serverDraft.draftVersion;
       _draftClientSequence = _draftClientSequence < serverDraft.clientSequence
           ? serverDraft.clientSequence
@@ -4295,6 +4388,13 @@ class VaultService extends ChangeNotifier {
       _draftConfirmedCard = _draftConfirmedCard < serverDraft.lastCompletedCard
           ? serverDraft.lastCompletedCard
           : _draftConfirmedCard;
+      if (wasFreshLocalSequence &&
+          _isNeoReassessment &&
+          serverDraft.lastCompletedCard > 0) {
+        final global = _systemFolders['global'] ??= <String, dynamic>{};
+        global['anamnesis_last_page'] =
+            (serverDraft.lastCompletedCard + 1).clamp(1, 16);
+      }
       _draftLastSyncedHash = serverHash;
       _draftPendingHash = null;
       _draftHasConflict = false;
@@ -7830,6 +7930,9 @@ class VaultService extends ChangeNotifier {
     required String newCycleId,
     required String previousCycleId,
     int? serverDraftVersion,
+    Map<String, dynamic>? prefilledAnswers,
+    String? prefillSourceCycleId,
+    bool returningBannerDismissed = false,
     String? expectedPatientId,
   }) async {
     if (_isDisposed) return false;
@@ -7857,6 +7960,15 @@ class VaultService extends ChangeNotifier {
 
     if (isSameActiveNeoCycle) {
       final global = _systemFolders['global'] ??= <String, dynamic>{};
+      final localPayload = buildAnamnesisDraftPayload();
+      const pristineKeys = {'age_confirmation', 'anamnesis_last_page'};
+      final bool isLocalPristine = _draftClientSequence == 0 &&
+          localPayload.keys.every(pristineKeys.contains);
+      if (isLocalPristine &&
+          prefilledAnswers != null &&
+          prefilledAnswers.isNotEmpty) {
+        _applyDraftAnswersMap(prefilledAnswers);
+      }
       if (global['age_confirmation'] != 'Confirmed') {
         global['age_confirmation'] = 'Confirmed';
       }
@@ -7872,6 +7984,12 @@ class VaultService extends ChangeNotifier {
       if ((_neoPreviousCycleId == null || _neoPreviousCycleId!.isEmpty) &&
           normalizedPrev.isNotEmpty) {
         _neoPreviousCycleId = normalizedPrev;
+      }
+      if (prefillSourceCycleId != null && prefillSourceCycleId.trim().isNotEmpty) {
+        _neoPrefillSourceCycleId = prefillSourceCycleId.trim();
+      }
+      if (returningBannerDismissed) {
+        _neoReturningBannerDismissedCycleId = normalizedNewCycle;
       }
       if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
         return false;
@@ -7939,7 +8057,8 @@ class VaultService extends ChangeNotifier {
     global.remove('onboarding_labs_cycle_id');
     global.remove('onboarding_labs_status');
 
-    // Clear old Cycle 1 anamnesis draft answers while keeping 18+ confirmation
+    // Clear old Cycle 1 anamnesis draft answers while keeping 18+ confirmation,
+    // then hydrate authoritative server-prefilled NEO-03 answers BEFORE notifyListeners().
     for (final key in _allowedDraftAnswerKeys) {
       if (key == 'age_confirmation') continue;
       global.remove(key);
@@ -7950,6 +8069,9 @@ class VaultService extends ChangeNotifier {
         _systemFolders['notes_export']!.remove('anamnesis_$key');
         _systemFolders['notes_export']!.remove('anamnesis_text_$key');
       }
+    }
+    if (prefilledAnswers != null && prefilledAnswers.isNotEmpty) {
+      _applyDraftAnswersMap(prefilledAnswers);
     }
     global['age_confirmation'] = 'Confirmed';
     global['anamnesis_last_page'] = 1;
@@ -7975,7 +8097,10 @@ class VaultService extends ChangeNotifier {
     _draftServerVersion = serverDraftVersion;
     _draftClientSequence = 0;
     _draftConfirmedCard = 0;
-    _draftLastSyncedHash = null;
+    _draftLastSyncedHash =
+        (prefilledAnswers != null && prefilledAnswers.isNotEmpty)
+            ? computeCanonicalDraftHash(buildAnamnesisDraftPayload(), 0)
+            : null;
     _draftPendingHash = null;
     _draftPendingSequence = 0;
     _draftLastSyncError = null;
@@ -8020,6 +8145,14 @@ class VaultService extends ChangeNotifier {
     // 7. Mark Neo state
     _isNeoReassessment = true;
     _neoPreviousCycleId = prevCycle;
+    _neoPrefillSourceCycleId =
+        (prefillSourceCycleId != null && prefillSourceCycleId.trim().isNotEmpty)
+            ? prefillSourceCycleId.trim()
+            : (prefilledAnswers != null && prefilledAnswers.isNotEmpty
+                ? prevCycle
+                : null);
+    _neoReturningBannerDismissedCycleId =
+        returningBannerDismissed ? normalizedNewCycle : null;
     _needsNeoWelcome = false;
     _hydrationRevision++;
 

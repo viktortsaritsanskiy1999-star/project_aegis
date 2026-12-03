@@ -4089,6 +4089,11 @@ class StartNeoReassessmentResponse {
   final String reassessmentStatus;
   final bool isPendingReassessment;
   final int draftVersion;
+  final Map<String, dynamic> prefilledAnswers;
+  final String? prefillSourceCycleId;
+  final String prefillStatus;
+  final bool hasPrefilledAnswers;
+  final bool returningBannerDismissed;
   final String createdAtUtc;
   final String message;
 
@@ -4100,11 +4105,20 @@ class StartNeoReassessmentResponse {
     required this.reassessmentStatus,
     required this.isPendingReassessment,
     this.draftVersion = 0,
+    this.prefilledAnswers = const {},
+    this.prefillSourceCycleId,
+    this.prefillStatus = 'empty_source',
+    this.hasPrefilledAnswers = false,
+    this.returningBannerDismissed = false,
     required this.createdAtUtc,
     required this.message,
   });
 
   factory StartNeoReassessmentResponse.fromJson(Map<String, dynamic> json) {
+    final rawPrefilled = json['prefilled_answers'];
+    final Map<String, dynamic> parsedPrefilled = rawPrefilled is Map
+        ? Map<String, dynamic>.from(rawPrefilled)
+        : const <String, dynamic>{};
     return StartNeoReassessmentResponse(
       patientId: json['patient_id'] as String? ?? '',
       cycleId: json['cycle_id'] as String? ?? '',
@@ -4113,6 +4127,16 @@ class StartNeoReassessmentResponse {
       reassessmentStatus: json['reassessment_status'] as String? ?? 'pending_reassessment',
       isPendingReassessment: json['is_pending_reassessment'] as bool? ?? true,
       draftVersion: (json['draft_version'] as num?)?.toInt() ?? 0,
+      prefilledAnswers: parsedPrefilled,
+      prefillSourceCycleId: json['prefill_source_cycle_id'] as String?,
+      prefillStatus: json['prefill_status'] as String? ??
+          (parsedPrefilled.isNotEmpty ? 'prefilled' : 'empty_source'),
+      hasPrefilledAnswers: json['has_prefilled_answers'] as bool? ??
+          parsedPrefilled.keys.any(
+            (k) => k != 'anamnesis_last_page' && k != 'age_confirmation',
+          ),
+      returningBannerDismissed:
+          json['returning_banner_dismissed'] as bool? ?? false,
       createdAtUtc: json['created_at_utc'] as String? ?? '',
       message: json['message'] as String? ?? '',
     );
@@ -4126,6 +4150,11 @@ class StartNeoReassessmentResponse {
     'reassessment_status': reassessmentStatus,
     'is_pending_reassessment': isPendingReassessment,
     'draft_version': draftVersion,
+    'prefilled_answers': prefilledAnswers,
+    'prefill_source_cycle_id': prefillSourceCycleId,
+    'prefill_status': prefillStatus,
+    'has_prefilled_answers': hasPrefilledAnswers,
+    'returning_banner_dismissed': returningBannerDismissed,
     'created_at_utc': createdAtUtc,
     'message': message,
   };
@@ -4232,6 +4261,11 @@ class AnamnesisDraftResponse {
   final bool isFinalized;
   final Map<String, dynamic> answers;
   final String? updatedAtUtc;
+  final String? cycleId;
+  final bool isReturningCycle;
+  final String? prefilledFromCycleId;
+  final bool returningBannerDismissed;
+  final bool hasPrefilledAnswers;
 
   const AnamnesisDraftResponse({
     required this.exists,
@@ -4244,10 +4278,18 @@ class AnamnesisDraftResponse {
     this.isFinalized = false,
     this.answers = const {},
     this.updatedAtUtc,
+    this.cycleId,
+    this.isReturningCycle = false,
+    this.prefilledFromCycleId,
+    this.returningBannerDismissed = false,
+    this.hasPrefilledAnswers = false,
   });
 
   factory AnamnesisDraftResponse.fromJson(Map<String, dynamic> json) {
     final rawAnswers = json['answers'];
+    final Map<String, dynamic> parsedAnswers = rawAnswers is Map
+        ? Map<String, dynamic>.from(rawAnswers)
+        : const <String, dynamic>{};
     return AnamnesisDraftResponse(
       exists: json['exists'] == true,
       draftVersion: (json['draft_version'] as num?)?.toInt() ?? 0,
@@ -4257,10 +4299,16 @@ class AnamnesisDraftResponse {
       applied: json['applied'] != false,
       staleIgnored: json['stale_ignored'] == true,
       isFinalized: json['is_finalized'] == true,
-      answers: rawAnswers is Map
-          ? Map<String, dynamic>.from(rawAnswers)
-          : const <String, dynamic>{},
+      answers: parsedAnswers,
       updatedAtUtc: json['updated_at_utc'] as String?,
+      cycleId: json['cycle_id'] as String?,
+      isReturningCycle: json['is_returning_cycle'] == true,
+      prefilledFromCycleId: json['prefilled_from_cycle_id'] as String?,
+      returningBannerDismissed: json['returning_banner_dismissed'] == true,
+      hasPrefilledAnswers: json['has_prefilled_answers'] == true ||
+          parsedAnswers.keys.any(
+            (k) => k != 'anamnesis_last_page' && k != 'age_confirmation',
+          ),
     );
   }
 }
