@@ -1123,6 +1123,9 @@ def _run_gh_provenance_and_audit_verification(tmp_path: Path, *, check_audit: bo
                     },
                 },
             )
+            from tests.readiness_fixtures import seed_clinical_readiness
+
+            seed_clinical_readiness(db, cycle_id)
 
             resp = asyncio.run(primary_svc.run_primary_consilium(cycle_id=cycle_id))
             assert resp.system_reports["cvs"].content.summary == "Argon corrected CVS report text"

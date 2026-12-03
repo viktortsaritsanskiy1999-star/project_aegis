@@ -178,6 +178,13 @@ async def _seed_completed_primary(
         cycle_id=cycle_id,
         anamnesis_output=_sample_anamnesis_output(),
     )
+    from tests.readiness_fixtures import seed_baseline_vitals
+
+    seed_baseline_vitals(
+        session,
+        cycle_id,
+        measured_at=datetime(2026, 10, 18, 8, 30, tzinfo=timezone.utc),
+    )
     service.save_preparatory_ocr_labs(
         cycle_id=cycle_id,
         shared_labs_table={

@@ -306,6 +306,9 @@ async def test_05_initial_consilium_preserves_8_1_1(clean_db_session: Session):
         content=anam_content,
     )
     db.commit()
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db, cycle.cycle_id)
 
     gateway = RecordingMockGateway()
     service = PrimaryConsiliumService(db=db, gateway=gateway)

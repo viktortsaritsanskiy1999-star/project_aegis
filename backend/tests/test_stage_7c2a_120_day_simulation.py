@@ -534,6 +534,10 @@ def _build_stage_7c2a_mock_gateway(tracker: Stage7C2ACallTracker) -> GeminiGatew
         # ----------------------------------------------------------------------
         if (
             "wellness daily analyzer" in prompt.lower()
+            or "aegis wellness analyzer" in prompt.lower()
+            or "daily internal wellness" in prompt.lower()
+            or "completed-day dual wellness" in prompt.lower()
+            or "personal daily wellness report request" in prompt.lower()
             or "wellnessmodeloutput" in prompt.lower()
             or "daily wellness analysis request" in prompt.lower()
         ):
@@ -649,6 +653,13 @@ def _seed_patient_and_intake(
     primary_service.save_preparatory_anamnesis_result(
         cycle_id=cycle_id,
         anamnesis_output=_sample_anamnesis_output(),
+    )
+    from tests.readiness_fixtures import seed_baseline_vitals
+
+    seed_baseline_vitals(
+        session,
+        cycle_id,
+        measured_at=intake_time - timedelta(hours=2),
     )
     primary_service.save_preparatory_ocr_labs(
         cycle_id=cycle_id,

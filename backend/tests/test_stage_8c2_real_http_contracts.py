@@ -287,6 +287,10 @@ def test_real_http_contracts_all_12_steps(http_test_db: Session):
     assert data_step6["status"] == "processed"
     assert data_step6["intake_version"] >= 1
 
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(http_test_db, cycle_2_id)
+
     # --------------------------------------------------------------------------
     # 7. Запуск Neo Consilium: POST /api/v1/client/cascade/run-primary
     # --------------------------------------------------------------------------

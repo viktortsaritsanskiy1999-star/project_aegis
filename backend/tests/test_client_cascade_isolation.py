@@ -635,7 +635,14 @@ def test_fresh_run_primary_without_anamnesis_returns_409(isolated_client_env):
 
     resp = client.post("/api/v1/client/cascade/run-primary", headers=headers)
     assert resp.status_code == 409
-    assert "preparatory_anamnesis_m1" in resp.json()["detail"]
+    assert resp.headers.get("X-Aegis-Error-Code") == "missing_anamnesis"
+    detail = resp.json()["detail"]
+    assert isinstance(detail, dict)
+    assert detail["code"] == "missing_anamnesis"
+    assert detail["error"] == "consilium_clinical_readiness_not_met"
+    assert "missing_anamnesis" in detail["missing_requirements"]
+    assert detail["has_preparatory_anamnesis"] is False
+    assert "preparatory_anamnesis_m1" in detail["message"]
 
 
 # ==============================================================================

@@ -390,6 +390,10 @@ def test_c1c1_full_initial_to_neo_reassessment_server_lifecycle(c1c1_env) -> Non
     assert draft_after_c1_m1.status_code == 200
     assert draft_after_c1_m1.json()["is_finalized"] is True
 
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db_sess, cycle_1_id)
+
     # --- STEP 3: Run Primary Consilium for Cycle 1 ---
     prim_resp = client.post("/api/v1/client/cascade/run-primary", headers=headers)
     assert prim_resp.status_code == 200, prim_resp.text
@@ -511,6 +515,8 @@ def test_c1c1_full_initial_to_neo_reassessment_server_lifecycle(c1c1_env) -> Non
     assert status_before_cons.json()["is_neo_reassessment"] is True
     assert status_before_cons.json()["reassessment_status"] == "pending_reassessment"
 
+    seed_clinical_readiness(db_sess, cycle_2_id)
+
     # --- STEP 7: Run Neo Consilium ---
     neo_cons_resp = client.post("/api/v1/client/cascade/run-primary", headers=headers)
     assert neo_cons_resp.status_code == 200, neo_cons_resp.text
@@ -624,6 +630,9 @@ def test_c1c1_scenarios_c_g_i_version_conflict_patient_isolation_and_mid_neo_res
         json={"answers": c1_a},
     )
     assert m1_a.status_code == 200
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db_sess, m1_a.json()["cycle_id"])
     prim_a = client.post("/api/v1/client/cascade/run-primary", headers=headers_a)
     assert prim_a.status_code == 200
 
@@ -780,11 +789,15 @@ def test_c1c1_neo_quality_rejection_blocks_activation_and_self_healing_draft(
     )
 
     # 1. Cycle 1 M1 + Primary Consilium
-    assert client.post(
+    m1_qgate_c1 = client.post(
         "/api/v1/client/cascade/intake/anamnesis",
         headers=headers,
         json={"answers": _cycle_1_full_answers()},
-    ).status_code == 200
+    )
+    assert m1_qgate_c1.status_code == 200
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db_sess, m1_qgate_c1.json()["cycle_id"])
     assert client.post("/api/v1/client/cascade/run-primary", headers=headers).status_code == 200
 
     # 2. Start Neo Reassessment -> Cycle 2
@@ -821,6 +834,7 @@ def test_c1c1_neo_quality_rejection_blocks_activation_and_self_healing_draft(
         headers=headers,
         json={"answers": _cycle_2_neo_full_answers()},
     ).status_code == 200
+    seed_clinical_readiness(db_sess, cycle_2_id)
 
     # 4. Chief Pro rejects Neo Consilium publication -> 422 Unprocessable Entity
     gw.pro_approved = False

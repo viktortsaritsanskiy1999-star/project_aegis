@@ -128,6 +128,8 @@ def _build_primary_mock_gateway(recorded_calls: List[Dict[str, Any]]) -> GeminiG
 
 
 def _seed_base_anamnesis_and_ecg(db: Session, cycle_id: str):
+    from tests.readiness_fixtures import seed_baseline_vitals
+
     report_repo = ModelReportRepository(db)
     report_repo.create_next_version(
         cycle_id=cycle_id,
@@ -136,6 +138,7 @@ def _seed_base_anamnesis_and_ecg(db: Session, cycle_id: str):
         privacy_level=PrivacyLevel.SERVER_ONLY,
         content=_sample_anamnesis_output(),
     )
+    seed_baseline_vitals(db, cycle_id)
     report_repo.create_next_version(
         cycle_id=cycle_id,
         model="gemini-3.6-flash",

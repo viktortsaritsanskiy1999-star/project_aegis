@@ -666,6 +666,9 @@ async def test_ecg_summary_delivery_to_cardiovascular_specialist_flash_and_pro(d
         privacy_level=PrivacyLevel.SERVER_ONLY,
         content=m1_content,
     )
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db_session, cycle_id)
 
     # 2. Process ECG via EcgVisionService
     sample_ecg = _sample_smartwatch_ecg_output(heart_rate=78)
@@ -865,6 +868,9 @@ async def test_new_ecg_leaves_published_pro_consilium_reports_untouched(client: 
         privacy_level=PrivacyLevel.SERVER_ONLY,
         content=m1_content,
     )
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db_session, cycle_id)
 
     # 2. Upload initial ECG (v1)
     ecg_calls_1: List[Dict[str, Any]] = []

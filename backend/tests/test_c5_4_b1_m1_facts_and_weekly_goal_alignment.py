@@ -788,6 +788,9 @@ async def test_c5_4_b1_check_i_primary_and_neo_consilium_m1_chain_integrity(
         )
     )
     db.commit()
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db, "cyc_m1_initial", measured_at=t0, labs_created_at=t0)
 
     specialist_prompts: Dict[str, str] = {}
     deputy_prompts: List[str] = []

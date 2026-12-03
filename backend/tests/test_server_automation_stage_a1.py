@@ -143,9 +143,12 @@ def _seed_patient_with_preparatory_intake(
     *,
     patient_id: str,
     cycle_id: str,
+    seed_vitals: bool = True,
     seed_labs: bool = True,
     seed_ecg: bool = True,
 ) -> None:
+    from tests.readiness_fixtures import seed_baseline_vitals
+
     if PatientRepository(session).get(patient_id) is None:
         PatientRepository(session).create(patient_id=patient_id, status="active")
     cycle_repo = MedicalCycleRepository(session)
@@ -165,6 +168,12 @@ def _seed_patient_with_preparatory_intake(
         cycle_id=cycle_id,
         anamnesis_output=_sample_anamnesis_output(),
     )
+    if seed_vitals:
+        seed_baseline_vitals(
+            session,
+            cycle_id,
+            measured_at=datetime(2026, 10, 18, 8, 30, tzinfo=timezone.utc),
+        )
     if seed_labs:
         service.save_preparatory_ocr_labs(
             cycle_id=cycle_id,
@@ -309,7 +318,7 @@ async def test_manual_primary_triggers_one_athena_greeting_and_no_24h_timer_ques
                 session,
                 patient_id="pat_manual_pri",
                 cycle_id="cycle_manual_pri",
-                seed_labs=False,
+                seed_labs=True,
                 seed_ecg=False,
             )
             primary_calls = await _run_manual_primary(

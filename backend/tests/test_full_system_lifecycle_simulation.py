@@ -1329,6 +1329,16 @@ async def test_full_system_continuous_lifecycle_journey(
     assert neo_anam_resp.status_code == 200
     assert neo_anam_resp.json()["status"] in ("processed", "completed")
 
+    # Seed Cycle 2 mandatory Baseline Vitals & Verified Labs for C4-E.4 Neo readiness
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(
+        db,
+        cycle_2.cycle_id,
+        measured_at=clock.now(),
+        labs_created_at=clock.now(),
+    )
+
     # 10-Model Neo Consilium Execution (8 Neo Flash-Lite -> Neo Deputy -> Neo Chief)
     calls_before_neo = len(gateway.recorded_calls)
     primary_svc = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=clock.now)
@@ -1597,6 +1607,14 @@ async def test_branch_04_primary_consilium_idempotency_zero_extra_llm_calls(
         content=m1,
     )
     db.commit()
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(
+        db,
+        cycle.cycle_id,
+        measured_at=clock.now(),
+        labs_created_at=clock.now(),
+    )
 
     service = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=clock.now)
     res_1 = await service.run_primary_consilium(cycle_id=cycle.cycle_id)

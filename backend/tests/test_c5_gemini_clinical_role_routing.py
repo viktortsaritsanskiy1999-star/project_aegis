@@ -651,6 +651,9 @@ async def test_c5_04_consilium_cascades_route_to_carbon_neon_hydrogen_and_flash_
         content=anam_content,
     )
     db.commit()
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db, cycle.cycle_id)
 
     primary_svc = PrimaryConsiliumService(db=db, gateway=gw)
     res_primary = await primary_svc.run_primary_consilium(
@@ -1578,6 +1581,9 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
     )
     assert http_trace[-1]["model_id"] == "gemini-4-hydrogen"
     assert m1_rep.model == "gemini-4-hydrogen"
+    from tests.readiness_fixtures import seed_clinical_readiness
+
+    seed_clinical_readiness(db, cyc.cycle_id)
 
     # 2. Primary Consilium -> 8 Flash-Lite (gemini-3.5-flash-lite), Deputy (gemini-4-neon), Chief (gemini-4-argon)
     http_trace.clear()

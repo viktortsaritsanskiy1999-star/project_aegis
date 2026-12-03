@@ -426,6 +426,10 @@ def _build_failure_injection_mock_gateway(
         # 8. Wellness Daily Analysis (Gemini Flash)
         if (
             "wellness daily analyzer" in prompt.lower()
+            or "aegis wellness analyzer" in prompt.lower()
+            or "daily internal wellness" in prompt.lower()
+            or "completed-day dual wellness" in prompt.lower()
+            or "personal daily wellness report request" in prompt.lower()
             or "wellnessmodeloutput" in prompt.lower()
             or "daily wellness analysis request" in prompt.lower()
         ):

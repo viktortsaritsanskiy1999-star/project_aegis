@@ -944,6 +944,10 @@ class TestFullPatientJourneyEndToEnd:
         intake_data = resp_intake.json()
         assert intake_data["cycle_id"] == cycle_2_id
 
+        from tests.readiness_fixtures import seed_clinical_readiness
+
+        seed_clinical_readiness(mock_db, cycle_2_id)
+
         # ----------------------------------------------------------------------
         # STEP 16 & 17: 10-Model Neo Cascade executed -> Result saved as prepared
         # ----------------------------------------------------------------------
