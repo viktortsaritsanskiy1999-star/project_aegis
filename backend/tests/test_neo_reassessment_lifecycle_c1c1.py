@@ -420,14 +420,21 @@ def test_c1c1_full_initial_to_neo_reassessment_server_lifecycle(c1c1_env) -> Non
     all_cycles = MedicalCycleRepository(db_sess).list_by_patient("pat_c1c1_full")
     assert len(all_cycles) == 2
 
-    # Scenario H (pre-card): GET /anamnesis/draft right after Neo start returns unfinalized editable draft
+    # Scenario H (pre-card): GET /anamnesis/draft right after Neo start returns unfinalized
+    # editable draft prefilled from Cycle 1's raw_user_anamnesis (NEO-03)
     draft_neo_init = client.get("/api/v1/client/anamnesis/draft", headers=headers)
     assert draft_neo_init.status_code == 200
     assert draft_neo_init.json()["exists"] is True
     assert draft_neo_init.json()["is_finalized"] is False
     assert draft_neo_init.json()["draft_version"] == 0
     assert draft_neo_init.json()["last_completed_card"] == 0
-    assert draft_neo_init.json()["answers"] == {}
+    assert draft_neo_init.json()["is_returning_cycle"] is True
+    assert draft_neo_init.json()["returning_banner_dismissed"] is False
+    assert draft_neo_init.json()["has_prefilled_answers"] is True
+    assert draft_neo_init.json()["prefilled_from_cycle_id"] == cycle_1_id
+    assert draft_neo_init.json()["answers"]["gender"] == c1_answers["gender"]
+    assert draft_neo_init.json()["answers"]["age"] == c1_answers["age"]
+    assert draft_neo_init.json()["answers"]["medications"] == c1_answers["medications"]
 
     # --- STEP 5: Save Card 1..16 of Neo without HTTP 409 (Scenario A & B) ---
     # Notice: even if client sends stale expected_version=16 from Cycle 1 or client_sequence=1 on Card 1,

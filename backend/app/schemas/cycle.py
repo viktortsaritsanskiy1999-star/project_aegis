@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -41,6 +42,26 @@ class StartNeoReassessmentResponse(BaseModel):
     reassessment_status: str = Field(default="pending_reassessment", description="Sub-status for reassessment intake")
     is_pending_reassessment: bool = Field(default=True, description="Flag indicating cycle is in pending reassessment")
     draft_version: int = Field(default=0, description="Current server anamnesis draft version for the reassessment cycle")
+    prefilled_answers: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Allowlisted answers prefilled from the immediately preceding completed cycle's raw_user_anamnesis",
+    )
+    prefill_source_cycle_id: Optional[str] = Field(
+        default=None,
+        description="Previous completed cycle ID from which anamnesis answers were prefilled",
+    )
+    prefill_status: str = Field(
+        default="empty_source",
+        description="Prefill outcome: 'prefilled', 'empty_source', or 'existing_draft'",
+    )
+    has_prefilled_answers: bool = Field(
+        default=False,
+        description="True when valid prior answers were restored into the new NEO cycle draft",
+    )
+    returning_banner_dismissed: bool = Field(
+        default=False,
+        description="True once the patient has acted on the Returning Cycle Banner (Keep/Edit/NEXT) in this cycle",
+    )
     created_at_utc: str = Field(..., description="Authoritative ISO UTC timestamp of transition")
     message: str = Field(default="Neo reassessment cycle successfully provisioned and linked to previous cycle.")
 

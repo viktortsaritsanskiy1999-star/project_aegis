@@ -177,6 +177,68 @@ class AnamnesisDraftAnswers(BaseModel):
         return self.model_dump(exclude_none=True)
 
 
+_NON_MEDICAL_PREFILL_KEYS = frozenset({"anamnesis_last_page", "age_confirmation"})
+
+
+def sanitize_prefill_answers_for_neo(
+    raw_answers: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Sanitizes historical `raw_user_anamnesis` answers from the immediately preceding
+    completed cycle through the strict `AnamnesisDraftAnswers` allowlist for NEO-03
+    prefill.
+
+    Guarantees:
+    - Unknown / non-allowlisted keys (AI shelves, SERVER_ONLY fields, metadata) are dropped.
+    - Never fabricates missing answers or substitutes clinical defaults.
+    - Schema-evolution resilient: if an individual legacy field fails current validation,
+      only that incompatible field is dropped while all compatible fields are preserved.
+    - Resets `anamnesis_last_page` to 1 and keeps `age_confirmation = 'Confirmed'` ONLY
+      when at least one compatible medical answer was recovered.
+    - Returns `{}` when source answers are missing/empty so an empty form is never
+      misrepresented as a restored anamnesis.
+    """
+    if not isinstance(raw_answers, dict) or not raw_answers:
+        return {}
+
+    allowed_fields = set(AnamnesisDraftAnswers.model_fields.keys())
+    candidate: Dict[str, Any] = {}
+    for key, value in raw_answers.items():
+        if key not in allowed_fields or key == "anamnesis_last_page" or value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        candidate[key] = value
+
+    if not candidate:
+        return {}
+
+    validated: Dict[str, Any]
+    try:
+        validated = AnamnesisDraftAnswers.model_validate(candidate).to_compact_dict()
+    except Exception:
+        # Schema-evolution fallback: validate each allowlisted field independently
+        # so one incompatible legacy value never discards valid fields.
+        validated = {}
+        for key, value in candidate.items():
+            try:
+                single = AnamnesisDraftAnswers.model_validate({key: value}).to_compact_dict()
+                if key in single:
+                    validated[key] = single[key]
+            except Exception:
+                continue
+
+    has_medical_answers = any(
+        k not in _NON_MEDICAL_PREFILL_KEYS for k in validated.keys()
+    )
+    if not has_medical_answers:
+        return {}
+
+    validated["age_confirmation"] = "Confirmed"
+    validated["anamnesis_last_page"] = 1
+    return validated
+
+
 def normalize_canonical_json_value(value: Any) -> Any:
     """
     Recursively normalizes a JSON-serializable structure for deterministic hashing:
@@ -284,6 +346,11 @@ class AnamnesisDraftResponse(BaseModel):
     is_finalized: bool = False
     answers: Dict[str, Any] = Field(default_factory=dict)
     updated_at_utc: Optional[str] = None
+    cycle_id: Optional[str] = None
+    is_returning_cycle: bool = False
+    prefilled_from_cycle_id: Optional[str] = None
+    returning_banner_dismissed: bool = False
+    has_prefilled_answers: bool = False
 
 
 class AnamnesisDraftConflictDetail(BaseModel):

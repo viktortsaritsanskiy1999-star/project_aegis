@@ -43,16 +43,24 @@ class AnamnesisDraftRepository:
         *,
         patient_id: str,
         new_cycle_id: str,
+        initial_answers: Optional[Dict[str, Any]] = None,
         now_utc: Optional[datetime] = None,
         commit: bool = True,
     ) -> AnamnesisDraft:
         """
         Prepares an editable, unfinalized server-side AnamnesisDraft for a newly started
-        Neo reassessment cycle (`new_cycle_id`). Historical Cycle 1 answers remain safely
-        preserved in `model_reports` (`raw_user_anamnesis` and `preparatory_anamnesis_m1`).
+        Neo reassessment cycle (`new_cycle_id`), prefilled with sanitized allowlisted
+        answers from the immediately preceding completed cycle when available.
+        Historical previous-cycle answers remain safely preserved and immutable in
+        `model_reports` (`raw_user_anamnesis` and `preparatory_anamnesis_m1`).
         """
+        import copy
+
         now = now_utc or datetime.now(timezone.utc)
-        empty_hash = compute_canonical_draft_hash({}, 0)
+        prefill_data: Dict[str, Any] = (
+            copy.deepcopy(initial_answers) if isinstance(initial_answers, dict) else {}
+        )
+        prefill_hash = compute_canonical_draft_hash(prefill_data, 0)
         neo_init_marker = f"neo_init:{new_cycle_id}"[:64]
 
         existing = self.get_by_patient_id(patient_id)
@@ -63,8 +71,8 @@ class AnamnesisDraftRepository:
                 draft_version=0,
                 client_sequence=0,
                 last_completed_card=0,
-                payload_hash=empty_hash,
-                draft_data={},
+                payload_hash=prefill_hash,
+                draft_data=prefill_data,
                 is_finalized=False,
                 finalized_cycle_id=neo_init_marker,
                 created_at=now,
@@ -81,8 +89,8 @@ class AnamnesisDraftRepository:
         existing.draft_version = 0
         existing.client_sequence = 0
         existing.last_completed_card = 0
-        existing.payload_hash = empty_hash
-        existing.draft_data = {}
+        existing.payload_hash = prefill_hash
+        existing.draft_data = prefill_data
         existing.is_finalized = False
         existing.finalized_cycle_id = neo_init_marker
         existing.updated_at = now
