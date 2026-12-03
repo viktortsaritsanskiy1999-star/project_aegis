@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
-from typing import List, Optional, Dict, Any, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Dict, Any, Tuple, Union
 from sqlalchemy.orm import Session
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from app.models.health_measurement import HealthMeasurement
 from app.schemas.health import HealthMeasurementCreate
 
@@ -15,11 +15,26 @@ class IdempotencyKeyConflictError(ValueError):
 
 
 class HealthMeasurementRepository:
+    # SQLite julianday() has ~1 ms floating-point precision; a 1-second coarse SQL
+    # margin prevents any false-negative drops at exact microsecond boundaries, while
+    # exact Python UTC datetime filtering enforces [measured_at_gte, measured_at_lt).
+    _SQLITE_COARSE_MARGIN = timedelta(seconds=1)
+    _SQLITE_TIE_MARGIN = timedelta(milliseconds=5)
+
     def __init__(self, db: Session):
         self.db = db
 
+    def _is_sqlite(self) -> bool:
+        bind = self.db.get_bind()
+        return bind is not None and bind.dialect.name == "sqlite"
+
     @staticmethod
-    def _normalize_dt(dt: datetime) -> datetime:
+    def _normalize_dt(dt: Union[datetime, str]) -> datetime:
+        if isinstance(dt, str):
+            raw = dt.strip()
+            if raw.endswith("Z") or raw.endswith("z"):
+                raw = raw[:-1] + "+00:00"
+            dt = datetime.fromisoformat(raw)
         if dt.tzinfo is not None:
             return dt.astimezone(timezone.utc).replace(tzinfo=None)
         return dt
@@ -397,11 +412,14 @@ class HealthMeasurementRepository:
             raise
 
     def list_by_session(self, session_id: str) -> List[HealthMeasurement]:
-        return list(self.db.execute(
+        records = list(self.db.execute(
             select(HealthMeasurement)
             .where(HealthMeasurement.session_id == session_id)
-            .order_by(HealthMeasurement.measured_at.asc())
+            .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
         ).scalars().all())
+        if self._is_sqlite():
+            records.sort(key=lambda r: (self._normalize_dt(r.measured_at), r.id or 0))
+        return records
 
     def list_by_cycle(
         self,
@@ -414,37 +432,135 @@ class HealthMeasurementRepository:
     ) -> List[HealthMeasurement]:
         """
         Retrieves measurements for a cycle within optional [measured_at_gte, measured_at_lt)
-        SQL window bounds and limit, strictly returning them in chronological (measured_at asc) order.
+        window bounds and limit, strictly returning them in chronological UTC (measured_at asc, id asc) order.
         Filters out historical or simulated data when requested.
+
+        On SQLite, timestamps may exist in mixed text formats (legacy ISO-8601 with 'T'
+        and explicit UTC offsets alongside SQLAlchemy space-separated naive UTC strings).
+        Raw SQLite string comparison ('T' > ' ') breaks same-day filtering and ordering,
+        so SQLite queries use a bounded julianday() SQL pre-filter followed by exact
+        microsecond-accurate UTC datetime filtering and O(limit) chunked ordering in Python.
+        PostgreSQL and other native-TIMESTAMP dialects retain native SQL predicates.
         """
-        stmt = select(HealthMeasurement).where(HealthMeasurement.cycle_id == cycle_id)
-        if measured_at_gte is not None:
-            stmt = stmt.where(HealthMeasurement.measured_at >= self._normalize_dt(measured_at_gte))
-        if measured_at_lt is not None:
-            stmt = stmt.where(HealthMeasurement.measured_at < self._normalize_dt(measured_at_lt))
+        norm_gte = self._normalize_dt(measured_at_gte) if measured_at_gte is not None else None
+        norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
+        if norm_gte is not None and norm_lt is not None and norm_gte >= norm_lt:
+            return []
+
+        base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
         if is_historical is not None:
-            stmt = stmt.where(HealthMeasurement.is_historical == is_historical)
+            base_filters.append(HealthMeasurement.is_historical == is_historical)
         if is_simulated is not None:
             if is_simulated is False:
-                stmt = stmt.where(HealthMeasurement.is_simulated.is_(False))
-                stmt = stmt.where(~HealthMeasurement.source.in_(["test_chip", "simulated"]))
+                base_filters.append(HealthMeasurement.is_simulated.is_(False))
+                base_filters.append(~HealthMeasurement.source.in_(["test_chip", "simulated"]))
             else:
-                stmt = stmt.where(
+                base_filters.append(
                     (HealthMeasurement.is_simulated.is_(True))
                     | (HealthMeasurement.source.in_(["test_chip", "simulated"]))
                 )
 
-        if limit and limit > 0:
-            stmt = stmt.order_by(
-                HealthMeasurement.measured_at.desc(),
-                HealthMeasurement.id.desc(),
-            ).limit(limit)
-            records = list(self.db.execute(stmt).scalars().all())
-            records.reverse()
-            return records
-        else:
+        if not self._is_sqlite():
+            stmt = select(HealthMeasurement).where(*base_filters)
+            if norm_gte is not None:
+                stmt = stmt.where(HealthMeasurement.measured_at >= norm_gte)
+            if norm_lt is not None:
+                stmt = stmt.where(HealthMeasurement.measured_at < norm_lt)
+
+            if limit and limit > 0:
+                stmt = stmt.order_by(
+                    HealthMeasurement.measured_at.desc(),
+                    HealthMeasurement.id.desc(),
+                ).limit(limit)
+                records = list(self.db.execute(stmt).scalars().all())
+                records.reverse()
+                return records
+
             stmt = stmt.order_by(
                 HealthMeasurement.measured_at.asc(),
                 HealthMeasurement.id.asc(),
             )
             return list(self.db.execute(stmt).scalars().all())
+
+        # SQLite format-agnostic UTC filtering & ordering
+        jd_col = func.julianday(HealthMeasurement.measured_at)
+        sqlite_filters = list(base_filters)
+        if norm_gte is not None:
+            coarse_gte_str = (norm_gte - self._SQLITE_COARSE_MARGIN).strftime("%Y-%m-%d %H:%M:%S.%f")
+            sqlite_filters.append(
+                or_(jd_col.is_(None), jd_col >= func.julianday(coarse_gte_str))
+            )
+        if norm_lt is not None:
+            coarse_lt_str = (norm_lt + self._SQLITE_COARSE_MARGIN).strftime("%Y-%m-%d %H:%M:%S.%f")
+            sqlite_filters.append(
+                or_(jd_col.is_(None), jd_col <= func.julianday(coarse_lt_str))
+            )
+
+        def _in_exact_window(rec_dt: datetime) -> bool:
+            if norm_gte is not None and rec_dt < norm_gte:
+                return False
+            if norm_lt is not None and rec_dt >= norm_lt:
+                return False
+            return True
+
+        if not (limit and limit > 0):
+            stmt = select(HealthMeasurement).where(*sqlite_filters)
+            candidates = list(self.db.execute(stmt).scalars().all())
+            matched_all: List[Tuple[datetime, int, HealthMeasurement]] = []
+            for rec in candidates:
+                rec_dt = self._normalize_dt(rec.measured_at)
+                if _in_exact_window(rec_dt):
+                    matched_all.append((rec_dt, rec.id or 0, rec))
+            matched_all.sort(key=lambda item: (item[0], item[1]))
+            return [item[2] for item in matched_all]
+
+        # Bounded chunked descending scan for limit > 0 (O(limit) retained memory).
+        # NULL-julianday rows (if any) are placed first so no parseable row is ever missed.
+        chunk_size = max(int(limit), 64)
+        offset = 0
+        top_matched: List[Tuple[datetime, int, HealthMeasurement]] = []
+
+        while True:
+            chunk_stmt = (
+                select(HealthMeasurement, jd_col)
+                .where(*sqlite_filters)
+                .order_by(
+                    jd_col.is_(None).desc(),
+                    jd_col.desc(),
+                    HealthMeasurement.id.desc(),
+                )
+                .offset(offset)
+                .limit(chunk_size)
+            )
+            rows = list(self.db.execute(chunk_stmt).all())
+            if not rows:
+                break
+
+            chunk_min_valid_jd_dt: Optional[datetime] = None
+            for rec, jd_val in rows:
+                rec_dt = self._normalize_dt(rec.measured_at)
+                if _in_exact_window(rec_dt):
+                    top_matched.append((rec_dt, rec.id or 0, rec))
+                if jd_val is not None:
+                    if chunk_min_valid_jd_dt is None or rec_dt < chunk_min_valid_jd_dt:
+                        chunk_min_valid_jd_dt = rec_dt
+
+            if len(top_matched) > limit:
+                top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                top_matched = top_matched[:limit]
+
+            if len(rows) < chunk_size:
+                break
+
+            if len(top_matched) >= limit and chunk_min_valid_jd_dt is not None:
+                top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                cutoff_dt = top_matched[limit - 1][0]
+                if chunk_min_valid_jd_dt < cutoff_dt - self._SQLITE_TIE_MARGIN:
+                    break
+
+            offset += chunk_size
+
+        top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        top_slice = top_matched[:limit]
+        top_slice.reverse()
+        return [item[2] for item in top_slice]
