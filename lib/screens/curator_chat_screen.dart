@@ -22,6 +22,17 @@ class CuratorChatScreen extends StatefulWidget {
   static String buildCanonicalInitialGreetingKey(String cycleId) =>
       'athena_init_greeting_${cycleId.trim()}';
 
+  /// Technical synthetic user turns stored by the server when initializing an
+  /// ATHENA greeting (e.g. `[Initialization]: First introduction` or
+  /// `[Initialization]: Neo reassessment introduction`) remain untouched in
+  /// persisted history and Vault sync, and are excluded strictly from
+  /// user-facing message bubbles.
+  static bool isTechnicalInitializationMarker(Map<String, String> message) {
+    if (message['sender'] != 'user') return false;
+    final String text = (message['text'] ?? '').trimLeft();
+    return text.startsWith('[Initialization]:');
+  }
+
   @visibleForTesting
   static void resetInFlightInitialGreetingsForTesting() {
     _CuratorChatScreenState._inFlightInitialGreetingFutures.clear();
@@ -3021,62 +3032,79 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
                                 ),
                               ),
                           Expanded(
-                            child: ListView.builder(
-                              key: const Key('chat_messages_list'),
-                              controller: _scrollController,
-                              padding:
-                                  const EdgeInsets.symmetric(vertical: 12.0),
-                              itemCount: _messages.length,
-                              itemBuilder: (context, indexVal) {
-                                final msg = _messages[indexVal];
-                                final isUser = msg['sender'] == 'user';
-                                final bool isPendingBubble = isUser &&
-                                    ((_activePendingMessage != null &&
-                                            msg['client_message_id'] ==
-                                                _activePendingMessage!
-                                                    .clientMessageId) ||
-                                        msg['delivery_status'] == 'pending');
-                                final String pendingLabel = _isSending
-                                    ? 'Sending...'
-                                    : (_activePendingMessage?.state ==
-                                            'timeout_uncertain'
-                                        ? 'Pending delivery (timed out) — tap RETRY'
-                                        : 'Not delivered — tap RETRY');
-                                final options = _parseExplicitMessageOptions(
-                                  msg,
-                                );
-
-                                return AthenaMessageCard(
-                                  key: Key(
-                                    'chat_bubble_${indexVal}_${isUser ? 'user' : 'curator'}',
+                            child: Builder(
+                              builder: (context) {
+                                final List<Map<String, String>>
+                                    visibleMessages = _messages
+                                        .where(
+                                          (m) => !CuratorChatScreen
+                                              .isTechnicalInitializationMarker(
+                                            m,
+                                          ),
+                                        )
+                                        .toList(growable: false);
+                                return ListView.builder(
+                                  key: const Key('chat_messages_list'),
+                                  controller: _scrollController,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 12.0,
                                   ),
-                                  text: msg['text'] ?? '',
-                                  isUser: isUser,
-                                  isPendingBubble: isPendingBubble,
-                                  isSending: _isSending,
-                                  pendingLabel: pendingLabel,
-                                  tokens: tokens,
-                                  options: options,
-                                  selectedOptionId:
-                                      _selectedOptionByMessageIndex[indexVal],
-                                  onOptionSelected: (_isSending ||
-                                          _isSelectedThreadReadOnly)
-                                      ? null
-                                      : (selected) {
-                                          setState(() {
-                                            _selectedOptionByMessageIndex[
-                                                indexVal] = selected.id;
-                                            _textController.text =
-                                                selected.title;
-                                            _textController.selection =
-                                                TextSelection.fromPosition(
-                                              TextPosition(
-                                                offset: _textController
-                                                    .text.length,
-                                              ),
-                                            );
-                                          });
-                                        },
+                                  itemCount: visibleMessages.length,
+                                  itemBuilder: (context, indexVal) {
+                                    final msg = visibleMessages[indexVal];
+                                    final isUser = msg['sender'] == 'user';
+                                    final bool isPendingBubble = isUser &&
+                                        ((_activePendingMessage != null &&
+                                                msg['client_message_id'] ==
+                                                    _activePendingMessage!
+                                                        .clientMessageId) ||
+                                            msg['delivery_status'] ==
+                                                'pending');
+                                    final String pendingLabel = _isSending
+                                        ? 'Sending...'
+                                        : (_activePendingMessage?.state ==
+                                                'timeout_uncertain'
+                                            ? 'Pending delivery (timed out) — tap RETRY'
+                                            : 'Not delivered — tap RETRY');
+                                    final options =
+                                        _parseExplicitMessageOptions(
+                                      msg,
+                                    );
+
+                                    return AthenaMessageCard(
+                                      key: Key(
+                                        'chat_bubble_${indexVal}_${isUser ? 'user' : 'curator'}',
+                                      ),
+                                      text: msg['text'] ?? '',
+                                      isUser: isUser,
+                                      isPendingBubble: isPendingBubble,
+                                      isSending: _isSending,
+                                      pendingLabel: pendingLabel,
+                                      tokens: tokens,
+                                      options: options,
+                                      selectedOptionId:
+                                          _selectedOptionByMessageIndex[
+                                              indexVal],
+                                      onOptionSelected: (_isSending ||
+                                              _isSelectedThreadReadOnly)
+                                          ? null
+                                          : (selected) {
+                                              setState(() {
+                                                _selectedOptionByMessageIndex[
+                                                    indexVal] = selected.id;
+                                                _textController.text =
+                                                    selected.title;
+                                                _textController.selection =
+                                                    TextSelection.fromPosition(
+                                                  TextPosition(
+                                                    offset: _textController
+                                                        .text.length,
+                                                  ),
+                                                );
+                                              });
+                                            },
+                                    );
+                                  },
                                 );
                               },
                             ),
