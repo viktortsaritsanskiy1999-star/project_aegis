@@ -79,6 +79,7 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
   String? _selectedEpisodeId;
   String? _activeWeeklyChatId;
   String? _activeEmergencyChatId;
+  bool _hasExplicitThreadSelection = false;
   bool _weeklyRolloverPending = false;
   String _weeklyRolloverStatus = 'idle';
   AthenaDailyQuotaStatusResponse? _quotaStatus;
@@ -206,6 +207,16 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
       if (widget.initialChatId != null &&
           widget.initialChatId!.trim().isNotEmpty) {
         _selectedChatId = widget.initialChatId!.trim();
+        _hasExplicitThreadSelection = true;
+        if (_selectedChatId!.contains('_emg_')) {
+          _selectedChatType = 'emergency';
+        }
+      } else if (vaultThreadsMatchActiveCycle &&
+          _vaultService?.activeEmergencyChatId != null &&
+          _vaultService!.activeEmergencyChatId!.trim().isNotEmpty &&
+          _vitalsService?.currentState == AlertState.inChatWithAthena) {
+        _selectedChatId = _vaultService!.activeEmergencyChatId!.trim();
+        _selectedChatType = 'emergency';
       } else if (vaultThreadsMatchActiveCycle &&
           _vaultService?.selectedAthenaChatId != null) {
         _selectedChatId = _vaultService!.selectedAthenaChatId;
@@ -556,6 +567,7 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
 
     setState(() {
       _selectedChatId = normalized;
+      _hasExplicitThreadSelection = true;
       _selectedEpisodeId = null;
       _errorMessage = null;
       _isDrawerOpen = false;
@@ -863,6 +875,23 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
         vault: vault,
         patientId: patientId,
       );
+
+      // If opened without an explicit thread selection (even when Vault cached a prior
+      // weekly chat_id) while an active Emergency/Mode 2 thread exists, automatically
+      // switch into the active Emergency thread so red Emergency UI & thread messages render cleanly.
+      if (!_hasExplicitThreadSelection &&
+          _activeEmergencyChatId != null &&
+          _activeEmergencyChatId!.isNotEmpty &&
+          _selectedChatId != _activeEmergencyChatId) {
+        _selectedChatId = _activeEmergencyChatId;
+        _selectedChatType = 'emergency';
+        _hasExplicitThreadSelection = true;
+        _syncSelectedThreadFieldsFromThreadsList();
+        return _loadChatHistoryAndInitialize(
+          targetChatId: _activeEmergencyChatId,
+          allowStaleChat404Fallback: false,
+        );
+      }
 
       final String? effectiveChatId = _selectedChatId ?? requestedChatId;
 

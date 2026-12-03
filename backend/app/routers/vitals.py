@@ -63,6 +63,7 @@ def _build_mode2_summary_response(ep: Any) -> Mode2EpisodeSummaryResponse:
         episode_id=ep.episode_id,
         cycle_id=ep.cycle_id,
         session_id=getattr(ep, "session_id", None),
+        emergency_chat_id=getattr(ep, "emergency_chat_id", None),
         status=ep.status.value if hasattr(ep.status, "value") else str(ep.status),
         started_at_utc=ep.started_at_utc,
         closed_at_utc=ep.closed_at_utc,
@@ -112,7 +113,7 @@ async def ingest_measurement_endpoint(
     cycle = verify_cycle_access_for_session(db, session, payload.cycle_id)
     is_archival_delayed = False
 
-    server_now = datetime.now(timezone.utc)
+    server_now = _to_utc_datetime(now_provider()) or datetime.now(timezone.utc)
     meas_dt = _to_utc_datetime(payload.measured_at)
     if meas_dt > server_now + timedelta(minutes=1):
         raise HTTPException(
@@ -232,7 +233,7 @@ async def ingest_batch_endpoint(
     cycle = verify_cycle_access_for_session(db, session, payload.cycle_id)
     is_archival_delayed = False
 
-    server_now = datetime.now(timezone.utc)
+    server_now = _to_utc_datetime(now_provider()) or datetime.now(timezone.utc)
     for idx, m in enumerate(payload.measurements):
         m_dt = _to_utc_datetime(m.measured_at)
         if m_dt > server_now + timedelta(minutes=1):
@@ -503,6 +504,17 @@ async def submit_mode2_workout_response_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Medical cycle '{resolved_cycle_id}' is not active (status='{cycle.status}').",
+        )
+
+    if not settings.enable_mode2_monitoring:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "mode2_monitoring_disabled",
+                "message": "Mode 2 operational vitals monitoring is disabled by server configuration.",
+                "cycle_id": resolved_cycle_id,
+            },
+            headers={"X-Aegis-Error-Code": "mode2_monitoring_disabled"},
         )
 
     mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)

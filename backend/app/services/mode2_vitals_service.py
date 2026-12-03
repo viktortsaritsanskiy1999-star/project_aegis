@@ -1359,9 +1359,16 @@ class Mode2VitalsMonitoringService:
                 or (spo2 is not None and spo2 <= thresholds["critical_spo2"])
             )
             if not is_confirmed_workout or is_critical:
+                if not active_ep.emergency_chat_id:
+                    active_ep.emergency_chat_id = (
+                        f"chat_{active_ep.cycle_id}_emg_{active_ep.episode_id}"[:128]
+                    )
+                self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
                 athena_alert_request = AthenaChatRequest(
                     event_type="vitals_alert",
                     idempotency_key=f"mode2_init_{active_ep.episode_id}"[:128],
+                    chat_id=active_ep.emergency_chat_id,
+                    episode_id=active_ep.episode_id,
                     vitals_alert=AthenaVitalsAlertContext(
                         current_pulse=pulse,
                         baseline_pulse=baseline,
@@ -1381,6 +1388,7 @@ class Mode2VitalsMonitoringService:
                         patient_id=active_ep.patient_id,
                         request=athena_alert_request,
                         cycle_id=cycle_id,
+                        user_display_text=None,
                     ),
                 )
                 active_ep.athena_events.append(
@@ -1493,10 +1501,15 @@ class Mode2VitalsMonitoringService:
             )
 
             if not is_confirmed_workout or is_critical:
+                # Persist episode & emergency thread BEFORE first Athena turn so all Mode 2 messages stay in one thread
+                pre_saved_report = self.save_episode(new_ep, commit=True, lease_owner_id=lease_owner_id)
+
                 # Direct delivery to Athena (AthenaChatService)
                 athena_alert_request = AthenaChatRequest(
                     event_type="vitals_alert",
                     idempotency_key=f"mode2_init_{new_ep.episode_id}"[:128],
+                    chat_id=new_ep.emergency_chat_id,
+                    episode_id=new_ep.episode_id,
                     vitals_alert=AthenaVitalsAlertContext(
                         current_pulse=pulse,
                         baseline_pulse=baseline,
@@ -1510,15 +1523,27 @@ class Mode2VitalsMonitoringService:
                     message=None,
                 )
 
-                athena_resp = await self._execute_with_lease_renewal(
-                    cycle_id,
-                    lease_owner_id,
-                    lambda: self.athena_chat_service.handle_turn(
-                        patient_id=patient_id,
-                        request=athena_alert_request,
-                        cycle_id=cycle_id,
-                    ),
-                )
+                try:
+                    athena_resp = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        lease_owner_id,
+                        lambda: self.athena_chat_service.handle_turn(
+                            patient_id=patient_id,
+                            request=athena_alert_request,
+                            cycle_id=cycle_id,
+                            user_display_text=None,
+                        ),
+                    )
+                except Exception:
+                    # Clean rollback of brand-new unnotified episode if initial Athena call fails (e.g. Gemini 503)
+                    try:
+                        self.db.execute(
+                            delete(ModelReport).where(ModelReport.report_id == pre_saved_report.report_id)
+                        )
+                        self.db.commit()
+                    except Exception:
+                        self.db.rollback()
+                    raise
 
                 new_ep.athena_events.append(
                     Mode2AthenaEvent(
@@ -1658,6 +1683,8 @@ class Mode2VitalsMonitoringService:
             athena_update_request = AthenaChatRequest(
                 event_type="mode2_update",
                 idempotency_key=f"mode2_2min_{active_ep.episode_id}"[:128],
+                chat_id=active_ep.emergency_chat_id,
+                episode_id=active_ep.episode_id,
                 message=summary_msg,
             )
             athena_resp = await self._execute_with_lease_renewal(
@@ -1667,6 +1694,7 @@ class Mode2VitalsMonitoringService:
                     patient_id=active_ep.patient_id,
                     request=athena_update_request,
                     cycle_id=cycle_id,
+                    user_display_text=None,
                 ),
             )
 
@@ -1708,6 +1736,8 @@ class Mode2VitalsMonitoringService:
                 athena_norm_request = AthenaChatRequest(
                     event_type="mode2_update",
                     idempotency_key=f"mode2_norm_{active_ep.episode_id}"[:128],
+                    chat_id=active_ep.emergency_chat_id,
+                    episode_id=active_ep.episode_id,
                     message=norm_msg,
                 )
                 athena_resp = await self._execute_with_lease_renewal(
@@ -1717,6 +1747,7 @@ class Mode2VitalsMonitoringService:
                         patient_id=active_ep.patient_id,
                         request=athena_norm_request,
                         cycle_id=cycle_id,
+                        user_display_text=None,
                     ),
                 )
 
@@ -1777,6 +1808,8 @@ class Mode2VitalsMonitoringService:
             athena_det_request = AthenaChatRequest(
                 event_type="mode2_update",
                 idempotency_key=f"mode2_sig_{active_ep.episode_id}_{sig_seq}_{pulse}_{spo2 or 0}"[:128],
+                chat_id=active_ep.emergency_chat_id,
+                episode_id=active_ep.episode_id,
                 message=update_msg,
             )
             athena_resp = await self._execute_with_lease_renewal(
@@ -1786,6 +1819,7 @@ class Mode2VitalsMonitoringService:
                     patient_id=active_ep.patient_id,
                     request=athena_det_request,
                     cycle_id=cycle_id,
+                    user_display_text=None,
                 ),
             )
 
@@ -1991,6 +2025,7 @@ class Mode2VitalsMonitoringService:
                 return active_ep
 
         # 0b. If no active episode exists yet, atomically initialize one if valid trigger context exists
+        was_newly_created_ep = active_ep is None
         if active_ep is None:
             thresholds = self.resolve_thresholds(cycle_id)
             cycle = self.cycle_repo.get(cycle_id)
@@ -2228,21 +2263,49 @@ class Mode2VitalsMonitoringService:
             clean_idem or f"mode2_stmt_{active_ep.episode_id}_{stmt_seq}_{stmt_hash}"
         )[:128]
 
+        # Persist brand-new lazy episode & emergency thread BEFORE Athena turn (prevents thread-split on lazy init).
+        # For an already-persisted episode, its emergency thread already exists in DB, so avoid pre-committing
+        # user_statements prior to Gemini success (preserves clean retry rollback on Gemini 503).
+        pre_saved_stmt_report = (
+            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+            if was_newly_created_ep
+            else None
+        )
+
         athena_request = AthenaChatRequest(
             event_type="mode2_update",
             idempotency_key=turn_idem_key,
+            chat_id=active_ep.emergency_chat_id,
+            episode_id=active_ep.episode_id,
             message=full_prompt,
         )
 
-        athena_resp = await self._execute_with_lease_renewal(
-            cycle_id,
-            lease_owner_id,
-            lambda: self.athena_chat_service.handle_turn(
-                patient_id=active_ep.patient_id,
-                request=athena_request,
-                cycle_id=cycle_id,
-            ),
-        )
+        # Keep strictly the patient's own confirmed text in sender="user" (zero internal LLM instructions)
+        clean_patient_display = user_text.strip()
+        if symptoms and symptoms.strip() and symptoms.strip().lower() not in clean_patient_display.lower():
+            clean_patient_display = f"{clean_patient_display} ({symptoms.strip()})"
+
+        try:
+            athena_resp = await self._execute_with_lease_renewal(
+                cycle_id,
+                lease_owner_id,
+                lambda: self.athena_chat_service.handle_turn(
+                    patient_id=active_ep.patient_id,
+                    request=athena_request,
+                    cycle_id=cycle_id,
+                    user_display_text=clean_patient_display,
+                ),
+            )
+        except Exception:
+            if pre_saved_stmt_report is not None:
+                try:
+                    self.db.execute(
+                        delete(ModelReport).where(ModelReport.report_id == pre_saved_stmt_report.report_id)
+                    )
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+            raise
 
         active_ep.athena_events.append(
             Mode2AthenaEvent(

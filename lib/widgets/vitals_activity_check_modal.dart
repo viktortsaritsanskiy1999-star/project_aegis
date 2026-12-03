@@ -157,10 +157,12 @@ class _VitalsActivityCheckModalState extends State<VitalsActivityCheckModal> {
       // Safe navigation via captured parent NavigatorState (NEVER unmounted bottom sheet context!)
       if (parentNavigator.mounted &&
           _isSessionFenceIntact(vitalsService, capturedEpoch, capturedPatientId)) {
+        final String? emergencyChatId = result.episode?.resolvedEmergencyChatId;
         parentNavigator.push(
           MaterialPageRoute(
             builder: (_) => CuratorChatScreen(
               initialEmergencyTrigger: result.emergencyTrigger,
+              initialChatId: emergencyChatId,
             ),
           ),
         );

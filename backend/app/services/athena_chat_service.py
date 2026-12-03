@@ -3416,6 +3416,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
         patient_id: str,
         request: AthenaChatRequest,
         cycle_id: Optional[str] = None,
+        user_display_text: Optional[str] = None,
     ) -> AthenaChatResponse:
         clean_patient_id = patient_id.strip()
         initial_lock_key = (
@@ -3445,11 +3446,13 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                             clean_patient_id=clean_patient_id,
                             resolved_cycle_id=resolved_cycle_id,
                             request=request,
+                            user_display_text=user_display_text,
                         )
                 return await self._handle_turn_for_resolved_cycle(
                     clean_patient_id=clean_patient_id,
                     resolved_cycle_id=resolved_cycle_id,
                     request=request,
+                    user_display_text=user_display_text,
                 )
 
         task = asyncio.create_task(_execute_shielded_turn())
@@ -3461,6 +3464,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
         clean_patient_id: str,
         resolved_cycle_id: str,
         request: AthenaChatRequest,
+        user_display_text: Optional[str] = None,
     ) -> AthenaChatResponse:
         # 2. Fast-path Idempotency Check before acquiring cross-process SQLite lease
         clean_idem: Optional[str] = (
@@ -3879,6 +3883,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 chat_history=chat_history,
                 resolved_chat_type=resolved_chat_type,
                 active_episode_id=active_episode_id,
+                user_display_text=user_display_text,
             )
 
             # 6. Build Multi-Turn Conversation Contents for Gemini
@@ -4362,25 +4367,26 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         saved_clinical_log_obj.content = updated_log_content
 
                     # 9. Flush Dialogue Turn to Server Chat History on top of latest messages
-                    self.weekly_service.save_athena_chat_message(
-                        cycle_id=resolved_cycle_id,
-                        sender="user",
-                        text=user_record_text,
-                        sprint_id=active_sprint_id,
-                        timestamp=turn_now_iso,
-                        message_id=user_message_id,
-                        model_id=turn_model_id,
-                        chat_id=resolved_chat_id,
-                        chat_type=resolved_chat_type,
-                        week_number=effective_sprint_number or auth_week or 1,
-                        calendar_day=effective_sprint_day or auth_day or 1,
-                        goal_id=turn_related_goal_id or pre_goal_id,
-                        question_id=turn_related_question_id or pre_question_id,
-                        episode_id=final_episode_id,
-                        clinical_log_report_id=turn_clinical_log_report_id,
-                        event_type=effective_event_type,
-                        commit=False,
-                    )
+                    if user_record_text and user_record_text.strip():
+                        self.weekly_service.save_athena_chat_message(
+                            cycle_id=resolved_cycle_id,
+                            sender="user",
+                            text=user_record_text,
+                            sprint_id=active_sprint_id,
+                            timestamp=turn_now_iso,
+                            message_id=user_message_id,
+                            model_id=turn_model_id,
+                            chat_id=resolved_chat_id,
+                            chat_type=resolved_chat_type,
+                            week_number=effective_sprint_number or auth_week or 1,
+                            calendar_day=effective_sprint_day or auth_day or 1,
+                            goal_id=turn_related_goal_id or pre_goal_id,
+                            question_id=turn_related_question_id or pre_question_id,
+                            episode_id=final_episode_id,
+                            clinical_log_report_id=turn_clinical_log_report_id,
+                            event_type=effective_event_type,
+                            commit=False,
+                        )
                     self.weekly_service.save_athena_chat_message(
                         cycle_id=resolved_cycle_id,
                         sender="curator",
@@ -6715,8 +6721,9 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             metric_parts: List[str] = []
             if fs.heart_rate is not None and fs.heart_rate.sample_count > 0:
                 hr = fs.heart_rate
+                med_str = f", median {hr.median_bpm} bpm" if hr.median_bpm is not None else ""
                 metric_parts.append(
-                    f"HR avg {hr.avg_bpm} bpm (min {hr.min_bpm}, max {hr.max_bpm} bpm, n={hr.sample_count})"
+                    f"HR avg {hr.avg_bpm} bpm{med_str} (min {hr.min_bpm}, max {hr.max_bpm} bpm, n={hr.sample_count})"
                 )
             if fs.blood_pressure is not None and fs.blood_pressure.sample_count > 0:
                 bp = fs.blood_pressure
@@ -7077,6 +7084,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
         chat_history: Optional[List[Dict[str, str]]] = None,
         resolved_chat_type: Optional[str] = None,
         active_episode_id: Optional[str] = None,
+        user_display_text: Optional[str] = None,
     ) -> Tuple[str, str]:
         prompt, user_record = self._build_base_turn_prompt_and_record(
             request=request,
@@ -7084,6 +7092,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             effective_sprint_day=effective_sprint_day,
             resolved_chat_type=resolved_chat_type,
             active_episode_id=active_episode_id,
+            user_display_text=user_display_text,
         )
         has_user_text = bool(request.message and request.message.strip())
         if has_user_text and request.event_type in (
@@ -7115,6 +7124,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
         effective_sprint_day: Optional[int] = None,
         resolved_chat_type: Optional[str] = None,
         active_episode_id: Optional[str] = None,
+        user_display_text: Optional[str] = None,
     ) -> Tuple[str, str]:
         event_type = request.event_type
 
@@ -7139,7 +7149,7 @@ YOUR INSTRUCTION (MODE 2: ATTENTION AND SUPPORT):
 9. Be sure to formulate [CLINICAL_REPORT] with "ALERT" (or "CRITICAL") status, specifying "red_flags" and a summary for the Chief Physician.
 10. If the condition is critical, add to the very end of the response (after [CLINICAL_REPORT]): [EMERGENCY_TRIGGER].
 """
-            user_record = f"[Vitals Alert]: Heart rate peak {va.current_pulse} bpm (baseline {va.baseline_pulse} bpm)"
+            user_record = ""
             return prompt, user_record
 
         if event_type == "mode2_update":
@@ -7164,7 +7174,11 @@ YOUR INSTRUCTION (MODE 2 OPERATIONAL ACCOMPANIMENT):
 6. Formulate [CLINICAL_REPORT] with "ALERT", "CRITICAL", or "NORMAL" status and summary for the Chief Physician.
 7. If the condition is critical, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
-            user_record = f"[Mode 2 Update]: {msg}"
+            user_record = (
+                user_display_text.strip()
+                if (user_display_text is not None and user_display_text.strip())
+                else ""
+            )
             return prompt, user_record
 
         if event_type == "wearable_event":
