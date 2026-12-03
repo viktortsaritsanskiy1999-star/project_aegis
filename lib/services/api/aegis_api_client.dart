@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../auth/auth_models.dart';
 import 'medical_ai_api_models.dart';
+import 'wellness_api_models.dart';
 import 'vitals_api_models.dart';
 
 typedef TokenProvider = Future<String?> Function();
@@ -1305,7 +1306,7 @@ class AegisApiClient {
           final headers = await _buildHeaders(accessToken: token);
           headers['Content-Type'] = 'application/json';
           final body = json.encode({'mutations': mutations});
-          _log('POST $uri: $body');
+          _log('POST $uri (mutations_count=${mutations.length})');
           return await _client.post(uri, headers: headers, body: body).timeout(requestTimeout);
         },
         explicitAccessToken: accessToken,
@@ -1713,6 +1714,125 @@ class AegisApiClient {
     } on TimeoutException catch (e) {
       _log('Timeout on $uri: $e');
       throw AegisTimeoutException('Referral document detail request timed out after ${_formatTimeoutLabel(requestTimeout)}');
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  // ===========================================================================
+  // WELLNESS JOURNAL READ-ONLY ENDPOINTS (`/api/v1/client/wellness/*`)
+  // ===========================================================================
+
+  /// Fetch active medical cycle Wellness Journal (`GET /api/v1/client/wellness/journal`).
+  /// Strictly read-only, patient-isolated, and server-authoritative (Week -> Day).
+  Future<WellnessJournalResponse> getWellnessJournal({
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/wellness/journal');
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data =
+            json.decode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        return WellnessJournalResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Wellness journal request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Fetch specific daily CLIENT_FACING User Wellness Report
+  /// (`GET /api/v1/client/wellness/reports/{calendar_week}/{calendar_day}`).
+  Future<WellnessDailyReportDetailResponse> getWellnessDailyReport({
+    required int calendarWeek,
+    required int calendarDay,
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse(
+      '$baseUrl/api/v1/client/wellness/reports/$calendarWeek/$calendarDay',
+    );
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data =
+            json.decode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        return WellnessDailyReportDetailResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Wellness daily report request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Fetch minimal Wellness sync & report readiness status
+  /// (`GET /api/v1/client/wellness/sync-status`).
+  Future<WellnessSyncStatusResponse> getWellnessSyncStatus({
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/wellness/sync-status');
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data =
+            json.decode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        return WellnessSyncStatusResponse.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Wellness sync status request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');

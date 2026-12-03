@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -7,7 +8,6 @@ import 'package:provider/provider.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/auth/auth_session_manager.dart';
 import 'services/vault_service.dart';
-import 'services/brain_service.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
 import 'widgets/anamnesis_error_banner.dart';
 import 'widgets/anamnesis_obsidian_ui.dart';
@@ -40,6 +40,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   String? _currentError; // Universal error indicator for the current screen
   int _errorSequence = 0;
   Timer? _errorDismissTimer;
+  int _scrollSequence = 0;
+  Timer? _scrollMidFlightTimer;
+  Timer? _scrollSettleTimer;
   late final AnimationController _errorAnimationController;
   late final Animation<double> _errorOpacity;
   late final Animation<Offset> _errorSlide;
@@ -79,10 +82,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   // Card 2: Dimensions & Dynamics
   final GlobalKey _dimHeightKey = GlobalKey();
   final GlobalKey _dimWeightKey = GlobalKey();
+  final GlobalKey _dimWeightChangeStatusKey = GlobalKey();
   final GlobalKey _dimWeightChangeAmountKey = GlobalKey();
   final GlobalKey _dimWeightChangeIntentionalKey = GlobalKey();
   String? _dimHeightError;
   String? _dimWeightError;
+  String? _dimWeightChangeStatusError;
   String? _dimWeightChangeAmountError;
   String? _dimWeightChangeIntentionalError;
   bool _heightConfirmedUnusual = false;
@@ -152,10 +157,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final GlobalKey _dietTypeKey = GlobalKey();
   final GlobalKey _dietCustomKey = GlobalKey();
   final GlobalKey _dietExcludedKey = GlobalKey();
+  final GlobalKey _dietExcludedHeaderKey = GlobalKey();
   final GlobalKey _dietMealsKey = GlobalKey();
   final GlobalKey _dietSnacksKey = GlobalKey();
   final GlobalKey _dietStaplesKey = GlobalKey();
   final GlobalKey _dietOccasionalKey = GlobalKey();
+  final Map<String, GlobalKey> _dietOccasionalItemKeys = {};
   String? _dietTypeError;
   String? _dietCustomError;
   String? _dietExcludedError;
@@ -180,6 +187,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   final GlobalKey _drinksVolumeKey = GlobalKey();
   final GlobalKey _drinksTypesKey = GlobalKey();
   final GlobalKey _drinksCoffeeKey = GlobalKey();
+  final GlobalKey _drinksCoffeeHeaderKey = GlobalKey();
   String? _drinksVolumeError;
   String? _drinksTypesError;
   String? _drinksCoffeeError;
@@ -194,6 +202,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   // --- STAGE 3 ENHANCED STATES ---
   // Card 9: Digestion & Gastrointestinal Health
   final GlobalKey _giSymptomsKey = GlobalKey();
+  final Map<String, GlobalKey> _giSymptomItemKeys = {};
   String? _giSymptomsError;
   final Set<String> _giSymptoms = {};
   final Map<String, String> _giSymptomFrequencies = {};
@@ -235,6 +244,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   // --- STAGE 4 ENHANCED STATES ---
   // Card 12: Chronic Conditions & Medical History
   final GlobalKey _chronicKey = GlobalKey();
+  final Map<String, GlobalKey> _chronicCategoryItemKeys = {};
   String? _chronicError;
   final Set<String> _chronicCategories = {};
   final Map<String, Map<String, String>> _chronicConditionDetails = {};
@@ -246,6 +256,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   // Card 13: Recent Illnesses & Health Events
   final GlobalKey _recentKey = GlobalKey();
+  final Map<String, GlobalKey> _recentEventItemKeys = {};
   String? _recentError;
   final Set<String> _recentEvents = {};
   final Map<String, Map<String, String>> _recentEventDetails = {};
@@ -268,6 +279,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   // Card 15: Family History & Heredity
   final GlobalKey _familyStatusKey = GlobalKey();
   final GlobalKey _familyRelativesKey = GlobalKey();
+  final Map<String, GlobalKey> _familyRelativeItemKeys = {};
   String? _familyStatusError;
   String? _familyRelativesError;
   String? _familyHistoryStatus;
@@ -280,6 +292,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   // Card 16: Medications, Vitamins & Supplements
   final GlobalKey _medsStatusKey = GlobalKey();
   final GlobalKey _medsCategoriesKey = GlobalKey();
+  final Map<String, GlobalKey> _medicationCategoryItemKeys = {};
   String? _medsStatusError;
   String? _medsCategoriesError;
   String? _medicationsStatus;
@@ -407,10 +420,22 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     'Более 10 лет': 'More than 10 years',
   };
 
+  static const List<String> _occasionalNicotineFreqOptions = [
+    'Less than 1 day a month',
+    '1–3 days a month',
+    '1–4 days a week',
+  ];
+
+  static const List<String> _regularNicotineFreqOptions = [
+    '4–6 days a week',
+    'Daily',
+  ];
+
   static const Map<String, String> _legacyNicotineFreqMap = {
     'Реже 1 дня в месяц': 'Less than 1 day a month',
     '1–3 дня в месяц': '1–3 days a month',
-    '1–3 дня в неделю': '1–3 days a week',
+    '1–3 дня в неделю': '1–4 days a week',
+    '1–3 days a week': '1–4 days a week',
     '4–6 дней в неделю': '4–6 days a week',
     'Ежедневно': 'Daily',
   };
@@ -591,11 +616,23 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     }
     if (_nicotineCurrentFrequency == null && global['nicotine_current_frequency'] != null) {
       final f = global['nicotine_current_frequency'].toString();
-      _nicotineCurrentFrequency = _legacyNicotineFreqMap[f] ?? f;
+      final mappedFreq = _legacyNicotineFreqMap[f] ?? f;
+      if (_nicotineStatus == 'Regular') {
+        _nicotineCurrentFrequency =
+            _regularNicotineFreqOptions.contains(mappedFreq) ? mappedFreq : null;
+      } else if (_nicotineStatus == 'Occasional') {
+        _nicotineCurrentFrequency =
+            _occasionalNicotineFreqOptions.contains(mappedFreq) ? mappedFreq : null;
+      } else {
+        _nicotineCurrentFrequency = mappedFreq;
+      }
     }
     if (_nicotineQuantities.isEmpty && global['nicotine_quantities'] is Map) {
       (global['nicotine_quantities'] as Map).forEach((k, v) {
         final ks = k.toString();
+        if (ks == 'cigarettes_per_day' && _nicotineStatus == 'Occasional') {
+          return;
+        }
         final vs = v.toString();
         _nicotineQuantities[ks] =
             ks == 'vape_nicotine_type' ? (_legacyVapeTypeMap[vs] ?? vs) : v;
@@ -904,6 +941,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   }
 
   void _resetLocalState({int targetPage = 0}) {
+    _cancelPendingScrollCallbacks();
     _ageGateSelectedCards.clear();
     _selectedGender = null;
     _multiSelect.clear();
@@ -1107,6 +1145,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   void _previousPage() {
     if (_isSubmitting) return;
+    _cancelPendingScrollCallbacks();
     if (_currentPage == 3 && _nicotineSubStep > 0) {
       _clearError(immediate: true);
       setState(() {
@@ -1184,6 +1223,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   @override
   void dispose() {
     _isScreenDisposed = true;
+    _cancelPendingScrollCallbacks();
     _errorDismissTimer?.cancel();
     _errorAnimationController.dispose();
     _controller.dispose();
@@ -1529,6 +1569,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     controller: _controller,
                     physics: const NeverScrollableScrollPhysics(),
                     onPageChanged: (page) {
+                      _cancelPendingScrollCallbacks();
                       _clearError(immediate: true);
                       setState(() => _currentPage = page);
                     },
@@ -2110,32 +2151,198 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     );
   }
 
-  void _scrollToBioFieldPostFrame(GlobalKey targetKey) {
+  void _cancelPendingScrollCallbacks() {
+    _scrollSequence++;
+    _scrollMidFlightTimer?.cancel();
+    _scrollMidFlightTimer = null;
+    _scrollSettleTimer?.cancel();
+    _scrollSettleTimer = null;
+  }
+
+  void _anchorCollapsedCardPostFrame(GlobalKey targetKey) {
+    _cancelPendingScrollCallbacks();
+    final int seq = _scrollSequence;
+    final int pageAtStart = _currentPage;
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _ensureBioFieldVisible(targetKey);
+      if (!mounted ||
+          _isScreenDisposed ||
+          seq != _scrollSequence ||
+          _currentPage != pageAtStart) {
+        return;
+      }
+      _ensureCollapsedCardHeaderVisible(targetKey);
     });
   }
 
-  void _ensureBioFieldVisible(GlobalKey targetKey) {
-    final targetContext = targetKey.currentContext;
-    if (targetContext == null) return;
-    final scrollable = Scrollable.maybeOf(targetContext);
-    final renderObject = targetContext.findRenderObject();
-    if (scrollable == null || renderObject == null) return;
+  void _ensureCollapsedCardHeaderVisible(GlobalKey targetKey) {
+    BuildContext? headerContext;
+    final state = targetKey.currentState;
+    if (state is AnamnesisObsidianMatryoshkaCardState) {
+      headerContext = state.headerContext;
+    }
+    headerContext ??= targetKey.currentContext;
+    if (headerContext == null || !headerContext.mounted) return;
+
+    final scrollable = Scrollable.maybeOf(headerContext);
+    final renderObject = headerContext.findRenderObject();
+    if (scrollable == null || renderObject == null || !renderObject.attached) {
+      return;
+    }
     final viewport = RenderAbstractViewport.maybeOf(renderObject);
     if (viewport == null) return;
-    final offsetToTop = viewport.getOffsetToReveal(renderObject, 0.0).offset;
-    final offsetToBottom = viewport.getOffsetToReveal(renderObject, 1.0).offset;
-    final currentPixels = scrollable.position.pixels;
-    if (currentPixels > offsetToTop || currentPixels < offsetToBottom) {
+
+    final position = scrollable.position;
+    final double viewportHeight = position.viewportDimension;
+    if (viewportHeight <= 0) return;
+
+    final double currentPixels = position.pixels;
+    final double offsetToTop =
+        viewport.getOffsetToReveal(renderObject, 0.0).offset;
+    final double headerHeight =
+        renderObject is RenderBox && renderObject.hasSize
+            ? renderObject.size.height
+            : renderObject.semanticBounds.height;
+    final double currentTopInViewport = offsetToTop - currentPixels;
+    final double currentBottomInViewport = currentTopInViewport + headerHeight;
+
+    // Synchronously return the viewport to the collapsed parent card header
+    // over the 220ms AnimatedSize collapse when the header scrolled above the
+    // upper reading zone or is clipped at the bottom.
+    if (currentTopInViewport < viewportHeight * 0.16 ||
+        currentBottomInViewport > viewportHeight - 24.0) {
       Scrollable.ensureVisible(
-        targetContext,
-        duration: const Duration(milliseconds: 280),
+        headerContext,
+        duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
-        alignment: 0.2,
+        alignment: 0.18,
       );
     }
+  }
+
+  void _scrollToBioFieldPostFrame(GlobalKey targetKey) {
+    _cancelPendingScrollCallbacks();
+    final int seq = _scrollSequence;
+    final int pageAtStart = _currentPage;
+    double? lastAnimatedTarget;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _isScreenDisposed ||
+          seq != _scrollSequence ||
+          _currentPage != pageAtStart) {
+        return;
+      }
+      lastAnimatedTarget = _ensureBioFieldVisible(
+        targetKey,
+        duration: const Duration(milliseconds: 280),
+        isInitialErrorTrigger: true,
+      );
+    });
+
+    _scrollMidFlightTimer = Timer(const Duration(milliseconds: 115), () {
+      if (!mounted ||
+          _isScreenDisposed ||
+          seq != _scrollSequence ||
+          _currentPage != pageAtStart) {
+        return;
+      }
+      lastAnimatedTarget = _ensureBioFieldVisible(
+        targetKey,
+        duration: const Duration(milliseconds: 185),
+        previousTargetOffset: lastAnimatedTarget,
+      );
+    });
+
+    _scrollSettleTimer = Timer(const Duration(milliseconds: 230), () {
+      if (!mounted ||
+          _isScreenDisposed ||
+          seq != _scrollSequence ||
+          _currentPage != pageAtStart) {
+        return;
+      }
+      _ensureBioFieldVisible(
+        targetKey,
+        duration: const Duration(milliseconds: 140),
+        previousTargetOffset: lastAnimatedTarget,
+      );
+    });
+  }
+
+  double? _ensureBioFieldVisible(
+    GlobalKey targetKey, {
+    Duration duration = const Duration(milliseconds: 280),
+    double? previousTargetOffset,
+    bool isInitialErrorTrigger = false,
+  }) {
+    final targetContext = targetKey.currentContext;
+    if (targetContext == null || !targetContext.mounted) {
+      return previousTargetOffset;
+    }
+    final scrollable = Scrollable.maybeOf(targetContext);
+    final renderObject = targetContext.findRenderObject();
+    if (scrollable == null || renderObject == null || !renderObject.attached) {
+      return previousTargetOffset;
+    }
+    final viewport = RenderAbstractViewport.maybeOf(renderObject);
+    if (viewport == null) return previousTargetOffset;
+
+    final position = scrollable.position;
+    final double viewportHeight = position.viewportDimension;
+    if (viewportHeight <= 0) return previousTargetOffset;
+
+    final double currentPixels = position.pixels;
+    final double offsetToTop =
+        viewport.getOffsetToReveal(renderObject, 0.0).offset;
+    final double cardHeight =
+        renderObject is RenderBox && renderObject.hasSize
+            ? renderObject.size.height
+            : renderObject.semanticBounds.height;
+    // Account for the ~44px inline error badge starting its 200ms AnimatedSize expansion on Frame 1.
+    final double projectedCardHeight = isInitialErrorTrigger
+        ? math.max(cardHeight, 120.0) + 44.0
+        : math.max(cardHeight, 120.0);
+
+    // For tall cards (or cards with tall expanded nested subpanels), anchor by
+    // the top header/error badge (~24px below viewport top) rather than the middle
+    // of the tall section so the error badge never ends up above the screen.
+    final bool isTallCard = projectedCardHeight >= viewportHeight * 0.72;
+    final double topMargin = isTallCard
+        ? math.min(24.0, viewportHeight * 0.07)
+        : (0.18 * (viewportHeight - projectedCardHeight))
+            .clamp(24.0, math.min(88.0, viewportHeight * 0.20));
+
+    final double desiredOffset = (offsetToTop - topMargin)
+        .clamp(position.minScrollExtent, position.maxScrollExtent);
+
+    final double currentTopInViewport = offsetToTop - currentPixels;
+    final double projectedBottomInViewport =
+        currentTopInViewport + projectedCardHeight;
+
+    final double maxComfortableTop =
+        math.max(160.0, math.min(200.0, viewportHeight * 0.28));
+    final bool topOutOfZone = currentTopInViewport < 16.0 ||
+        currentTopInViewport > maxComfortableTop;
+    final bool bottomOutOfZone = !isTallCard &&
+        projectedBottomInViewport > viewportHeight - 32.0;
+
+    if (!topOutOfZone && !bottomOutOfZone) {
+      return previousTargetOffset ?? currentPixels;
+    }
+
+    if (previousTargetOffset != null &&
+        (desiredOffset - previousTargetOffset).abs() <= 8.0) {
+      return previousTargetOffset;
+    }
+
+    if ((desiredOffset - currentPixels).abs() > 1.0) {
+      position.animateTo(
+        desiredOffset,
+        duration: duration,
+        curve: Curves.easeOutCubic,
+      );
+    }
+    return desiredOffset;
   }
 
   void _clearBioInlineErrors() {
@@ -2683,6 +2890,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   void _clearStage2InlineErrors() {
     _dimHeightError = null;
     _dimWeightError = null;
+    _dimWeightChangeStatusError = null;
     _dimWeightChangeAmountError = null;
     _dimWeightChangeIntentionalError = null;
     _nicProductsError = null;
@@ -2901,6 +3109,15 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     final num height = num.parse(hController.text.trim().replaceAll(',', '.'));
     final num weight = num.parse(wController.text.trim().replaceAll(',', '.'));
 
+    if (_weightChangeStatus == null) {
+      _triggerStage2InlineError(
+        targetKey: _dimWeightChangeStatusKey,
+        applyError: () => _dimWeightChangeStatusError =
+            AegisAnamnesisValidationLabels.selectOption,
+      );
+      return;
+    }
+
     if (_weightChangeStatus == 'Gained' || _weightChangeStatus == 'Lost') {
       final String? amtErr = _validateDimWeightChangeAmountError(weight);
       if (amtErr != null) {
@@ -3079,7 +3296,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
         ),
         const SizedBox(height: 16),
         AnamnesisSectionCard(
+          key: _dimWeightChangeStatusKey,
           title: 'Has your weight changed over the past 3–6 months?',
+          hasError: _dimWeightChangeStatusError != null,
+          errorText: _dimWeightChangeStatusError,
+          errorBadgeKey: const Key('dim_weight_change_status_error_badge'),
+          flashOnError: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -3089,6 +3311,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 onTap: () {
                   setState(() {
                     _weightChangeStatus = 'Stable';
+                    _dimWeightChangeStatusError = null;
                     _weightChangeAmountController.clear();
                     _weightChangeIntentional = null;
                     _dimWeightChangeAmountError = null;
@@ -3104,13 +3327,19 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               AnamnesisObsidianOptionCard(
                 label: 'Gained weight',
                 isSelected: _weightChangeStatus == 'Gained',
-                onTap: () => setState(() => _weightChangeStatus = 'Gained'),
+                onTap: () => setState(() {
+                  _weightChangeStatus = 'Gained';
+                  _dimWeightChangeStatusError = null;
+                }),
               ),
               const SizedBox(height: 10),
               AnamnesisObsidianOptionCard(
                 label: 'Lost weight',
                 isSelected: _weightChangeStatus == 'Lost',
-                onTap: () => setState(() => _weightChangeStatus = 'Lost'),
+                onTap: () => setState(() {
+                  _weightChangeStatus = 'Lost';
+                  _dimWeightChangeStatusError = null;
+                }),
               ),
               const SizedBox(height: 10),
               AnamnesisObsidianOptionCard(
@@ -3119,6 +3348,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 onTap: () {
                   setState(() {
                     _weightChangeStatus = 'Unknown';
+                    _dimWeightChangeStatusError = null;
                     _weightChangeAmountController.clear();
                     _weightChangeIntentional = null;
                     _dimWeightChangeAmountError = null;
@@ -3227,8 +3457,12 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       }
     }
 
+    final List<String> allowedFreqOptions = _nicotineStatus == 'Regular'
+        ? _regularNicotineFreqOptions
+        : _occasionalNicotineFreqOptions;
     if ((_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') &&
-        _nicotineCurrentFrequency == null) {
+        (_nicotineCurrentFrequency == null ||
+            !allowedFreqOptions.contains(_nicotineCurrentFrequency))) {
       _triggerStage2InlineError(
         targetKey: _nicFreqKey,
         applyError: () =>
@@ -3240,7 +3474,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     final bool isCigarettesDailyQtyRequired =
         _nicotineProducts.contains('Conventional cigarettes') &&
             _nicotineStatus == 'Regular' &&
-            _nicotineCurrentFrequency == 'Daily';
+            (_nicotineCurrentFrequency == '4–6 days a week' ||
+                _nicotineCurrentFrequency == 'Daily');
     final String? cigQty =
         _nicotineQuantities['cigarettes_per_day']?.toString().trim();
     if (isCigarettesDailyQtyRequired && (cigQty == null || cigQty.isEmpty)) {
@@ -3294,7 +3529,8 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
     } else {
       _nicotineQuitWhen = null;
       vault.removeAnamnesisKeys(['nicotine_quit_when']);
-      if (!_nicotineProducts.contains('Conventional cigarettes')) {
+      if (!_nicotineProducts.contains('Conventional cigarettes') ||
+          _nicotineStatus == 'Occasional') {
         _nicotineQuantities.remove('cigarettes_per_day');
       }
       if (!_nicotineProducts.contains('Heated tobacco (IQOS, etc.)')) {
@@ -3342,13 +3578,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'More than 10 years',
     ];
 
-    const freqOptions = [
-      'Less than 1 day a month',
-      '1–3 days a month',
-      '1–3 days a week',
-      '4–6 days a week',
-      'Daily',
-    ];
+    final List<String> freqOptions = _nicotineStatus == 'Regular'
+        ? _regularNicotineFreqOptions
+        : _occasionalNicotineFreqOptions;
 
     const quitOptions = [
       'Less than 1 month ago',
@@ -3358,13 +3590,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
       'More than 5 years ago',
     ];
 
-    final bool isCigarettesDailyQtyRequired =
-        _nicotineProducts.contains('Conventional cigarettes') &&
-            _nicotineStatus == 'Regular' &&
-            _nicotineCurrentFrequency == 'Daily';
+    final bool showCigarettesPerDay =
+        _nicotineStatus == 'Regular' &&
+            _nicotineProducts.contains('Conventional cigarettes');
+    final bool isCigarettesDailyQtyRequired = showCigarettesPerDay;
     final bool hasIntakeQuantities =
         (_nicotineStatus == 'Occasional' || _nicotineStatus == 'Regular') &&
-            (_nicotineProducts.contains('Conventional cigarettes') ||
+            (showCigarettesPerDay ||
                 _nicotineProducts.contains('Heated tobacco (IQOS, etc.)') ||
                 _nicotineProducts.contains('E-cigarettes / vape'));
 
@@ -3418,12 +3650,40 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       isSelected: _nicotineStatus == 'Occasional',
                       onTap: () {
                         _clearError();
+                        bool clearedIncompatibleFreq = false;
+                        final bool hadCigarettesQty =
+                            _nicotineQuantities.containsKey('cigarettes_per_day');
                         setState(() {
                           _nicotineStatus = 'Occasional';
                           _nicotineQuitWhen = null;
+                          if (_nicotineCurrentFrequency != null &&
+                              !_occasionalNicotineFreqOptions
+                                  .contains(_nicotineCurrentFrequency)) {
+                            _nicotineCurrentFrequency = null;
+                            clearedIncompatibleFreq = true;
+                          }
+                          _nicotineQuantities.remove('cigarettes_per_day');
                           _nicotineSubStep = 1;
                           _clearStage2InlineErrors();
                         });
+                        if (clearedIncompatibleFreq) {
+                          vault.removeAnamnesisKeys([
+                            'nicotine_current_frequency',
+                            'nicotine_freq',
+                          ]);
+                        }
+                        if (hadCigarettesQty ||
+                            vault.getSystemContext('global')['nicotine_quantities']
+                                is Map) {
+                          if (_nicotineQuantities.isEmpty) {
+                            vault.removeAnamnesisKeys(['nicotine_quantities']);
+                          } else {
+                            vault.saveAnamnesis(
+                              'nicotine_quantities',
+                              Map<String, dynamic>.from(_nicotineQuantities),
+                            );
+                          }
+                        }
                       },
                     ),
                     const SizedBox(height: 10),
@@ -3433,12 +3693,25 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       isSelected: _nicotineStatus == 'Regular',
                       onTap: () {
                         _clearError();
+                        bool clearedIncompatibleFreq = false;
                         setState(() {
                           _nicotineStatus = 'Regular';
                           _nicotineQuitWhen = null;
+                          if (_nicotineCurrentFrequency != null &&
+                              !_regularNicotineFreqOptions
+                                  .contains(_nicotineCurrentFrequency)) {
+                            _nicotineCurrentFrequency = null;
+                            clearedIncompatibleFreq = true;
+                          }
                           _nicotineSubStep = 1;
                           _clearStage2InlineErrors();
                         });
+                        if (clearedIncompatibleFreq) {
+                          vault.removeAnamnesisKeys([
+                            'nicotine_current_frequency',
+                            'nicotine_freq',
+                          ]);
+                        }
                       },
                     ),
                     const SizedBox(height: 10),
@@ -3614,9 +3887,6 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                           onTap: () => setState(() {
                             _nicotineCurrentFrequency = freqOptions[i];
                             _nicFreqError = null;
-                            if (_nicotineCurrentFrequency != 'Daily') {
-                              _nicCigarettesPerDayError = null;
-                            }
                           }),
                         ),
                       ],
@@ -3628,8 +3898,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              if (_nicotineProducts
-                                  .contains('Conventional cigarettes')) ...[
+                              if (showCigarettesPerDay) ...[
                                 AnamnesisInlineValidationBox(
                                   key: _nicCigarettesPerDayKey,
                                   title: 'Cigarettes per day:',
@@ -3668,8 +3937,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                               ],
                               if (_nicotineProducts.contains(
                                   'Heated tobacco (IQOS, etc.)')) ...[
-                                if (_nicotineProducts
-                                    .contains('Conventional cigarettes'))
+                                if (showCigarettesPerDay)
                                   const SizedBox(height: 14),
                                 const Text(
                                   'Heated tobacco sticks per day:',
@@ -3706,8 +3974,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                               ],
                               if (_nicotineProducts
                                   .contains('E-cigarettes / vape')) ...[
-                                if (_nicotineProducts
-                                        .contains('Conventional cigarettes') ||
+                                if (showCigarettesPerDay ||
                                     _nicotineProducts.contains(
                                         'Heated tobacco (IQOS, etc.)'))
                                   const SizedBox(height: 14),
@@ -4909,6 +5176,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               InkWell(
+                key: _dietExcludedHeaderKey,
                 onTap: () {
                   setState(() {
                     _hasExcludedFoods = !_hasExcludedFoods;
@@ -4960,127 +5228,141 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                   ],
                 ),
               ),
-              if (_hasExcludedFoods) ...[
-                if (!_excludedFoodsCollapsed)
-                  AnamnesisArgonSubpanel(
-                    headerTag: 'EXCLUDED FOODS',
-                    showConnectorStem: true,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        AnamnesisObsidianInputWell(
-                          controller: _excludedFoodsController,
-                          hintText: 'E.g., gluten, lactose, peanuts, shellfish',
-                          showClearAction: false,
-                          hasError: _dietExcludedError != null,
-                          onChanged: (_) => setState(() {
-                            _dietExcludedError = null;
-                          }),
-                        ),
-                        const SizedBox(height: 12),
-                        AnamnesisObsidianSaveClearRow(
-                          saveLabel: 'Save and collapse',
-                          canSave:
-                              _excludedFoodsController.text.trim().isNotEmpty,
-                          showClear:
-                              _excludedFoodsController.text.isNotEmpty,
-                          onClear: () {
-                            _excludedFoodsController.clear();
-                            _clearVaultTextKeysIfPresent(
-                              vault,
-                              ['diet_excluded_foods_text'],
-                            );
-                            setState(() {
-                              _dietExcludedError = null;
-                            });
-                          },
-                          onSave: () {
-                            setState(() {
-                              _excludedFoodsCollapsed = true;
-                              _dietExcludedError = null;
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  )
-                else ...[
-                  const SizedBox(height: 10),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      gradient: const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          AegisAnamnesisTokens.glassSelectedStart,
-                          AegisAnamnesisTokens.glassSelectedEnd,
-                        ],
-                      ),
-                      border: Border.all(
-                        color: AegisAnamnesisTokens.argonBorder,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.no_food_outlined,
-                          size: 16,
-                          color: AegisAnamnesisTokens.stepHeaderCyan,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            "Excluded: ${_excludedFoodsController.text.trim().isEmpty ? 'None specified' : _excludedFoodsController.text.trim()}",
-                            style: const TextStyle(
-                              color: AegisAnamnesisTokens.stepHeaderCyan,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        InkWell(
-                          onTap: () => setState(() {
-                            _excludedFoodsCollapsed = false;
-                            _dietExcludedError = null;
-                          }),
-                          borderRadius: BorderRadius.circular(8),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 4,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
+              AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: !_hasExcludedFoods
+                    ? const SizedBox.shrink()
+                    : !_excludedFoodsCollapsed
+                        ? AnamnesisArgonSubpanel(
+                            headerTag: 'EXCLUDED FOODS',
+                            showConnectorStem: true,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Icon(
-                                  Icons.edit_outlined,
-                                  size: 14,
-                                  color: AegisAnamnesisTokens.secondaryCyan,
+                                AnamnesisObsidianInputWell(
+                                  controller: _excludedFoodsController,
+                                  hintText:
+                                      'E.g., gluten, lactose, peanuts, shellfish',
+                                  showClearAction: false,
+                                  hasError: _dietExcludedError != null,
+                                  onChanged: (_) => setState(() {
+                                    _dietExcludedError = null;
+                                  }),
                                 ),
-                                SizedBox(width: 4),
-                                Text(
-                                  'Edit / Expand',
-                                  style: TextStyle(
-                                    color: AegisAnamnesisTokens.secondaryCyan,
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                const SizedBox(height: 12),
+                                AnamnesisObsidianSaveClearRow(
+                                  saveLabel: 'Save and collapse',
+                                  canSave: _excludedFoodsController.text
+                                      .trim()
+                                      .isNotEmpty,
+                                  showClear:
+                                      _excludedFoodsController.text.isNotEmpty,
+                                  onClear: () {
+                                    _excludedFoodsController.clear();
+                                    _clearVaultTextKeysIfPresent(
+                                      vault,
+                                      ['diet_excluded_foods_text'],
+                                    );
+                                    setState(() {
+                                      _dietExcludedError = null;
+                                    });
+                                  },
+                                  onSave: () {
+                                    FocusScope.of(context).unfocus();
+                                    setState(() {
+                                      _excludedFoodsCollapsed = true;
+                                      _dietExcludedError = null;
+                                    });
+                                    _anchorCollapsedCardPostFrame(
+                                      _dietExcludedHeaderKey,
+                                    );
+                                  },
                                 ),
                               ],
                             ),
+                          )
+                        : Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    AegisAnamnesisTokens.glassSelectedStart,
+                                    AegisAnamnesisTokens.glassSelectedEnd,
+                                  ],
+                                ),
+                                border: Border.all(
+                                  color: AegisAnamnesisTokens.argonBorder,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.no_food_outlined,
+                                    size: 16,
+                                    color: AegisAnamnesisTokens.stepHeaderCyan,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      "Excluded: ${_excludedFoodsController.text.trim().isEmpty ? 'None specified' : _excludedFoodsController.text.trim()}",
+                                      style: const TextStyle(
+                                        color:
+                                            AegisAnamnesisTokens.stepHeaderCyan,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  InkWell(
+                                    onTap: () => setState(() {
+                                      _excludedFoodsCollapsed = false;
+                                      _dietExcludedError = null;
+                                    }),
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: const Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 4,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.edit_outlined,
+                                            size: 14,
+                                            color: AegisAnamnesisTokens
+                                                .secondaryCyan,
+                                          ),
+                                          SizedBox(width: 4),
+                                          Text(
+                                            'Edit / Expand',
+                                            style: TextStyle(
+                                              color: AegisAnamnesisTokens
+                                                  .secondaryCyan,
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ],
+              ),
             ],
           ),
         ),
@@ -5227,8 +5509,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               final isSel = _dietOccasionalFoods.contains(prod);
               final isActive = _activeOccasionalFood == prod;
               final selectedFreq = _dietFoodFrequencies[prod];
+              final itemKey = _dietOccasionalItemKeys.putIfAbsent(
+                prod,
+                () => GlobalKey(),
+              );
 
               return AnamnesisObsidianMatryoshkaCard(
+                key: itemKey,
                 checkboxKey: ValueKey('occasional_checkbox_$prod'),
                 label: prod,
                 isSelected: isSel,
@@ -5256,6 +5543,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 },
                 onTapTitle: () {
                   _clearError();
+                  final bool collapsingCurrent = isSel && isActive;
                   setState(() {
                     _dietOccasionalError = null;
                     _dietOccasionalFoods.remove('None of the above');
@@ -5266,6 +5554,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       _activeOccasionalFood = isActive ? null : prod;
                     }
                   });
+                  if (collapsingCurrent) {
+                    _anchorCollapsedCardPostFrame(itemKey);
+                  }
                 },
                 expandedChild: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5286,11 +5577,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                         return AnamnesisObsidianChip(
                           label: freq,
                           isSelected: _dietFoodFrequencies[prod] == freq,
-                          onTap: () => setState(() {
-                            _dietFoodFrequencies[prod] = freq;
-                            _activeOccasionalFood = null;
-                            _dietOccasionalError = null;
-                          }),
+                          onTap: () {
+                            setState(() {
+                              _dietFoodFrequencies[prod] = freq;
+                              _activeOccasionalFood = null;
+                              _dietOccasionalError = null;
+                            });
+                            _anchorCollapsedCardPostFrame(itemKey);
+                          },
                         );
                       }).toList(),
                     ),
@@ -5545,172 +5839,184 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
             errorText: _drinksCoffeeError,
             errorBadgeKey: const Key('drinks_coffee_error_badge'),
             padding: EdgeInsets.zero,
-            child: !_drinksCoffeeCollapsed
-                ? AnamnesisArgonSubpanel(
-                    headerTag: 'COFFEE DETAILS',
-                    showConnectorStem: true,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        const Row(
-                          children: [
-                            Icon(
-                              Icons.coffee_rounded,
-                              size: 16,
-                              color: AegisAnamnesisTokens.stepHeaderCyan,
-                            ),
-                            SizedBox(width: 8),
-                            Text(
-                              'Coffee details',
-                              style: TextStyle(
-                                color: AegisAnamnesisTokens.textPrimary,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 14.5,
+            child: AnimatedSize(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: !_drinksCoffeeCollapsed
+                  ? AnamnesisArgonSubpanel(
+                      headerTag: 'COFFEE DETAILS',
+                      showConnectorStem: true,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          const Row(
+                            children: [
+                              Icon(
+                                Icons.coffee_rounded,
+                                size: 16,
+                                color: AegisAnamnesisTokens.stepHeaderCyan,
                               ),
+                              SizedBox(width: 8),
+                              Text(
+                                'Coffee details',
+                                style: TextStyle(
+                                  color: AegisAnamnesisTokens.textPrimary,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            'Coffee types (select all that apply):',
+                            style: TextStyle(
+                              color: AegisAnamnesisTokens.textSecondary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        const Text(
-                          'Coffee types (select all that apply):',
-                          style: TextStyle(
-                            color: AegisAnamnesisTokens.textSecondary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: coffeeTypeOptions.map((cType) {
-                            final isCTypeSel =
-                                _drinksCoffeeTypes.contains(cType);
-                            return AnamnesisObsidianChip(
-                              label: cType,
-                              isSelected: isCTypeSel,
-                              onTap: () => setState(() {
-                                _drinksCoffeeError = null;
-                                if (isCTypeSel) {
-                                  _drinksCoffeeTypes.remove(cType);
-                                } else {
-                                  _drinksCoffeeTypes.add(cType);
-                                }
-                              }),
-                            );
-                          }).toList(),
-                        ),
-                        const SizedBox(height: 14),
-                        const Text(
-                          'Coffee consumption frequency:',
-                          style: TextStyle(
-                            color: AegisAnamnesisTokens.textSecondary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: coffeeTypeOptions.map((cType) {
+                              final isCTypeSel =
+                                  _drinksCoffeeTypes.contains(cType);
+                              return AnamnesisObsidianChip(
+                                label: cType,
+                                isSelected: isCTypeSel,
+                                onTap: () => setState(() {
+                                  _drinksCoffeeError = null;
+                                  if (isCTypeSel) {
+                                    _drinksCoffeeTypes.remove(cType);
+                                  } else {
+                                    _drinksCoffeeTypes.add(cType);
+                                  }
+                                }),
+                              );
+                            }).toList(),
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: coffeeFreqOptions.map((freq) {
-                            return AnamnesisObsidianChip(
-                              label: freq,
-                              isSelected: _drinksCoffeeFrequency == freq,
-                              onTap: () => setState(() {
-                                _drinksCoffeeFrequency = freq;
+                          const SizedBox(height: 14),
+                          const Text(
+                            'Coffee consumption frequency:',
+                            style: TextStyle(
+                              color: AegisAnamnesisTokens.textSecondary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: coffeeFreqOptions.map((freq) {
+                              return AnamnesisObsidianChip(
+                                label: freq,
+                                isSelected: _drinksCoffeeFrequency == freq,
+                                onTap: () => setState(() {
+                                  _drinksCoffeeFrequency = freq;
+                                  _drinksCoffeeError = null;
+                                }),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 14),
+                          AnamnesisObsidianSaveClearRow(
+                            saveLabel: 'Save and collapse coffee details',
+                            canSave: _drinksCoffeeTypes.isNotEmpty &&
+                                _drinksCoffeeFrequency != null,
+                            showClear: false,
+                            onSave: () {
+                              FocusScope.of(context).unfocus();
+                              setState(() {
+                                _drinksCoffeeCollapsed = true;
                                 _drinksCoffeeError = null;
-                              }),
-                            );
-                          }).toList(),
-                        ),
-                        const SizedBox(height: 14),
-                        AnamnesisObsidianSaveClearRow(
-                          saveLabel: 'Save and collapse coffee details',
-                          canSave: _drinksCoffeeTypes.isNotEmpty &&
-                              _drinksCoffeeFrequency != null,
-                          showClear: false,
-                          onSave: () => setState(() {
-                            _drinksCoffeeCollapsed = true;
-                            _drinksCoffeeError = null;
-                          }),
-                        ),
-                      ],
-                    ),
-                  )
-                : Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(14),
-                      gradient: const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          AegisAnamnesisTokens.glassSelectedStart,
-                          AegisAnamnesisTokens.glassSelectedEnd,
+                              });
+                              _anchorCollapsedCardPostFrame(
+                                _drinksCoffeeHeaderKey,
+                              );
+                            },
+                          ),
                         ],
                       ),
-                      border: Border.all(
-                        color: AegisAnamnesisTokens.argonBorder,
+                    )
+                  : Container(
+                      key: _drinksCoffeeHeaderKey,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            AegisAnamnesisTokens.glassSelectedStart,
+                            AegisAnamnesisTokens.glassSelectedEnd,
+                          ],
+                        ),
+                        border: Border.all(
+                          color: AegisAnamnesisTokens.argonBorder,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.coffee_rounded,
+                            size: 16,
+                            color: AegisAnamnesisTokens.stepHeaderCyan,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              "Coffee: ${_drinksCoffeeTypes.join(', ')} (${_drinksCoffeeFrequency ?? 'No frequency'})",
+                              style: const TextStyle(
+                                color: AegisAnamnesisTokens.stepHeaderCyan,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          InkWell(
+                            onTap: () => setState(() {
+                              _drinksCoffeeCollapsed = false;
+                              _drinksCoffeeError = null;
+                            }),
+                            borderRadius: BorderRadius.circular(8),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 4,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.edit_outlined,
+                                    size: 14,
+                                    color: AegisAnamnesisTokens.secondaryCyan,
+                                  ),
+                                  SizedBox(width: 4),
+                                  Text(
+                                    'Edit coffee details',
+                                    style: TextStyle(
+                                      color: AegisAnamnesisTokens.secondaryCyan,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.coffee_rounded,
-                          size: 16,
-                          color: AegisAnamnesisTokens.stepHeaderCyan,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            "Coffee: ${_drinksCoffeeTypes.join(', ')} (${_drinksCoffeeFrequency ?? 'No frequency'})",
-                            style: const TextStyle(
-                              color: AegisAnamnesisTokens.stepHeaderCyan,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        InkWell(
-                          onTap: () => setState(() {
-                            _drinksCoffeeCollapsed = false;
-                            _drinksCoffeeError = null;
-                          }),
-                          borderRadius: BorderRadius.circular(8),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 4,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.edit_outlined,
-                                  size: 14,
-                                  color: AegisAnamnesisTokens.secondaryCyan,
-                                ),
-                                SizedBox(width: 4),
-                                Text(
-                                  'Edit coffee details',
-                                  style: TextStyle(
-                                    color: AegisAnamnesisTokens.secondaryCyan,
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+            ),
           ),
         ],
         if (hasCaffeinatedTeaOrEnergy) ...[
@@ -5755,7 +6061,6 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
 
   Widget _stepGISignals() {
     final vault = context.read<VaultService>();
-    final brain = Provider.of<BrainService?>(context, listen: false);
 
     const symptomOptions = [
       'Bloating / Heaviness after meals',
@@ -5823,9 +6128,6 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
           setState(_clearStage3InlineErrors);
 
           final detailsText = _giDetailsController.text.trim();
-          if (detailsText.isNotEmpty && brain != null) {
-            await brain.identifySystems(detailsText);
-          }
 
           final bool isNone = _giSymptoms.contains('None of the above');
           final String giSignals = isNone ? 'None' : _giSymptoms.join(', ');
@@ -5900,8 +6202,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               final chosenFreq = _giSymptomFrequencies[sym];
               final chosenDur = _giSymptomDurations[sym];
               final isComplete = chosenFreq != null && chosenDur != null;
+              final itemKey = _giSymptomItemKeys.putIfAbsent(
+                sym,
+                () => GlobalKey(),
+              );
 
               return AnamnesisObsidianMatryoshkaCard(
+                key: itemKey,
                 checkboxKey: ValueKey('gi_checkbox_$sym'),
                 label: sym,
                 isSelected: isSel,
@@ -5930,6 +6237,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 },
                 onTapTitle: () {
                   _clearError();
+                  final bool collapsingCurrent = isSel && isActive;
                   setState(() {
                     _giSymptomsError = null;
                     _giSymptoms.remove('None of the above');
@@ -5940,6 +6248,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       _activeGiSymptom = isActive ? null : sym;
                     }
                   });
+                  if (collapsingCurrent) {
+                    _anchorCollapsedCardPostFrame(itemKey);
+                  }
                 },
                 expandedChild: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6006,10 +6317,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       canSave: _giSymptomFrequencies[sym] != null &&
                           _giSymptomDurations[sym] != null,
                       showClear: false,
-                      onSave: () => setState(() {
-                        _activeGiSymptom = null;
-                        _giSymptomsError = null;
-                      }),
+                      onSave: () {
+                        FocusScope.of(context).unfocus();
+                        setState(() {
+                          _activeGiSymptom = null;
+                          _giSymptomsError = null;
+                        });
+                        _anchorCollapsedCardPostFrame(itemKey);
+                      },
                     ),
                   ],
                 ),
@@ -6787,8 +7102,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     final showSymptomField =
                         chosenBothers == 'Yes, I occasionally experience symptoms' ||
                             chosenBothers == 'Yes, I frequently experience symptoms';
+                    final itemKey = _chronicCategoryItemKeys.putIfAbsent(
+                      cat,
+                      () => GlobalKey(),
+                    );
 
                     return AnamnesisObsidianMatryoshkaCard(
+                      key: itemKey,
                       checkboxKey: ValueKey('chronic_checkbox_$cat'),
                       label: cat,
                       isSelected: isSel,
@@ -6821,6 +7141,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       },
                       onTapTitle: () {
                         _clearError();
+                        final bool collapsingCurrent = isSel && isActive;
                         setState(() {
                           _chronicError = null;
                           _chronicCategories.remove('No diagnosed chronic conditions');
@@ -6833,6 +7154,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                             _activeChronicCategory = isActive ? null : cat;
                           }
                         });
+                        if (collapsingCurrent) {
+                          _anchorCollapsedCardPostFrame(itemKey);
+                        }
                       },
                       expandedChild: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -7040,11 +7364,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                                 symCtrl.clear();
                                 map.remove('current_symptoms_text');
                               }
+                              FocusScope.of(context).unfocus();
                               _clearError();
                               setState(() {
                                 _chronicError = null;
                                 _activeChronicCategory = null;
                               });
+                              _anchorCollapsedCardPostFrame(itemKey);
                             },
                           ),
                         ],
@@ -7225,8 +7551,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
               final chosenTfLabel = detail['timeframe'] ?? '';
               final chosenRecovery = detail['recovery_status'] ?? '';
               final detailsCtrl = _getMapController(_recentDetailsControllers, ev);
+              final itemKey = _recentEventItemKeys.putIfAbsent(
+                ev,
+                () => GlobalKey(),
+              );
 
               return AnamnesisObsidianMatryoshkaCard(
+                key: itemKey,
                 checkboxKey: ValueKey('recent_checkbox_$ev'),
                 label: ev,
                 isSelected: isSel,
@@ -7258,6 +7589,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 },
                 onTapTitle: () {
                   _clearError();
+                  final bool collapsingCurrent = isSel && isActive;
                   setState(() {
                     _recentError = null;
                     _recentEvents.remove('None of the above');
@@ -7269,6 +7601,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       _activeRecentEvent = isActive ? null : ev;
                     }
                   });
+                  if (collapsingCurrent) {
+                    _anchorCollapsedCardPostFrame(itemKey);
+                  }
                 },
                 expandedChild: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -7372,11 +7707,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                         } else {
                           map.remove('details');
                         }
+                        FocusScope.of(context).unfocus();
                         _clearError();
                         setState(() {
                           _recentError = null;
                           _activeRecentEvent = null;
                         });
+                        _anchorCollapsedCardPostFrame(itemKey);
                       },
                     ),
                   ],
@@ -7967,8 +8304,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                     _getMapController(_familyDetailsControllers, rel);
                 final chosenConds =
                     _familyRelativeConditions[rel] ?? <String>{};
+                final itemKey = _familyRelativeItemKeys.putIfAbsent(
+                  rel,
+                  () => GlobalKey(),
+                );
 
                 return AnamnesisObsidianMatryoshkaCard(
+                  key: itemKey,
                   checkboxKey: ValueKey('fh_checkbox_$rel'),
                   label: rel,
                   isSelected: isSel,
@@ -8005,6 +8347,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                   },
                   onTapTitle: () {
                     _clearError();
+                    final bool collapsingCurrent = isSel && isActive;
                     setState(() {
                       _familyRelativesError = null;
                       if (!isSel) {
@@ -8018,6 +8361,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                         _activeFamilyRelative = isActive ? null : rel;
                       }
                     });
+                    if (collapsingCurrent) {
+                      _anchorCollapsedCardPostFrame(itemKey);
+                    }
                   },
                   expandedChild: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -8111,11 +8457,13 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                         canSave: isRelativeComplete(rel),
                         showClear: false,
                         onSave: () {
+                          FocusScope.of(context).unfocus();
                           _clearError();
                           setState(() {
                             _familyRelativesError = null;
                             _activeFamilyRelative = null;
                           });
+                          _anchorCollapsedCardPostFrame(itemKey);
                         },
                       ),
                     ],
@@ -8494,11 +8842,16 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                 final courseCtrl =
                     _getMapController(_medicationCourseControllers, cat);
                 final hasNames = nameCtrl.text.trim().isNotEmpty;
+                final itemKey = _medicationCategoryItemKeys.putIfAbsent(
+                  cat,
+                  () => GlobalKey(),
+                );
 
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     AnamnesisObsidianMatryoshkaCard(
+                      key: itemKey,
                       checkboxKey: ValueKey('med_checkbox_$cat'),
                       label: cat,
                       isSelected: isSel,
@@ -8522,6 +8875,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                       },
                       onTapTitle: () {
                         _clearError();
+                        final bool collapsingCurrent = isSel && isActive;
                         setState(() {
                           _medsCategoriesError = null;
                           if (!isSel) {
@@ -8530,6 +8884,9 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                             _activeMedicationCategory = isActive ? null : cat;
                           }
                         });
+                        if (collapsingCurrent) {
+                          _anchorCollapsedCardPostFrame(itemKey);
+                        }
                       },
                       expandedChild: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -8606,12 +8963,14 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
                             canSave: nameCtrl.text.trim().isNotEmpty,
                             showClear: false,
                             onSave: () {
+                              FocusScope.of(context).unfocus();
                               _archiveMedicationDraft(cat);
                               _clearError();
                               setState(() {
                                 _medsCategoriesError = null;
                                 _activeMedicationCategory = null;
                               });
+                              _anchorCollapsedCardPostFrame(itemKey);
                             },
                           ),
                         ],
@@ -8684,6 +9043,7 @@ class _AnamnesisScreenState extends State<AnamnesisScreen>
   ]);
 
   void _nextPage() {
+    _cancelPendingScrollCallbacks();
     _clearError(immediate: true);
     setState(() {
       _multiSelect.clear();

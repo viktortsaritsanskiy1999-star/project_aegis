@@ -1,5 +1,148 @@
 package com.hai.aegis
 
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
 
-class MainActivity : FlutterActivity()
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val DOWNLOADS_CHANNEL = "com.hai.aegis/downloads"
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            DOWNLOADS_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "saveToDownloads") {
+                val rawName = call.argument<String>("fileName") ?: "aegis_clinical_document.pdf"
+                val mimeType = call.argument<String>("mimeType") ?: "application/pdf"
+                val bytes = call.argument<ByteArray>("bytes")
+
+                if (bytes == null || bytes.isEmpty()) {
+                    result.error("EMPTY_BYTES", "Cannot save empty document.", null)
+                    return@setMethodCallHandler
+                }
+
+                val safeName = sanitizeFileName(rawName)
+                Thread {
+                    try {
+                        val saved = saveBytesToDownloads(safeName, mimeType, bytes)
+                        runOnUiThread { result.success(saved) }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            result.error(
+                                "DOWNLOAD_SAVE_ERROR",
+                                e.message ?: "Failed to save file to Downloads.",
+                                null,
+                            )
+                        }
+                    }
+                }.start()
+            } else {
+                result.notImplemented()
+            }
+        }
+    }
+
+    private fun sanitizeFileName(rawName: String): String {
+        val cleaned = rawName
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trimStart('.')
+            .take(120)
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            "aegis_clinical_document.pdf"
+        } else {
+            cleaned
+        }
+    }
+
+    private fun saveBytesToDownloads(
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+    ): Map<String, String> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = applicationContext.contentResolver
+            val relativeDir = "${Environment.DIRECTORY_DOWNLOADS}/AEGIS"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativeDir)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore rejected download entry.")
+
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: throw IllegalStateException("Failed to open output stream for download.")
+
+                val finalizeValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, finalizeValues, null, null)
+
+                var actualDisplayName = fileName
+                resolver.query(
+                    uri,
+                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val queried = cursor.getString(idx)
+                            if (!queried.isNullOrBlank()) {
+                                actualDisplayName = queried
+                            }
+                        }
+                    }
+                }
+
+                return mapOf(
+                    "uri" to uri.toString(),
+                    "displayName" to actualDisplayName,
+                    "location" to "Downloads/AEGIS/$actualDisplayName",
+                )
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        }
+
+        // Fallback for Android < Q (API 24-28)
+        val dir = applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: applicationContext.filesDir
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val target = File(dir, fileName)
+        FileOutputStream(target).use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+        return mapOf(
+            "uri" to target.toURI().toString(),
+            "displayName" to target.name,
+            "location" to target.absolutePath,
+        )
+    }
+}

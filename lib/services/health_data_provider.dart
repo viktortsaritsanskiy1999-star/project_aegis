@@ -300,7 +300,10 @@ class HealthDataProvider extends ChangeNotifier {
   }
 
   /// Core ingestion pipeline for incoming biometric measurements
-  Future<bool> ingestMeasurement(HealthMeasurement measurement) async {
+  Future<bool> ingestMeasurement(
+    HealthMeasurement measurement, {
+    bool triggerLiveMonitoring = true,
+  }) async {
     // If tagged as historical data, route directly to historical ingestion
     if (measurement.isHistorical) {
       return await ingestHistoricalMeasurement(measurement);
@@ -315,16 +318,19 @@ class HealthDataProvider extends ChangeNotifier {
 
     // 2. Route live pulse into VitalsMonitorService (with exact measurement timestamp)
     if (measurement.pulse != null) {
-      _vitalsMonitorService.onNewPulseRead(
-        measurement.pulse!,
-        timestamp: measurement.timestamp, // Original measurement timestamp
-        source: measurement.source.rawValue,
-        isSimulated: measurement.isSimulated,
-        spo2: measurement.spo2,
-      );
+      if (triggerLiveMonitoring) {
+        _vitalsMonitorService.onNewPulseRead(
+          measurement.pulse!,
+          timestamp: measurement.timestamp, // Original measurement timestamp
+          source: measurement.source.rawValue,
+          isSimulated: measurement.isSimulated,
+          spo2: measurement.spo2,
+        );
+      }
 
       // If in standby/idle mode, persist the pulse sample to SmartWatch Vault heart_rate_samples
-      if (_vitalsMonitorService.currentState == AlertState.idle ||
+      if (!triggerLiveMonitoring ||
+          _vitalsMonitorService.currentState == AlertState.idle ||
           _vitalsMonitorService.currentState == AlertState.trackingInBackground) {
         _vaultService.addHeartRateSample(
           timestamp: measurement.timestamp,
@@ -478,6 +484,7 @@ class HealthDataProvider extends ChangeNotifier {
     DateTime? timestamp,
     String note = '',
     bool isSimulated = false,
+    bool triggerLiveMonitoring = true,
   }) async {
     final measurement = HealthMeasurement(
       timestamp: timestamp ?? DateTime.now(),
@@ -490,7 +497,10 @@ class HealthDataProvider extends ChangeNotifier {
       isSimulated: isSimulated,
       note: note,
     );
-    return await ingestMeasurement(measurement);
+    return await ingestMeasurement(
+      measurement,
+      triggerLiveMonitoring: triggerLiveMonitoring,
+    );
   }
 
   /// Convenience dispatch for quick test chips on UI

@@ -628,6 +628,7 @@ class Mode2EpisodeSummaryResponse {
   final String episodeId;
   final String cycleId;
   final String? sessionId;
+  final String? emergencyChatId;
   final String status;
   final DateTime? startedAtUtc;
   final DateTime? closedAtUtc;
@@ -650,6 +651,7 @@ class Mode2EpisodeSummaryResponse {
     required this.episodeId,
     required this.cycleId,
     this.sessionId,
+    this.emergencyChatId,
     required this.status,
     this.startedAtUtc,
     this.closedAtUtc,
@@ -669,8 +671,21 @@ class Mode2EpisodeSummaryResponse {
     this.idempotentReplay = false,
   });
 
+  /// Canonical emergency thread ID for this Mode 2 episode.
+  String? get resolvedEmergencyChatId {
+    final explicit = emergencyChatId?.trim();
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    final c = cycleId.trim();
+    final e = episodeId.trim();
+    if (c.isNotEmpty && e.isNotEmpty) {
+      return 'chat_${c}_emg_$e';
+    }
+    return null;
+  }
+
   factory Mode2EpisodeSummaryResponse.fromJson(Map<String, dynamic> json) {
     final rawSessionId = json['session_id']?.toString().trim();
+    final rawEmergencyChatId = json['emergency_chat_id']?.toString().trim();
     final rawReply = json['last_athena_reply']?.toString();
     final rawTriggerSource = json['trigger_source']?.toString().trim();
     return Mode2EpisodeSummaryResponse(
@@ -679,6 +694,10 @@ class Mode2EpisodeSummaryResponse {
       sessionId: (rawSessionId != null && rawSessionId.isNotEmpty)
           ? rawSessionId
           : null,
+      emergencyChatId:
+          (rawEmergencyChatId != null && rawEmergencyChatId.isNotEmpty)
+              ? rawEmergencyChatId
+              : null,
       status: json['status']?.toString() ?? '',
       startedAtUtc: json['started_at_utc'] != null
           ? DateTime.tryParse(json['started_at_utc'].toString())

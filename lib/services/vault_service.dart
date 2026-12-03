@@ -949,6 +949,168 @@ class PendingMode2ResponseOperation {
   }
 }
 
+/// Encrypted patient-scoped metadata for an active, prepared, failed, or interrupted
+/// Primary Consilium / Neo Reassessment execution (C4-D.2).
+/// Persisted strictly inside the encrypted per-patient Vault (never SharedPreferences)
+/// so app backgrounding, cold restarts, and network drops recover technical progress
+/// without launching a duplicate 10-model cascade.
+@immutable
+class PendingConsiliumOperation {
+  final String patientId;
+  final String cycleId;
+  final String idempotencyKey;
+  /// Technical status:
+  /// - `launching`: user tapped LAUNCH CONSILIUM
+  /// - `in_flight`: server lease active / executing
+  /// - `prepared`: Neo Reassessment prepared (`prepared != completed`)
+  /// - `uncertain_timeout`: client timed out / disconnected; server status pending verification
+  /// - `failed`: server attempt failed (`primary_consilium_status == 'failed'`)
+  /// - `interrupted`: server attempt interrupted (`primary_consilium_status == 'interrupted'`)
+  /// - `completed`: consilium completed and reports persisted
+  final String status;
+  final String stage;
+  final List<String> completedSpecialists;
+  final bool deputyCompleted;
+  final bool chiefCompleted;
+  final String? failedStage;
+  final String? errorCode;
+  final String? lastError;
+  final bool isNeoReassessment;
+  final String startedAtUtc;
+  final String updatedAtUtc;
+
+  const PendingConsiliumOperation({
+    required this.patientId,
+    required this.cycleId,
+    required this.idempotencyKey,
+    this.status = 'in_flight',
+    this.stage = 'specialists_running',
+    this.completedSpecialists = const [],
+    this.deputyCompleted = false,
+    this.chiefCompleted = false,
+    this.failedStage,
+    this.errorCode,
+    this.lastError,
+    this.isNeoReassessment = false,
+    required this.startedAtUtc,
+    required this.updatedAtUtc,
+  });
+
+  PendingConsiliumOperation copyWith({
+    String? cycleId,
+    String? idempotencyKey,
+    String? status,
+    String? stage,
+    List<String>? completedSpecialists,
+    bool? deputyCompleted,
+    bool? chiefCompleted,
+    String? failedStage,
+    bool clearFailedStage = false,
+    String? errorCode,
+    bool clearErrorCode = false,
+    String? lastError,
+    bool clearLastError = false,
+    bool? isNeoReassessment,
+    String? updatedAtUtc,
+  }) {
+    return PendingConsiliumOperation(
+      patientId: patientId,
+      cycleId: cycleId ?? this.cycleId,
+      idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+      status: status ?? this.status,
+      stage: stage ?? this.stage,
+      completedSpecialists: completedSpecialists ?? this.completedSpecialists,
+      deputyCompleted: deputyCompleted ?? this.deputyCompleted,
+      chiefCompleted: chiefCompleted ?? this.chiefCompleted,
+      failedStage:
+          clearFailedStage ? null : (failedStage ?? this.failedStage),
+      errorCode: clearErrorCode ? null : (errorCode ?? this.errorCode),
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      isNeoReassessment: isNeoReassessment ?? this.isNeoReassessment,
+      startedAtUtc: startedAtUtc,
+      updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'patient_id': patientId,
+        'cycle_id': cycleId,
+        'idempotency_key': idempotencyKey,
+        'status': status,
+        'stage': stage,
+        'completed_specialists': completedSpecialists,
+        'deputy_completed': deputyCompleted,
+        'chief_completed': chiefCompleted,
+        if (failedStage != null && failedStage!.trim().isNotEmpty)
+          'failed_stage': failedStage!.trim(),
+        if (errorCode != null && errorCode!.trim().isNotEmpty)
+          'error_code': errorCode!.trim(),
+        if (lastError != null && lastError!.trim().isNotEmpty)
+          'last_error': lastError,
+        'is_neo_reassessment': isNeoReassessment,
+        'started_at_utc': startedAtUtc,
+        'updated_at_utc': updatedAtUtc,
+      };
+
+  static PendingConsiliumOperation? fromJson(Map<dynamic, dynamic> jsonMap) {
+    final pid = jsonMap['patient_id']?.toString().trim() ?? '';
+    final cid = jsonMap['cycle_id']?.toString().trim() ?? '';
+    final idem = jsonMap['idempotency_key']?.toString().trim() ?? '';
+    if (pid.isEmpty || cid.isEmpty || idem.isEmpty) return null;
+    final rawStatus =
+        jsonMap['status']?.toString().trim() ?? 'uncertain_timeout';
+    const allowedStatuses = {
+      'idle',
+      'launching',
+      'running',
+      'in_flight',
+      'prepared',
+      'uncertain_timeout',
+      'failed',
+      'interrupted',
+      'completed',
+    };
+    final normalizedStatus = allowedStatuses.contains(rawStatus)
+        ? rawStatus
+        : 'uncertain_timeout';
+    final rawStage = jsonMap['stage']?.toString().trim();
+    final rawSpecs = jsonMap['completed_specialists'];
+    final List<String> specs = rawSpecs is List
+        ? rawSpecs
+            .map((e) => e?.toString().trim() ?? '')
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false)
+        : const [];
+    final rawFailedStage = jsonMap['failed_stage']?.toString().trim();
+    final rawErrorCode = jsonMap['error_code']?.toString().trim();
+    final rawLastError = jsonMap['last_error']?.toString();
+    return PendingConsiliumOperation(
+      patientId: pid,
+      cycleId: cid,
+      idempotencyKey: idem,
+      status: normalizedStatus,
+      stage: (rawStage != null && rawStage.isNotEmpty)
+          ? rawStage
+          : normalizedStatus,
+      completedSpecialists: specs,
+      deputyCompleted: jsonMap['deputy_completed'] == true,
+      chiefCompleted: jsonMap['chief_completed'] == true,
+      failedStage: (rawFailedStage != null && rawFailedStage.isNotEmpty)
+          ? rawFailedStage
+          : null,
+      errorCode: (rawErrorCode != null && rawErrorCode.isNotEmpty)
+          ? rawErrorCode
+          : null,
+      lastError: (rawLastError != null && rawLastError.isNotEmpty)
+          ? rawLastError
+          : null,
+      isNeoReassessment: jsonMap['is_neo_reassessment'] == true,
+      startedAtUtc: jsonMap['started_at_utc']?.toString() ?? '',
+      updatedAtUtc: jsonMap['updated_at_utc']?.toString() ?? '',
+    );
+  }
+}
+
 class VaultService extends ChangeNotifier {
   // Your data for Atlas
   final Map<String, dynamic> _data = {
@@ -1204,17 +1366,140 @@ class VaultService extends ChangeNotifier {
   String? _consiliumCycleId;
   final Map<String, Map<String, dynamic>> _consiliumHistory = {};
 
+  // C4-D.2: Cycle-scoped navigation separation between clinical completion and Dashboard open
+  String? _consiliumAwaitingDashboardOpenCycleId;
+  final Map<String, bool> _dashboardOpenConfirmedByCycle = {};
+  PendingConsiliumOperation? _pendingConsiliumOperation;
+
+  String? get consiliumAwaitingDashboardOpenCycleId =>
+      _consiliumAwaitingDashboardOpenCycleId;
+  Map<String, bool> get dashboardOpenConfirmedByCycle =>
+      Map<String, bool>.unmodifiable(_dashboardOpenConfirmedByCycle);
+  PendingConsiliumOperation? get pendingConsiliumOperation =>
+      (_pendingConsiliumOperation != null &&
+              (_activePatientId == null ||
+                  _pendingConsiliumOperation!.patientId == _activePatientId))
+          ? _pendingConsiliumOperation
+          : null;
+
   // Stage 8B: Neo Reassessment State
   bool _isNeoReassessment = false;
   bool _needsNeoWelcome = false;
   String? _neoPreviousCycleId;
   final Map<String, List<Map<String, String>>> _archivedChatHistoryByCycle = {};
 
+  // C4-G.4: Per-patient persisted Athena Briefing & First Dashboard Reveal state
+  bool _hasSeenAthenaBriefing = false;
+  bool _hasCompletedFirstDashboardReveal = false;
+  bool _pendingCinematicDashboardReveal = false;
+
   bool get isNeoReassessment => _isNeoReassessment;
   bool get needsNeoWelcome => _needsNeoWelcome;
   String? get neoPreviousCycleId => _neoPreviousCycleId;
   Map<String, List<Map<String, String>>> get archivedChatHistoryByCycle =>
       Map.unmodifiable(_archivedChatHistoryByCycle);
+
+  /// Persisted per-patient flag confirming the user completed the mandatory
+  /// Athena Welcome HUD (`MEET ATHENA`). Backward-compatible with legacy
+  /// `global['athena_welcomed'] == true`.
+  bool get hasSeenAthenaBriefing =>
+      _hasSeenAthenaBriefing ||
+      _systemFolders['global']?['athena_welcomed'] == true;
+
+  /// Persisted per-patient flag indicating the 1600 ms first-time Dashboard
+  /// materialization has finished at least once.
+  bool get hasCompletedFirstDashboardReveal =>
+      _hasCompletedFirstDashboardReveal;
+
+  /// Transient handoff armed when `OPEN HEALTH DASHBOARD` launches the
+  /// first-time Core Shockwave transition from Consilium Active into Atlas.
+  bool get hasPendingCinematicDashboardReveal =>
+      _pendingCinematicDashboardReveal;
+
+  void armPendingCinematicDashboardReveal() {
+    _pendingCinematicDashboardReveal = true;
+  }
+
+  bool consumePendingCinematicDashboardReveal() {
+    final bool wasArmed = _pendingCinematicDashboardReveal;
+    _pendingCinematicDashboardReveal = false;
+    return wasArmed;
+  }
+
+  /// Durably persists `hasSeenAthenaBriefing = true` for the active patient.
+  /// Strictly patient- and sessionEpoch-fenced; never leaks across patients.
+  Future<bool> markAthenaBriefingSeen({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    final int capturedEpoch = _sessionEpoch;
+    _hasSeenAthenaBriefing = true;
+    _hasCompletedFirstDashboardReveal = true;
+    _needsNeoWelcome = false;
+    final global = _systemFolders['global'] ??= <String, dynamic>{};
+    global['athena_welcomed'] = true;
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != activeId) {
+          return false;
+        }
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Durably persists completion of the 1600 ms first Dashboard materialization
+  /// without marking `hasSeenAthenaBriefing` complete.
+  Future<bool> markFirstDashboardRevealCompleted({
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    if (_hasCompletedFirstDashboardReveal) return true;
+    final int capturedEpoch = _sessionEpoch;
+    _hasCompletedFirstDashboardReveal = true;
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   void setNeedsNeoWelcome(bool value) {
     _needsNeoWelcome = value;
@@ -1235,6 +1520,7 @@ class VaultService extends ChangeNotifier {
   ClientModelReportResponse? _activeWeeklyOverallReport;
   final Map<String, ClientModelReportResponse> _activeWeeklySystemReports = {};
   final Map<String, Map<String, dynamic>> _weeklyConsiliumHistory = {};
+  final Set<String> _viewedReferralDocumentIds = {};
 
   String? get activeWeeklySprintId => _activeWeeklySprintId;
   int? get activeWeeklySprintNumber => _activeWeeklySprintNumber;
@@ -1244,6 +1530,8 @@ class VaultService extends ChangeNotifier {
       Map.unmodifiable(_activeWeeklySystemReports);
   Map<String, Map<String, dynamic>> get weeklyConsiliumHistory =>
       Map.unmodifiable(_weeklyConsiliumHistory);
+  Set<String> get viewedReferralDocumentIds =>
+      Set.unmodifiable(_viewedReferralDocumentIds);
   bool get isWeeklyConsiliumCompleted =>
       _activeWeeklyOverallReport != null && _activeWeeklySystemReports.length == 8;
   LegacyVaultStatus get legacyVaultStatus => _legacyVaultStatus;
@@ -1277,6 +1565,9 @@ class VaultService extends ChangeNotifier {
 
   /// Whether Labs step was completed or explicitly skipped for [cycleId]
   /// (patient-isolated inside active patient's Vault and scoped to cycleId).
+  /// C4-D.2: Extracted OCR markers (`_cachedLabLedgerState!.activeMarkers.isNotEmpty`)
+  /// do NOT automatically complete the Labs step before the user explicitly confirms
+  /// launching the consilium (`markOnboardingLabsDone` or `markConsiliumLaunchedForCycle`).
   bool isOnboardingLabsDoneForCycle([String? cycleId]) {
     final targetCycle = (cycleId ?? activeOnboardingCycleId)?.trim();
     if (targetCycle == null || targetCycle.isEmpty) return false;
@@ -1288,12 +1579,323 @@ class VaultService extends ChangeNotifier {
         return true;
       }
     }
-    if (_cachedLabLedgerState != null &&
-        _cachedLabLedgerState!.cycleId.trim() == targetCycle &&
-        _cachedLabLedgerState!.activeMarkers.isNotEmpty) {
+    if (_consiliumAwaitingDashboardOpenCycleId == targetCycle) {
+      return true;
+    }
+    if (getPendingConsiliumOperationForCycle(targetCycle) != null) {
       return true;
     }
     return false;
+  }
+
+  /// Returns true if Primary Consilium for [cycleId] was launched under the manual
+  /// dashboard-confirmation contract (`Data & Consilium -> Consilium Active`) and is
+  /// still waiting for the user's explicit `OPEN HEALTH DASHBOARD` confirmation.
+  bool isConsiliumAwaitingDashboardOpenForCycle([String? cycleId]) {
+    final targetCycle =
+        (cycleId ?? _consiliumCycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+    if (_dashboardOpenConfirmedByCycle[targetCycle] == true) {
+      return false;
+    }
+    if (_consiliumAwaitingDashboardOpenCycleId == targetCycle) {
+      return true;
+    }
+    if (_dashboardOpenConfirmedByCycle.containsKey(targetCycle) &&
+        _dashboardOpenConfirmedByCycle[targetCycle] == false) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Returns true if opening the Atlas Health Dashboard has been confirmed for [cycleId],
+  /// or if [cycleId] is a legacy completed cycle without an unconfirmed manual-gate marker.
+  /// Never mutates clinical `isConsiliumCompleted`.
+  bool isDashboardOpenConfirmedForCycle([String? cycleId]) {
+    final targetCycle =
+        (cycleId ?? _consiliumCycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+    if (_dashboardOpenConfirmedByCycle.containsKey(targetCycle)) {
+      return _dashboardOpenConfirmedByCycle[targetCycle] == true;
+    }
+    if (_consiliumAwaitingDashboardOpenCycleId == targetCycle) {
+      return false;
+    }
+    // Legacy backward compatibility: completed cycles in pre-C4-D.2 Vault snapshots
+    // without an explicit awaiting-dashboard marker open Atlas directly.
+    if (_isConsiliumCompleted && _consiliumCycleId?.trim() == targetCycle) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Marks Primary Consilium as explicitly launched by the user for [cycleId]:
+  /// - Completes/skips the laboratory onboarding step for [cycleId];
+  /// - Sets `consilium_awaiting_dashboard_open_cycle_id = cycleId` and
+  ///   `dashboard_open_confirmed_by_cycle[cycleId] = false`;
+  /// - Persists `PendingConsiliumOperation` in the encrypted per-patient Vault.
+  Future<bool> markConsiliumLaunchedForCycle({
+    String? cycleId,
+    bool? hasLabs,
+    String? idempotencyKey,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    final targetCycle =
+        (cycleId ?? activeOnboardingCycleId ?? _consiliumCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+
+    final int capturedEpoch = _sessionEpoch;
+    final bool effectiveHasLabs = hasLabs ??
+        (_cachedLabLedgerState != null &&
+            _cachedLabLedgerState!.cycleId.trim() == targetCycle &&
+            _cachedLabLedgerState!.activeMarkers.isNotEmpty);
+
+    final global = _systemFolders['global'] ??= <String, dynamic>{};
+    global['onboarding_labs_cycle_id'] = targetCycle;
+    global['onboarding_labs_status'] =
+        effectiveHasLabs ? 'completed' : 'skipped';
+
+    _consiliumAwaitingDashboardOpenCycleId = targetCycle;
+    _dashboardOpenConfirmedByCycle[targetCycle] = false;
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final resolvedIdemKey =
+        (idempotencyKey != null && idempotencyKey.trim().isNotEmpty)
+            ? idempotencyKey.trim()
+            : 'run_primary_$targetCycle';
+    final existingOp = getPendingConsiliumOperationForCycle(targetCycle);
+    _pendingConsiliumOperation = PendingConsiliumOperation(
+      patientId: activeId ?? existingOp?.patientId ?? 'guest',
+      cycleId: targetCycle,
+      idempotencyKey: resolvedIdemKey,
+      status: existingOp?.status == 'completed' ? 'completed' : 'in_flight',
+      stage: existingOp?.stage ?? 'specialists_running',
+      completedSpecialists: existingOp?.completedSpecialists ?? const [],
+      deputyCompleted: existingOp?.deputyCompleted ?? false,
+      chiefCompleted: existingOp?.chiefCompleted ?? false,
+      isNeoReassessment: _isNeoReassessment,
+      startedAtUtc: existingOp?.startedAtUtc ?? nowIso,
+      updatedAtUtc: nowIso,
+    );
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != activeId) {
+          return false;
+        }
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// C4-E.4: Safely rolls back an unstarted Consilium launch intent when the server
+  /// rejects execution due to missing clinical readiness (`missing_vitals`,
+  /// `invalid_vitals`, `missing_verified_labs`, `labs_processing`, `missing_anamnesis`),
+  /// allowing RootGate to return directly to `Data & Consilium` or `Baseline Vitals`
+  /// without trapping the user in `Consilium Active`.
+  Future<bool> rollbackConsiliumLaunchForMissingReadiness({
+    String? cycleId,
+    bool resetTelemetry = false,
+    String? expectedPatientId,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    final targetCycle =
+        (cycleId ?? _consiliumCycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+
+    final int capturedEpoch = _sessionEpoch;
+    final global = _systemFolders['global'] ??= <String, dynamic>{};
+    if (global['onboarding_labs_cycle_id'] == targetCycle) {
+      global.remove('onboarding_labs_status');
+      global.remove('onboarding_labs_cycle_id');
+    }
+    if (resetTelemetry &&
+        global['onboarding_telemetry_cycle_id'] == targetCycle) {
+      global.remove('onboarding_telemetry_status');
+      global.remove('onboarding_telemetry_cycle_id');
+    }
+    if (_consiliumAwaitingDashboardOpenCycleId == targetCycle &&
+        !_isConsiliumCompleted) {
+      _consiliumAwaitingDashboardOpenCycleId = null;
+      _dashboardOpenConfirmedByCycle.remove(targetCycle);
+    }
+    if (_pendingConsiliumOperation != null &&
+        _pendingConsiliumOperation!.cycleId == targetCycle &&
+        !_isConsiliumCompleted) {
+      _pendingConsiliumOperation = null;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Explicitly records the user's manual confirmation to open the Atlas Health Dashboard
+  /// (`OPEN HEALTH DASHBOARD`) for [cycleId]. Idempotent and patient/epoch-fenced.
+  Future<bool> confirmDashboardOpenForCycle({
+    String? cycleId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    final targetCycle =
+        (cycleId ?? _consiliumCycleId ?? activeOnboardingCycleId)?.trim();
+    if (targetCycle == null || targetCycle.isEmpty) return false;
+
+    final int capturedEpoch = _sessionEpoch;
+    _dashboardOpenConfirmedByCycle[targetCycle] = true;
+    if (_consiliumAwaitingDashboardOpenCycleId == targetCycle) {
+      _consiliumAwaitingDashboardOpenCycleId = null;
+    }
+    if (_pendingConsiliumOperation != null &&
+        _pendingConsiliumOperation!.cycleId == targetCycle) {
+      _pendingConsiliumOperation = null;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+        if (_isDisposed ||
+            _sessionEpoch != capturedEpoch ||
+            _activePatientId != activeId) {
+          return false;
+        }
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  PendingConsiliumOperation? getPendingConsiliumOperationForCycle(
+      String? cycleId) {
+    final op = pendingConsiliumOperation;
+    if (op == null) return null;
+    if (cycleId != null &&
+        cycleId.trim().isNotEmpty &&
+        op.cycleId != cycleId.trim()) {
+      return null;
+    }
+    return op;
+  }
+
+  Future<bool> savePendingConsiliumOperation(
+    PendingConsiliumOperation operation, {
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    if (activeId != null && operation.patientId != activeId) return false;
+    final int capturedEpoch = _sessionEpoch;
+    _pendingConsiliumOperation = operation;
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearPendingConsiliumOperation({
+    String? cycleId,
+    String? expectedPatientId,
+    int? expectedSessionEpoch,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId.trim() != activeId) {
+      return false;
+    }
+    if (expectedSessionEpoch != null && expectedSessionEpoch != _sessionEpoch) {
+      return false;
+    }
+    if (_pendingConsiliumOperation == null) return true;
+    if (cycleId != null &&
+        cycleId.trim().isNotEmpty &&
+        _pendingConsiliumOperation!.cycleId != cycleId.trim()) {
+      return true;
+    }
+    final int capturedEpoch = _sessionEpoch;
+    _pendingConsiliumOperation = null;
+    try {
+      await _persist();
+      if (_isDisposed ||
+          _sessionEpoch != capturedEpoch ||
+          _activePatientId != activeId) {
+        return false;
+      }
+      if (activeId != null) {
+        await flushPendingWrites(patientId: activeId);
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Persists Telemetry completion or explicit skip bound to the active patient and cycle.
@@ -1306,6 +1908,11 @@ class VaultService extends ChangeNotifier {
     _systemFolders['global']?['onboarding_telemetry_cycle_id'] = targetCycle;
     _systemFolders['global']?['onboarding_telemetry_status'] =
         skipped ? 'skipped' : 'completed';
+    if (_systemFolders['global']?['server_missing_preparatory_vitals_cycle_id'] ==
+        targetCycle) {
+      _systemFolders['global']
+          ?.remove('server_missing_preparatory_vitals_cycle_id');
+    }
     await _persist();
     notifyListeners();
   }
@@ -1409,14 +2016,122 @@ class VaultService extends ChangeNotifier {
           changed = true;
         }
       }
-      if (status.hasPreparatoryEcg && !isOnboardingTelemetryDoneForCycle(cycleId)) {
-        _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
-        _systemFolders['global']?['onboarding_telemetry_status'] = 'completed';
-        changed = true;
+      if (status.hasPreparatoryEcg) {
+        _systemFolders['global']?['server_has_preparatory_ecg_cycle_id'] = cycleId;
+        if (status.hasPreparatoryVitals != false &&
+            !isOnboardingTelemetryDoneForCycle(cycleId)) {
+          _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
+          _systemFolders['global']?['onboarding_telemetry_status'] = 'completed';
+          changed = true;
+        }
+      } else if (_systemFolders['global']?['server_has_preparatory_ecg_cycle_id'] ==
+          cycleId) {
+        _systemFolders['global']?.remove('server_has_preparatory_ecg_cycle_id');
       }
-      if (status.hasPreparatoryLabs && !isOnboardingLabsDoneForCycle(cycleId)) {
-        _systemFolders['global']?['onboarding_labs_cycle_id'] = cycleId;
-        _systemFolders['global']?['onboarding_labs_status'] = 'completed';
+      if (status.hasPreparatoryVitals == true) {
+        _systemFolders['global']?['server_has_preparatory_vitals_cycle_id'] =
+            cycleId;
+        if (_systemFolders['global']
+                ?['server_missing_preparatory_vitals_cycle_id'] ==
+            cycleId) {
+          _systemFolders['global']
+              ?.remove('server_missing_preparatory_vitals_cycle_id');
+        }
+        if (!isOnboardingTelemetryDoneForCycle(cycleId)) {
+          _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
+          _systemFolders['global']?['onboarding_telemetry_status'] =
+              status.hasPreparatoryEcg ? 'completed' : 'skipped';
+          changed = true;
+        }
+      } else if (status.hasPreparatoryVitals == false ||
+          status.consiliumMissingRequirements.contains('missing_vitals') ||
+          status.consiliumMissingRequirements.contains('invalid_vitals')) {
+        _systemFolders['global']
+            ?['server_missing_preparatory_vitals_cycle_id'] = cycleId;
+        if (_systemFolders['global']?['server_has_preparatory_vitals_cycle_id'] ==
+            cycleId) {
+          _systemFolders['global']
+              ?.remove('server_has_preparatory_vitals_cycle_id');
+        }
+      }
+      if (status.hasPreparatoryLabs) {
+        _systemFolders['global']?['server_has_preparatory_labs_cycle_id'] = cycleId;
+      } else if (_systemFolders['global']?['server_has_preparatory_labs_cycle_id'] ==
+          cycleId) {
+        _systemFolders['global']?.remove('server_has_preparatory_labs_cycle_id');
+      }
+
+      // C4-D.2: Do NOT mark onboarding_labs_status = 'completed' merely because
+      // `status.hasPreparatoryLabs == true` (user may still be reviewing OCR markers or
+      // adding pages on Data & Consilium). Only auto-advance past Labs when the server
+      // confirms Primary Consilium has already been launched, is in-flight, is prepared,
+      // failed/interrupted, or completed for this cycle.
+      final bool isServerConsiliumActiveOrConcluded =
+          status.isPrimaryConsiliumInFlight ||
+          status.isPrimaryConsiliumCompleted ||
+          status.primaryConsiliumStatus == 'in_flight' ||
+          status.primaryConsiliumStatus == 'prepared' ||
+          status.primaryConsiliumStatus == 'completed' ||
+          status.primaryConsiliumStatus == 'failed' ||
+          status.primaryConsiliumStatus == 'interrupted' ||
+          (status.isNeoReassessment &&
+              (status.reassessmentStatus == 'prepared' ||
+                  status.reassessmentStatus == 'activated'));
+
+      if (isServerConsiliumActiveOrConcluded) {
+        if (!isOnboardingTelemetryDoneForCycle(cycleId)) {
+          _systemFolders['global']?['onboarding_telemetry_cycle_id'] = cycleId;
+          _systemFolders['global']?['onboarding_telemetry_status'] =
+              status.hasPreparatoryEcg ? 'completed' : 'skipped';
+          changed = true;
+        }
+        if (!isOnboardingLabsDoneForCycle(cycleId)) {
+          _systemFolders['global']?['onboarding_labs_cycle_id'] = cycleId;
+          _systemFolders['global']?['onboarding_labs_status'] =
+              status.hasPreparatoryLabs ? 'completed' : 'skipped';
+          changed = true;
+        }
+      }
+
+      if (status.isPrimaryConsiliumInFlight ||
+          status.primaryConsiliumStatus == 'in_flight' ||
+          status.isNeoPreparedAwaitingActivation ||
+          status.isPrimaryConsiliumFailedOrInterrupted) {
+        if (status.isPrimaryConsiliumInFlight ||
+            status.primaryConsiliumStatus == 'in_flight' ||
+            status.isNeoPreparedAwaitingActivation) {
+          if (_dashboardOpenConfirmedByCycle[cycleId] != true) {
+            if (_consiliumAwaitingDashboardOpenCycleId != cycleId ||
+                _dashboardOpenConfirmedByCycle[cycleId] != false) {
+              _consiliumAwaitingDashboardOpenCycleId = cycleId;
+              _dashboardOpenConfirmedByCycle[cycleId] = false;
+              changed = true;
+            }
+          }
+        }
+        final String nowIso = DateTime.now().toUtc().toIso8601String();
+        final existingOp = getPendingConsiliumOperationForCycle(cycleId);
+        final String resolvedIdem = status.primaryConsiliumInFlightIdempotencyKey ??
+            status.primaryConsiliumLastIdempotencyKey ??
+            existingOp?.idempotencyKey ??
+            'run_primary_$cycleId';
+        _pendingConsiliumOperation = PendingConsiliumOperation(
+          patientId: _activePatientId ?? statusPatientId,
+          cycleId: cycleId,
+          idempotencyKey: resolvedIdem,
+          status: status.primaryConsiliumStatus,
+          stage: status.primaryConsiliumStage,
+          completedSpecialists: status.primaryConsiliumCompletedSpecialists,
+          deputyCompleted: status.primaryConsiliumDeputyCompleted,
+          chiefCompleted: status.primaryConsiliumChiefCompleted,
+          failedStage: status.primaryConsiliumFailedStage,
+          errorCode: status.primaryConsiliumErrorCode,
+          isNeoReassessment: status.isNeoReassessment || _isNeoReassessment,
+          startedAtUtc: existingOp?.startedAtUtc ??
+              status.primaryConsiliumUpdatedAtUtc ??
+              nowIso,
+          updatedAtUtc: status.primaryConsiliumUpdatedAtUtc ?? nowIso,
+        );
         changed = true;
       }
     }
@@ -1785,6 +2500,9 @@ class VaultService extends ChangeNotifier {
     _pendingEcgOperation = null;
     _pendingLabOcrOperation = null;
     _pendingMode2ResponseOperation = null;
+    _pendingConsiliumOperation = null;
+    _consiliumAwaitingDashboardOpenCycleId = null;
+    _dashboardOpenConfirmedByCycle.clear();
     _athenaClinicalLogs.clear();
 
     _data.clear();
@@ -1836,10 +2554,14 @@ class VaultService extends ChangeNotifier {
     _activeWeeklyOverallReport = null;
     _activeWeeklySystemReports.clear();
     _weeklyConsiliumHistory.clear();
+    _viewedReferralDocumentIds.clear();
     _isNeoReassessment = false;
     _needsNeoWelcome = false;
     _neoPreviousCycleId = null;
     _archivedChatHistoryByCycle.clear();
+    _hasSeenAthenaBriefing = false;
+    _hasCompletedFirstDashboardReveal = false;
+    _pendingCinematicDashboardReveal = false;
   }
 
   Future<void> _initVault() async {
@@ -2199,6 +2921,38 @@ class VaultService extends ChangeNotifier {
     } else {
       _pendingMode2ResponseOperation = null;
     }
+    if (loadedData['pending_consilium_operation'] is Map) {
+      final parsedPendingConsilium = PendingConsiliumOperation.fromJson(
+        loadedData['pending_consilium_operation'] as Map,
+      );
+      if (parsedPendingConsilium != null &&
+          (_activePatientId == null ||
+              parsedPendingConsilium.patientId == _activePatientId)) {
+        _pendingConsiliumOperation = parsedPendingConsilium;
+      } else {
+        _pendingConsiliumOperation = null;
+      }
+    } else {
+      _pendingConsiliumOperation = null;
+    }
+    final rawAwaitingCycle =
+        loadedData['consilium_awaiting_dashboard_open_cycle_id']
+            ?.toString()
+            .trim();
+    _consiliumAwaitingDashboardOpenCycleId =
+        (rawAwaitingCycle != null && rawAwaitingCycle.isNotEmpty)
+            ? rawAwaitingCycle
+            : null;
+    _dashboardOpenConfirmedByCycle.clear();
+    if (loadedData['dashboard_open_confirmed_by_cycle'] is Map) {
+      final rawMap = loadedData['dashboard_open_confirmed_by_cycle'] as Map;
+      rawMap.forEach((k, v) {
+        final cycleKey = k?.toString().trim() ?? '';
+        if (cycleKey.isNotEmpty && v is bool) {
+          _dashboardOpenConfirmedByCycle[cycleKey] = v;
+        }
+      });
+    }
     if (loadedData.containsKey('athena_clinical_logs')) {
       final savedLogs = loadedData['athena_clinical_logs'] as List;
       _athenaClinicalLogs.clear();
@@ -2398,6 +3152,22 @@ class VaultService extends ChangeNotifier {
     _isNeoReassessment = loadedData['is_neo_reassessment'] == true;
     _needsNeoWelcome = loadedData['needs_neo_welcome'] == true;
     _neoPreviousCycleId = loadedData['neo_previous_cycle_id'] as String?;
+    _viewedReferralDocumentIds.clear();
+    final rawViewedDocs = loadedData['viewed_referral_document_ids'];
+    if (rawViewedDocs is List) {
+      for (final item in rawViewedDocs) {
+        final id = item?.toString().trim() ?? '';
+        if (id.isNotEmpty) {
+          _viewedReferralDocumentIds.add(id);
+        }
+      }
+    }
+    _hasSeenAthenaBriefing = loadedData['has_seen_athena_briefing'] == true ||
+        (_systemFolders['global']?['athena_welcomed'] == true);
+    _hasCompletedFirstDashboardReveal =
+        loadedData['has_completed_first_dashboard_reveal'] == true ||
+            _hasSeenAthenaBriefing;
+    _pendingCinematicDashboardReveal = false;
     if (loadedData['archived_chat_history_by_cycle'] is Map) {
       _archivedChatHistoryByCycle.clear();
       (loadedData['archived_chat_history_by_cycle'] as Map).forEach((k, v) {
@@ -2459,10 +3229,21 @@ class VaultService extends ChangeNotifier {
         'pending_lab_ocr_operation': _pendingLabOcrOperation!.toJson(),
       if (_pendingMode2ResponseOperation != null)
         'pending_mode2_response_op': _pendingMode2ResponseOperation!.toJson(),
+      if (_pendingConsiliumOperation != null)
+        'pending_consilium_operation': _pendingConsiliumOperation!.toJson(),
+      if (_consiliumAwaitingDashboardOpenCycleId != null &&
+          _consiliumAwaitingDashboardOpenCycleId!.trim().isNotEmpty)
+        'consilium_awaiting_dashboard_open_cycle_id':
+            _consiliumAwaitingDashboardOpenCycleId!.trim(),
+      if (_dashboardOpenConfirmedByCycle.isNotEmpty)
+        'dashboard_open_confirmed_by_cycle':
+            Map<String, bool>.from(_dashboardOpenConfirmedByCycle),
       'vitals_thresholds': _systemFolders['global']?['vitals_thresholds'],
       'athena_clinical_logs': _athenaClinicalLogs,
       'is_neo_reassessment': _isNeoReassessment,
       'needs_neo_welcome': _needsNeoWelcome,
+      'has_seen_athena_briefing': _hasSeenAthenaBriefing,
+      'has_completed_first_dashboard_reveal': _hasCompletedFirstDashboardReveal,
       'neo_previous_cycle_id': _neoPreviousCycleId,
       'archived_chat_history_by_cycle': _archivedChatHistoryByCycle,
       'anamnesis_sync': {
@@ -2497,6 +3278,7 @@ class VaultService extends ChangeNotifier {
         'system_reports': _activeWeeklySystemReports.map((k, v) => MapEntry(k, v.toJson())),
         'history': _weeklyConsiliumHistory,
       },
+      'viewed_referral_document_ids': _viewedReferralDocumentIds.toList(),
     };
     // Deep clone to isolate snapshot from subsequent in-memory mutations (e.g. profile wipe)
     return json.decode(json.encode(raw)) as Map<String, dynamic>;
@@ -6315,6 +7097,7 @@ class VaultService extends ChangeNotifier {
     required String cycleId,
     required List<ClientModelReportResponse> reports,
     String? expectedPatientId,
+    bool confirmDashboardOpen = true,
   }) async {
     if (_isDisposed) return false;
 
@@ -6334,9 +7117,24 @@ class VaultService extends ChangeNotifier {
     final Map<String, ClientModelReportResponse> weeklyOverallBySprint = {};
     final Map<String, Map<String, ClientModelReportResponse>> weeklySystemsBySprint = {};
 
+    bool isNewerReport(
+      ClientModelReportResponse candidate,
+      ClientModelReportResponse? existing,
+    ) {
+      if (existing == null) return true;
+      if (candidate.version != existing.version) {
+        return candidate.version > existing.version;
+      }
+      return !candidate.createdAt.isBefore(existing.createdAt);
+    }
+
     for (final rep in reports) {
       if (rep.privacyLevel != 'client_facing') {
         debugPrint('[VaultService] Security violation: non-client_facing report ignored: ');
+        continue;
+      }
+
+      if (rep.cycleId.isNotEmpty && rep.cycleId != cycleId) {
         continue;
       }
 
@@ -6344,29 +7142,42 @@ class VaultService extends ChangeNotifier {
       final bool hasSprint = repSprintId != null && repSprintId.isNotEmpty;
 
       if (rep.reportType == 'user_overall_report') {
-        overall = rep;
+        if (isNewerReport(rep, overall)) {
+          overall = rep;
+        }
       } else if (rep.reportType == 'weekly_user_overall_report' && hasSprint) {
-        if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
+        if (isNewerReport(rep, weeklyOverallBySprint[repSprintId])) {
           weeklyOverallBySprint[repSprintId] = rep;
         }
       } else if (rep.reportType.startsWith('system_user_report_')) {
         final sysKey = rep.reportType.substring('system_user_report_'.length);
         if (hasSprint) {
-          if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
-            weeklySystemsBySprint.putIfAbsent(repSprintId, () => {})[sysKey] = rep;
+          final map = weeklySystemsBySprint.putIfAbsent(repSprintId, () => {});
+          if (isNewerReport(rep, map[sysKey])) {
+            map[sysKey] = rep;
           }
-          fallbackSystems.putIfAbsent(sysKey, () => rep);
+          if (isNewerReport(rep, fallbackSystems[sysKey])) {
+            fallbackSystems[sysKey] = rep;
+          }
         } else {
-          primarySystems[sysKey] = rep;
+          if (isNewerReport(rep, primarySystems[sysKey])) {
+            primarySystems[sysKey] = rep;
+          }
         }
       } else if (rep.content.systemKey != null && rep.content.systemKey!.isNotEmpty) {
+        final sysKey = rep.content.systemKey!;
         if (hasSprint) {
-          if (rep.cycleId.isEmpty || rep.cycleId == cycleId) {
-            weeklySystemsBySprint.putIfAbsent(repSprintId, () => {})[rep.content.systemKey!] = rep;
+          final map = weeklySystemsBySprint.putIfAbsent(repSprintId, () => {});
+          if (isNewerReport(rep, map[sysKey])) {
+            map[sysKey] = rep;
           }
-          fallbackSystems.putIfAbsent(rep.content.systemKey!, () => rep);
+          if (isNewerReport(rep, fallbackSystems[sysKey])) {
+            fallbackSystems[sysKey] = rep;
+          }
         } else {
-          primarySystems[rep.content.systemKey!] = rep;
+          if (isNewerReport(rep, primarySystems[sysKey])) {
+            primarySystems[sysKey] = rep;
+          }
         }
       }
     }
@@ -6420,13 +7231,63 @@ class VaultService extends ChangeNotifier {
       if (_pendingWeeklyOperation != null && _pendingWeeklyOperation!.cycleId != cycleId) {
         _pendingWeeklyOperation = null;
       }
+    } else if (_activeWeeklyOverallReport != null &&
+        _activeWeeklyOverallReport!.cycleId.isNotEmpty &&
+        _activeWeeklyOverallReport!.cycleId != cycleId) {
+      // Defensive cycle fence: never allow a foreign cycle's active weekly report to remain attached.
+      _activeWeeklySprintId = null;
+      _activeWeeklySprintNumber = null;
+      _activeWeeklyReportDate = null;
+      _activeWeeklyOverallReport = null;
+      _activeWeeklySystemReports.clear();
     }
 
     // 4. Update in-memory state: isolate new cycle and clear previous active shelves
+    final String normalizedCycle = cycleId.trim();
+    final bool alreadyAwaitingManualOpen =
+        isConsiliumAwaitingDashboardOpenForCycle(normalizedCycle);
     _clientSystemReports.clear();
     _clientOverallReport = overall;
     _isConsiliumCompleted = true;
     _consiliumCycleId = cycleId;
+    final String? overallStage =
+        overall.content.metrics['consilium_stage']?.toString().trim();
+    if (overallStage == 'neo_consilium') {
+      _isNeoReassessment = true;
+    }
+
+    // C4-D.2: Preserve cycle-scoped manual dashboard-open gate.
+    // A cycle that is explicitly awaiting manual `OPEN HEALTH DASHBOARD` confirmation
+    // (or where `confirmDashboardOpen == false` is passed) MUST NEVER be accidentally
+    // flipped to `dashboard_open_confirmed = true` by a parallel or legacy recovery call.
+    if (normalizedCycle.isNotEmpty) {
+      if (!confirmDashboardOpen || alreadyAwaitingManualOpen) {
+        _consiliumAwaitingDashboardOpenCycleId = normalizedCycle;
+        _dashboardOpenConfirmedByCycle[normalizedCycle] = false;
+        if (_pendingConsiliumOperation != null &&
+            _pendingConsiliumOperation!.cycleId == normalizedCycle) {
+          _pendingConsiliumOperation = _pendingConsiliumOperation!.copyWith(
+            status: 'completed',
+            stage: 'completed',
+            deputyCompleted: true,
+            chiefCompleted: true,
+            clearFailedStage: true,
+            clearErrorCode: true,
+            clearLastError: true,
+            updatedAtUtc: DateTime.now().toUtc().toIso8601String(),
+          );
+        }
+      } else {
+        _dashboardOpenConfirmedByCycle[normalizedCycle] = true;
+        if (_consiliumAwaitingDashboardOpenCycleId == normalizedCycle) {
+          _consiliumAwaitingDashboardOpenCycleId = null;
+        }
+        if (_pendingConsiliumOperation != null &&
+            _pendingConsiliumOperation!.cycleId == normalizedCycle) {
+          _pendingConsiliumOperation = null;
+        }
+      }
+    }
 
     // Clean all 8 organ shelves and core cascade to prevent stale remnants of previous cycles
     for (final sysKey in _systemFolders.keys) {
@@ -6484,35 +7345,33 @@ class VaultService extends ChangeNotifier {
       final String sprintId = entry.key;
       final ClientModelReportResponse weeklyOverall = entry.value;
       final Map<String, ClientModelReportResponse>? sysMap = weeklySystemsBySprint[sprintId];
-      if (sysMap == null || sysMap.length != 8) continue;
-
-      bool allEightValid = true;
-      for (final sysKey in requiredWeeklySystems) {
-        final sRep = sysMap[sysKey];
-        if (sRep == null || sRep.privacyLevel != 'client_facing' || sRep.sprintId != sprintId) {
-          allEightValid = false;
-          break;
-        }
-      }
-      if (!allEightValid) continue;
-
-      final dynamic rawNum = weeklyOverall.content.metrics['sprint_number'];
-      final int sprintNum = rawNum is int
-          ? rawNum
-          : (rawNum is num ? rawNum.toInt() : 1);
+      final int sprintNum = resolveWeeklySprintNumber(weeklyOverall, sprintId: sprintId);
       final String reportDate = weeklyOverall.content.reportDate ?? '';
 
+      bool allEightValid = sysMap != null && sysMap.length == 8;
+      if (allEightValid) {
+        for (final sysKey in requiredWeeklySystems) {
+          final sRep = sysMap[sysKey];
+          if (sRep == null || sRep.privacyLevel != 'client_facing' || sRep.sprintId != sprintId) {
+            allEightValid = false;
+            break;
+          }
+        }
+      }
+
+      // Always record valid client_facing weekly overall synthesis for Summary archive
       _weeklyConsiliumHistory[sprintId] = {
         'cycle_id': cycleId,
         'sprint_id': sprintId,
         'sprint_number': sprintNum,
         'report_date': reportDate,
         'overall_report': weeklyOverall.toJson(),
-        'system_reports': sysMap.map((k, v) => MapEntry(k, v.toJson())),
+        if (allEightValid && sysMap != null)
+          'system_reports': sysMap.map((k, v) => MapEntry(k, v.toJson())),
         'recorded_at': DateTime.now().toUtc().toIso8601String(),
       };
 
-      if (sprintNum >= latestRecoveredSprintNum) {
+      if (allEightValid && sysMap != null && sprintNum >= latestRecoveredSprintNum) {
         latestRecoveredSprintNum = sprintNum;
         latestRecoveredSprintId = sprintId;
         latestRecoveredReportDate = reportDate;
@@ -6561,6 +7420,226 @@ class VaultService extends ChangeNotifier {
       debugPrint('[VaultService] Failed to securely persist client reports: $e');
       notifyListeners();
       return false;
+    }
+  }
+
+  /// Resolves a deterministic positive sprint number from a `weekly_user_overall_report`.
+  static int resolveWeeklySprintNumber(
+    ClientModelReportResponse report, {
+    String? sprintId,
+  }) {
+    final dynamic rawNum = report.content.metrics['sprint_number'];
+    if (rawNum is int && rawNum > 0) return rawNum;
+    if (rawNum is num && rawNum.toInt() > 0) return rawNum.toInt();
+    final String sid = (sprintId ?? report.sprintId ?? '').trim();
+    final Match? match = RegExp(r'_w(\d+)$', caseSensitive: false).firstMatch(sid);
+    if (match != null) {
+      final parsed = int.tryParse(match.group(1) ?? '');
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    return report.version > 0 ? report.version : 1;
+  }
+
+  /// Returns the published `user_overall_report` for [cycleId] (defaults to active cycle).
+  /// Supports reading the previous completed cycle's cached baseline while a NEO cycle
+  /// is still `pending_reassessment` or `prepared` (not yet activated).
+  ClientModelReportResponse? getOverallReportForCycle(String? cycleId) {
+    final String target = (cycleId ?? _consiliumCycleId ?? '').trim();
+    if (target.isEmpty) return _clientOverallReport;
+    if (_consiliumCycleId?.trim() == target && _clientOverallReport != null) {
+      return _clientOverallReport;
+    }
+    final histEntry = _consiliumHistory[target];
+    if (histEntry != null && histEntry['overall_report'] is Map) {
+      try {
+        final rep = ClientModelReportResponse.fromJson(
+          Map<String, dynamic>.from(histEntry['overall_report'] as Map),
+        );
+        if (rep.privacyLevel == 'client_facing' &&
+            (rep.cycleId.isEmpty || rep.cycleId == target)) {
+          return rep;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Returns true strictly when [cycleId]'s published BASELINE belongs to an activated NEO cycle.
+  bool isCycleBaselineNeo(String? cycleId) {
+    final overall = getOverallReportForCycle(cycleId);
+    if (overall != null) {
+      final stage = overall.content.metrics['consilium_stage']?.toString().trim();
+      if (stage == 'neo_consilium') return true;
+      if (stage == 'primary_consilium') return false;
+    }
+    final String target = (cycleId ?? _consiliumCycleId ?? '').trim();
+    return target.isNotEmpty &&
+        _consiliumCycleId?.trim() == target &&
+        _isNeoReassessment &&
+        _isConsiliumCompleted;
+  }
+
+  /// Returns all completed `weekly_user_overall_report` records strictly for [cycleId],
+  /// deduplicated by sprint number (keeping highest version / latest createdAt) and
+  /// ordered descending (`Week 04 → Week 03 → Week 02 → Week 01`).
+  List<ClientModelReportResponse> getWeeklyOverallReportsForCycle(String? cycleId) {
+    final String target = (cycleId ?? _consiliumCycleId ?? '').trim();
+    if (target.isEmpty) return const <ClientModelReportResponse>[];
+
+    final Map<int, ClientModelReportResponse> bySprintNumber = {};
+
+    void consider(ClientModelReportResponse rep, {String? hintSprintId}) {
+      if (rep.privacyLevel != 'client_facing') return;
+      if (rep.reportType != 'weekly_user_overall_report') return;
+      if (rep.cycleId.isNotEmpty && rep.cycleId != target) return;
+      final int sprintNum = resolveWeeklySprintNumber(
+        rep,
+        sprintId: hintSprintId ?? rep.sprintId,
+      );
+      final existing = bySprintNumber[sprintNum];
+      if (existing == null ||
+          rep.version > existing.version ||
+          (rep.version == existing.version &&
+              !rep.createdAt.isBefore(existing.createdAt))) {
+        bySprintNumber[sprintNum] = rep;
+      }
+    }
+
+    for (final entry in _weeklyConsiliumHistory.entries) {
+      final map = entry.value;
+      final entryCycleId = map['cycle_id']?.toString().trim() ?? '';
+      if (entryCycleId != target) continue;
+      final rawOverall = map['overall_report'];
+      if (rawOverall is! Map) continue;
+      try {
+        final rep = ClientModelReportResponse.fromJson(
+          Map<String, dynamic>.from(rawOverall),
+        );
+        consider(rep, hintSprintId: map['sprint_id']?.toString() ?? entry.key);
+      } catch (_) {}
+    }
+
+    if (_consiliumCycleId?.trim() == target && _activeWeeklyOverallReport != null) {
+      consider(_activeWeeklyOverallReport!, hintSprintId: _activeWeeklySprintId);
+    }
+
+    final sortedNums = bySprintNumber.keys.toList()
+      ..sort((int a, int b) => b.compareTo(a));
+    return sortedNums.map((int n) => bySprintNumber[n]!).toList(growable: false);
+  }
+
+  /// Caches published client-facing reports for a completed historical cycle (e.g., Cycle 1
+  /// while a new NEO Cycle 2 is still `pending_reassessment` or `prepared`) WITHOUT altering
+  /// active `_consiliumCycleId` or premature NEO state.
+  Future<bool> recordArchivedCycleSummaryReports({
+    required String cycleId,
+    required List<ClientModelReportResponse> reports,
+    String? expectedPatientId,
+  }) async {
+    if (_isDisposed) return false;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) {
+      return false;
+    }
+    final String normalizedCycle = cycleId.trim();
+    if (normalizedCycle.isEmpty) return false;
+    final int capturedEpoch = _sessionEpoch;
+
+    ClientModelReportResponse? overall;
+    final Map<String, ClientModelReportResponse> weeklyBySprint = {};
+
+    bool isNewer(
+      ClientModelReportResponse candidate,
+      ClientModelReportResponse? existing,
+    ) {
+      if (existing == null) return true;
+      if (candidate.version != existing.version) {
+        return candidate.version > existing.version;
+      }
+      return !candidate.createdAt.isBefore(existing.createdAt);
+    }
+
+    for (final rep in reports) {
+      if (rep.privacyLevel != 'client_facing') continue;
+      if (rep.cycleId.isNotEmpty && rep.cycleId != normalizedCycle) continue;
+      if (rep.reportType == 'user_overall_report') {
+        if (isNewer(rep, overall)) overall = rep;
+      } else if (rep.reportType == 'weekly_user_overall_report') {
+        final sid = rep.sprintId?.trim() ?? '';
+        if (sid.isNotEmpty && isNewer(rep, weeklyBySprint[sid])) {
+          weeklyBySprint[sid] = rep;
+        }
+      }
+    }
+
+    if (overall != null) {
+      final prevMap = _consiliumHistory[normalizedCycle];
+      _consiliumHistory[normalizedCycle] = {
+        if (prevMap != null) ...prevMap,
+        'cycle_id': normalizedCycle,
+        'is_completed': true,
+        'overall_report': overall.toJson(),
+        'recorded_at': DateTime.now().toUtc().toIso8601String(),
+      };
+    }
+
+    for (final entry in weeklyBySprint.entries) {
+      final sid = entry.key;
+      final rep = entry.value;
+      final sprintNum = resolveWeeklySprintNumber(rep, sprintId: sid);
+      final prevWeekly = _weeklyConsiliumHistory[sid];
+      _weeklyConsiliumHistory[sid] = {
+        if (prevWeekly != null) ...prevWeekly,
+        'cycle_id': normalizedCycle,
+        'sprint_id': sid,
+        'sprint_number': sprintNum,
+        'report_date': rep.content.reportDate ?? '',
+        'overall_report': rep.toJson(),
+        'recorded_at': DateTime.now().toUtc().toIso8601String(),
+      };
+    }
+
+    if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+      return false;
+    }
+
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return false;
+      }
+      notifyListeners();
+      return true;
+    } catch (_) {
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Marks a Clinical Document (`referral_doctor_document` report_id) as viewed
+  /// inside the active patient's encrypted Vault (patient-isolated).
+  Future<void> markReferralDocumentViewed(
+    String reportId, {
+    String? expectedPatientId,
+  }) async {
+    if (_isDisposed) return;
+    final activeId = _activePatientId;
+    if (expectedPatientId != null && expectedPatientId != activeId) return;
+    final cleanId = reportId.trim();
+    if (cleanId.isEmpty) return;
+    if (_viewedReferralDocumentIds.contains(cleanId)) return;
+
+    final int capturedEpoch = _sessionEpoch;
+    _viewedReferralDocumentIds.add(cleanId);
+    notifyListeners();
+
+    try {
+      await _persist();
+      if (_isDisposed || _sessionEpoch != capturedEpoch || _activePatientId != activeId) {
+        return;
+      }
+    } catch (e) {
+      debugPrint('[VaultService] Failed to persist viewed referral document id: $e');
     }
   }
 
@@ -6626,6 +7705,10 @@ class VaultService extends ChangeNotifier {
           _pendingLabOcrOperation!.cycleId != null &&
           _pendingLabOcrOperation!.cycleId != cycleId) {
         _pendingLabOcrOperation = null;
+      }
+      if (_pendingConsiliumOperation != null &&
+          _pendingConsiliumOperation!.cycleId != cycleId) {
+        _pendingConsiliumOperation = null;
       }
     }
 
@@ -6924,6 +8007,15 @@ class VaultService extends ChangeNotifier {
         _pendingLabOcrOperation!.cycleId != normalizedNewCycle) {
       _pendingLabOcrOperation = null;
     }
+    if (_pendingConsiliumOperation != null &&
+        _pendingConsiliumOperation!.cycleId != normalizedNewCycle) {
+      _pendingConsiliumOperation = null;
+    }
+    if (_consiliumAwaitingDashboardOpenCycleId != null &&
+        _consiliumAwaitingDashboardOpenCycleId != normalizedNewCycle) {
+      _consiliumAwaitingDashboardOpenCycleId = null;
+    }
+    _dashboardOpenConfirmedByCycle.remove(normalizedNewCycle);
 
     // 7. Mark Neo state
     _isNeoReassessment = true;
@@ -6962,6 +8054,7 @@ class VaultService extends ChangeNotifier {
     int? pulse,
     int? spo2,
     String? ecgSummary,
+    bool clearUnverifiedEcgStatus = false,
   }) {
     final healthSystems = Map<String, dynamic>.from(_data['health_systems'] ?? <String, dynamic>{});
     final cvs = Map<String, dynamic>.from(healthSystems['cvs'] ?? <String, dynamic>{});
@@ -6972,12 +8065,15 @@ class VaultService extends ChangeNotifier {
         : <String, dynamic>{};
 
     final String currentDate = DateTime.now().toIso8601String().split('T')[0];
+    final String? activeCycle = activeOnboardingCycleId;
 
     if (systolic != null && diastolic != null) {
       smartWatch['pressure'] = <String, dynamic>{
         "systolic": systolic,
         "diastolic": diastolic,
         "date": currentDate,
+        if (activeCycle != null && activeCycle.isNotEmpty)
+          "cycle_id": activeCycle,
       };
     }
 
@@ -6986,6 +8082,8 @@ class VaultService extends ChangeNotifier {
         "value": pulse,
         "date": currentDate,
         "unit": "bpm",
+        if (activeCycle != null && activeCycle.isNotEmpty)
+          "cycle_id": activeCycle,
       };
     }
 
@@ -6994,14 +8092,29 @@ class VaultService extends ChangeNotifier {
         "value": spo2,
         "date": currentDate,
         "unit": "%",
+        if (activeCycle != null && activeCycle.isNotEmpty)
+          "cycle_id": activeCycle,
       };
     }
 
     if (ecgSummary != null) {
-      smartWatch['ecg_status'] = <String, dynamic>{
-        "value": ecgSummary,
-        "date": currentDate,
-      };
+      final existingEcgStatus = smartWatch['ecg_status'];
+      if (existingEcgStatus is Map) {
+        smartWatch['ecg_status'] = <String, dynamic>{
+          ...Map<String, dynamic>.from(existingEcgStatus),
+          "value": ecgSummary,
+          "date": currentDate,
+        };
+      } else {
+        smartWatch['ecg_status'] = <String, dynamic>{
+          "value": ecgSummary,
+          "date": currentDate,
+          if (activeCycle != null && activeCycle.isNotEmpty)
+            "cycle_id": activeCycle,
+        };
+      }
+    } else if (clearUnverifiedEcgStatus) {
+      smartWatch.remove('ecg_status');
     }
 
     markers['smart_watch'] = smartWatch;
@@ -7521,6 +8634,7 @@ class VaultService extends ChangeNotifier {
         }
         effectiveState = LabLedgerStateResponse(
           cycleId: ledgerState.cycleId,
+          patientId: ledgerState.patientId ?? previous.patientId,
           ledgerVersion: ledgerState.ledgerVersion,
           lastEvaluatedLedgerVersion: ledgerState.lastEvaluatedLedgerVersion,
           hasUnreviewedLabChanges: ledgerState.hasUnreviewedLabChanges,
@@ -7530,6 +8644,30 @@ class VaultService extends ChangeNotifier {
           safetyNotice: ledgerState.safetyNotice,
           activeMarkers: ledgerState.activeMarkers,
           observationsHistory: mergedHistory,
+          isLabOcrInFlight: ledgerState.isLabOcrInFlight,
+          inFlightLabOcrOperationId: ledgerState.inFlightLabOcrOperationId,
+          inFlightLabOcrDocumentFingerprint:
+              ledgerState.inFlightLabOcrDocumentFingerprint,
+          inFlightLabOcrIdempotencyKey: ledgerState.inFlightLabOcrIdempotencyKey,
+          labOcrLeaseExpiresAtUtc: ledgerState.labOcrLeaseExpiresAtUtc,
+          latestOcrOperationId: ledgerState.latestOcrOperationId,
+          latestOcrReportId: ledgerState.latestOcrReportId,
+          latestOcrDocumentFingerprint: ledgerState.latestOcrDocumentFingerprint,
+          latestOcrOperationSignature: ledgerState.latestOcrOperationSignature,
+          latestOcrIdempotencyKey: ledgerState.latestOcrIdempotencyKey,
+          latestOcrStatus: ledgerState.latestOcrStatus,
+          latestOcrHasPartialErrors: ledgerState.latestOcrHasPartialErrors,
+          latestOcrExtractedCount: ledgerState.latestOcrExtractedCount,
+          latestOcrConfirmedCount: ledgerState.latestOcrConfirmedCount,
+          latestOcrRequiresVerificationCount:
+              ledgerState.latestOcrRequiresVerificationCount,
+          latestOcrDocumentMetadata: ledgerState.latestOcrDocumentMetadata,
+          latestOcrConfirmedMarkers: ledgerState.latestOcrConfirmedMarkers,
+          latestOcrUnconfirmedMarkers: ledgerState.latestOcrUnconfirmedMarkers,
+          latestOcrMarkers: ledgerState.latestOcrMarkers,
+          matchedOcrOperationFound: ledgerState.matchedOcrOperationFound,
+          documents: ledgerState.documents,
+          categoryCatalog: ledgerState.categoryCatalog,
         );
       }
     }
@@ -7561,9 +8699,12 @@ class VaultService extends ChangeNotifier {
 
     final newEntries = <LabObservationEntry>[];
     final nowIso = DateTime.now().toUtc().toIso8601String();
-    for (final m in intake.confirmedMarkers) {
+    final String opPrefix = (intake.operationId ?? intake.reportId ?? intake.cycleId)
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    for (int idx = 0; idx < intake.confirmedMarkers.length; idx++) {
+      final m = intake.confirmedMarkers[idx];
       final entry = LabObservationEntry(
-        observationId: 'obs_ocr__',
+        observationId: 'obs_ocr_${opPrefix}_${m.markerKey}_v${intake.ledgerVersion}_$idx',
         markerKey: m.markerKey,
         displayName: m.originalName,
         value: m.rawValue,
@@ -7578,6 +8719,7 @@ class VaultService extends ChangeNotifier {
         uncertaintyNote: m.uncertaintyNote,
         isRecognitionAmbiguous: m.isRecognitionAmbiguous,
         recordedAt: m.sampleDate ?? nowIso,
+        categoryId: m.categoryId,
       );
       activeMap[m.markerKey] = entry;
       newEntries.add(entry);
@@ -7585,6 +8727,7 @@ class VaultService extends ChangeNotifier {
 
     final fallbackState = LabLedgerStateResponse(
       cycleId: intake.cycleId,
+      patientId: intake.patientId ?? _cachedLabLedgerState?.patientId ?? _activePatientId,
       ledgerVersion: intake.ledgerVersion,
       lastEvaluatedLedgerVersion: _cachedLabLedgerState?.lastEvaluatedLedgerVersion ?? 0,
       hasUnreviewedLabChanges: intake.hasUnreviewedLabChanges,
@@ -7594,6 +8737,24 @@ class VaultService extends ChangeNotifier {
       safetyNotice: 'All parameters extracted from intake confirmation',
       activeMarkers: activeMap,
       observationsHistory: [...existingHistory, ...newEntries],
+      isLabOcrInFlight: intake.isInFlight,
+      latestOcrOperationId: intake.operationId,
+      latestOcrReportId: intake.reportId,
+      latestOcrDocumentFingerprint: intake.documentFingerprint,
+      latestOcrOperationSignature: intake.operationSignature,
+      latestOcrIdempotencyKey: intake.idempotencyKey,
+      latestOcrStatus: intake.status,
+      latestOcrHasPartialErrors: intake.hasPartialErrors,
+      latestOcrExtractedCount: intake.extractedCount,
+      latestOcrConfirmedCount: intake.confirmedCount,
+      latestOcrRequiresVerificationCount: intake.requiresVerificationCount,
+      latestOcrDocumentMetadata: intake.documentMetadata,
+      latestOcrConfirmedMarkers: intake.confirmedMarkers,
+      latestOcrUnconfirmedMarkers: intake.unconfirmedMarkers,
+      latestOcrMarkers: intake.markers,
+      documents: intake.documents,
+      categoryCatalog: _cachedLabLedgerState?.categoryCatalog ??
+          LabCategoryDescriptor.canonicalDefaults,
     );
 
     updateLabLedgerSnapshot(fallbackState);

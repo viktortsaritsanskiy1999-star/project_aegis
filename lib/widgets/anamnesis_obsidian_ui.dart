@@ -1608,7 +1608,7 @@ class AnamnesisObsidianActionButton extends StatelessWidget {
 
 /// Reusable Deep Obsidian Matryoshka expandable card with explicit checkbox toggle,
 /// title re-expand trigger, collapsed summary badge, and connected Argon detail drawer.
-class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
+class AnamnesisObsidianMatryoshkaCard extends StatefulWidget {
   const AnamnesisObsidianMatryoshkaCard({
     super.key,
     required this.label,
@@ -1637,10 +1637,25 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
   final Widget? expandedChild;
 
   @override
+  State<AnamnesisObsidianMatryoshkaCard> createState() =>
+      AnamnesisObsidianMatryoshkaCardState();
+}
+
+class AnamnesisObsidianMatryoshkaCardState
+    extends State<AnamnesisObsidianMatryoshkaCard> {
+  final GlobalKey _headerKey = GlobalKey();
+
+  /// Context of the fixed-height parent header container (above the collapsible [AnimatedSize] drawer).
+  BuildContext? get headerContext => _headerKey.currentContext;
+
+  @override
   Widget build(BuildContext context) {
-    final bool showCollapsedSummary =
-        isSelected && !isExpanded && collapsedSummary != null && collapsedSummary!.isNotEmpty;
-    final bool showExpanded = isSelected && isExpanded && expandedChild != null;
+    final bool showCollapsedSummary = widget.isSelected &&
+        !widget.isExpanded &&
+        widget.collapsedSummary != null &&
+        widget.collapsedSummary!.isNotEmpty;
+    final bool showExpanded =
+        widget.isSelected && widget.isExpanded && widget.expandedChild != null;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -1649,14 +1664,15 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           AnimatedContainer(
+            key: _headerKey,
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(14),
-              color: isSelected
+              color: widget.isSelected
                   ? null
                   : AegisAnamnesisTokens.cardSurfaceUnselected,
-              gradient: isSelected
+              gradient: widget.isSelected
                   ? const LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
@@ -1667,12 +1683,12 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                     )
                   : null,
               border: Border.all(
-                color: isSelected
+                color: widget.isSelected
                     ? AegisAnamnesisTokens.bioCyan
                     : AegisAnamnesisTokens.borderInactive,
-                width: isSelected ? 1.5 : 1.0,
+                width: widget.isSelected ? 1.5 : 1.0,
               ),
-              boxShadow: isSelected
+              boxShadow: widget.isSelected
                   ? [
                       BoxShadow(
                         color: AegisAnamnesisTokens.bioCyan
@@ -1690,21 +1706,21 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                 Row(
                   children: [
                     Checkbox(
-                      key: checkboxKey,
-                      value: isSelected,
+                      key: widget.checkboxKey,
+                      value: widget.isSelected,
                       activeColor: AegisAnamnesisTokens.bioCyan,
                       checkColor: AegisAnamnesisTokens.ctaDarkText,
                       side: BorderSide(
-                        color: isSelected
+                        color: widget.isSelected
                             ? AegisAnamnesisTokens.bioCyan
                             : AegisAnamnesisTokens.textMuted,
                         width: 1.5,
                       ),
-                      onChanged: (_) => onToggleCheckbox(),
+                      onChanged: (_) => widget.onToggleCheckbox(),
                     ),
                     Expanded(
                       child: InkWell(
-                        onTap: onTapTitle,
+                        onTap: widget.onTapTitle,
                         borderRadius: BorderRadius.circular(14),
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(4, 14, 14, 14),
@@ -1712,21 +1728,22 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: Text(
-                                  label,
+                                  widget.label,
                                   style: TextStyle(
-                                    color: isSelected
+                                    color: widget.isSelected
                                         ? AegisAnamnesisTokens.textPrimary
                                         : AegisAnamnesisTokens.textSecondary,
                                     fontSize: 14.5,
-                                    fontWeight: isSelected
+                                    fontWeight: widget.isSelected
                                         ? FontWeight.w600
                                         : FontWeight.w500,
                                   ),
                                 ),
                               ),
-                              if (isSelected && expandedChild != null)
+                              if (widget.isSelected &&
+                                  widget.expandedChild != null)
                                 Icon(
-                                  isExpanded
+                                  widget.isExpanded
                                       ? Icons.keyboard_arrow_up_rounded
                                       : Icons.keyboard_arrow_down_rounded,
                                   size: 20,
@@ -1741,7 +1758,7 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                 ),
                 if (showCollapsedSummary)
                   InkWell(
-                    onTap: onTapTitle,
+                    onTap: widget.onTapTitle,
                     borderRadius: const BorderRadius.vertical(
                       bottom: Radius.circular(14),
                     ),
@@ -1749,7 +1766,7 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                       padding: const EdgeInsets.fromLTRB(48, 0, 14, 12),
                       child: Row(
                         children: [
-                          if (isSummaryIncomplete) ...[
+                          if (widget.isSummaryIncomplete) ...[
                             const Icon(
                               Icons.warning_amber_rounded,
                               size: 15,
@@ -1759,11 +1776,11 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                           ],
                           Expanded(
                             child: Text(
-                              collapsedSummary!,
+                              widget.collapsedSummary!,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: isSummaryIncomplete
+                                color: widget.isSummaryIncomplete
                                     ? AegisAnamnesisTokens.warningText
                                     : AegisAnamnesisTokens.stepHeaderCyan,
                                 fontSize: 12.5,
@@ -1771,7 +1788,7 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                               ),
                             ),
                           ),
-                          if (!isSummaryIncomplete) ...[
+                          if (!widget.isSummaryIncomplete) ...[
                             const SizedBox(width: 8),
                             Row(
                               mainAxisSize: MainAxisSize.min,
@@ -1783,7 +1800,7 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                                 ),
                                 const SizedBox(width: 4),
                                 Text(
-                                  editLabel,
+                                  widget.editLabel,
                                   style: const TextStyle(
                                     color: AegisAnamnesisTokens.textSecondary,
                                     fontSize: 12,
@@ -1808,9 +1825,9 @@ class AnamnesisObsidianMatryoshkaCard extends StatelessWidget {
                 ? Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: AnamnesisArgonSubpanel(
-                      headerTag: expandedHeaderTag,
+                      headerTag: widget.expandedHeaderTag,
                       showConnectorStem: true,
-                      child: expandedChild!,
+                      child: widget.expandedChild!,
                     ),
                   )
                 : const SizedBox.shrink(),

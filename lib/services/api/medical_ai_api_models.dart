@@ -589,8 +589,11 @@ class ClientCascadeStatusResponse {
   final bool hasActiveCycle;
   final String? activeCycleId;
   final bool hasPreparatoryAnamnesis;
+  final bool? hasPreparatoryVitals;
   final bool hasPreparatoryLabs;
   final bool hasPreparatoryEcg;
+  final bool? isConsiliumReady;
+  final List<String> consiliumMissingRequirements;
   final bool isPrimaryConsiliumCompleted;
   final bool hasUnreviewedLabChanges;
   final String? currentWeeklySprintId;
@@ -611,6 +614,7 @@ class ClientCascadeStatusResponse {
   final bool isNeoReassessment;
   final String? reassessmentStatus;
   final String? activeCycleStatus;
+  final String? previousCycleId;
   final bool isM1InFlight;
   final int? preparatoryAnamnesisVersion;
   final String? preparatoryAnamnesisPayloadHash;
@@ -634,6 +638,31 @@ class ClientCascadeStatusResponse {
   final String? inFlightLabOcrDocumentFingerprint;
   final String? inFlightLabOcrIdempotencyKey;
   final String? labOcrLeaseExpiresAtUtc;
+  final bool isPrimaryConsiliumInFlight;
+  final String primaryConsiliumStatus;
+  final String primaryConsiliumStage;
+  final List<String> primaryConsiliumCompletedSpecialists;
+  final int primaryConsiliumTotalSpecialists;
+  final bool primaryConsiliumDeputyCompleted;
+  final bool primaryConsiliumChiefCompleted;
+  final String? primaryConsiliumFailedStage;
+  final String? primaryConsiliumErrorCode;
+  final String? primaryConsiliumInFlightIdempotencyKey;
+  final String? primaryConsiliumLastIdempotencyKey;
+  final String? primaryConsiliumLeaseExpiresAtUtc;
+  final String? primaryConsiliumUpdatedAtUtc;
+
+  /// True when a Neo Reassessment cycle has finished `run-primary` (`prepared`)
+  /// and is awaiting `activate-neo` (`prepared != completed`).
+  bool get isNeoPreparedAwaitingActivation =>
+      isNeoReassessment &&
+      !isPrimaryConsiliumCompleted &&
+      (reassessmentStatus == 'prepared' || primaryConsiliumStatus == 'prepared');
+
+  /// True when the latest Primary Consilium attempt terminated in `failed` or `interrupted`.
+  bool get isPrimaryConsiliumFailedOrInterrupted =>
+      primaryConsiliumStatus == 'failed' ||
+      primaryConsiliumStatus == 'interrupted';
 
   const ClientCascadeStatusResponse({
     required this.patientId,
@@ -641,8 +670,11 @@ class ClientCascadeStatusResponse {
     required this.hasActiveCycle,
     this.activeCycleId,
     this.hasPreparatoryAnamnesis = false,
+    this.hasPreparatoryVitals,
     this.hasPreparatoryLabs = false,
     this.hasPreparatoryEcg = false,
+    this.isConsiliumReady,
+    this.consiliumMissingRequirements = const [],
     this.isPrimaryConsiliumCompleted = false,
     this.hasUnreviewedLabChanges = false,
     this.currentWeeklySprintId,
@@ -663,6 +695,7 @@ class ClientCascadeStatusResponse {
     this.isNeoReassessment = false,
     this.reassessmentStatus,
     this.activeCycleStatus,
+    this.previousCycleId,
     this.isM1InFlight = false,
     this.preparatoryAnamnesisVersion,
     this.preparatoryAnamnesisPayloadHash,
@@ -686,18 +719,95 @@ class ClientCascadeStatusResponse {
     this.inFlightLabOcrDocumentFingerprint,
     this.inFlightLabOcrIdempotencyKey,
     this.labOcrLeaseExpiresAtUtc,
+    this.isPrimaryConsiliumInFlight = false,
+    this.primaryConsiliumStatus = 'idle',
+    this.primaryConsiliumStage = 'idle',
+    this.primaryConsiliumCompletedSpecialists = const [],
+    this.primaryConsiliumTotalSpecialists = 8,
+    this.primaryConsiliumDeputyCompleted = false,
+    this.primaryConsiliumChiefCompleted = false,
+    this.primaryConsiliumFailedStage,
+    this.primaryConsiliumErrorCode,
+    this.primaryConsiliumInFlightIdempotencyKey,
+    this.primaryConsiliumLastIdempotencyKey,
+    this.primaryConsiliumLeaseExpiresAtUtc,
+    this.primaryConsiliumUpdatedAtUtc,
   });
 
   factory ClientCascadeStatusResponse.fromJson(Map<String, dynamic> json) {
+    final bool isCompleted = json['is_primary_consilium_completed'] == true;
+    final bool isNeo = json['is_neo_reassessment'] == true;
+    final String? reassessStatus = json['reassessment_status'] as String?;
+    final bool isInFlight = json['is_primary_consilium_in_flight'] == true;
+    final String? rawPrimaryStatus =
+        json['primary_consilium_status']?.toString().trim();
+    final String resolvedPrimaryStatus =
+        (rawPrimaryStatus != null && rawPrimaryStatus.isNotEmpty)
+            ? rawPrimaryStatus
+            : (isInFlight
+                ? 'in_flight'
+                : (isNeo && reassessStatus == 'prepared' && !isCompleted
+                    ? 'prepared'
+                    : (isCompleted ? 'completed' : 'idle')));
+    final String? rawPrimaryStage =
+        json['primary_consilium_stage']?.toString().trim();
+    final String resolvedPrimaryStage =
+        (rawPrimaryStage != null && rawPrimaryStage.isNotEmpty)
+            ? rawPrimaryStage
+            : (isInFlight ? 'specialists_running' : resolvedPrimaryStatus);
+    final rawSpecs = json['primary_consilium_completed_specialists'];
+    final List<String> completedSpecs = rawSpecs is List
+        ? rawSpecs
+            .map((e) => e?.toString().trim() ?? '')
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false)
+        : (isCompleted || (isNeo && reassessStatus == 'prepared')
+            ? const [
+                'cvs',
+                'gi_tract',
+                'respiratory',
+                'nervous',
+                'musculoskeletal',
+                'kidneys',
+                'immune',
+                'endocrine',
+              ]
+            : const []);
+    final bool hasDeputyFlag =
+        json.containsKey('primary_consilium_deputy_completed');
+    final bool deputyDone = hasDeputyFlag
+        ? json['primary_consilium_deputy_completed'] == true
+        : (isCompleted || (isNeo && reassessStatus == 'prepared'));
+    final bool hasChiefFlag =
+        json.containsKey('primary_consilium_chief_completed');
+    final bool chiefDone = hasChiefFlag
+        ? json['primary_consilium_chief_completed'] == true
+        : (isCompleted || (isNeo && reassessStatus == 'prepared'));
+
+    final rawMissingReqs = json['consilium_missing_requirements'];
+    final List<String> missingReqs = rawMissingReqs is List
+        ? rawMissingReqs
+            .map((e) => e?.toString().trim() ?? '')
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false)
+        : const [];
+
     return ClientCascadeStatusResponse(
       patientId: json['patient_id'] as String? ?? '',
       deviceId: json['device_id'] as String? ?? '',
       hasActiveCycle: json['has_active_cycle'] == true,
       activeCycleId: json['active_cycle_id'] as String?,
       hasPreparatoryAnamnesis: json['has_preparatory_anamnesis'] == true,
+      hasPreparatoryVitals: json.containsKey('has_preparatory_vitals')
+          ? json['has_preparatory_vitals'] == true
+          : null,
       hasPreparatoryLabs: json['has_preparatory_labs'] == true,
       hasPreparatoryEcg: json['has_preparatory_ecg'] == true,
-      isPrimaryConsiliumCompleted: json['is_primary_consilium_completed'] == true,
+      isConsiliumReady: json.containsKey('is_consilium_ready')
+          ? json['is_consilium_ready'] == true
+          : null,
+      consiliumMissingRequirements: missingReqs,
+      isPrimaryConsiliumCompleted: isCompleted,
       hasUnreviewedLabChanges: json['has_unreviewed_lab_changes'] == true,
       currentWeeklySprintId: json['current_weekly_sprint_id'] as String?,
       weeklySprintNumber: (json['weekly_sprint_number'] as num?)?.toInt(),
@@ -719,9 +829,13 @@ class ClientCascadeStatusResponse {
       referralStatus: json['referral_status'] is Map
           ? ClientReferralStatus.fromJson(Map<String, dynamic>.from(json['referral_status'] as Map))
           : const ClientReferralStatus(),
-      isNeoReassessment: json['is_neo_reassessment'] == true,
-      reassessmentStatus: json['reassessment_status'] as String?,
+      isNeoReassessment: isNeo,
+      reassessmentStatus: reassessStatus,
       activeCycleStatus: json['active_cycle_status'] as String?,
+      previousCycleId: (() {
+        final raw = json['previous_cycle_id']?.toString().trim();
+        return (raw != null && raw.isNotEmpty) ? raw : null;
+      })(),
       isM1InFlight: json['is_m1_in_flight'] == true,
       preparatoryAnamnesisVersion:
           (json['preparatory_anamnesis_version'] as num?)?.toInt(),
@@ -756,6 +870,26 @@ class ClientCascadeStatusResponse {
       inFlightLabOcrIdempotencyKey:
           json['in_flight_lab_ocr_idempotency_key'] as String?,
       labOcrLeaseExpiresAtUtc: json['lab_ocr_lease_expires_at_utc'] as String?,
+      isPrimaryConsiliumInFlight: isInFlight,
+      primaryConsiliumStatus: resolvedPrimaryStatus,
+      primaryConsiliumStage: resolvedPrimaryStage,
+      primaryConsiliumCompletedSpecialists: completedSpecs,
+      primaryConsiliumTotalSpecialists:
+          (json['primary_consilium_total_specialists'] as num?)?.toInt() ?? 8,
+      primaryConsiliumDeputyCompleted: deputyDone,
+      primaryConsiliumChiefCompleted: chiefDone,
+      primaryConsiliumFailedStage:
+          json['primary_consilium_failed_stage'] as String?,
+      primaryConsiliumErrorCode:
+          json['primary_consilium_error_code'] as String?,
+      primaryConsiliumInFlightIdempotencyKey:
+          json['primary_consilium_in_flight_idempotency_key'] as String?,
+      primaryConsiliumLastIdempotencyKey:
+          json['primary_consilium_last_idempotency_key'] as String?,
+      primaryConsiliumLeaseExpiresAtUtc:
+          json['primary_consilium_lease_expires_at_utc'] as String?,
+      primaryConsiliumUpdatedAtUtc:
+          json['primary_consilium_updated_at_utc'] as String?,
     );
   }
 
@@ -765,8 +899,13 @@ class ClientCascadeStatusResponse {
     'has_active_cycle': hasActiveCycle,
     if (activeCycleId != null) 'active_cycle_id': activeCycleId,
     'has_preparatory_anamnesis': hasPreparatoryAnamnesis,
+    if (hasPreparatoryVitals != null)
+      'has_preparatory_vitals': hasPreparatoryVitals,
     'has_preparatory_labs': hasPreparatoryLabs,
     'has_preparatory_ecg': hasPreparatoryEcg,
+    if (isConsiliumReady != null) 'is_consilium_ready': isConsiliumReady,
+    if (consiliumMissingRequirements.isNotEmpty)
+      'consilium_missing_requirements': consiliumMissingRequirements,
     'is_primary_consilium_completed': isPrimaryConsiliumCompleted,
     'has_unreviewed_lab_changes': hasUnreviewedLabChanges,
     if (currentWeeklySprintId != null) 'current_weekly_sprint_id': currentWeeklySprintId,
@@ -788,6 +927,7 @@ class ClientCascadeStatusResponse {
     'is_neo_reassessment': isNeoReassessment,
     if (reassessmentStatus != null) 'reassessment_status': reassessmentStatus,
     if (activeCycleStatus != null) 'active_cycle_status': activeCycleStatus,
+    if (previousCycleId != null) 'previous_cycle_id': previousCycleId,
     'is_m1_in_flight': isM1InFlight,
     if (preparatoryAnamnesisVersion != null)
       'preparatory_anamnesis_version': preparatoryAnamnesisVersion,
@@ -833,6 +973,29 @@ class ClientCascadeStatusResponse {
       'in_flight_lab_ocr_idempotency_key': inFlightLabOcrIdempotencyKey,
     if (labOcrLeaseExpiresAtUtc != null)
       'lab_ocr_lease_expires_at_utc': labOcrLeaseExpiresAtUtc,
+    'is_primary_consilium_in_flight': isPrimaryConsiliumInFlight,
+    'primary_consilium_status': primaryConsiliumStatus,
+    'primary_consilium_stage': primaryConsiliumStage,
+    'primary_consilium_completed_specialists':
+        primaryConsiliumCompletedSpecialists,
+    'primary_consilium_total_specialists': primaryConsiliumTotalSpecialists,
+    'primary_consilium_deputy_completed': primaryConsiliumDeputyCompleted,
+    'primary_consilium_chief_completed': primaryConsiliumChiefCompleted,
+    if (primaryConsiliumFailedStage != null)
+      'primary_consilium_failed_stage': primaryConsiliumFailedStage,
+    if (primaryConsiliumErrorCode != null)
+      'primary_consilium_error_code': primaryConsiliumErrorCode,
+    if (primaryConsiliumInFlightIdempotencyKey != null)
+      'primary_consilium_in_flight_idempotency_key':
+          primaryConsiliumInFlightIdempotencyKey,
+    if (primaryConsiliumLastIdempotencyKey != null)
+      'primary_consilium_last_idempotency_key':
+          primaryConsiliumLastIdempotencyKey,
+    if (primaryConsiliumLeaseExpiresAtUtc != null)
+      'primary_consilium_lease_expires_at_utc':
+          primaryConsiliumLeaseExpiresAtUtc,
+    if (primaryConsiliumUpdatedAtUtc != null)
+      'primary_consilium_updated_at_utc': primaryConsiliumUpdatedAtUtc,
   };
 }
 
@@ -860,6 +1023,60 @@ class LabReferenceRange {
     if (textRange != null) 'text': textRange,
     if (textRange != null) 'text_range': textRange,
   };
+
+  /// Strict Backend API payload matching `LabReferenceRange` (`extra="forbid"`).
+  Map<String, dynamic> toApiJson() => {
+    if (low != null) 'low': low,
+    if (high != null) 'high': high,
+    if (textRange != null) 'text': textRange,
+  };
+}
+
+/// Canonical server-defined laboratory clinical category descriptor.
+/// Matches backend `LabCategoryDescriptor` schema.
+@immutable
+class LabCategoryDescriptor {
+  final String categoryId;
+  final String displayName;
+
+  const LabCategoryDescriptor({
+    required this.categoryId,
+    required this.displayName,
+  });
+
+  /// Canonical 10-category closed set matching backend `LAB_CATEGORY_ORDER`.
+  static const List<LabCategoryDescriptor> canonicalDefaults = <LabCategoryDescriptor>[
+    LabCategoryDescriptor(categoryId: 'cbc', displayName: 'Complete Blood Count'),
+    LabCategoryDescriptor(categoryId: 'biochemistry', displayName: 'Biochemistry & Metabolic'),
+    LabCategoryDescriptor(categoryId: 'lipids', displayName: 'Lipid Profile'),
+    LabCategoryDescriptor(
+      categoryId: 'electrolytes_vitamins',
+      displayName: 'Electrolytes, Iron & Vitamins',
+    ),
+    LabCategoryDescriptor(categoryId: 'hormones', displayName: 'Hormones & Endocrine'),
+    LabCategoryDescriptor(
+      categoryId: 'inflammation_immune',
+      displayName: 'Inflammation & Immunology',
+    ),
+    LabCategoryDescriptor(categoryId: 'coagulation', displayName: 'Coagulation'),
+    LabCategoryDescriptor(categoryId: 'infections', displayName: 'Infections & Microbiology'),
+    LabCategoryDescriptor(categoryId: 'urinalysis_stool', displayName: 'Urinalysis & Stool'),
+    LabCategoryDescriptor(categoryId: 'other', displayName: 'Other & Specialized'),
+  ];
+
+  factory LabCategoryDescriptor.fromJson(Map<String, dynamic> json) {
+    final id = (json['category_id'] as String? ?? 'other').trim();
+    final name = (json['display_name'] as String? ?? '').trim();
+    return LabCategoryDescriptor(
+      categoryId: id.isEmpty ? 'other' : id,
+      displayName: name.isEmpty ? id : name,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'category_id': categoryId,
+    'display_name': displayName,
+  };
 }
 
 /// Single immutable observation record in the laboratory ledger.
@@ -886,6 +1103,7 @@ class LabObservationEntry {
   final String recordedAt;
   final String? studyId;
   final bool isUserCorrected;
+  final String categoryId;
 
   const LabObservationEntry({
     required this.observationId,
@@ -908,9 +1126,11 @@ class LabObservationEntry {
     required this.recordedAt,
     this.studyId,
     this.isUserCorrected = false,
+    this.categoryId = 'other',
   });
 
   factory LabObservationEntry.fromJson(Map<String, dynamic> json) {
+    final rawCat = (json['category_id'] as String?)?.trim();
     return LabObservationEntry(
       observationId: json['observation_id'] as String? ?? '',
       markerKey: json['marker_key'] as String? ?? '',
@@ -936,6 +1156,7 @@ class LabObservationEntry {
       recordedAt: json['recorded_at'] as String? ?? '',
       studyId: json['study_id'] as String?,
       isUserCorrected: json['is_user_corrected'] == true,
+      categoryId: (rawCat != null && rawCat.isNotEmpty) ? rawCat : 'other',
     );
   }
 
@@ -962,6 +1183,7 @@ class LabObservationEntry {
     'recorded_at': recordedAt,
     if (studyId != null) 'study_id': studyId,
     'is_user_corrected': isUserCorrected,
+    'category_id': categoryId,
   };
 }
 
@@ -1079,6 +1301,7 @@ class LabLedgerStateResponse {
   final List<VisionOcrMarkerItem> latestOcrMarkers;
   final bool matchedOcrOperationFound;
   final List<LabDocumentStatusSummary> documents;
+  final List<LabCategoryDescriptor> categoryCatalog;
 
   const LabLedgerStateResponse({
     required this.cycleId,
@@ -1113,6 +1336,7 @@ class LabLedgerStateResponse {
     this.latestOcrMarkers = const [],
     this.matchedOcrOperationFound = false,
     this.documents = const [],
+    this.categoryCatalog = LabCategoryDescriptor.canonicalDefaults,
   });
 
   factory LabLedgerStateResponse.fromJson(Map<String, dynamic> json) {
@@ -1151,6 +1375,17 @@ class LabLedgerStateResponse {
         if (item is Map) {
           docsList.add(
             LabDocumentStatusSummary.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final catalogList = <LabCategoryDescriptor>[];
+    if (json['category_catalog'] is List) {
+      for (final item in json['category_catalog'] as List) {
+        if (item is Map) {
+          catalogList.add(
+            LabCategoryDescriptor.fromJson(Map<String, dynamic>.from(item)),
           );
         }
       }
@@ -1211,6 +1446,9 @@ class LabLedgerStateResponse {
       latestOcrMarkers: allOcrMarkers,
       matchedOcrOperationFound: json['matched_ocr_operation_found'] == true,
       documents: docsList,
+      categoryCatalog: catalogList.isNotEmpty
+          ? catalogList
+          : LabCategoryDescriptor.canonicalDefaults,
     );
   }
 
@@ -1259,6 +1497,7 @@ class LabLedgerStateResponse {
     'latest_ocr_markers': latestOcrMarkers.map((m) => m.toJson()).toList(),
     'matched_ocr_operation_found': matchedOcrOperationFound,
     'documents': documents.map((d) => d.toJson()).toList(),
+    'category_catalog': categoryCatalog.map((c) => c.toJson()).toList(),
   };
 }
 
@@ -1328,6 +1567,8 @@ class ClientReportContent {
   final String summary;
   final String? reportDate;
   final String? systemKey;
+  final String? dashboardSystemId;
+  final String? systemStatus;
   final bool? hasChanges;
   final List<String> highlights;
   final Map<String, dynamic> metrics;
@@ -1338,6 +1579,8 @@ class ClientReportContent {
     required this.summary,
     this.reportDate,
     this.systemKey,
+    this.dashboardSystemId,
+    this.systemStatus,
     this.hasChanges,
     this.highlights = const [],
     this.metrics = const {},
@@ -1361,6 +1604,8 @@ class ClientReportContent {
       summary: json['summary'] as String? ?? '',
       reportDate: json['report_date'] as String?,
       systemKey: json['system_key'] as String?,
+      dashboardSystemId: json['dashboard_system_id'] as String?,
+      systemStatus: json['system_status'] as String?,
       hasChanges: json['has_changes'] as bool?,
       highlights: highlightsList,
       metrics: metricsMap,
@@ -1373,6 +1618,8 @@ class ClientReportContent {
     'summary': summary,
     if (reportDate != null) 'report_date': reportDate,
     if (systemKey != null) 'system_key': systemKey,
+    if (dashboardSystemId != null) 'dashboard_system_id': dashboardSystemId,
+    if (systemStatus != null) 'system_status': systemStatus,
     if (hasChanges != null) 'has_changes': hasChanges,
     'highlights': highlights,
     'metrics': metrics,
@@ -3100,6 +3347,7 @@ class VisionOcrMarkerItem {
   final String? unit;
   final LabReferenceRange? referenceRange;
   final String? sampleDate;
+  final String categoryId;
   final String? category;
   final bool isUncertain;
   final String? uncertaintyNote;
@@ -3115,6 +3363,7 @@ class VisionOcrMarkerItem {
     this.unit,
     this.referenceRange,
     this.sampleDate,
+    this.categoryId = 'other',
     this.category,
     this.isUncertain = false,
     this.uncertaintyNote,
@@ -3124,6 +3373,8 @@ class VisionOcrMarkerItem {
   });
 
   factory VisionOcrMarkerItem.fromJson(Map<String, dynamic> json) {
+    final rawCatId = (json['category_id'] as String?)?.trim();
+    final rawLegacyCat = (json['category'] as String?)?.trim();
     return VisionOcrMarkerItem(
       originalName: json['original_name'] as String? ?? '',
       markerKey: json['marker_key'] as String? ?? '',
@@ -3136,7 +3387,12 @@ class VisionOcrMarkerItem {
             )
           : null,
       sampleDate: json['sample_date'] as String?,
-      category: json['category'] as String?,
+      categoryId: (rawCatId != null && rawCatId.isNotEmpty)
+          ? rawCatId
+          : ((rawLegacyCat != null && rawLegacyCat.isNotEmpty)
+              ? rawLegacyCat
+              : 'other'),
+      category: rawLegacyCat,
       isUncertain: json['is_uncertain'] == true,
       uncertaintyNote: json['uncertainty_note'] as String?,
       isCriticalFlag: json['is_critical_flag'] == true,
@@ -3153,6 +3409,7 @@ class VisionOcrMarkerItem {
     if (unit != null) 'unit': unit,
     if (referenceRange != null) 'reference_range': referenceRange!.toJson(),
     if (sampleDate != null) 'sample_date': sampleDate,
+    'category_id': categoryId,
     if (category != null) 'category': category,
     'is_uncertain': isUncertain,
     if (uncertaintyNote != null) 'uncertainty_note': uncertaintyNote,

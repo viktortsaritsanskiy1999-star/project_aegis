@@ -1,12 +1,12 @@
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
 import '../services/api/aegis_api_client.dart';
 import '../services/api/medical_ai_api_models.dart';
+import '../services/clinical_document_downloader.dart';
 
 /// Callback signature for saving exported document bytes via platform dialog.
 typedef DoctorDocumentFileSaver = Future<String?> Function({
@@ -23,12 +23,14 @@ class DoctorDocumentViewScreen extends StatefulWidget {
   final String reportId;
   final AegisApiClient? apiClient;
   final DoctorDocumentFileSaver? customFileSaver;
+  final ClinicalDocumentSaveOverride? customPdfSaver;
 
   const DoctorDocumentViewScreen({
     super.key,
     required this.reportId,
     this.apiClient,
     this.customFileSaver,
+    this.customPdfSaver,
   });
 
   @override
@@ -100,38 +102,50 @@ class _DoctorDocumentViewScreenState extends State<DoctorDocumentViewScreen> {
 
       final uint8Bytes = Uint8List.fromList(bytes);
 
-      final String? savePath;
       if (widget.customFileSaver != null) {
-        savePath = await widget.customFileSaver!(
+        ClinicalDocumentDownloader.validateExportBytes(
+          uint8Bytes,
+          format: cleanFormat,
+        );
+        final savePath = await widget.customFileSaver!(
           dialogTitle: 'Save Doctor Document ($cleanFormat)',
           fileName: fileName,
           allowedExtensions: [cleanFormat],
           bytes: uint8Bytes,
         );
+        if (savePath == null || savePath.trim().isEmpty) {
+          return;
+        }
+        if (!savePath.startsWith('content://')) {
+          final file = File(savePath);
+          file.writeAsBytesSync(uint8Bytes, flush: true);
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Document successfully saved: ${p.basename(savePath)}'),
+              backgroundColor: const Color(0xFF161B22),
+            ),
+          );
+        }
       } else {
-        savePath = await FilePicker.platform.saveFile(
-          dialogTitle: 'Save Doctor Document ($cleanFormat)',
-          fileName: fileName,
-          type: FileType.custom,
-          allowedExtensions: [cleanFormat],
+        final saved = await ClinicalDocumentDownloader.saveDocument(
           bytes: uint8Bytes,
+          fileName: fileName,
+          format: cleanFormat,
+          customSaver: widget.customPdfSaver,
         );
-      }
-
-      // If the user cancelled the system file dialog, do not write any file or show false success.
-      if (savePath == null || savePath.trim().isEmpty) {
-        return;
-      }
-
-      final file = File(savePath);
-      file.writeAsBytesSync(uint8Bytes, flush: true);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Document successfully saved: ${p.basename(savePath)}'),
-            backgroundColor: const Color(0xFF161B22),
-          ),
-        );
+        if (saved == null) {
+          return;
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Document successfully saved: ${saved.fileName} (${saved.location})'),
+              backgroundColor: const Color(0xFF161B22),
+            ),
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -314,12 +328,14 @@ class _DoctorDocumentViewScreenState extends State<DoctorDocumentViewScreen> {
                   children: [
                     Icon(Icons.info_outline_rounded, color: Colors.amberAccent, size: 14),
                     SizedBox(width: 6),
-                    Text(
-                      'IMPORTANT INFORMATIONAL NOTICE',
-                      style: TextStyle(
-                        color: Colors.amberAccent,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
+                    Expanded(
+                      child: Text(
+                        'IMPORTANT INFORMATIONAL NOTICE',
+                        style: TextStyle(
+                          color: Colors.amberAccent,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                   ],

@@ -1875,7 +1875,10 @@ class VitalsSyncQueue extends ChangeNotifier {
   }
 
   /// Flush pending items sequentially in batches with deterministic 409 conflict isolation.
-  Future<SyncResult> flush({int maxBatchSize = 50}) async {
+  Future<SyncResult> flush({
+    int maxBatchSize = 50,
+    bool ignoreBackoff = false,
+  }) async {
     if (_initFuture != null) {
       try {
         await _initFuture;
@@ -1925,7 +1928,9 @@ class VitalsSyncQueue extends ChangeNotifier {
       }
       if (_pendingItems.isEmpty && _pendingWorkoutFinishes.isEmpty) return SyncResult.idle;
 
-      if (_nextRetryAllowedAfter != null && DateTime.now().isBefore(_nextRetryAllowedAfter!)) {
+      if (!ignoreBackoff &&
+          _nextRetryAllowedAfter != null &&
+          DateTime.now().isBefore(_nextRetryAllowedAfter!)) {
         debugPrint('[VitalsSyncQueue] Flush delayed due to backoff until $_nextRetryAllowedAfter');
         return const SyncResult(status: SyncStatus.retryableError, message: 'Backoff active cooldown');
       }

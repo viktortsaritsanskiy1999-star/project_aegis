@@ -1,15 +1,28 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:aegis_health/screens/curator_chat_screen.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 import 'package:aegis_health/screens/upload_analysis_screen.dart';
 import 'package:aegis_health/screens/aegis_consilium_screen.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import 'services/vault_service.dart';
-import 'services/brain_service.dart';
-import 'widgets/atlas_painter.dart';
-import 'screens/athena_welcome_sheet.dart';
+import 'models/health_dashboard_models.dart';
+import 'widgets/athena_welcome_hud.dart';
+import 'widgets/clinical_reports_hud.dart';
+import 'widgets/uploads_labs_hud.dart';
+import 'widgets/smart_watch_wellness_hud.dart';
+import 'widgets/neo_cycle_confirmation_hud.dart';
+import 'widgets/neo_floating_capsule.dart';
+import 'widgets/health_dashboard_scene.dart';
+import 'services/clinical_document_downloader.dart';
+import 'services/wellness_read_state_store.dart';
+import 'services/neo_cycle_ui_controller.dart';
+import 'services/neo_cycle_start_coordinator.dart';
 import 'anamnesis_screen.dart';
 import 'services/time_service.dart';
 import 'widgets/debug_time_panel.dart';
@@ -18,17 +31,15 @@ import 'package:aegis_health/services/vitals_monitor_service.dart';
 import 'package:aegis_health/widgets/vitals_activity_check_modal.dart';
 import 'widgets/workout_session_modal.dart';
 import 'widgets/emergency_medical_modal.dart';
-import 'widgets/lab_manual_edit_modal.dart';
 import 'services/health_data_provider.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/api/vitals_api_models.dart';
 import 'services/api/medical_ai_api_models.dart';
+import 'services/api/wellness_api_models.dart';
 import 'services/auth/auth_session_manager.dart';
 import 'services/sync/vitals_sync_queue.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
 import 'screens/doctor_document_view_screen.dart';
-import 'widgets/doctor_documents_section.dart';
-import 'widgets/referral_banner.dart';
 import 'prototypes/aegis_splash_hologram_prototype.dart';
 
 /// Safe testable TokenProvider abstraction for standard Aegis mobile runtime.
@@ -40,7 +51,6 @@ void main() => runApp(
   MultiProvider(
     providers: [
       ChangeNotifierProvider(create: (_) => VaultService()),
-      ChangeNotifierProvider(create: (_) => BrainService()),
       ChangeNotifierProvider(create: (_) => TimeService()),
 
       // 🔗 VitalsMonitorService
@@ -323,7 +333,10 @@ AegisOnboardingStage resolveOnboardingStage({
 
   // Confirmed completed Primary Consilium (preserves cached offline view on expired token)
   if (isPrimaryConsiliumConfirmed(vault: vault, auth: auth)) {
-    return AegisOnboardingStage.atlas;
+    if (vault.isDashboardOpenConfirmedForCycle(vault.consiliumCycleId)) {
+      return AegisOnboardingStage.atlas;
+    }
+    return AegisOnboardingStage.primaryConsilium;
   }
 
   // Stage 2 Authentication-first gate: require active authenticated session
@@ -558,6 +571,8 @@ class _RootGateScreenState extends State<RootGateScreen> {
               cycleId: statusCycleId,
               reports: reportsResponse,
               expectedPatientId: expectedPatientId,
+              confirmDashboardOpen:
+                  !vault.isConsiliumAwaitingDashboardOpenForCycle(statusCycleId),
             );
           }
         }
@@ -645,27 +660,58 @@ class _RootGateScreenState extends State<RootGateScreen> {
       );
     }
 
-    if (stage == AegisOnboardingStage.atlas) {
+    if (stage != AegisOnboardingStage.atlas) {
+      _maybeScheduleServerVerification(
+        vault: vault,
+        auth: auth,
+        apiClient: apiClient,
+      );
+
+      if (_isCheckingServerStatus && !_hasMountedInteractiveStage) {
+        return _buildLoadingScaffold();
+      }
+      _hasMountedInteractiveStage = true;
+    } else {
       _hasMountedInteractiveStage = false;
-      return const AtlasScreen(key: ValueKey('onboarding_atlas'));
     }
 
-    _maybeScheduleServerVerification(
-      vault: vault,
-      auth: auth,
-      apiClient: apiClient,
-    );
-
-    if (_isCheckingServerStatus && !_hasMountedInteractiveStage) {
-      return _buildLoadingScaffold();
-    }
-
-    _hasMountedInteractiveStage = true;
     final String patientKey = vault.activePatientId ?? 'guest';
     final String cycleKey = vault.anamnesisCycleId ?? 'none';
     final String anamnesisCycleScope = vault.isNeoReassessment
         ? 'neo_${vault.consiliumCycleId ?? 'pending'}'
         : 'initial';
+
+    if (stage == AegisOnboardingStage.labs ||
+        stage == AegisOnboardingStage.primaryConsilium ||
+        stage == AegisOnboardingStage.atlas) {
+      final bool isPureFadeToAtlas = stage == AegisOnboardingStage.atlas;
+      final bool isCinematicFirstReveal =
+          isPureFadeToAtlas && vault.hasPendingCinematicDashboardReveal;
+      final Widget stageChild;
+      if (stage == AegisOnboardingStage.labs) {
+        stageChild = UploadAnalysisScreen(
+          key: ValueKey('onboarding_labs_${patientKey}_$cycleKey'),
+          managedByRootGate: true,
+        );
+      } else if (stage == AegisOnboardingStage.primaryConsilium) {
+        stageChild = AegisConsiliumScreen(
+          key: ValueKey('onboarding_consilium_${patientKey}_$cycleKey'),
+          managedByRootGate: true,
+        );
+      } else {
+        stageChild = AtlasScreen(
+          key: const ValueKey('onboarding_atlas'),
+          isFirstReveal: isCinematicFirstReveal,
+          revealStartOffsetMs: isCinematicFirstReveal ? 300 : 0,
+        );
+      }
+      return _buildConsiliumFadeThroughSwitcher(
+        context: context,
+        activeChild: stageChild,
+        usePureFade: isPureFadeToAtlas,
+        pureFadeDurationMs: isCinematicFirstReveal ? 350 : 200,
+      );
+    }
 
     switch (stage) {
       case AegisOnboardingStage.loading:
@@ -699,36 +745,170 @@ class _RootGateScreenState extends State<RootGateScreen> {
           managedByRootGate: true,
         );
       case AegisOnboardingStage.labs:
-        return UploadAnalysisScreen(
-          key: ValueKey('onboarding_labs_${patientKey}_$cycleKey'),
-          managedByRootGate: true,
-        );
       case AegisOnboardingStage.primaryConsilium:
-        return AegisConsiliumScreen(
-          key: ValueKey('onboarding_consilium_${patientKey}_$cycleKey'),
-          managedByRootGate: true,
-        );
       case AegisOnboardingStage.atlas:
         return const AtlasScreen(key: ValueKey('onboarding_atlas'));
     }
   }
+
+  /// Declarative transition for:
+  /// `Data & Consilium (labs) -> Consilium Active (primaryConsilium)` (550 ms fade-through)
+  /// and `Consilium Active -> Atlas (atlas)` (C4-G.4 pure `FadeTransition`: 350 ms on first
+  /// reveal overlapping Core Shockwave / Anatomy Materialization, 200 ms on repeat entry).
+  Widget _buildConsiliumFadeThroughSwitcher({
+    required BuildContext context,
+    required Widget activeChild,
+    bool usePureFade = false,
+    int pureFadeDurationMs = 350,
+  }) {
+    final bool reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final Duration duration = reduceMotion
+        ? Duration.zero
+        : Duration(milliseconds: usePureFade ? pureFadeDurationMs : 550);
+    final Key? activeKey = activeChild.key;
+
+    return AnimatedSwitcher(
+      key: const Key('root_gate_fade_through_switcher'),
+      duration: duration,
+      reverseDuration: duration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (Widget child, Animation<double> animation) {
+        final bool isIncoming = child.key == activeKey;
+        if (usePureFade) {
+          return IgnorePointer(
+            ignoring: !isIncoming,
+            child: FadeTransition(
+              opacity: animation,
+              child: child,
+            ),
+          );
+        }
+        if (isIncoming) {
+          final fadeIn = CurvedAnimation(
+            parent: animation,
+            curve: const Interval(0.25, 1.0, curve: Curves.easeOutCubic),
+          );
+          final scaleIn = Tween<double>(begin: 0.96, end: 1.0).animate(
+            CurvedAnimation(
+              parent: animation,
+              curve: const Interval(0.15, 1.0, curve: Curves.easeOutCubic),
+            ),
+          );
+          return FadeTransition(
+            opacity: fadeIn,
+            child: ScaleTransition(
+              scale: scaleIn,
+              child: child,
+            ),
+          );
+        } else {
+          final fadeOut = CurvedAnimation(
+            parent: animation,
+            curve: const Interval(0.45, 1.0, curve: Curves.easeInCubic),
+          );
+          final scaleOut = Tween<double>(begin: 0.94, end: 1.0).animate(
+            CurvedAnimation(
+              parent: animation,
+              curve: const Interval(0.40, 1.0, curve: Curves.easeInCubic),
+            ),
+          );
+          return IgnorePointer(
+            ignoring: true,
+            child: FadeTransition(
+              opacity: fadeOut,
+              child: ScaleTransition(
+                scale: scaleOut,
+                child: child,
+              ),
+            ),
+          );
+        }
+      },
+      child: activeChild,
+    );
+  }
+}
+
+enum _AtlasIntroStage {
+  settled,
+  revealing,
+  preAthenaPause,
+  athenaHud,
 }
 
 class AtlasScreen extends StatefulWidget {
   @visibleForTesting
   final bool? debugToolsEnabledOverride;
 
+  /// Optional fixed status override strictly for debug visual verification / widget tests.
+  /// Ignored in release builds; production always resolves from Vault reports (defaulting to `noData`).
+  @visibleForTesting
+  final Map<OrganSystemId, SystemStatus>? debugSystemStatusesOverride;
+
+  /// Plays the C4-G.4 1600 ms cinematic Dashboard reveal (`300–950 ms` Anatomy
+  /// Materialization + `850–1550 ms` Eight Systems Cascade) when entering from
+  /// `OPEN HEALTH DASHBOARD` for the first time.
+  final bool isFirstReveal;
+
+  /// Timeline start offset in ms (typically `300` when overlapping the `0–380 ms`
+  /// Consilium Active Core Shockwave so total choreography finishes at `1600 ms`).
+  final int revealStartOffsetMs;
+
+  /// Test-only navigation hook for verifying resilient error recovery if
+  /// `MEET ATHENA -> CuratorChatScreen` push throws. Null in production.
+  @visibleForTesting
+  final Future<void> Function(BuildContext context)?
+      debugMeetAthenaNavigatorOverride;
+
+  /// Optional test-only override for saving downloaded Clinical Documents PDFs.
+  /// Null in production (uses native Android MediaStore Downloads / desktop FilePicker).
+  @visibleForTesting
+  final ClinicalDocumentSaveOverride? customPdfSaver;
+
+  /// Optional test-only override for the local Wellness read-status registry.
+  @visibleForTesting
+  final WellnessReadStateStore? customWellnessReadStore;
+
+  /// Optional test-only override for the local NEO docked-state UI registry.
+  @visibleForTesting
+  final NeoCycleUiStateStore? customNeoUiStateStore;
+
   const AtlasScreen({
     super.key,
     this.debugToolsEnabledOverride,
+    this.debugSystemStatusesOverride,
+    this.isFirstReveal = false,
+    this.revealStartOffsetMs = 0,
+    this.debugMeetAthenaNavigatorOverride,
+    this.customPdfSaver,
+    this.customWellnessReadStore,
+    this.customNeoUiStateStore,
   });
 
   @override
   AtlasScreenState createState() => AtlasScreenState();
 }
 
-class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
+const bool _kUseDebugMockDashboardStatuses = bool.fromEnvironment(
+  'AEGIS_DASHBOARD_DEBUG_MOCK_STATUSES',
+  defaultValue: false,
+);
+
+class AtlasScreenState extends State<AtlasScreen>
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   late final AthenaTriggerService _athenaTriggerService;
+  late final AnimationController _revealController;
+  Timer? _preAthenaPauseTimer;
+
+  _AtlasIntroStage _introStage = _AtlasIntroStage.settled;
+  bool _didInitializeIntroSequence = false;
+  bool _isMeetAthenaInFlight = false;
+  String? _athenaHudErrorMessage;
+
+  static const int _kDashboardRevealTotalMs = 1600;
+  static const Duration _kPreAthenaPauseDuration = Duration(milliseconds: 1500);
 
   bool get _isDebugToolsEnabled =>
       kDebugMode && (widget.debugToolsEnabledOverride ?? true);
@@ -740,11 +920,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
   bool _isLoadingConsilium = false;
   String? _consiliumErrorMessage;
   int _consiliumFetchEpoch = 0;
-  bool _isExecutingConsilium = false;
-  bool _consiliumIsBusy = false;
   ClientCascadeStatusResponse? _latestCascadeStatus;
-  String? _activeConsiliumCycleId;
-  String? _stableIdempotencyKey;
 
   // Authoritative LabLedger synchronization state (patient- and cycle-fenced)
   int _labLedgerFetchEpoch = 0;
@@ -759,6 +935,52 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
   String? _weeklyFollowupsNotice;
   String? _activeWeeklySprintKey;
   String? _stableWeeklyIdempotencyKey;
+  // Clinical Reports HUD (Summary) read-only state (strictly patient- and cycle-fenced)
+  bool _isClinicalReportsHudOpen = false;
+  bool _isSwitchingSummaryCycle = false;
+  String? _publishedSummaryCycleId;
+  List<ClientReferralDocumentItem> _clinicalDocuments = const [];
+  String? _clinicalDocumentsPatientId;
+  bool _isLoadingClinicalDocuments = false;
+  String? _clinicalDocumentsError;
+  int _clinicalDocumentsFetchEpoch = 0;
+
+  // Uploads & Labs HUD state (strictly patient- and session-epoch-fenced)
+  bool _isUploadsLabsHudOpen = false;
+  LabSchedulingStatusResponse? _labSchedulingStatus;
+  String? _labSchedulingStatusPatientId;
+  bool _isUploadingLabFiles = false;
+  int _uploadingLabFilesCount = 0;
+  String? _labUploadSyncError;
+  int _labSchedulingFetchEpoch = 0;
+
+  // Smart Watch / Wellness Journal HUD state (read-only consumer of Wellness Backend APIs,
+  // strictly patient-, cycle-, and session-epoch-fenced)
+  late final WellnessReadStateStore _wellnessReadStore;
+  bool _ownsWellnessReadStore = false;
+  bool _isWellnessHudOpen = false;
+  WellnessJournalResponse? _wellnessJournal;
+  String? _wellnessJournalPatientId;
+  WellnessSyncStatusResponse? _wellnessSyncStatus;
+  bool _isLoadingWellnessJournal = false;
+  String? _wellnessJournalError;
+  int _wellnessFetchEpoch = 0;
+
+  // New Clinical Cycle (NEO) UI state, reusable confirmation HUD & Move to Summary flight
+  late final NeoCycleUiStateStore _neoUiStateStore;
+  bool _ownsNeoUiStateStore = false;
+  final NeoCycleStartCoordinator _neoStartCoordinator = NeoCycleStartCoordinator();
+  final GlobalKey _neoFloatingCapsuleKey = GlobalKey();
+  final GlobalKey _summaryIconAnchorKey = GlobalKey();
+  late final AnimationController _summaryLandingPulseController;
+  bool _isNeoConfirmationHudOpen = false;
+  bool _neoConfirmationShowMoveToSummary = false;
+  NeoOfferEventKey? _pendingNeoOfferEventKey;
+  String? _completedNeoSourceCycleId;
+  bool _isNeoFlightAirborne = false;
+  OverlayEntry? _neoFlightOverlayEntry;
+  int _neoFlightEpoch = 0;
+
   bool _isActivityModalOpen = false;
   bool _isWorkoutModalOpen = false;
   bool _isCriticalModalOpen = false;
@@ -767,6 +989,35 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     _athenaTriggerService = AthenaTriggerService();
+    if (widget.customWellnessReadStore != null) {
+      _wellnessReadStore = widget.customWellnessReadStore!;
+      _ownsWellnessReadStore = false;
+    } else {
+      _wellnessReadStore = WellnessReadStateStore();
+      _ownsWellnessReadStore = true;
+    }
+    _wellnessReadStore.addListener(_onWellnessReadStateChanged);
+    unawaited(_wellnessReadStore.load());
+
+    if (widget.customNeoUiStateStore != null) {
+      _neoUiStateStore = widget.customNeoUiStateStore!;
+      _ownsNeoUiStateStore = false;
+    } else {
+      _neoUiStateStore = NeoCycleUiStateStore();
+      _ownsNeoUiStateStore = true;
+    }
+    _neoUiStateStore.addListener(_onNeoUiStateChanged);
+    unawaited(_neoUiStateStore.load());
+
+    _summaryLandingPulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 160),
+    );
+
+    _revealController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: _kDashboardRevealTotalMs),
+    )..addStatusListener(_onRevealAnimationStatusChanged);
     WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -787,7 +1038,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
         },
       );
 
-      _checkAndShowAthenaWelcome();
+      _initializeDashboardRevealAndAthenaBriefing();
 
       // 2. Сохраняем экземпляр и подписываемся
       _vitalsService = context.read<VitalsMonitorService>();
@@ -799,7 +1050,27 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
 
       _fetchPrimaryConsiliumReports();
       _fetchLabLedgerState();
+      _refreshWellnessJournalFromServer();
     });
+  }
+
+  void _onWellnessReadStateChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _onNeoUiStateChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _cancelNeoFlightOverlay() {
+    _neoFlightEpoch++;
+    try {
+      _neoFlightOverlayEntry?.remove();
+    } catch (_) {}
+    _neoFlightOverlayEntry = null;
+    _isNeoFlightAirborne = false;
   }
 
   void _onAuthSessionChanged() {
@@ -807,8 +1078,9 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
     final currentId = _authSessionManager?.confirmedAttributionPatientId;
     if (currentId != _trackedPatientId) {
       _trackedPatientId = currentId;
-      _stableIdempotencyKey = null;
-      _activeConsiliumCycleId = null;
+      _cancelNeoFlightOverlay();
+      _pendingNeoOfferEventKey = null;
+      _completedNeoSourceCycleId = null;
       _labLedgerFetchEpoch++;
       _labLedgerErrorMessage = null;
       _isLoadingLabLedger = false;
@@ -817,16 +1089,47 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       _activeWeeklySprintKey = null;
       _weeklyConsiliumErrorMessage = null;
       _weeklyFollowupsNotice = null;
-      if (_isExecutingConsilium || _consiliumIsBusy || _isExecutingWeeklyConsilium || _weeklyConsiliumIsBusy) {
+      _clinicalDocumentsFetchEpoch++;
+      _clinicalDocuments = const [];
+      _clinicalDocumentsPatientId = null;
+      _clinicalDocumentsError = null;
+      _isLoadingClinicalDocuments = false;
+      _publishedSummaryCycleId = null;
+      _isSwitchingSummaryCycle = false;
+      _latestCascadeStatus = null;
+      _labSchedulingFetchEpoch++;
+      _labSchedulingStatus = null;
+      _labSchedulingStatusPatientId = null;
+      _isUploadingLabFiles = false;
+      _uploadingLabFilesCount = 0;
+      _labUploadSyncError = null;
+      _wellnessFetchEpoch++;
+      _wellnessJournal = null;
+      _wellnessJournalPatientId = null;
+      _wellnessSyncStatus = null;
+      _isLoadingWellnessJournal = false;
+      _wellnessJournalError = null;
+      if (_isClinicalReportsHudOpen ||
+          _isUploadsLabsHudOpen ||
+          _isWellnessHudOpen ||
+          _isNeoConfirmationHudOpen ||
+          _isExecutingWeeklyConsilium ||
+          _weeklyConsiliumIsBusy) {
         setState(() {
-          _isExecutingConsilium = false;
-          _consiliumIsBusy = false;
+          _isClinicalReportsHudOpen = false;
+          _isUploadsLabsHudOpen = false;
+          _isWellnessHudOpen = false;
+          _isNeoConfirmationHudOpen = false;
+          _neoConfirmationShowMoveToSummary = false;
           _isExecutingWeeklyConsilium = false;
           _weeklyConsiliumIsBusy = false;
         });
+      } else {
+        setState(() {});
       }
       _fetchPrimaryConsiliumReports();
       _fetchLabLedgerState(force: true);
+      _refreshWellnessJournalFromServer();
     }
   }
 
@@ -890,36 +1193,46 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
           _labLedgerFetchEpoch == fetchEpoch &&
           authManager.confirmedAttributionPatientId == patientId &&
           vaultService.sessionEpoch == initialVaultEpoch) {
-        _isLoadingLabLedger = false;
-        _labLedgerErrorMessage = null;
+        setState(() {
+          _isLoadingLabLedger = false;
+          _labLedgerErrorMessage = null;
+        });
       }
     } on AegisNetworkException catch (e) {
       if (mounted &&
           _labLedgerFetchEpoch == fetchEpoch &&
           authManager.confirmedAttributionPatientId == patientId) {
-        _isLoadingLabLedger = false;
-        _labLedgerErrorMessage = 'Network error syncing lab ledger: ${e.message}';
+        setState(() {
+          _isLoadingLabLedger = false;
+          _labLedgerErrorMessage = 'Network error syncing lab ledger: ${e.message}';
+        });
       }
     } on AegisTimeoutException catch (_) {
       if (mounted &&
           _labLedgerFetchEpoch == fetchEpoch &&
           authManager.confirmedAttributionPatientId == patientId) {
-        _isLoadingLabLedger = false;
-        _labLedgerErrorMessage = 'Lab ledger sync timed out';
+        setState(() {
+          _isLoadingLabLedger = false;
+          _labLedgerErrorMessage = 'Lab ledger sync timed out';
+        });
       }
     } on AegisApiException catch (e) {
       if (mounted &&
           _labLedgerFetchEpoch == fetchEpoch &&
           authManager.confirmedAttributionPatientId == patientId) {
-        _isLoadingLabLedger = false;
-        _labLedgerErrorMessage = e.message;
+        setState(() {
+          _isLoadingLabLedger = false;
+          _labLedgerErrorMessage = e.message;
+        });
       }
     } catch (e) {
       if (mounted &&
           _labLedgerFetchEpoch == fetchEpoch &&
           authManager.confirmedAttributionPatientId == patientId) {
-        _isLoadingLabLedger = false;
-        _labLedgerErrorMessage = 'Lab ledger sync error: $e';
+        setState(() {
+          _isLoadingLabLedger = false;
+          _labLedgerErrorMessage = 'Lab ledger sync error: $e';
+        });
       }
     }
   }
@@ -988,6 +1301,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       final bool isStalePreviousCycleInNeo = vaultService.isNeoReassessment &&
           statusCycleId != null &&
           statusCycleId.isNotEmpty &&
+          statusCycleId != vaultService.consiliumCycleId &&
           ((vaultService.neoPreviousCycleId != null &&
                   vaultService.neoPreviousCycleId!.isNotEmpty &&
                   statusCycleId == vaultService.neoPreviousCycleId) ||
@@ -1001,6 +1315,15 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       }
 
       _latestCascadeStatus = status;
+
+      // NEO Document-Published Trigger (§2.2): whenever server cascade/status reports a
+      // published doctor document (or we have cached documents to verify against revocation),
+      // synchronize GET /api/v1/client/referral/documents immediately without waiting for the
+      // user to open Summary or read the PDF.
+      if (NeoCycleUiStateStore.shouldSyncDocumentsForCascadeStatus(status) ||
+          _clinicalDocuments.isNotEmpty) {
+        unawaited(_fetchClinicalDocuments());
+      }
 
       // C3-C2 / C3-C2.2: Reconcile server-reported routine question AND latest
       // server-originated curator message against encrypted per-patient, per-cycle
@@ -1024,34 +1347,117 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
         );
       }
 
-      if (status.hasActiveCycle && status.isPrimaryConsiliumCompleted && statusCycleId != null && statusCycleId.isNotEmpty) {
+      final bool isUnactivatedNeo = status.isNeoReassessment &&
+          !status.isPrimaryConsiliumCompleted &&
+          (status.activeCycleStatus == 'pending_reassessment' ||
+              status.reassessmentStatus == 'pending_reassessment' ||
+              status.reassessmentStatus == 'prepared');
+
+      if (isUnactivatedNeo) {
+        // NEO is pending_reassessment or prepared (NOT activated yet):
+        // Keep displaying the previous active cycle's BASELINE & Weekly reports and
+        // NEVER replace them with unactivated NEO results.
+        final String? prevCycleId = (() {
+          final fromStatus = status.previousCycleId?.trim();
+          if (fromStatus != null && fromStatus.isNotEmpty) return fromStatus;
+          final fromVaultPrev = vaultService.neoPreviousCycleId?.trim();
+          if (fromVaultPrev != null && fromVaultPrev.isNotEmpty) return fromVaultPrev;
+          final currentVaultCycle = vaultService.consiliumCycleId?.trim();
+          if (currentVaultCycle != null &&
+              currentVaultCycle.isNotEmpty &&
+              currentVaultCycle != statusCycleId) {
+            return currentVaultCycle;
+          }
+          return null;
+        })();
+
+        if (prevCycleId != null && prevCycleId.isNotEmpty) {
+          _publishedSummaryCycleId = prevCycleId;
+          final bool needsPrevHydration = force ||
+              vaultService.getOverallReportForCycle(prevCycleId) == null;
+          if (needsPrevHydration) {
+            final prevReports =
+                await apiClient.getClientReports(cycleId: prevCycleId);
+            if (!mounted ||
+                _consiliumFetchEpoch != fetchEpoch ||
+                authManager.confirmedAttributionPatientId != patientId ||
+                vaultService.sessionEpoch != initialVaultEpoch) {
+              return;
+            }
+            await vaultService.recordArchivedCycleSummaryReports(
+              cycleId: prevCycleId,
+              reports: prevReports,
+              expectedPatientId: patientId,
+            );
+            if (!mounted ||
+                _consiliumFetchEpoch != fetchEpoch ||
+                authManager.confirmedAttributionPatientId != patientId ||
+                vaultService.sessionEpoch != initialVaultEpoch) {
+              return;
+            }
+          }
+        }
+
+        setState(() {
+          _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
+          _consiliumErrorMessage = null;
+        });
+      } else if (status.hasActiveCycle && status.isPrimaryConsiliumCompleted && statusCycleId != null && statusCycleId.isNotEmpty) {
+        final bool isSwitchingCycle =
+            vaultService.consiliumCycleId != null &&
+                vaultService.consiliumCycleId != statusCycleId;
+        final int cachedWeeklyCount =
+            vaultService.getWeeklyOverallReportsForCycle(statusCycleId).length;
+        final int expectedWeeklyCount = status.weeklySprintNumber ?? 0;
         final bool needsWeeklyHydration = status.isWeeklyConsiliumCompleted &&
             (vaultService.activeWeeklyOverallReport == null ||
                 (status.currentWeeklySprintId != null &&
                     status.currentWeeklySprintId!.trim().isNotEmpty &&
-                    vaultService.activeWeeklySprintId != status.currentWeeklySprintId!.trim()));
+                    vaultService.activeWeeklySprintId != status.currentWeeklySprintId!.trim()) ||
+                (expectedWeeklyCount > 0 && cachedWeeklyCount < expectedWeeklyCount));
         final bool hasPendingWeeklyOp =
             vaultService.getPendingWeeklyOperationForCycle(statusCycleId) != null;
 
         if (!force &&
+            !isSwitchingCycle &&
             vaultService.isConsiliumCompleted &&
             vaultService.consiliumCycleId == statusCycleId &&
             !needsWeeklyHydration &&
             !hasPendingWeeklyOp) {
           setState(() {
+            _publishedSummaryCycleId = statusCycleId;
             _isLoadingConsilium = false;
+            _isSwitchingSummaryCycle = false;
             _consiliumErrorMessage = null;
           });
           return;
         }
 
+        if (isSwitchingCycle) {
+          setState(() {
+            _isSwitchingSummaryCycle = true;
+          });
+        }
+
         final reports = await apiClient.getClientReports(cycleId: statusCycleId);
 
-        // Epoch & attribution fence check after getClientReports
+        // Epoch, attribution, and NEO-transition fence check after getClientReports:
+        // Never allow an in-flight previous-cycle reports response to overwrite a newly
+        // started NEO reassessment transition (e.g. when user opens Summary and quickly
+        // taps Start New Clinical Cycle -> START NEW CYCLE).
+        final bool becameStaleInNeo = vaultService.isNeoReassessment &&
+            statusCycleId != vaultService.consiliumCycleId &&
+            ((vaultService.neoPreviousCycleId != null &&
+                    vaultService.neoPreviousCycleId!.isNotEmpty &&
+                    statusCycleId == vaultService.neoPreviousCycleId) ||
+                !status.isNeoReassessment ||
+                vaultService.consiliumHistory.containsKey(statusCycleId));
         if (!mounted ||
             _consiliumFetchEpoch != fetchEpoch ||
             authManager.confirmedAttributionPatientId != patientId ||
-            vaultService.sessionEpoch != initialVaultEpoch) {
+            vaultService.sessionEpoch != initialVaultEpoch ||
+            becameStaleInNeo) {
           return;
         }
 
@@ -1059,6 +1465,8 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
           cycleId: statusCycleId,
           reports: reports,
           expectedPatientId: patientId,
+          confirmDashboardOpen:
+              !vaultService.isConsiliumAwaitingDashboardOpenForCycle(statusCycleId),
         );
 
         // Epoch & attribution fence check after vault persistence
@@ -1072,15 +1480,24 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
         if (!saved) {
           setState(() {
             _isLoadingConsilium = false;
+            _isSwitchingSummaryCycle = false;
             _consiliumErrorMessage = 'Failed to securely persist consilium reports locally.';
           });
           return;
         }
 
         setState(() {
+          _publishedSummaryCycleId = statusCycleId;
           _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = null;
         });
+        if (isSwitchingCycle ||
+            (_wellnessJournal != null &&
+                _wellnessJournal!.cycleId.trim().isNotEmpty &&
+                _wellnessJournal!.cycleId.trim() != statusCycleId)) {
+          _refreshWellnessJournalFromServer();
+        }
       } else {
         // Active cycle is pending or not yet completed
         if (statusCycleId != null && statusCycleId.isNotEmpty) {
@@ -1099,6 +1516,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
           if (!marked) {
             setState(() {
               _isLoadingConsilium = false;
+              _isSwitchingSummaryCycle = false;
               _consiliumErrorMessage = 'Failed to update consilium status locally.';
             });
             return;
@@ -1116,6 +1534,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
 
         setState(() {
           _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = null;
         });
       }
@@ -1123,6 +1542,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       if (mounted && _consiliumFetchEpoch == fetchEpoch && authManager.confirmedAttributionPatientId == patientId) {
         setState(() {
           _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = 'Network error: ${e.message}';
         });
       }
@@ -1130,6 +1550,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       if (mounted && _consiliumFetchEpoch == fetchEpoch && authManager.confirmedAttributionPatientId == patientId) {
         setState(() {
           _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = 'Request timed out';
         });
       }
@@ -1137,6 +1558,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       if (mounted && _consiliumFetchEpoch == fetchEpoch && authManager.confirmedAttributionPatientId == patientId) {
         setState(() {
           _isLoadingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = e.message;
         });
       }
@@ -1144,497 +1566,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       if (mounted && _consiliumFetchEpoch == fetchEpoch && authManager.confirmedAttributionPatientId == patientId) {
         setState(() {
           _isLoadingConsilium = false;
-          _consiliumErrorMessage = 'Error: $e';
-        });
-      }
-    }
-  }
-
-  Future<bool> _tryRecoverConsiliumAfterTransientError({
-    required AegisApiClient apiClient,
-    required VaultService vaultService,
-    required AuthSessionManager authManager,
-    required int runEpoch,
-    required int initialVaultEpoch,
-    required String patientId,
-    required String requestCycleId,
-    required bool isNeoAttempt,
-  }) async {
-    bool isFenceIntact() =>
-        mounted &&
-        _consiliumFetchEpoch == runEpoch &&
-        authManager.confirmedAttributionPatientId == patientId &&
-        vaultService.sessionEpoch == initialVaultEpoch;
-
-    if (!isFenceIntact()) return false;
-
-    final recoveryStatus = await apiClient.getCascadeStatus();
-    if (!isFenceIntact()) return false;
-
-    final statusPatient = recoveryStatus.patientId.trim();
-    if (statusPatient.isNotEmpty && statusPatient != patientId) {
-      return false;
-    }
-    if (!recoveryStatus.hasActiveCycle ||
-        recoveryStatus.activeCycleId?.trim() != requestCycleId) {
-      return false;
-    }
-
-    if (recoveryStatus.isPrimaryConsiliumCompleted) {
-      final reports = await apiClient.getClientReports(cycleId: requestCycleId);
-      if (!isFenceIntact()) return false;
-      final bool saved = await vaultService.recordClientReports(
-        cycleId: requestCycleId,
-        reports: reports,
-        expectedPatientId: patientId,
-      );
-      if (!isFenceIntact() || !saved) return false;
-      if (isNeoAttempt || recoveryStatus.isNeoReassessment) {
-        vaultService.setNeedsNeoWelcome(true);
-      }
-      _stableIdempotencyKey = null;
-      _activeConsiliumCycleId = null;
-      setState(() {
-        _isExecutingConsilium = false;
-        _consiliumErrorMessage = null;
-      });
-      return true;
-    }
-
-    if (recoveryStatus.isNeoReassessment &&
-        recoveryStatus.reassessmentStatus == 'prepared') {
-      final activation = await apiClient.activateNeoConsilium(
-        cycleId: requestCycleId,
-        idempotencyKey: 'neo_act_$requestCycleId',
-      );
-      if (!isFenceIntact()) return false;
-      final actCycle = activation.cycleId.trim();
-      if (!activation.success ||
-          (actCycle.isNotEmpty && actCycle != requestCycleId)) {
-        return false;
-      }
-      final reports = await apiClient.getClientReports(cycleId: requestCycleId);
-      if (!isFenceIntact()) return false;
-      final bool saved = await vaultService.recordClientReports(
-        cycleId: requestCycleId,
-        reports: reports,
-        expectedPatientId: patientId,
-      );
-      if (!isFenceIntact() || !saved) return false;
-      vaultService.setNeedsNeoWelcome(true);
-      _stableIdempotencyKey = null;
-      _activeConsiliumCycleId = null;
-      setState(() {
-        _isExecutingConsilium = false;
-        _consiliumErrorMessage = null;
-      });
-      return true;
-    }
-
-    return false;
-  }
-
-  /// Explicitly runs Primary Consilium on user action.
-  /// Validates cycle readiness and preparatory context before invoking AI.
-  /// Supports two-phase Neo Reassessment activation with unified `run_primary_$cycleId`.
-  Future<void> _runPrimaryConsiliumExplicitly() async {
-    if (!mounted || _isExecutingConsilium) return;
-
-    final authManager = context.read<AuthSessionManager>();
-    if (!authManager.isAuthenticated) {
-      if (mounted) {
-        setState(() {
-          _consiliumErrorMessage = 'Device authentication required.';
-        });
-      }
-      return;
-    }
-
-    final String? patientId = authManager.confirmedAttributionPatientId;
-    if (patientId == null) {
-      if (mounted) {
-        setState(() {
-          _consiliumErrorMessage = 'Active patient attribution not found.';
-        });
-      }
-      return;
-    }
-
-    final int runEpoch = ++_consiliumFetchEpoch;
-
-    setState(() {
-      _isExecutingConsilium = true;
-      _consiliumIsBusy = false;
-      _consiliumErrorMessage = null;
-    });
-
-    final apiClient = context.read<AegisApiClient>();
-    final vaultService = context.read<VaultService>();
-    final int initialVaultEpoch = vaultService.sessionEpoch;
-    String? requestCycleId;
-    bool isNeoAttempt = vaultService.isNeoReassessment;
-
-    bool isFenceIntact() =>
-        mounted &&
-        _consiliumFetchEpoch == runEpoch &&
-        authManager.confirmedAttributionPatientId == patientId &&
-        vaultService.sessionEpoch == initialVaultEpoch;
-
-    try {
-      // 1. Verify server readiness
-      final status = await apiClient.getCascadeStatus();
-
-      if (!isFenceIntact()) {
-        return;
-      }
-
-      _latestCascadeStatus = status;
-
-      final statusPatient = status.patientId.trim();
-      if (statusPatient.isNotEmpty && statusPatient != patientId) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage =
-              'Patient session mismatch while verifying consilium status.';
-        });
-        return;
-      }
-
-      final String? activeCycleId = status.activeCycleId?.trim();
-      if (!status.hasActiveCycle ||
-          activeCycleId == null ||
-          activeCycleId.isEmpty) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = 'Active medical cycle not found.';
-        });
-        return;
-      }
-
-      if (vaultService.isNeoReassessment &&
-          vaultService.neoPreviousCycleId != null &&
-          vaultService.neoPreviousCycleId!.isNotEmpty &&
-          activeCycleId == vaultService.neoPreviousCycleId) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage =
-              'Stale previous cycle status detected during Neo reassessment.';
-        });
-        return;
-      }
-
-      if (!status.hasPreparatoryAnamnesis) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage =
-              'Preparatory anamnesis is missing. Please complete and synchronize anamnesis first.';
-        });
-        return;
-      }
-
-      final String cycleId = activeCycleId;
-      requestCycleId = cycleId;
-      isNeoAttempt = status.isNeoReassessment || vaultService.isNeoReassessment;
-
-      if (status.isPrimaryConsiliumCompleted) {
-        // Already completed: recover existing reports without re-running Gemini
-        final reports = await apiClient.getClientReports(cycleId: cycleId);
-
-        if (!isFenceIntact()) {
-          return;
-        }
-
-        final bool saved = await vaultService.recordClientReports(
-          cycleId: cycleId,
-          reports: reports,
-          expectedPatientId: patientId,
-        );
-
-        if (!isFenceIntact()) {
-          return;
-        }
-
-        if (!saved) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage = 'Failed to securely persist consilium reports locally.';
-          });
-          return;
-        }
-
-        _stableIdempotencyKey = null;
-        _activeConsiliumCycleId = null;
-
-        if (mounted) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage = null;
-          });
-        }
-        return;
-      }
-
-      // Branch A: Neo already prepared -> activate directly without re-running Primary Consilium
-      if (status.isNeoReassessment && status.reassessmentStatus == 'prepared') {
-        final activation = await apiClient.activateNeoConsilium(
-          cycleId: cycleId,
-          idempotencyKey: 'neo_act_$cycleId',
-        );
-
-        if (!isFenceIntact()) {
-          return;
-        }
-
-        final actCycle = activation.cycleId.trim();
-        if (!activation.success ||
-            (actCycle.isNotEmpty && actCycle != cycleId)) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage =
-                'Neo consilium activation was not confirmed by the server.';
-          });
-          return;
-        }
-
-        final reports = await apiClient.getClientReports(cycleId: cycleId);
-
-        if (!isFenceIntact()) {
-          return;
-        }
-
-        final bool saved = await vaultService.recordClientReports(
-          cycleId: cycleId,
-          reports: reports,
-          expectedPatientId: patientId,
-        );
-
-        if (!isFenceIntact()) {
-          return;
-        }
-
-        if (!saved) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage = 'Failed to securely persist consilium reports locally.';
-          });
-          return;
-        }
-
-        vaultService.setNeedsNeoWelcome(true);
-        _stableIdempotencyKey = null;
-        _activeConsiliumCycleId = null;
-
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = null;
-        });
-        return;
-      }
-
-      // Branch B: Execute Primary Consilium with unified idempotency key `run_primary_$cycleId`
-      if (_activeConsiliumCycleId != cycleId || _stableIdempotencyKey == null) {
-        _activeConsiliumCycleId = cycleId;
-        _stableIdempotencyKey = 'run_primary_$cycleId';
-      }
-
-      final response = await apiClient.runPrimaryConsilium(
-        idempotencyKey: _stableIdempotencyKey,
-      );
-
-      if (!isFenceIntact()) {
-        return;
-      }
-
-      if (response.cycleId.trim() != cycleId) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage =
-              'Cycle mismatch in Primary Consilium response; activation aborted.';
-        });
-        return;
-      }
-
-      final bool isNeoCycle =
-          response.isNeoReassessment || status.isNeoReassessment;
-      if (isNeoCycle) {
-        // Confirm server actually reached `prepared` (or already `activated`) before activation
-        final postRunStatus = await apiClient.getCascadeStatus();
-        if (!isFenceIntact()) {
-          return;
-        }
-        final postPatient = postRunStatus.patientId.trim();
-        if ((postPatient.isNotEmpty && postPatient != patientId) ||
-            !postRunStatus.hasActiveCycle ||
-            postRunStatus.activeCycleId?.trim() != cycleId) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage =
-                'Unable to verify Neo reassessment status for activation.';
-          });
-          return;
-        }
-
-        final bool alreadyActivated =
-            postRunStatus.isPrimaryConsiliumCompleted ||
-            postRunStatus.reassessmentStatus == 'activated';
-        final bool isPrepared =
-            postRunStatus.isNeoReassessment &&
-            postRunStatus.reassessmentStatus == 'prepared';
-
-        if (!alreadyActivated && !isPrepared) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage =
-                'Neo consilium is not prepared for activation (status: ${postRunStatus.reassessmentStatus ?? "unknown"}).';
-          });
-          return;
-        }
-
-        if (!alreadyActivated) {
-          final activation = await apiClient.activateNeoConsilium(
-            cycleId: cycleId,
-            idempotencyKey: 'neo_act_$cycleId',
-          );
-          if (!isFenceIntact()) {
-            return;
-          }
-          final actCycle = activation.cycleId.trim();
-          if (!activation.success ||
-              (actCycle.isNotEmpty && actCycle != cycleId)) {
-            setState(() {
-              _isExecutingConsilium = false;
-              _consiliumErrorMessage =
-                  'Neo consilium activation was not confirmed by the server.';
-            });
-            return;
-          }
-        }
-      }
-
-      final allReports = <ClientModelReportResponse>[
-        response.overallReport,
-        ...response.systemReports.values,
-      ];
-
-      final bool saved = await vaultService.recordClientReports(
-        cycleId: response.cycleId,
-        reports: allReports,
-        expectedPatientId: patientId,
-      );
-
-      if (!isFenceIntact()) {
-        return;
-      }
-
-      if (!saved) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = 'Failed to securely persist consilium reports locally.';
-        });
-        return;
-      }
-
-      if (isNeoCycle) {
-        vaultService.setNeedsNeoWelcome(true);
-      }
-
-      _stableIdempotencyKey = null;
-      _activeConsiliumCycleId = null;
-
-      setState(() {
-        _isExecutingConsilium = false;
-        _consiliumErrorMessage = null;
-      });
-    } on AegisConflictException catch (e) {
-      if (isFenceIntact()) {
-        final lower = e.message.toLowerCase();
-        if (lower.contains('lease') ||
-            lower.contains('concurrency') ||
-            lower.contains('in-flight') ||
-            lower.contains('concurrent')) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumIsBusy = true;
-            _consiliumErrorMessage = 'Consilium is temporarily busy: another analysis process holds the execution lock.';
-          });
-        } else if (lower.contains('anamnesis') || lower.contains('missing')) {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage = 'Preparatory context missing: ${e.message}';
-          });
-        } else {
-          setState(() {
-            _isExecutingConsilium = false;
-            _consiliumErrorMessage = e.message;
-          });
-        }
-      }
-    } on AegisInsufficientScopeException catch (e) {
-      if (isFenceIntact()) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = 'Access denied: missing scope ${e.requiredScope ?? "cascade:run"}.';
-        });
-      }
-    } on AegisNetworkException catch (e) {
-      // In case of network drop / socket timeout after server accepted request, verify server status
-      try {
-        if (requestCycleId != null) {
-          final recovered = await _tryRecoverConsiliumAfterTransientError(
-            apiClient: apiClient,
-            vaultService: vaultService,
-            authManager: authManager,
-            runEpoch: runEpoch,
-            initialVaultEpoch: initialVaultEpoch,
-            patientId: patientId,
-            requestCycleId: requestCycleId,
-            isNeoAttempt: isNeoAttempt,
-          );
-          if (recovered) return;
-        }
-      } catch (_) {}
-
-      if (isFenceIntact()) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = 'Network error: ${e.message}';
-        });
-      }
-    } on AegisTimeoutException catch (_) {
-      // In case of timeout after server accepted request, verify server status before erroring
-      try {
-        if (requestCycleId != null) {
-          final recovered = await _tryRecoverConsiliumAfterTransientError(
-            apiClient: apiClient,
-            vaultService: vaultService,
-            authManager: authManager,
-            runEpoch: runEpoch,
-            initialVaultEpoch: initialVaultEpoch,
-            patientId: patientId,
-            requestCycleId: requestCycleId,
-            isNeoAttempt: isNeoAttempt,
-          );
-          if (recovered) return;
-        }
-      } catch (_) {}
-
-      if (isFenceIntact()) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = 'Consilium execution timed out';
-        });
-      }
-    } on AegisApiException catch (e) {
-      if (isFenceIntact()) {
-        setState(() {
-          _isExecutingConsilium = false;
-          _consiliumErrorMessage = e.message;
-        });
-      }
-    } catch (e) {
-      if (isFenceIntact()) {
-        setState(() {
-          _isExecutingConsilium = false;
+          _isSwitchingSummaryCycle = false;
           _consiliumErrorMessage = 'Error: $e';
         });
       }
@@ -1703,6 +1635,15 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       }
 
       _latestCascadeStatus = status;
+
+      // NEO Document-Published Trigger (§2.2): whenever server cascade/status reports a
+      // published doctor document (or we have cached documents to verify against revocation),
+      // synchronize GET /api/v1/client/referral/documents immediately without waiting for the
+      // user to open Summary or read the PDF.
+      if (NeoCycleUiStateStore.shouldSyncDocumentsForCascadeStatus(status) ||
+          _clinicalDocuments.isNotEmpty) {
+        unawaited(_fetchClinicalDocuments());
+      }
 
       final statusPatient = status.patientId.trim();
       if (statusPatient.isNotEmpty && statusPatient != patientId) {
@@ -2199,6 +2140,15 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
         return false;
       }
       _latestCascadeStatus = status;
+
+      // NEO Document-Published Trigger (§2.2): whenever server cascade/status reports a
+      // published doctor document (or we have cached documents to verify against revocation),
+      // synchronize GET /api/v1/client/referral/documents immediately without waiting for the
+      // user to open Summary or read the PDF.
+      if (NeoCycleUiStateStore.shouldSyncDocumentsForCascadeStatus(status) ||
+          _clinicalDocuments.isNotEmpty) {
+        unawaited(_fetchClinicalDocuments());
+      }
       final reports = await apiClient.getClientReports(cycleId: requestCycleId);
       if (!mounted ||
           _weeklyConsiliumFetchEpoch != runEpoch ||
@@ -2269,6 +2219,10 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
     }
     return false;
   }
+
+  @visibleForTesting
+  String? get weeklyConsiliumErrorMessageForTesting =>
+      _weeklyConsiliumErrorMessage;
 
   @visibleForTesting
   Future<bool> checkPendingWeeklyStatusForTesting() => _checkPendingWeeklyStatus();
@@ -2382,7 +2336,21 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _preAthenaPauseTimer?.cancel();
+    _preAthenaPauseTimer = null;
+    _revealController.removeStatusListener(_onRevealAnimationStatusChanged);
+    _revealController.dispose();
     // 4. Обязательно отписываемся от слушателей
+    _cancelNeoFlightOverlay();
+    _summaryLandingPulseController.dispose();
+    _neoUiStateStore.removeListener(_onNeoUiStateChanged);
+    if (_ownsNeoUiStateStore) {
+      _neoUiStateStore.dispose();
+    }
+    _wellnessReadStore.removeListener(_onWellnessReadStateChanged);
+    if (_ownsWellnessReadStore) {
+      _wellnessReadStore.dispose();
+    }
     _authSessionManager?.removeListener(_onAuthSessionChanged);
     _vitalsService?.removeListener(_onVitalsStateChanged);
     _athenaTriggerService.dispose();
@@ -2394,6 +2362,7 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed && mounted) {
       _fetchPrimaryConsiliumReports(force: true);
       _fetchLabLedgerState(force: true);
+      _refreshWellnessJournalFromServer();
     }
   }
 
@@ -2449,73 +2418,20 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       },
     );
   }
-  void _openVitalsSheet(BuildContext context) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: const Color(0xFF0D1117),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        side: BorderSide(color: Colors.greenAccent, width: 1),
-      ),
-      builder: (context) {
-        return Padding(
-          padding: const EdgeInsets.all(20.0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(height: 15),
-              const Text(
-                "SMART WATCH VITALS",
-                style: TextStyle(
-                  color: Colors.greenAccent,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              const SizedBox(height: 20),
 
-              // Insert vitals header card here
-              const VitalsHeaderCard(),
-
-              const SizedBox(height: 20),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  /// Automatic sheet show on first visit to the main screen after Consilium
-  void _checkAndShowAthenaWelcome() {
-    final vault = Provider.of<VaultService>(context, listen: false);
-
-    // 🛡️ STAGE 8B: NEO REASSESSMENT WELCOME SHEET
-    if (vault.needsNeoWelcome) {
-      vault.markNeoWelcomeShown();
-      AthenaWelcomeSheet.show(
-        context,
-        isNeoReassessment: true,
-        onConnect: () {
-          if (mounted) {
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (context) => const CuratorChatScreen()),
-            );
-          }
-        },
-      );
+  void _onRevealAnimationStatusChanged(AnimationStatus status) {
+    if (!mounted || status != AnimationStatus.completed) {
+      return;
+    }
+    if (_introStage != _AtlasIntroStage.revealing) {
       return;
     }
 
+    try {
+      HapticFeedback.lightImpact();
+    } catch (_) {}
+
+    final vault = Provider.of<VaultService>(context, listen: false);
     AuthSessionManager? auth;
     try {
       auth = Provider.of<AuthSessionManager>(context, listen: false);
@@ -2523,2695 +2439,1360 @@ class AtlasScreenState extends State<AtlasScreen> with WidgetsBindingObserver {
       auth = null;
     }
 
-    final Map<String, dynamic> globalFolder = vault.getSystemContext('global');
-    final bool alreadyShown = globalFolder['athena_welcomed'] == true;
+    unawaited(
+      vault.markFirstDashboardRevealCompleted(
+        expectedPatientId: auth?.confirmedAttributionPatientId,
+        expectedSessionEpoch: vault.sessionEpoch,
+      ),
+    );
 
-    // Show normal Meet Athena ONLY after confirmed Primary Consilium completion
+    final bool needsMandatoryBriefing =
+        isPrimaryConsiliumConfirmed(vault: vault, auth: auth) &&
+            !vault.hasSeenAthenaBriefing;
+
+    if (needsMandatoryBriefing) {
+      // C4-G.4 Section 3: 1500 ms clean Dashboard pause (1600 -> 3100 ms)
+      // while interactions stay locked so Athena briefing cannot be skipped.
+      setState(() {
+        _introStage = _AtlasIntroStage.preAthenaPause;
+      });
+      _preAthenaPauseTimer?.cancel();
+      _preAthenaPauseTimer = Timer(_kPreAthenaPauseDuration, () {
+        if (!mounted || _introStage != _AtlasIntroStage.preAthenaPause) {
+          return;
+        }
+        setState(() {
+          _introStage = _AtlasIntroStage.athenaHud;
+        });
+      });
+    } else {
+      setState(() {
+        _introStage = _AtlasIntroStage.settled;
+      });
+    }
+  }
+
+  /// Coordinates C4-G.4 first Dashboard reveal (1600 ms), 1500 ms clean pause,
+  /// mandatory one-time `AthenaWelcomeHud`, and interruption recovery without
+  /// ever re-triggering on rebuilds, repeat opens, or NEO cycles for an
+  /// already-briefed patient.
+  void _initializeDashboardRevealAndAthenaBriefing() {
+    if (!mounted || _didInitializeIntroSequence) {
+      return;
+    }
+    _didInitializeIntroSequence = true;
+
+    final vault = Provider.of<VaultService>(context, listen: false);
+    AuthSessionManager? auth;
+    try {
+      auth = Provider.of<AuthSessionManager>(context, listen: false);
+    } catch (_) {
+      auth = null;
+    }
+
+    // Legacy NEO welcome sheet is retired in C4-G.4: once a patient has seen
+    // the Athena briefing, NEO opens Dashboard cleanly without duplicate popups.
+    if (vault.needsNeoWelcome && vault.hasSeenAthenaBriefing) {
+      vault.markNeoWelcomeShown();
+    }
+
     final bool isCascadeFinished = isPrimaryConsiliumConfirmed(
       vault: vault,
       auth: auth,
     );
+    final bool needsMandatoryBriefing =
+        isCascadeFinished && !vault.hasSeenAthenaBriefing;
+    final bool fromShockwave = vault.consumePendingCinematicDashboardReveal();
+    final bool reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
 
-    // The sheet is shown ONLY if the cascade is completed AND the sheet hasn't been shown yet
-    if (isCascadeFinished && !alreadyShown) {
-      vault.updateSystemFolder('global', {
-        'athena_welcomed': true,
+    final bool shouldRunFirstReveal = (widget.isFirstReveal ||
+            fromShockwave ||
+            (needsMandatoryBriefing && !vault.hasCompletedFirstDashboardReveal)) &&
+        !reduceMotion;
+
+    if (shouldRunFirstReveal) {
+      final int startMs = (fromShockwave || widget.revealStartOffsetMs > 0)
+          ? (widget.revealStartOffsetMs > 0 ? widget.revealStartOffsetMs : 300)
+          : 0;
+      final double startFraction =
+          (startMs / _kDashboardRevealTotalMs).clamp(0.0, 0.95);
+      setState(() {
+        _introStage = _AtlasIntroStage.revealing;
       });
+      _revealController.forward(from: startFraction);
+      return;
+    }
 
-      AthenaWelcomeSheet.show(
-        context,
-        onConnect: () {
-          if (mounted) {
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (context) => const CuratorChatScreen()),
-            );
-          }
-        },
-      );
+    // Interruption recovery or reduceMotion: if first reveal already finished
+    // (or animations disabled) BEFORE the user tapped MEET ATHENA, bring the
+    // user directly to the mandatory AthenaWelcomeHud without re-running consilium.
+    if (needsMandatoryBriefing) {
+      setState(() {
+        _introStage = _AtlasIntroStage.athenaHud;
+      });
+      return;
+    }
+
+    if (_introStage != _AtlasIntroStage.settled) {
+      setState(() {
+        _introStage = _AtlasIntroStage.settled;
+      });
     }
   }
 
-  String _getSystemFileName(String key) {
-    switch (key) {
-      case 'cvs': return 'assets/images/circulationsystem.png';
-      case 'gi_tract': return 'assets/images/stomack.png';
-      case 'respiratory': return 'assets/images/lungs.png';
-      case 'nervous': return 'assets/images/nervesystem.png';
-      case 'musculoskeletal': return 'assets/images/bonesystem.png';
-      case 'kidneys': return 'assets/images/kidneys.png';
-      case 'immune_blood': return 'assets/images/lymphaticsystem.png';
-      case 'endocrine': return 'assets/images/endocrynesystem.png';
-      default: return 'assets/images/allsystems.png';
+  /// C4-G.4 Section 8: Real `MEET ATHENA -> CuratorChatScreen` transition.
+  /// - Blocks duplicate taps.
+  /// - Fires `HapticFeedback.mediumImpact()`.
+  /// - Pushes the existing production [CuratorChatScreen] FIRST; only persists
+  ///   `hasSeenAthenaBriefing = true` after route launch succeeds so a navigation
+  ///   failure never leaves the user locked out of Athena or on a blank screen.
+  Future<void> _handleMeetAthenaPressed() async {
+    if (!mounted || _isMeetAthenaInFlight) {
+      return;
     }
-  }
-
-  Widget _buildConsiliumStatusBadge(VaultService vault) {
-    if (_isExecutingConsilium) {
-      return Container(
-        key: const Key('consilium_status_executing'),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0D1117).withOpacity(0.85),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.purpleAccent.withOpacity(0.6), width: 1),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 10,
-              height: 10,
-              child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.purpleAccent),
-            ),
-            SizedBox(width: 6),
-            Text(
-              "Выполняется первичный консилиум...",
-              style: TextStyle(color: Colors.purpleAccent, fontSize: 10),
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (_consiliumIsBusy) {
-      return GestureDetector(
-        key: const Key('consilium_status_busy'),
-        onTap: () => _runPrimaryConsiliumExplicitly(),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0D1117).withOpacity(0.85),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.amberAccent.withOpacity(0.6), width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.hourglass_bottom_rounded, color: Colors.amberAccent, size: 12),
-              const SizedBox(width: 6),
-              Text(
-                "Временно занят (409) • Нажмите для повтора",
-                style: TextStyle(color: Colors.amberAccent.withOpacity(0.9), fontSize: 10),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    if (_isLoadingConsilium) {
-      return Container(
-        key: const Key('consilium_status_loading'),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0D1117).withOpacity(0.85),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.cyanAccent.withOpacity(0.5), width: 1),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 10,
-              height: 10,
-              child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.cyanAccent),
-            ),
-            SizedBox(width: 6),
-            Text(
-              "Синхронизация консилиума...",
-              style: TextStyle(color: Colors.cyanAccent, fontSize: 10),
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (_consiliumErrorMessage != null) {
-      return GestureDetector(
-        key: const Key('consilium_status_error'),
-        onTap: () => _fetchPrimaryConsiliumReports(force: true),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0D1117).withOpacity(0.85),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.amberAccent.withOpacity(0.6), width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.sync_problem_rounded, color: Colors.amberAccent, size: 12),
-              const SizedBox(width: 6),
-              Text(
-                "Связь прервана (нажмите для повтора)",
-                style: TextStyle(color: Colors.amberAccent.withOpacity(0.9), fontSize: 10),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    if (_isExecutingWeeklyConsilium) {
-      return Container(
-        key: const Key('weekly_consilium_status_executing'),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0D1117).withOpacity(0.85),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.greenAccent.withOpacity(0.6), width: 1),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 10,
-              height: 10,
-              child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.greenAccent),
-            ),
-            SizedBox(width: 6),
-            Text(
-              "Выполняется Weekly консилиум...",
-              style: TextStyle(color: Colors.greenAccent, fontSize: 10),
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (vault.isConsiliumCompleted) {
-      final String label = vault.isWeeklyConsiliumCompleted
-          ? "Weekly ${vault.activeWeeklySprintId ?? 'W1'} сформирован"
-          : "Консилиум сформирован";
-      return GestureDetector(
-        key: const Key('consilium_status_ready'),
-        onTap: () => _showCascadeCoreVault(context),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0D1117).withOpacity(0.85),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.greenAccent.withOpacity(0.6), width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.verified_outlined, color: Colors.greenAccent, size: 12),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: const TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    final bool isReadyToRun = _latestCascadeStatus?.hasPreparatoryAnamnesis == true;
-    return GestureDetector(
-      key: const Key('consilium_status_pending'),
-      onTap: () {
-        if (isReadyToRun) {
-          _showCascadeCoreVault(context);
-        } else {
-          _fetchPrimaryConsiliumReports();
-        }
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0D1117).withOpacity(0.85),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: isReadyToRun ? Colors.cyanAccent.withOpacity(0.6) : Colors.white24,
-            width: 1,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              isReadyToRun ? Icons.play_circle_outline_rounded : Icons.hourglass_empty_rounded,
-              color: isReadyToRun ? Colors.cyanAccent : Colors.white54,
-              size: 12,
-            ),
-            const SizedBox(width: 6),
-            const Text(
-              "Ожидание первичного консилиума",
-              style: TextStyle(color: Colors.white70, fontSize: 10),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-  void _openCuratorVault(BuildContext context) async {
-    await showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (context) => CuratorVaultSheet(
-        referralStatus: _latestCascadeStatus?.referralStatus,
-        onDocumentOpened: () {
-          _fetchPrimaryConsiliumReports(force: true);
-        },
-      ),
-    );
-    if (mounted) {
-      _fetchPrimaryConsiliumReports(force: true);
-      _fetchLabLedgerState(force: true);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final vault = Provider.of<VaultService>(context);
-    final brain = Provider.of<BrainService>(context);
-    final systemsData = vault.vaultData['health_systems'] as Map<String, dynamic>?;
-
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: LayoutBuilder(
-        builder: (context, constraints) {
-          final allKeys = systemsData?.keys.toList() ?? [];
-          final leftSystems = allKeys.take(4).toList();
-          final rightSystems = allKeys.skip(4).take(4).toList();
-
-          return Stack(
-            children: [
-              // 1️⃣ BACKGROUND HUMAN SILHOUETTE (INTERACTIVE CLICK ON SILHOUETTE)
-              Center(
-                child: GestureDetector(
-                  onTap: () => _openCuratorVault(context),
-                  behavior: HitTestBehavior.opaque,
-                  child: SizedBox(
-                    width: constraints.maxWidth * 0.8,
-                    height: constraints.maxHeight * 0.8,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        CustomPaint(size: Size.infinite, painter: AtlasPainter(vault)),
-                        AnimatedOpacity(
-                          duration: const Duration(milliseconds: 800),
-                          opacity: vault.selectedSystem != null ? 0.3 : 0.6,
-                          child: Image.asset('assets/images/allsystems.png', fit: BoxFit.contain),
-                        ),
-                        if (vault.selectedSystem != null)
-                          AnimatedOpacity(
-                            duration: const Duration(milliseconds: 800),
-                            opacity: 1.0,
-                            child: Image.asset(_getSystemFileName(vault.selectedSystem!), fit: BoxFit.contain),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              // 2️⃣ TOP BAR: 2 COMPACT OVALS (SMART WATCH + TIME)
-              Positioned(
-                top: 50,
-                left: 15,
-                right: 15,
-                child: SafeArea(
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      // ⌚ Smart Watch Oval (Opens vitals sheet on tap)
-                      GestureDetector(
-                        onTap: () {
-                          // 👈 Call static method directly via class name
-                          VitalsHeaderCard.showQuickEditModal(context);
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF0D1117).withOpacity(0.85),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: Colors.cyanAccent.withOpacity(0.6),
-                              width: 1,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.cyanAccent.withOpacity(0.15),
-                                blurRadius: 6,
-                                spreadRadius: 1,
-                              ),
-                            ],
-                          ),
-                          child: Consumer<AuthSessionManager>(
-                            builder: (context, authManager, child) {
-                              Color dotColor;
-                              switch (authManager.status) {
-                                case AuthSessionStatus.authenticated:
-                                  dotColor = Colors.greenAccent;
-                                  break;
-                                case AuthSessionStatus.expired:
-                                  dotColor = Colors.amberAccent;
-                                  break;
-                                case AuthSessionStatus.rateLimited:
-                                  dotColor = Colors.orangeAccent;
-                                  break;
-                                case AuthSessionStatus.unauthenticated:
-                                  dotColor = Colors.white24;
-                                  break;
-                              }
-
-                              return Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(
-                                    Icons.watch_rounded,
-                                    color: Colors.cyanAccent,
-                                    size: 14,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  const Text(
-                                    "Smart Watch",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    key: const Key('smart_watch_auth_dot'),
-                                    width: 6,
-                                    height: 6,
-                                    decoration: BoxDecoration(
-                                      color: dotColor,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-
-                      // 🕒 Time Oval (Displays real time; opens DebugTimePanel strictly in debug mode)
-                      Consumer<TimeService>(
-                        builder: (context, timeService, child) {
-                          final String formattedTime =
-                              "${timeService.now.hour.toString().padLeft(2, '0')}:${timeService.now.minute.toString().padLeft(2, '0')}";
-
-                          return GestureDetector(
-                            key: const Key('atlas_time_oval'),
-                            onTap: _isDebugToolsEnabled
-                                ? () => _openTimeControls(context)
-                                : null,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0D1117).withOpacity(0.85),
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
-                                  color: Colors.cyanAccent.withOpacity(0.6),
-                                  width: 1,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.cyanAccent.withOpacity(0.15),
-                                    blurRadius: 6,
-                                    spreadRadius: 1,
-                                  ),
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(
-                                    Icons.access_time_rounded,
-                                    color: Colors.cyanAccent,
-                                    size: 14,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    formattedTime,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                      fontFamily: 'Courier',
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-
-              // 2.1 PRIMARY CONSILIUM STATUS BADGE
-              Positioned(
-                top: 92,
-                left: 15,
-                right: 15,
-                child: SafeArea(
-                  child: Center(
-                    child: _buildConsiliumStatusBadge(vault),
-                  ),
-                ),
-              ),
-
-              // 2.2 REFERRAL BANNER (NON-EMERGENCY)
-              if (_latestCascadeStatus?.hasActiveReferral == true &&
-                  _latestCascadeStatus?.referralStatus.status != 'visit_confirmed')
-                Positioned(
-                  top: 125,
-                  left: 15,
-                  right: 15,
-                  child: SafeArea(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 420),
-                        child: ReferralBanner(
-                          referralStatus: _latestCascadeStatus?.referralStatus,
-                          onOpenSafe: () => _openCuratorVault(context),
-                          onOpenDocument: (reportId) {
-                            Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (context) => DoctorDocumentViewScreen(reportId: reportId),
-                              ),
-                            ).then((_) {
-                              if (mounted) _fetchPrimaryConsiliumReports(force: true);
-                            });
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-              // 3️⃣ LEFT COLUMN OF ORGAN FOLDERS
-              Positioned(
-                  left: 20, top: 0, bottom: 0, width: 120,
-                  child: _buildColumn(context, leftSystems, systemsData, vault, true)
-              ),
-
-              // 4️⃣ RIGHT COLUMN OF ORGAN FOLDERS
-              Positioned(
-                  right: 20, top: 0, bottom: 0, width: 120,
-                  child: _buildColumn(context, rightSystems, systemsData, vault, false)
-              ),
-
-              // PROGRESS INDICATOR
-              Positioned(
-                top: 60, right: 20,
-                child: vault.selectedSystem == null ? const SizedBox() : Column(
-                  children: [
-                    CircularProgressIndicator(value: brain.analysisProgress, color: Colors.orangeAccent),
-                    Text("${(brain.analysisProgress * 100).toInt()}%", style: const TextStyle(fontSize: 10)),
-                  ],
-                ),
-              ),
-
-              // 🔥 LEFT: Native folder of the first two anamnesis models
-              Positioned(
-                bottom: 30, left: 20,
-                child: FloatingActionButton.small(
-                  key: const Key('anamnesis_vault_fab'),
-                  heroTag: 'anamnesis_vault_fab',
-                  backgroundColor: Colors.purpleAccent.withOpacity(0.1),
-                  elevation: 0,
-                  shape: CircleBorder(side: BorderSide(color: Colors.purpleAccent.withOpacity(0.5))),
-                  onPressed: () => _showAnamnesisCoreVault(context),
-                  child: const Icon(Icons.psychology_outlined, color: Colors.purpleAccent, size: 20),
-                ),
-              ),
-
-              // 🤖 CENTER: TRANSITION TO CURATOR CHAT WITH NOTIFICATION INDICATOR
-              Positioned(
-                bottom: 25,
-                left: 0,
-                right: 0,
-                child: Center(
-                  child: Consumer<VaultService>(
-                    builder: (context, vault, child) {
-                      final bool hasUnread = vault.hasUnreadAthenaMessage;
-
-                      return GestureDetector(
-                        key: const Key('atlas_curator_chat_button'),
-                        onTap: () {
-                          // 1. Only clear purely local (non-server-tracked) unread state on tap.
-                          // Server-tracked unread sources (routine questions and general curator
-                          // messages) are marked seen ONLY after CuratorChatScreen actually loads
-                          // and displays the messages with confirmed server identity.
-                          if (vault.hasLocalUnreadAthenaMessage &&
-                              !vault.hasUnreadRoutineQuestion &&
-                              !vault.hasUnreadCuratorMessage) {
-                            vault.setUnreadAthenaMessage(false);
-                          }
-
-                          // 2. Navigate to the chat screen
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => const CuratorChatScreen(),
-                            ),
-                          ).then((_) {
-                            if (mounted) {
-                              _fetchPrimaryConsiliumReports(force: true);
-                              _fetchLabLedgerState(force: true);
-                            }
-                          });
-                        },
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0D1117).withOpacity(0.9),
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: hasUnread
-                                      ? Colors.redAccent
-                                      : Colors.blueAccent,
-                                  width: 1.2,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: (hasUnread
-                                        ? Colors.redAccent
-                                        : Colors.blueAccent)
-                                        .withOpacity(0.3),
-                                    blurRadius: 10,
-                                    spreadRadius: 1,
-                                  )
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.support_agent_rounded,
-                                    color: hasUnread
-                                        ? Colors.redAccent
-                                        : Colors.blueAccent,
-                                    size: 18,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  const Text(
-                                    "CURATOR CHAT",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                      letterSpacing: 1.2,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            // 🔴 RED BADGE DOT ON THE TOP RIGHT OF THE BUTTON
-                            if (hasUnread)
-                              Positioned(
-                                top: -3,
-                                right: -3,
-                                child: Container(
-                                  key: const Key('atlas_athena_unread_badge'),
-                                  width: 12,
-                                  height: 12,
-                                  decoration: BoxDecoration(
-                                    color: Colors.redAccent,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: const Color(0xFF0D1117),
-                                      width: 2,
-                                    ),
-                                    boxShadow: const [
-                                      BoxShadow(
-                                        color: Colors.redAccent,
-                                        blurRadius: 6,
-                                        spreadRadius: 1,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
-
-              // 🔥 RIGHT: Shared folder of main cascade models
-              Positioned(
-                bottom: 30, right: 20,
-                child: FloatingActionButton.small(
-                  key: const Key('cascade_vault_fab'),
-                  heroTag: 'cascade_vault_fab',
-                  backgroundColor: Colors.blueAccent.withOpacity(0.1),
-                  elevation: 0,
-                  shape: CircleBorder(side: BorderSide(color: Colors.blueAccent.withOpacity(0.5))),
-                  onPressed: () => _showCascadeCoreVault(context),
-                  child: const Icon(Icons.analytics_outlined, color: Colors.blueAccent, size: 20),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildColumn(BuildContext context, List<dynamic> keys, dynamic data, VaultService vault, bool isLeft) {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      crossAxisAlignment: isLeft ? CrossAxisAlignment.start : CrossAxisAlignment.end,
-      children: keys.map((key) {
-        var system = data[key];
-        Color color = Color(int.parse(system['color']));
-        bool isSelected = vault.selectedSystem == key;
-        String folderKey = key == 'immune_blood' ? 'immune' : key;
-
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () => vault.selectSystem(key),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8.0),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (!isLeft)
-                  IconButton(
-                    key: Key('folder_btn_$folderKey'),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(),
-                    icon: Icon(Icons.folder_open, color: color.withOpacity(isSelected ? 1.0 : 0.3), size: 16),
-                    onPressed: () => _showSystemLog(context, folderKey),
-                  ),
-                if (!isLeft) const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    system['name'],
-                    textAlign: isLeft ? TextAlign.left : TextAlign.right,
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 11,
-                      fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                    ),
-                    overflow: TextOverflow.visible,
-                  ),
-                ),
-                if (isLeft) const SizedBox(width: 6),
-                if (isLeft)
-                  IconButton(
-                    key: Key('folder_btn_$folderKey'),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(),
-                    icon: Icon(Icons.folder_open, color: color.withOpacity(isSelected ? 1.0 : 0.3), size: 16),
-                    onPressed: () => _showSystemLog(context, folderKey),
-                  ),
-              ],
-            ),
-          ),
-        );
-      }).toList(),
-    );
-  }
-
-  void _showAnamnesisCoreVault(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (dialogContext) => Consumer<VaultService>(
-        builder: (context, vault, _) {
-          final Map<String, dynamic> globalData = vault.getSystemContext('global');
-          final Map<String, LabObservationEntry> activeLedgerMarkers = vault.activeLabMarkers;
-          final Map<String, dynamic> sharedLabs = vault.getSharedLabs();
-          final int historicalCount = vault.allHistoricalLabObservations.length;
-
-          final Map<String, dynamic> sandbox =
-              (globalData['training_sandbox'] ?? vault.getSystemContext('training_sandbox')) is Map
-                  ? Map<String, dynamic>.from(
-                      globalData['training_sandbox'] ?? vault.getSystemContext('training_sandbox'),
-                    )
-                  : {};
-
-          final Map<String, dynamic> cleanTextAnamnesis = Map.from(globalData)
-            ..remove('labs')
-            ..remove('shared_labs_shelf')
-            ..remove('lab_ledger_snapshot')
-            ..remove('lab_ledger_history_by_cycle')
-            ..remove('training_sandbox');
-
-          return AlertDialog(
-            backgroundColor: const Color(0xFF0D1117),
-            shape: RoundedRectangleBorder(
-              side: const BorderSide(color: Colors.purpleAccent, width: 1),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            title: const Text(
-              "CORE_SYSTEM :: DATA_LOG",
-              style: TextStyle(
-                color: Colors.purpleAccent,
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 1.5,
-              ),
-            ),
-            content: SizedBox(
-              width: double.maxFinite,
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      "📂 [STRATUM_1]: USER_VIEW (STRUCTURED)",
-                      style: TextStyle(color: Colors.orangeAccent, fontSize: 12, fontWeight: FontWeight.bold),
-                    ),
-                    const Divider(color: Colors.white24),
-                    if (cleanTextAnamnesis.isEmpty)
-                      const Text(
-                        "> WAITING FOR PREPROCESSING...",
-                        style: TextStyle(color: Colors.white38, fontSize: 11, fontFamily: 'Courier'),
-                      )
-                    else
-                      ...cleanTextAnamnesis.entries.map(
-                        (entry) => Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2.0),
-                          child: Text(
-                            "> ${entry.key.toUpperCase()}: ${entry.value}",
-                            style: const TextStyle(color: Colors.white, fontSize: 11, fontFamily: 'Courier'),
-                          ),
-                        ),
-                      ),
-
-                    const SizedBox(height: 20),
-
-                    const Text(
-                      "📂 [STRATUM_2]: LAB_MARKERS (SHARED LAB LEDGER)",
-                      style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold),
-                    ),
-                    const Divider(color: Colors.white24),
-                    if (activeLedgerMarkers.isNotEmpty) ...[
-                      ...activeLedgerMarkers.values.map(
-                        (obs) => _buildLedgerMarkerRow(context, obs),
-                      ),
-                      if (historicalCount > activeLedgerMarkers.length)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6.0),
-                          child: Text(
-                            "> HISTORICAL OBSERVATIONS PRESERVED: $historicalCount",
-                            style: const TextStyle(color: Colors.white54, fontSize: 10, fontFamily: 'Courier'),
-                          ),
-                        ),
-                    ] else if (sharedLabs.isEmpty)
-                      const Text(
-                        "> SHELF IS EMPTY",
-                        style: TextStyle(color: Colors.white38, fontSize: 11, fontFamily: 'Courier'),
-                      )
-                    else
-                      ...sharedLabs.entries.map(
-                        (entry) => Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2.0),
-                          child: Text(
-                            "> ${entry.key.toUpperCase()}: ${entry.value}",
-                            style: const TextStyle(color: Colors.white70, fontSize: 11, fontFamily: 'Courier'),
-                          ),
-                        ),
-                      ),
-
-                    const SizedBox(height: 20),
-
-                    const Text(
-                      "📂 [STRATUM_3]: TRAINING_SANDBOX (SECRET)",
-                      style: TextStyle(color: Colors.redAccent, fontSize: 12, fontWeight: FontWeight.bold),
-                    ),
-                    const Divider(color: Colors.white24),
-                    Text(
-                      "> HYPOTHESIS: ${sandbox['raw_diagnostic_hypothesis'] ?? sandbox['risk_analysis'] ?? 'WAITING...'}",
-                      style: const TextStyle(color: Colors.white70, fontSize: 11, fontFamily: 'Courier'),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      "> DATA GAP: ${sandbox['data_gap_analysis'] ?? sandbox['missing_data'] ?? 'WAITING...'}",
-                      style: const TextStyle(color: Colors.white70, fontSize: 11, fontFamily: 'Courier'),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      "> ERROR PROBABILITY: ${sandbox['error_probability'] ?? '0%'}",
-                      style: const TextStyle(color: Colors.white70, fontSize: 11, fontFamily: 'Courier'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text("TERMINATE", style: TextStyle(color: Colors.purpleAccent)),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  void _showCascadeCoreVault(BuildContext context) {
-    final vault = Provider.of<VaultService>(context, listen: false);
-    final overall = vault.cachedOverallReport;
-    final isDone = vault.isConsiliumCompleted;
-    final bool isServerPrimaryDone = _latestCascadeStatus?.isPrimaryConsiliumCompleted == true;
-
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF0D1117),
-        shape: RoundedRectangleBorder(
-            side: const BorderSide(color: Colors.blueAccent, width: 1),
-            borderRadius: BorderRadius.circular(12)
-        ),
-        title: const Text("PRIMARY CONSILIUM :: CLINICAL SUMMARY",
-            style: TextStyle(color: Colors.blueAccent, fontSize: 14, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (isDone && overall != null) ...[
-                  Text(
-                    overall.content.title.isNotEmpty ? overall.content.title.toUpperCase() : "OVERALL CLINICAL SYNTHESIS",
-                    style: const TextStyle(color: Colors.purpleAccent, fontSize: 11, fontWeight: FontWeight.bold),
-                  ),
-                  const Divider(color: Colors.white24),
-                  Text(
-                    overall.content.summary,
-                    style: const TextStyle(color: Colors.white, fontSize: 12),
-                  ),
-                  if (overall.content.highlights.isNotEmpty) ...[
-                    const SizedBox(height: 15),
-                    const Text("KEY CLINICAL HIGHLIGHTS:",
-                        style: TextStyle(color: Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    const Divider(color: Colors.white24),
-                    ...overall.content.highlights.map(
-                      (h) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2.0),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text("• ", style: TextStyle(color: Colors.orangeAccent, fontSize: 12)),
-                            Expanded(
-                              child: Text(h, style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (overall.content.reportDate != null) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      "Report Date: ${overall.content.reportDate}",
-                      style: const TextStyle(fontSize: 10, fontFamily: 'Courier', color: Colors.white38),
-                    ),
-                  ],
-                  const SizedBox(height: 20),
-                  const Text("ORGAN SYSTEMS STATUS:",
-                      style: TextStyle(color: Colors.cyanAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                  const Divider(color: Colors.white24),
-                  ...vault.cachedSystemReports.entries.map((e) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              "${e.key.toUpperCase()}: ${e.value.content.title}",
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.cyanAccent),
-                            ),
-                            Text(
-                              e.value.content.summary,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 10, color: Colors.white70),
-                            ),
-                          ],
-                        ),
-                      )),
-                  const SizedBox(height: 20),
-                  const Text("WEEKLY MONITORING CONSILIUM:",
-                      style: TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                  const Divider(color: Colors.white24),
-                  if (_isExecutingWeeklyConsilium) ...[
-                    const Row(
-                      children: [
-                        SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.greenAccent),
-                        ),
-                        SizedBox(width: 8),
-                        Text(
-                          "Выполняется Weekly консилиум...",
-                          style: TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.bold),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      "Weekly Consilium is executing: evaluating 7-day diary, adherence dynamics, and updating strategy with Deputy Flash & Chief Physician Pro...",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ] else if (_weeklyConsiliumIsBusy) ...[
-                    const Text(
-                      "Weekly консилиум временно занят: удерживается блокировка (409). Пожалуйста, повторите попытку.",
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ] else if (_weeklyConsiliumErrorMessage != null) ...[
-                    Text(
-                      _weeklyConsiliumErrorMessage!,
-                      style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ] else if (vault.activeWeeklyOverallReport != null) ...[
-                    Text(
-                      vault.activeWeeklyOverallReport!.content.title.isNotEmpty
-                          ? vault.activeWeeklyOverallReport!.content.title
-                          : "Weekly Monitoring Synthesis",
-                      style: const TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      vault.activeWeeklyOverallReport!.content.summary,
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    if (vault.activeWeeklyOverallReport!.content.highlights.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      ...vault.activeWeeklyOverallReport!.content.highlights.map(
-                        (h) => Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2.0),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text("• ", style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                              Expanded(
-                                child: Text(h, style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (vault.activeWeeklyReportDate != null) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        "Sprint: ${vault.activeWeeklySprintId ?? 'W1'} • Date: ${vault.activeWeeklyReportDate}",
-                        style: const TextStyle(fontSize: 10, fontFamily: 'Courier', color: Colors.white38),
-                      ),
-                    ],
-                    if (_weeklyFollowupsNotice != null) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        _weeklyFollowupsNotice!,
-                        key: const Key('weekly_followups_notice'),
-                        style: const TextStyle(fontSize: 10, color: Colors.cyanAccent),
-                      ),
-                    ] else ...[
-                      const SizedBox(height: 6),
-                      const Text(
-                        "Step A completed • Background Athena follow-ups (Step B/C) sync asynchronously on server.",
-                        key: Key('weekly_followups_notice'),
-                        style: TextStyle(fontSize: 10, color: Colors.white54),
-                      ),
-                    ],
-                  ] else if (vault.getPendingWeeklyOperationForCycle(vault.consiliumCycleId) != null) ...[
-                    Text(
-                      "Pending Weekly Consilium (${vault.getPendingWeeklyOperationForCycle(vault.consiliumCycleId)!.sprintId}): Step A status unconfirmed after interruption. Check server status before starting a new run.",
-                      key: const Key('weekly_pending_recovery_notice'),
-                      style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ] else ...[
-                    const Text(
-                      "Primary Consilium completed. Weekly monitoring consilium is ready to launch.",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ],
-                ] else if (isDone) ...[
-                  const Text("OVERALL CLINICAL SUMMARY:",
-                      style: TextStyle(color: Colors.purpleAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                  const Divider(color: Colors.white24),
-                  Text(
-                    vault.lastProGeneralOutput ?? "Consilium completed.",
-                    style: const TextStyle(color: Colors.white, fontSize: 12),
-                  ),
-                ] else ...[
-                  const Text("STATUS: PENDING CONSILIUM",
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                  const Divider(color: Colors.white24),
-                  if (_isExecutingConsilium) ...[
-                    const Row(
-                      children: [
-                        SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.purpleAccent),
-                        ),
-                        SizedBox(width: 8),
-                        Text("Выполняется первичный консилиум...",
-                            style: TextStyle(color: Colors.purpleAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      "Primary Consilium is executing: synthesizing pathophysiological profile across 8 organ systems with Gemini Flash & Pro...",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ] else if (_consiliumIsBusy) ...[
-                    const Text(
-                      "Временно занят: другой процесс удерживает блокировку выполнения (409). Пожалуйста, повторите попытку.",
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ] else if (_weeklyConsiliumErrorMessage != null) ...[
-                    Text(
-                      _weeklyConsiliumErrorMessage!,
-                      style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
-                    ),
-                  ] else if (_latestCascadeStatus != null && !_latestCascadeStatus!.hasPreparatoryAnamnesis) ...[
-                    const Text(
-                      "Primary Consilium analysis has not been performed yet. Data is being prepared for clinical synthesis. Required preparatory anamnesis (M1) is missing on the server.",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ] else if (_latestCascadeStatus != null && _latestCascadeStatus!.hasPreparatoryAnamnesis) ...[
-                    const Text(
-                      "Primary Consilium analysis has not been performed yet. Data is being prepared for clinical synthesis. Context verified: ready to launch.",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ] else ...[
-                    const Text(
-                      "Primary Consilium analysis has not been performed yet. Data is being prepared for clinical synthesis.",
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ],
-                ],
-                if (isDone || _latestCascadeStatus?.hasActiveReferral == true) ...[
-                  const SizedBox(height: 20),
-                  DoctorDocumentsSection(
-                    referralStatus: _latestCascadeStatus?.referralStatus,
-                    onDocumentOpened: () {
-                      Navigator.of(context).pop();
-                      _fetchPrimaryConsiliumReports(force: true);
-                    },
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          if (isServerPrimaryDone && !_isExecutingWeeklyConsilium) ...[
-            if (vault.getPendingWeeklyOperationForCycle(vault.consiliumCycleId) != null)
-              OutlinedButton(
-                key: const Key('check_weekly_status_btn'),
-                onPressed: () {
-                  Navigator.pop(context);
-                  _checkPendingWeeklyStatus();
-                },
-                child: const Text("ПРОВЕРИТЬ СТАТУС WEEKLY",
-                    style: TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold)),
-              ),
-            if (vault.activeWeeklyOverallReport == null)
-              ElevatedButton(
-                key: const Key('run_weekly_consilium_btn'),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.greenAccent),
-                onPressed: () {
-                  Navigator.pop(context);
-                  _runWeeklyConsiliumExplicitly();
-                },
-                child: const Text("ЗАПУСТИТЬ WEEKLY",
-                    style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-              )
-            else ...[
-              ElevatedButton(
-                key: const Key('retry_weekly_consilium_btn'),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.amberAccent),
-                onPressed: () {
-                  Navigator.pop(context);
-                  _runWeeklyConsiliumExplicitly();
-                },
-                child: const Text("ПОВТОРИТЬ WEEKLY",
-                    style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-              ),
-              ElevatedButton(
-                key: const Key('next_weekly_consilium_btn'),
-                style: ElevatedButton.styleFrom(backgroundColor: Colors.blueAccent),
-                onPressed: () {
-                  Navigator.pop(context);
-                  _runWeeklyConsiliumExplicitly(isNewPeriod: true);
-                },
-                child: const Text("СЛЕДУЮЩИЙ СПРИНТ",
-                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-              ),
-            ],
-          ],
-          if (!isServerPrimaryDone && !_isExecutingConsilium && _consiliumIsBusy)
-            ElevatedButton(
-              key: const Key('retry_primary_consilium_btn'),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.amberAccent),
-              onPressed: () {
-                Navigator.pop(context);
-                _runPrimaryConsiliumExplicitly();
-              },
-              child: const Text("ПОВТОРИТЬ", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-            ),
-          if (!isServerPrimaryDone && !_isExecutingConsilium && (_latestCascadeStatus?.hasPreparatoryAnamnesis == true))
-            ElevatedButton(
-              key: const Key('run_primary_consilium_btn'),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.blueAccent),
-              onPressed: () {
-                Navigator.pop(context);
-                _runPrimaryConsiliumExplicitly();
-              },
-              child: const Text("ЗАПУСТИТЬ КОНСИЛИУМ", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-            ),
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text("CLOSE", style: TextStyle(color: Colors.blueAccent))),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLedgerMarkerRow(
-    BuildContext context,
-    LabObservationEntry obs,
-  ) {
-    final String label = obs.displayName.trim().isNotEmpty
-        ? obs.displayName.trim()
-        : obs.markerKey.toUpperCase();
-    final String unitStr =
-        (obs.unit != null && obs.unit!.trim().isNotEmpty) ? ' ${obs.unit!.trim()}' : '';
-    final String display = "${obs.value ?? 'N/A'}$unitStr";
-    final String? dateStr =
-        (obs.sampleDate != null && obs.sampleDate!.trim().isNotEmpty)
-            ? obs.sampleDate!.trim()
-            : null;
-    final String? refRangeStr = obs.referenceRange == null
-        ? null
-        : (obs.referenceRange!.textRange != null &&
-                obs.referenceRange!.textRange!.trim().isNotEmpty
-            ? obs.referenceRange!.textRange!.trim()
-            : (obs.referenceRange!.low != null || obs.referenceRange!.high != null
-                ? '${obs.referenceRange!.low ?? ''}–${obs.referenceRange!.high ?? ''}'
-                : null));
-
-    return InkWell(
-      key: Key('lab_ledger_marker_${obs.markerKey}'),
-      onTap: () {
-        LabManualEditModal.show(
-          context,
-          markerKey: obs.markerKey,
-          displayName: label,
-          initialValue: '${obs.value ?? ''}',
-          initialUnit: obs.unit,
-          initialDate: obs.sampleDate,
-          observationId: obs.observationId,
-          studyId: obs.studyId,
-        );
-      },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    "> $label:",
-                    style: const TextStyle(
-                      fontFamily: 'Courier',
-                      color: Colors.white70,
-                      fontSize: 11,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  display,
-                  style: TextStyle(
-                    fontFamily: 'Courier',
-                    color: obs.isCriticalFlag ? Colors.redAccent : Colors.greenAccent,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                const Icon(Icons.edit_note, size: 14, color: Colors.blueAccent),
-              ],
-            ),
-            if (dateStr != null || refRangeStr != null || obs.isUserCorrected)
-              Padding(
-                padding: const EdgeInsets.only(left: 12.0, top: 2.0),
-                child: Text(
-                  [
-                    if (dateStr != null) 'Date: $dateStr',
-                    if (refRangeStr != null) 'Ref: $refRangeStr',
-                    if (obs.isUserCorrected) 'Edited',
-                  ].join(' • '),
-                  style: const TextStyle(
-                    fontFamily: 'Courier',
-                    color: Colors.white38,
-                    fontSize: 9,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showSystemLog(BuildContext context, String systemKey) {
-    showDialog(
-      context: context,
-      builder: (dialogContext) => Consumer<VaultService>(
-        builder: (context, vault, _) {
-          final folder = vault.getSystemContext(systemKey);
-          final clientReport = vault.getClientReportForSystem(systemKey);
-          final weeklyReport = vault.getWeeklyReportForSystem(systemKey);
-
-          final dynamic m1Facts =
-              folder['data'] ?? folder['facts'] ?? folder['system_facts'] ?? "No anamnesis facts recorded";
-
-          // Strictly organ-classified markers (only when explicitly confirmed for this organ)
-          final Map<String, dynamic> organLabsShelf =
-              folder.containsKey('labs') && folder['labs'] is Map
-                  ? Map<String, dynamic>.from(folder['labs'])
-                  : <String, dynamic>{};
-
-          // Authoritative server LabLedger synced into Vault (unclassified by organ on server)
-          final LabLedgerStateResponse? ledgerState = vault.cachedLabLedgerState;
-          final Map<String, LabObservationEntry> activeLedgerMarkers = vault.activeLabMarkers;
-          final Map<String, dynamic> fallbackSharedLabs =
-              activeLedgerMarkers.isEmpty ? vault.getSharedLabs() : const <String, dynamic>{};
-          final int totalHistoryCount = vault.allHistoricalLabObservations.length;
-
-          return AlertDialog(
-            backgroundColor: const Color(0xFF0D1117),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            title: Text(
-              "SYSTEM_LOG :: ${systemKey.toUpperCase()}",
-              style: const TextStyle(
-                color: Colors.blueAccent,
-                fontSize: 14,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            content: SizedBox(
-              width: double.maxFinite,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      "BIOCHEMICAL MARKERS (OCR LABS):",
-                      style: TextStyle(
-                        color: Colors.greenAccent,
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const Divider(color: Colors.white10),
-
-                    if (organLabsShelf.isNotEmpty)
-                      ...organLabsShelf.entries.expand((entry) {
-                        final key = entry.key;
-                        final val = entry.value;
-
-                        if (val is Map && !val.containsKey('value')) {
-                          return [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8.0, bottom: 4.0),
-                              child: Text(
-                                "[ ${key.toUpperCase()} ]",
-                                style: const TextStyle(
-                                  fontFamily: 'Courier',
-                                  color: Colors.cyanAccent,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                            ...val.entries.map((subEntry) {
-                              final subVal = subEntry.value;
-                              String subDisplay = subVal is Map
-                                  ? "${subVal['value'] ?? 'N/A'} ${subVal['unit'] ?? ''}"
-                                  : subVal.toString();
-
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 2.0, horizontal: 8.0),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        "> ${subEntry.key.toUpperCase()}:",
-                                        style: const TextStyle(
-                                          fontFamily: 'Courier',
-                                          color: Colors.white70,
-                                          fontSize: 11,
-                                        ),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      subDisplay,
-                                      style: const TextStyle(
-                                        fontFamily: 'Courier',
-                                        color: Colors.greenAccent,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            })
-                          ];
-                        }
-
-                        String display = val is Map
-                            ? "${val['value'] ?? 'N/A'} ${val['unit'] ?? ''}"
-                            : val.toString();
-                        return [
-                          InkWell(
-                            onTap: () {
-                              final rawVal = val is Map ? "${val['value'] ?? ''}" : val.toString();
-                              final rawUnit = val is Map ? val['unit']?.toString() : null;
-                              final rawDate = val is Map ? val['sample_date']?.toString() : null;
-                              final rawObsId = val is Map ? val['observation_id']?.toString() : null;
-                              LabManualEditModal.show(
-                                context,
-                                markerKey: key,
-                                displayName: key.toUpperCase(),
-                                initialValue: rawVal,
-                                initialUnit: rawUnit,
-                                initialDate: rawDate,
-                                observationId: rawObsId,
-                              );
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 4.0),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      "> ${key.toUpperCase()}:",
-                                      style: const TextStyle(
-                                        fontFamily: 'Courier',
-                                        color: Colors.white70,
-                                        fontSize: 11,
-                                      ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    display,
-                                    style: const TextStyle(
-                                      fontFamily: 'Courier',
-                                      color: Colors.greenAccent,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  const Icon(Icons.edit_note, size: 14, color: Colors.blueAccent),
-                                ],
-                              ),
-                            ),
-                          )
-                        ];
-                      }),
-
-                    if (activeLedgerMarkers.isNotEmpty) ...[
-                      if (organLabsShelf.isNotEmpty) const SizedBox(height: 12),
-                      Container(
-                        key: const Key('shared_lab_ledger_section'),
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(8.0),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF161B22),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.25)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              "SHARED LABORATORY LEDGER (UNCLASSIFIED BY ORGAN)"
-                              "${ledgerState != null && ledgerState.ledgerVersion > 0 ? ' • v${ledgerState.ledgerVersion}' : ''}",
-                              style: const TextStyle(
-                                color: Colors.cyanAccent,
-                                fontSize: 9,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            const Text(
-                              "Server LabLedger does not assign organ-system mapping; showing shared laboratory shelf without guessing organ attribution.",
-                              style: TextStyle(color: Colors.white54, fontSize: 9),
-                            ),
-                            const Divider(color: Colors.white12, height: 12),
-                            ...activeLedgerMarkers.values.map(
-                              (obs) => _buildLedgerMarkerRow(context, obs),
-                            ),
-                            if (totalHistoryCount > activeLedgerMarkers.length)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 6.0),
-                                child: Text(
-                                  "Historical lab records preserved: $totalHistoryCount",
-                                  key: const Key('shared_lab_ledger_history_count'),
-                                  style: const TextStyle(
-                                    fontFamily: 'Courier',
-                                    color: Colors.white54,
-                                    fontSize: 9,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ] else if (fallbackSharedLabs.isNotEmpty) ...[
-                      if (organLabsShelf.isNotEmpty) const SizedBox(height: 12),
-                      Container(
-                        key: const Key('shared_lab_ledger_section'),
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(8.0),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF161B22),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.25)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              "SHARED LABORATORY SHELF (UNCLASSIFIED BY ORGAN):",
-                              style: TextStyle(
-                                color: Colors.cyanAccent,
-                                fontSize: 9,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const Divider(color: Colors.white12, height: 12),
-                            ...fallbackSharedLabs.entries.map((entry) {
-                              final key = entry.key;
-                              final val = entry.value;
-                              final String display = val is Map
-                                  ? "${val['value'] ?? 'N/A'} ${val['unit'] ?? ''}".trim()
-                                  : val.toString();
-                              final String label = (val is Map &&
-                                      val['display_name'] != null &&
-                                      val['display_name'].toString().trim().isNotEmpty)
-                                  ? val['display_name'].toString().trim()
-                                  : key.toUpperCase();
-                              return InkWell(
-                                key: Key('lab_ledger_marker_$key'),
-                                onTap: () {
-                                  LabManualEditModal.show(
-                                    context,
-                                    markerKey: key,
-                                    displayName: label,
-                                    initialValue: val is Map ? "${val['value'] ?? ''}" : val.toString(),
-                                    initialUnit: val is Map ? val['unit']?.toString() : null,
-                                    initialDate: val is Map ? val['sample_date']?.toString() : null,
-                                    observationId: val is Map ? val['observation_id']?.toString() : null,
-                                  );
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 4.0),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          "> $label:",
-                                          style: const TextStyle(
-                                            fontFamily: 'Courier',
-                                            color: Colors.white70,
-                                            fontSize: 11,
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        display,
-                                        style: const TextStyle(
-                                          fontFamily: 'Courier',
-                                          color: Colors.greenAccent,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      const Icon(Icons.edit_note, size: 14, color: Colors.blueAccent),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            }),
-                          ],
-                        ),
-                      ),
-                    ] else if (organLabsShelf.isEmpty) ...[
-                      const Text(
-                        "> Laboratory markers are missing",
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontFamily: 'Courier',
-                          color: Colors.white38,
-                        ),
-                      ),
-                      if (_isLoadingLabLedger)
-                        const Padding(
-                          padding: EdgeInsets.only(top: 4.0),
-                          child: Text(
-                            "> Synchronizing laboratory ledger...",
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontFamily: 'Courier',
-                              color: Colors.cyanAccent,
-                            ),
-                          ),
-                        )
-                      else if (_labLedgerErrorMessage != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4.0),
-                          child: Text(
-                            "> Lab sync notice: $_labLedgerErrorMessage",
-                            style: const TextStyle(
-                              fontSize: 10,
-                              fontFamily: 'Courier',
-                              color: Colors.amberAccent,
-                            ),
-                          ),
-                        ),
-                    ],
-
-                    const SizedBox(height: 20),
-
-                    const Text("SYSTEM FACTS (RAW DATA):", style: TextStyle(color: Colors.orangeAccent, fontSize: 10, fontWeight: FontWeight.bold)),
-                    const Divider(color: Colors.white10),
-                    Text(m1Facts.toString(), style: const TextStyle(fontSize: 11, fontFamily: 'Courier', color: Colors.white70)),
-
-                    const SizedBox(height: 20),
-
-                    const Text("VERIFIED CONSILIUM CONCLUSION:", style: TextStyle(color: Colors.cyanAccent, fontSize: 10, fontWeight: FontWeight.bold)),
-                    const Divider(color: Colors.white10),
-                    if (clientReport != null) ...[
-                      if (clientReport.content.title.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6.0),
-                          child: Text(
-                            clientReport.content.title,
-                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.cyanAccent),
-                          ),
-                        ),
-                      Text(
-                        clientReport.content.summary.isNotEmpty
-                            ? clientReport.content.summary
-                            : "Analysis completed. No specific findings.",
-                        style: const TextStyle(fontSize: 12, color: Colors.white),
-                      ),
-                      if (clientReport.content.highlights.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        ...clientReport.content.highlights.map(
-                          (h) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2.0),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text("• ", style: TextStyle(color: Colors.cyanAccent, fontSize: 12)),
-                                Expanded(
-                                  child: Text(h, style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (clientReport.content.reportDate != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8.0),
-                          child: Text(
-                            "Date: ${clientReport.content.reportDate}",
-                            style: const TextStyle(fontSize: 10, fontFamily: 'Courier', color: Colors.white38),
-                          ),
-                        ),
-                    ] else ...[
-                      Text(
-                        vault.isConsiliumCompleted
-                            ? (folder['system_general_shelf'] ?? "Analysis completed")
-                            : "Primary consilium analysis pending",
-                        style: const TextStyle(fontSize: 12, color: Colors.white60),
-                      ),
-                    ],
-
-                    if (weeklyReport != null) ...[
-                      const SizedBox(height: 20),
-                      Text(
-                        "WEEKLY SPRINT CONCLUSION (${weeklyReport.sprintId ?? 'WEEKLY'}):",
-                        style: const TextStyle(
-                            color: Colors.greenAccent,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold),
-                      ),
-                      const Divider(color: Colors.white10),
-                      if (weeklyReport.content.title.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6.0),
-                          child: Text(
-                            weeklyReport.content.title,
-                            style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.greenAccent),
-                          ),
-                        ),
-                      Text(
-                        weeklyReport.content.summary.isNotEmpty
-                            ? weeklyReport.content.summary
-                            : "Weekly sprint analysis completed. No specific findings.",
-                        style: const TextStyle(fontSize: 12, color: Colors.white),
-                      ),
-                      if (weeklyReport.content.highlights.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        ...weeklyReport.content.highlights.map(
-                          (h) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2.0),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text("• ",
-                                    style: TextStyle(
-                                        color: Colors.greenAccent, fontSize: 12)),
-                                Expanded(
-                                  child: Text(h,
-                                      style: const TextStyle(
-                                          color: Colors.white70, fontSize: 11)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (weeklyReport.content.reportDate != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8.0),
-                          child: Text(
-                            "Date: ${weeklyReport.content.reportDate}",
-                            style: const TextStyle(
-                                fontSize: 10,
-                                fontFamily: 'Courier',
-                                color: Colors.white38),
-                          ),
-                        ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text("CLOSE", style: TextStyle(color: Colors.blueAccent)),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-// 💬 CURATOR VAULT AND CHAT MODAL SCREEN
-class CuratorVaultSheet extends StatefulWidget {
-  final ClientReferralStatus? referralStatus;
-  final VoidCallback? onDocumentOpened;
-  final bool? debugShowResetButton;
-
-  const CuratorVaultSheet({
-    super.key,
-    this.referralStatus,
-    this.onDocumentOpened,
-    this.debugShowResetButton,
-  });
-
-  @override
-  State<CuratorVaultSheet> createState() => _CuratorVaultSheetState();
-}
-
-class _CuratorVaultSheetState extends State<CuratorVaultSheet> {
-  bool _isStartingNeo = false;
-
-  /// 🗑️ DIALOGS AND VAULT RESET LOGIC
-  Future<void> _showUpdateHealthInfoDialog(BuildContext context) async {
-    if (_isStartingNeo || !mounted) return;
     setState(() {
-      _isStartingNeo = true;
+      _isMeetAthenaInFlight = true;
+      _athenaHudErrorMessage = null;
     });
 
     try {
-      // 1. User confirmation dialog (guarded against rapid duplicate taps)
-      bool dialogResolved = false;
-      final bool? proceed = await showDialog<bool>(
-        context: context,
-        barrierDismissible: false,
-        builder: (BuildContext dialogContext) {
-          return AlertDialog(
-            backgroundColor: const Color(0xFF0D1117),
-            shape: RoundedRectangleBorder(
-              side: const BorderSide(color: Color(0xFF00FFFF), width: 1),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            title: const Text(
-              'Update Health Information',
-              style: TextStyle(color: Color(0xFF00FFFF), fontWeight: FontWeight.bold),
-            ),
-            content: const Text(
-              'You will complete a new health assessment. Your previous medical history and documents will be preserved.',
-              style: TextStyle(color: Colors.white),
-            ),
-            actions: [
-              TextButton(
-                key: const Key('update_health_info_cancel_btn'),
-                onPressed: () {
-                  if (dialogResolved) return;
-                  dialogResolved = true;
-                  Navigator.of(dialogContext).pop(false);
-                },
-                child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
-              ),
-              TextButton(
-                key: const Key('update_health_info_continue_btn'),
-                onPressed: () {
-                  if (dialogResolved) return;
-                  dialogResolved = true;
-                  Navigator.of(dialogContext).pop(true);
-                },
-                style: TextButton.styleFrom(foregroundColor: const Color(0xFF00FFFF)),
-                child: const Text('Continue', style: TextStyle(fontWeight: FontWeight.bold)),
-              ),
-            ],
-          );
-        },
-      );
+      HapticFeedback.mediumImpact();
+    } catch (_) {}
 
-      if (proceed != true || !mounted || !context.mounted) return;
+    final vault = Provider.of<VaultService>(context, listen: false);
+    AuthSessionManager? auth;
+    try {
+      auth = Provider.of<AuthSessionManager>(context, listen: false);
+    } catch (_) {
+      auth = null;
+    }
+    final String? expectedPatientId = auth?.confirmedAttributionPatientId;
+    final int capturedEpoch = vault.sessionEpoch;
 
-      // 2. Pre-Reset Synchronization Barrier
-      final vault = Provider.of<VaultService>(context, listen: false);
-      VitalsSyncQueue? syncQueue;
-      try {
-        syncQueue = Provider.of<VitalsSyncQueue>(context, listen: false);
-      } catch (_) {}
-      AuthSessionManager? authManager;
-      try {
-        authManager = Provider.of<AuthSessionManager>(context, listen: false);
-      } catch (_) {}
-      AegisApiClient apiClient;
-      try {
-        apiClient = Provider.of<AegisApiClient>(context, listen: false);
-      } catch (_) {
-        apiClient = AegisApiClient();
+    try {
+      if (vault.hasLocalUnreadAthenaMessage &&
+          !vault.hasUnreadRoutineQuestion &&
+          !vault.hasUnreadCuratorMessage) {
+        vault.setUnreadAthenaMessage(false);
       }
 
-      final String? patientId =
-          authManager?.confirmedAttributionPatientId ?? vault.activePatientId;
-      final int capturedVaultEpoch = vault.sessionEpoch;
-
-      bool isFenceIntact() {
-        if (!mounted || !context.mounted) return false;
-        if (vault.sessionEpoch != capturedVaultEpoch) return false;
-        if (patientId != null) {
-          if (authManager != null &&
-              authManager.confirmedAttributionPatientId != patientId) {
-            return false;
-          }
-          if (vault.activePatientId != patientId) {
-            return false;
-          }
-        }
-        return true;
-      }
-
-      // A. Flush pending telemetry items to ensure no unsynced measurements are lost
-      if (syncQueue != null &&
-          (syncQueue.pendingItems.isNotEmpty ||
-              syncQueue.quarantinedItems.isNotEmpty)) {
-        try {
-          final syncResult = await syncQueue.flush();
-          if (!isFenceIntact() || !context.mounted) return;
-          if (syncResult.status != SyncStatus.success &&
-              syncResult.status != SyncStatus.idle) {
-            await _showSyncErrorDialog(
-              context,
-              'Unable to synchronize pending health measurements: ${syncResult.message ?? "Server unreachable"}. Local data preserved. Please retry later.',
-            );
-            return;
-          }
-        } catch (e) {
-          if (!isFenceIntact() || !context.mounted) return;
-          await _showSyncErrorDialog(
-            context,
-            'Synchronization failed: $e. Your local measurements are preserved. Please retry later.',
-          );
-          return;
-        }
-      }
-
-      // B. Flush pending local vault disk writes
-      try {
-        await vault.flushPendingWrites(patientId: patientId);
-        if (!isFenceIntact() || !context.mounted) return;
-      } catch (e) {
-        if (!isFenceIntact() || !context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Local storage persistence failed: $e. Reassessment aborted.',
-        );
-        return;
-      }
-
-      // 3. Request server to create or recover Neo reassessment cycle
-      StartNeoReassessmentResponse neoResponse;
-      try {
-        neoResponse = await apiClient.startNeoReassessment();
-        if (!isFenceIntact() || !context.mounted) return;
-      } on AegisTimeoutException catch (_) {
-        if (!isFenceIntact() || !context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Request timed out while starting reassessment. Your data has been preserved. Please retry.',
-        );
-        return;
-      } on AegisNetworkException catch (e) {
-        if (!isFenceIntact() || !context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Network error while starting reassessment: ${e.message}. Your data has been preserved.',
-        );
-        return;
-      } on AegisApiException catch (e) {
-        if (!isFenceIntact() || !context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Server rejected reassessment: ${e.message}. Your data has been preserved.',
-        );
-        return;
-      } catch (e) {
-        if (!isFenceIntact() || !context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Error starting reassessment: $e. Your data has been preserved.',
-        );
-        return;
-      }
-
-      if (neoResponse.cycleId.trim().isEmpty) {
-        if (!context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Invalid server response while starting reassessment (missing cycle ID). Your data has been preserved.',
-        );
-        return;
-      }
-
-      if (patientId != null &&
-          neoResponse.patientId.trim().isNotEmpty &&
-          neoResponse.patientId.trim() != patientId) {
-        if (!context.mounted) return;
-        await _showSyncErrorDialog(
-          context,
-          'Patient session mismatch while starting reassessment. Your data has been preserved.',
-        );
-        return;
-      }
-
-      // 4. Update local Vault and SyncQueue state
-      final bool prepared = await vault.prepareForNeoReassessment(
-        newCycleId: neoResponse.cycleId,
-        previousCycleId: neoResponse.previousCycleId,
-        serverDraftVersion: neoResponse.draftVersion,
-        expectedPatientId: patientId,
-      );
-      if (!prepared || !isFenceIntact()) return;
-
-      // Best-effort draft recovery when server returned an already-edited Neo draft
-      if (neoResponse.draftVersion > 0 && vault.draftClientSequence == 0) {
-        try {
-          final serverDraft = await apiClient.getAnamnesisDraft();
-          if (!isFenceIntact()) return;
-          await vault.reconcileServerAnamnesisDraft(
-            serverDraft,
-            expectedPatientId: patientId,
-          );
-          if (!isFenceIntact()) return;
-        } catch (_) {}
-      }
-
-      if (syncQueue != null) {
-        try {
-          await syncQueue.resolveActiveCycle(force: true);
-        } catch (_) {}
-      }
-
-      if (!isFenceIntact() || !context.mounted) return;
-
-      // 5. Return control cleanly to the existing RootGateScreen route (never destroying
-      // RootGateScreen and never pushing a duplicate RootGateScreen).
-      final navigator = Navigator.of(context);
-      final ModalRoute<dynamic>? rootGateRoute =
-          RootGateScreen.findMountedRouteIn(navigator);
-      if (rootGateRoute != null) {
-        navigator.popUntil((route) => identical(route, rootGateRoute));
+      final Future<void> navigationFuture;
+      if (widget.debugMeetAthenaNavigatorOverride != null) {
+        navigationFuture = widget.debugMeetAthenaNavigatorOverride!(context);
       } else {
-        // Fallback for standalone widget tests mounting CuratorVaultSheet without RootGateScreen
-        final int savedPage =
-            (vault.getSystemContext('global')['anamnesis_last_page'] as num?)
-                    ?.toInt() ??
-                1;
-        navigator.pushReplacement(
-          MaterialPageRoute(
-            builder: (context) => AnamnesisScreen(
-              initialPage: savedPage.clamp(1, 16),
-              managedByRootGate: false,
-            ),
+        navigationFuture = Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (context) => const CuratorChatScreen(),
           ),
         );
       }
-    } finally {
+
+      // Navigation launch succeeded: durably persist per-patient briefing flag
+      // and settle the HUD beneath the pushed CuratorChatScreen.
+      await vault.markAthenaBriefingSeen(
+        expectedPatientId: expectedPatientId,
+        expectedSessionEpoch: capturedEpoch,
+      );
       if (mounted) {
         setState(() {
-          _isStartingNeo = false;
+          _introStage = _AtlasIntroStage.settled;
+          _isMeetAthenaInFlight = false;
+          _athenaHudErrorMessage = null;
+        });
+      }
+
+      // When user returns from CuratorChatScreen, refresh reports & lab ledger
+      // cleanly without re-showing AthenaWelcomeHud.
+      await navigationFuture;
+      if (mounted) {
+        _fetchPrimaryConsiliumReports(force: true);
+        _fetchLabLedgerState(force: true);
+        _refreshWellnessJournalFromServer();
+      }
+    } catch (_) {
+      // Safe failure recovery: do NOT mark hasSeenAthenaBriefing on launch error;
+      // keep HUD visible so user can retry without duplicate routes.
+      if (mounted) {
+        setState(() {
+          _isMeetAthenaInFlight = false;
+          _athenaHudErrorMessage =
+              'Unable to open Athena right now. Please tap MEET ATHENA to try again.';
         });
       }
     }
   }
 
-  Future<void> _showSyncErrorDialog(BuildContext context, String message) async {
-    await showDialog<void>(
-      context: context,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF0D1117),
-          shape: RoundedRectangleBorder(
-            side: const BorderSide(color: Colors.redAccent, width: 1),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          title: const Text(
-            'Synchronization Barrier',
-            style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold),
-          ),
-          content: Text(
-            message,
-            style: const TextStyle(color: Colors.white),
-          ),
-          actions: [
-            TextButton(
-              key: const Key('sync_error_dialog_ok_btn'),
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('OK', style: TextStyle(color: Colors.white70)),
-            ),
-          ],
-        );
-      },
+  Map<OrganSystemId, OrganSystemDashboardData> _resolveDashboardSystemData(
+    VaultService vault,
+  ) {
+    final baseData = resolveDashboardSystemDataFromReports(
+      cachedSystemReports: vault.cachedSystemReports,
+      activeCycleId: vault.consiliumCycleId,
     );
+
+    if (kDebugMode) {
+      final Map<OrganSystemId, SystemStatus>? debugOverride =
+          widget.debugSystemStatusesOverride ??
+              (_kUseDebugMockDashboardStatuses
+                  ? kDebugMockDashboardStatuses
+                  : null);
+      if (debugOverride != null) {
+        return <OrganSystemId, OrganSystemDashboardData>{
+          for (final entry in baseData.entries)
+            entry.key: OrganSystemDashboardData(
+              systemId: entry.key,
+              status: debugOverride[entry.key] ?? entry.value.status,
+              conclusion: entry.value.conclusion,
+              cycleId: entry.value.cycleId,
+              reportVersion: entry.value.reportVersion,
+              reportDate: entry.value.reportDate,
+            ),
+        };
+      }
+    }
+
+    return baseData;
   }
 
-  Future<void> _showResetVaultDialog(BuildContext context) async {
-    // 1. Confirmation window (Yes / No)
-    final bool? confirm = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF0D1117),
-          shape: RoundedRectangleBorder(
-            side: const BorderSide(color: Colors.redAccent, width: 1),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          title: const Text(
-            'Data Deletion',
-            style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold),
-          ),
-          content: const Text(
-            'Are you sure you want to completely reset all application data?',
-            style: TextStyle(color: Colors.white),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('No', style: TextStyle(color: Colors.white70)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-              child: const Text('Yes, delete', style: TextStyle(fontWeight: FontWeight.bold)),
-            ),
-          ],
-        );
-      },
-    );
+  void _handleCuratorChatTap(VaultService vault) {
+    // 1. Only clear purely local (non-server-tracked) unread state on tap.
+    // Server-tracked unread sources (routine questions and general curator
+    // messages) are marked seen ONLY after CuratorChatScreen actually loads
+    // and displays the messages with confirmed server identity.
+    if (vault.hasLocalUnreadAthenaMessage &&
+        !vault.hasUnreadRoutineQuestion &&
+        !vault.hasUnreadCuratorMessage) {
+      vault.setUnreadAthenaMessage(false);
+    }
 
-    if (confirm != true || !context.mounted) return;
-
-    // 2. First show "Data deleted" window
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF0D1117),
-          shape: RoundedRectangleBorder(
-            side: const BorderSide(color: Colors.blueAccent, width: 1),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          title: const Text(
-            'Data Deleted',
-            style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold),
-          ),
-          content: const Text(
-            'All data has been successfully reset. The application is returning to the beginning.',
-            style: TextStyle(color: Colors.white),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Got it', style: TextStyle(color: Colors.blueAccent)),
-            ),
-          ],
-        );
-      },
-    );
-
-    if (!context.mounted) return;
-
-    // 3. Take services BEFORE clearing
-    final vault = Provider.of<VaultService>(context, listen: false);
-    final vitals = Provider.of<VitalsMonitorService>(context, listen: false);
-
-    // 4. PERFORM RESET AND IMMEDIATELY CHANGE SCREEN
-    await vault.resetVault();
-    vitals.reset();
-
-    if (!context.mounted) return;
-
-    // 5. Clear the entire stack and forcefully set RootGateScreen again
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (context) => const RootGateScreen()),
-          (Route<dynamic> route) => false,
-    );
+    // 2. Navigate to the chat screen
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => const CuratorChatScreen(),
+      ),
+    ).then((_) {
+      if (mounted) {
+        _fetchPrimaryConsiliumReports(force: true);
+        _fetchLabLedgerState(force: true);
+        _refreshWellnessJournalFromServer();
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final vault = Provider.of<VaultService>(context);
+    final systemData = _resolveDashboardSystemData(vault);
+    final systemStatuses = <OrganSystemId, SystemStatus>{
+      for (final entry in systemData.entries) entry.key: entry.value.status,
+    };
 
-    // 1. Extract aggregated exported data and cascade
-    final notesExportData = vault.getSystemContext('notes_export');
-    final cascadeData = vault.getSystemContext('core_cascade');
+    final bool lockDashboardInput =
+        _introStage == _AtlasIntroStage.revealing ||
+            _introStage == _AtlasIntroStage.preAthenaPause ||
+            _introStage == _AtlasIntroStage.athenaHud ||
+            _isClinicalReportsHudOpen ||
+            _isUploadsLabsHudOpen ||
+            _isWellnessHudOpen ||
+            _isNeoConfirmationHudOpen ||
+            _isNeoFlightAirborne;
 
-    // 2. Strict filter: throw away null, empty strings, empty Maps and Lists
-    final Map<String, dynamic> duplicatedFacts = Map.fromEntries(
-      notesExportData.entries.where((entry) {
-        final val = entry.value;
-        if (val == null) return false;
-        if (val is String && val.trim().isEmpty) return false;
-        if (val is Map && val.isEmpty) return false;
-        if (val is List && val.isEmpty) return false;
-        return true;
-      }),
+    final String? effectiveSummaryCycleId =
+        _resolveEffectiveSummaryCycleId(vault);
+    final ClientModelReportResponse? summaryBaselineReport =
+        _isSwitchingSummaryCycle
+            ? null
+            : vault.getOverallReportForCycle(effectiveSummaryCycleId);
+    final bool summaryBaselineIsNeo =
+        !_isSwitchingSummaryCycle &&
+            vault.isCycleBaselineNeo(effectiveSummaryCycleId);
+    final List<ClinicalWeeklyReportEntry> summaryWeeklyEntries =
+        _isSwitchingSummaryCycle
+            ? const <ClinicalWeeklyReportEntry>[]
+            : vault
+                .getWeeklyOverallReportsForCycle(effectiveSummaryCycleId)
+                .map(
+                  (ClientModelReportResponse rep) => ClinicalWeeklyReportEntry(
+                    report: rep,
+                    sprintNumber: VaultService.resolveWeeklySprintNumber(rep),
+                    sprintId: (rep.sprintId ?? '').trim().isNotEmpty
+                        ? rep.sprintId!.trim()
+                        : 'w${VaultService.resolveWeeklySprintNumber(rep)}',
+                    displayDate: rep.content.reportDate,
+                  ),
+                )
+                .toList(growable: false);
+    final String? activePatientId =
+        _authSessionManager?.confirmedAttributionPatientId;
+    final List<ClientReferralDocumentItem> scopedDocuments =
+        (activePatientId != null &&
+                _clinicalDocumentsPatientId == activePatientId)
+            ? _clinicalDocuments
+            : const <ClientReferralDocumentItem>[];
+    final NeoOfferResolution neoOffer = _neoUiStateStore.resolveOffer(
+      activePatientId: activePatientId,
+      cascadeStatus: _latestCascadeStatus,
+      scopedDocuments: scopedDocuments,
+      completedNeoSourceCycleId: _completedNeoSourceCycleId,
+    );
+    final WellnessJournalResponse? scopedWellnessJournal =
+        (activePatientId != null &&
+                _wellnessJournalPatientId == activePatientId)
+            ? _wellnessJournal
+            : null;
+    final WellnessSyncStatusResponse? scopedWellnessSyncStatus =
+        (activePatientId != null &&
+                _wellnessJournalPatientId == activePatientId)
+            ? _wellnessSyncStatus
+            : null;
+    final int wellnessUnreadCount = _wellnessReadStore.countUnreadDays(
+      patientId: activePatientId,
+      journal: scopedWellnessJournal,
     );
 
-    // Honest flag for real data presence
-    final bool hasRealFacts = duplicatedFacts.isNotEmpty;
-
-    final String ecgVision = vault.ecgSummary ?? "ECG data is missing";
-    final String weeklyPlan = cascadeData['pro_general_shelf'] ?? "Question plan is being formed by Pro-model...";
-
-    return Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.of(context).viewInsets.bottom + 16,
-        left: 20,
-        right: 20,
-        top: 20,
-      ),
-      child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.80,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // VAULT HEADER (WITH RESET BUTTON ON THE RIGHT)
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.shield_outlined, color: Colors.blueAccent, size: 22),
-                    SizedBox(width: 8),
-                    Text("CURATOR VAULT :: AEGIS", style: TextStyle(color: Colors.blueAccent, fontSize: 15, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
-                  ],
-                ),
-                // 🗑️ DELETE / RESET BUTTON (Restricted to debug/testing mode only; never shown in release builds)
-                if (widget.debugShowResetButton ?? kDebugMode)
-                  IconButton(
-                    key: const Key('debug_reset_vault_btn'),
-                    icon: const Icon(Icons.delete_forever_rounded, color: Colors.redAccent, size: 22),
-                    tooltip: "Reset all data (Debug/Test only)",
-                    onPressed: () => _showResetVaultDialog(context),
-                  ),
-              ],
-            ),
-            const Divider(color: Colors.white24, height: 20),
-
-            // DUPLICATED FACTS AND PLAN BLOCK
-            Expanded(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // 🩺 SECTION: DOCUMENTS FOR YOUR DOCTOR
-                    DoctorDocumentsSection(
-                      referralStatus: widget.referralStatus,
-                      onDocumentOpened: widget.onDocumentOpened,
-                    ),
-                    const SizedBox(height: 16),
-                    const Divider(color: Colors.white24, height: 20),
-
-                    const Text("📋 M1 DUPLICATED FACTS AND VISION (WITHOUT HYPOTHESES):", style: TextStyle(color: Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF161B22),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: hasRealFacts ? Colors.white10 : Colors.redAccent.withOpacity(0.3),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            hasRealFacts
-                                ? "• M1 FACTS: ${duplicatedFacts.toString()}"
-                                : "• M1 FACTS: Data is missing. Please complete the initial anamnesis.",
-                            style: TextStyle(
-                              color: hasRealFacts ? Colors.white70 : Colors.redAccent,
-                              fontSize: 11,
-                              fontFamily: 'Courier',
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            "• VISION CONCLUSION (ECG): $ecgVision",
-                            style: const TextStyle(color: Colors.greenAccent, fontSize: 11, fontFamily: 'Courier'),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 16),
-                    const Text("🎯 WEEKLY OBSERVATION PLAN (FROM PRO):", style: TextStyle(color: Colors.purpleAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF161B22),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.purpleAccent.withOpacity(0.3)),
-                      ),
-                      child: Text(weeklyPlan, style: const TextStyle(color: Colors.white, fontSize: 12)),
-                    ),
-
-                    const SizedBox(height: 16),
-
-                    // 🛡️ STAGE 8B: UPDATE HEALTH INFORMATION (NEO)
-                    // Full Neo reassessment flow with Pre-Reset Synchronization Barrier.
-                    // Strictly isolated from destructive resetVault().
-                    InkWell(
-                      key: const Key('update_health_info_placeholder'),
-                      onTap: _isStartingNeo ? null : () => _showUpdateHealthInfoDialog(context),
-                      borderRadius: BorderRadius.circular(8),
-                      child: Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF161B22),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: const Color(0xFF00FFFF).withOpacity(0.3)),
-                        ),
-                        child: const Row(
-                          children: [
-                            Icon(Icons.sync_outlined, color: Color(0xFF00FFFF), size: 16),
-                            SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Update Health Information',
-                                    style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
-                                  ),
-                                  SizedBox(height: 2),
-                                  Text(
-                                    'Future incremental update (Stage 8B). Available after in-person doctor visit.',
-                                    style: TextStyle(color: Colors.white70, fontSize: 10),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+    return Scaffold(
+      backgroundColor: HealthDashboardPalette.bgPrimary,
+      body: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          AnimatedBuilder(
+            animation: _revealController,
+            builder: (BuildContext context, _) {
+              final double? revealMs =
+                  _introStage == _AtlasIntroStage.revealing
+                      ? _revealController.value * _kDashboardRevealTotalMs
+                      : null;
+              return HealthDashboardView(
+                systemStatuses: systemStatuses,
+                systemData: systemData,
+                hasUnreadAthenaMessage: vault.hasUnreadAthenaMessage,
+                wellnessUnreadCount: wellnessUnreadCount,
+                onSmartWatchTap: _openWellnessJournalHud,
+                onTimeTap:
+                    _isDebugToolsEnabled ? () => _openTimeControls(context) : null,
+                onUploadsTap: _openUploadsLabsHud,
+                onCuratorChatTap: () => _handleCuratorChatTap(vault),
+                onSummaryTap: _openClinicalReportsHud,
+                showNeoFloatingCapsule: neoOffer.showDashboardCapsule,
+                hideNeoFloatingCapsuleForFlight: _isNeoFlightAirborne,
+                neoFloatingCapsuleKey: _neoFloatingCapsuleKey,
+                onNeoFloatingCapsuleTap: neoOffer.eventKey != null
+                    ? () => _openNeoConfirmationHud(
+                          showMoveToSummary: true,
+                          eventKey: neoOffer.eventKey!,
+                        )
+                    : null,
+                showSummaryNeoDockedDot: neoOffer.showSummaryDockedDot,
+                summaryIconAnchorKey: _summaryIconAnchorKey,
+                summaryLandingPulse: _summaryLandingPulseController,
+                revealElapsedMs: revealMs,
+                lockInteractions: lockDashboardInput,
+              );
+            },
+          ),
+          if (_introStage == _AtlasIntroStage.athenaHud)
+            Positioned.fill(
+              child: AthenaWelcomeHud(
+                key: const Key('atlas_athena_welcome_hud'),
+                onMeetAthena: _handleMeetAthenaPressed,
+                isSubmitting: _isMeetAthenaInFlight,
+                errorMessage: _athenaHudErrorMessage,
               ),
             ),
+          if (_isClinicalReportsHudOpen)
+            Positioned.fill(
+              child: ClinicalReportsHud(
+                key: const Key('atlas_clinical_reports_hud'),
+                baselineReport: summaryBaselineReport,
+                isBaselineNeo: summaryBaselineIsNeo,
+                isLoadingReports:
+                    _isSwitchingSummaryCycle ||
+                        (_isLoadingConsilium && summaryBaselineReport == null),
+                weeklyReports: summaryWeeklyEntries,
+                documents: scopedDocuments,
+                isLoadingDocuments: _isLoadingClinicalDocuments,
+                documentsErrorMessage: _clinicalDocumentsError,
+                reportsErrorMessage: _consiliumErrorMessage,
+                viewedDocumentIds: vault.viewedReferralDocumentIds,
+                showNeoNextStep: neoOffer.showSummaryNextStep,
+                suppressHardwareBack: _isNeoConfirmationHudOpen,
+                onStartNewCycleTap: neoOffer.eventKey != null
+                    ? () => _openNeoConfirmationHud(
+                          showMoveToSummary: false,
+                          eventKey: neoOffer.eventKey!,
+                        )
+                    : null,
+                onCloseComplete: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _isClinicalReportsHudOpen = false;
+                  });
+                },
+                onOpenDocument: _openClinicalDocumentViewer,
+                onDownloadDocumentPdf: _downloadClinicalDocumentPdf,
+                onRetryDocuments: _fetchClinicalDocuments,
+              ),
+            ),
+          if (_isUploadsLabsHudOpen)
+            Positioned.fill(
+              child: UploadsLabsHud(
+                key: const Key('atlas_uploads_labs_hud'),
+                ledgerState: vault.cachedLabLedgerState,
+                schedulingStatus: (activePatientId != null &&
+                        _labSchedulingStatusPatientId == activePatientId)
+                    ? _labSchedulingStatus
+                    : null,
+                isLoadingLedger: _isLoadingLabLedger,
+                isUploadingFiles: _isUploadingLabFiles,
+                uploadingFilesCount: _uploadingLabFilesCount,
+                syncErrorMessage: _labUploadSyncError ?? _labLedgerErrorMessage,
+                onCloseComplete: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _isUploadsLabsHudOpen = false;
+                  });
+                },
+                onUploadRequested: _handleLabUploadRequested,
+                onSubmitMutation: _handleLabManualMutation,
+                onRefreshRequested: _refreshUploadsLabsFromServer,
+              ),
+            ),
+          if (_isWellnessHudOpen)
+            Positioned.fill(
+              child: SmartWatchWellnessHud(
+                key: const Key('atlas_smart_watch_wellness_hud'),
+                patientId: activePatientId,
+                journal: scopedWellnessJournal,
+                syncStatus: scopedWellnessSyncStatus,
+                isLoadingJournal: _isLoadingWellnessJournal,
+                journalErrorMessage: _wellnessJournalError,
+                readStateStore: _wellnessReadStore,
+                onCloseComplete: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _isWellnessHudOpen = false;
+                  });
+                },
+                onRefreshJournal: _refreshWellnessJournalFromServer,
+                onFetchDailyReport: _handleFetchWellnessDailyReport,
+                onMarkReportRead: _handleMarkWellnessReportRead,
+              ),
+            ),
+          if (_isNeoConfirmationHudOpen)
+            Positioned.fill(
+              child: NeoCycleConfirmationHud(
+                key: const Key('atlas_neo_confirmation_hud'),
+                showMoveToSummary: _neoConfirmationShowMoveToSummary,
+                onStartNewCycle: _handleStartNewClinicalCycle,
+                onCloseComplete: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _isNeoConfirmationHudOpen = false;
+                    _neoConfirmationShowMoveToSummary = false;
+                  });
+                },
+                onMoveToSummaryCollapsed: _handleNeoMoveToSummaryCollapsed,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Opens the single reusable `Start New Cycle?` confirmation HUD from either
+  /// the Dashboard floating capsule (`showMoveToSummary: true`) or the Summary
+  /// `NEXT STEP` card (`showMoveToSummary: false`).
+  void _openNeoConfirmationHud({
+    required bool showMoveToSummary,
+    required NeoOfferEventKey eventKey,
+  }) {
+    if (!mounted || _isNeoConfirmationHudOpen || _isNeoFlightAirborne) return;
+    setState(() {
+      _isNeoConfirmationHudOpen = true;
+      _neoConfirmationShowMoveToSummary = showMoveToSummary;
+      _pendingNeoOfferEventKey = eventKey;
+    });
+  }
+
+  /// Phase 2 & 3 of `Move to Summary` (§6): called strictly after the 180ms modal
+  /// collapse completes. Captures live screen coordinates via GlobalKeys, launches
+  /// the quadratic Bézier overlay flight into the Summary icon, or degrades quietly
+  /// if animations are disabled / render boxes are unavailable.
+  void _handleNeoMoveToSummaryCollapsed() {
+    if (!mounted) return;
+    final NeoOfferEventKey? eventKey = _pendingNeoOfferEventKey;
+    setState(() {
+      _isNeoConfirmationHudOpen = false;
+      _neoConfirmationShowMoveToSummary = false;
+    });
+    if (eventKey == null) return;
+    _launchMoveToSummaryFlight(eventKey);
+  }
+
+  Rect? _resolveScreenRect(GlobalKey key) {
+    final BuildContext? ctx = key.currentContext;
+    if (ctx == null) return null;
+    final RenderObject? ro = ctx.findRenderObject();
+    if (ro is! RenderBox || !ro.hasSize || !ro.attached) return null;
+    final Offset topLeft = ro.localToGlobal(Offset.zero);
+    if (!topLeft.dx.isFinite || !topLeft.dy.isFinite || ro.size.isEmpty) {
+      return null;
+    }
+    return topLeft & ro.size;
+  }
+
+  void _launchMoveToSummaryFlight(NeoOfferEventKey eventKey) {
+    if (!mounted || _isNeoFlightAirborne) return;
+    final int flightEpoch = ++_neoFlightEpoch;
+    final String? capturedPatientId = _trackedPatientId;
+    final bool reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+
+    final OverlayState? overlay = Overlay.maybeOf(context, rootOverlay: true);
+    final Rect? sourceRect = _resolveScreenRect(_neoFloatingCapsuleKey);
+    final Rect? targetRect = _resolveScreenRect(_summaryIconAnchorKey);
+
+    if (reduceMotion ||
+        overlay == null ||
+        sourceRect == null ||
+        targetRect == null) {
+      unawaited(
+        _completeNeoDocking(
+          eventKey: eventKey,
+          flightEpoch: flightEpoch,
+          capturedPatientId: capturedPatientId,
+          withPulse: !reduceMotion,
+        ),
+      );
+      return;
+    }
+
+    final OverlayEntry entry = OverlayEntry(
+      builder: (BuildContext overlayContext) {
+        return NeoMoveToSummaryFlightWidget(
+          sourceRect: sourceRect,
+          targetCenter: targetRect.center,
+          onFlightComplete: () {
+            unawaited(
+              _completeNeoDocking(
+                eventKey: eventKey,
+                flightEpoch: flightEpoch,
+                capturedPatientId: capturedPatientId,
+                withPulse: true,
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    // Insert overlay clone FIRST, then hide original Dashboard capsule (zero flicker)
+    _neoFlightOverlayEntry = entry;
+    overlay.insert(entry);
+    if (mounted) {
+      setState(() {
+        _isNeoFlightAirborne = true;
+      });
+    }
+  }
+
+  Future<void> _completeNeoDocking({
+    required NeoOfferEventKey eventKey,
+    required int flightEpoch,
+    required String? capturedPatientId,
+    required bool withPulse,
+  }) async {
+    try {
+      _neoFlightOverlayEntry?.remove();
+    } catch (_) {}
+    _neoFlightOverlayEntry = null;
+
+    if (!mounted ||
+        _neoFlightEpoch != flightEpoch ||
+        _trackedPatientId != capturedPatientId) {
+      if (mounted) {
+        setState(() {
+          _isNeoFlightAirborne = false;
+        });
+      }
+      return;
+    }
+
+    if (withPulse) {
+      try {
+        HapticFeedback.lightImpact();
+      } catch (_) {}
+      _summaryLandingPulseController.forward(from: 0.0);
+    }
+
+    await _neoUiStateStore.markDocked(eventKey);
+    if (!mounted || _neoFlightEpoch != flightEpoch) return;
+    setState(() {
+      _isNeoFlightAirborne = false;
+    });
+  }
+
+  /// Executes the protected server-backed NEO reassessment flow via the shared
+  /// [NeoCycleStartCoordinator] (Pre-Reset VitalsSyncQueue & Vault flush barriers,
+  /// `startNeoReassessment()`, draft recovery, SyncQueue cycle resolution, and
+  /// clean return to existing `RootGateScreen`).
+  Future<String?> _handleStartNewClinicalCycle() async {
+    // Invalidate any in-flight previous-cycle status/reports/documents fetches so they
+    // cannot complete mid-transition and overwrite the new NEO cycle in VaultService.
+    ++_consiliumFetchEpoch;
+    ++_clinicalDocumentsFetchEpoch;
+    final result = await _neoStartCoordinator.startNewCycle(
+      context: context,
+      onNavigateToRootGate: _navigateAfterNeoStart,
+    );
+    if (!mounted) return null;
+    if (result.success) {
+      final String? sourceCycle =
+          result.previousCycleId ?? _latestCascadeStatus?.activeCycleId;
+      setState(() {
+        _isNeoConfirmationHudOpen = false;
+        _neoConfirmationShowMoveToSummary = false;
+        _isClinicalReportsHudOpen = false;
+        _completedNeoSourceCycleId = sourceCycle;
+      });
+      return null;
+    }
+    if (result.abortedByFence) {
+      setState(() {
+        _isNeoConfirmationHudOpen = false;
+        _neoConfirmationShowMoveToSummary = false;
+      });
+      return null;
+    }
+    return result.errorMessage ??
+        'Unable to start a new clinical cycle right now. Your data has been preserved.';
+  }
+
+  void _navigateAfterNeoStart(BuildContext ctx, VaultService vault) {
+    final navigator = Navigator.of(ctx);
+    final ModalRoute<dynamic>? rootGateRoute =
+        RootGateScreen.findMountedRouteIn(navigator);
+    if (rootGateRoute != null) {
+      navigator.popUntil((route) => identical(route, rootGateRoute));
+    } else {
+      final int savedPage =
+          (vault.getSystemContext('global')['anamnesis_last_page'] as num?)
+                  ?.toInt() ??
+              1;
+      navigator.pushReplacement(
+        MaterialPageRoute(
+          builder: (context) => AnamnesisScreen(
+            initialPage: savedPage.clamp(1, 16),
+            managedByRootGate: false,
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Opens the Smart Watch / Wellness Journal HUD (read-only 3-level Obsidian Glass
+  /// overlay) without zooming the anatomical camera and synchronizes the active cycle's
+  /// server-authoritative Wellness Journal + sync status.
+  void _openWellnessJournalHud() {
+    if (!mounted || _isWellnessHudOpen) return;
+    setState(() {
+      _isWellnessHudOpen = true;
+      _wellnessJournalError = null;
+    });
+    _refreshWellnessJournalFromServer();
+  }
+
+  /// Synchronizes the server-authoritative Wellness Journal & sync status for the
+  /// authenticated patient's active cycle. Strictly read-only and fenced by patientId,
+  /// sessionEpoch, and fetchEpoch.
+  Future<void> _refreshWellnessJournalFromServer() async {
+    if (!mounted) return;
+    final authManager = context.read<AuthSessionManager>();
+    if (!authManager.isAuthenticated) {
+      if (mounted) {
+        setState(() {
+          _isLoadingWellnessJournal = false;
+          _wellnessJournalError = null;
+        });
+      }
+      return;
+    }
+
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (patientId == null) {
+      if (mounted) {
+        setState(() {
+          _isLoadingWellnessJournal = false;
+          _wellnessJournalError = null;
+        });
+      }
+      return;
+    }
+
+    final apiClient = context.read<AegisApiClient>();
+    final vaultService = context.read<VaultService>();
+    final int fetchEpoch = ++_wellnessFetchEpoch;
+    final int initialVaultEpoch = vaultService.sessionEpoch;
+
+    setState(() {
+      _isLoadingWellnessJournal = true;
+      _wellnessJournalError = null;
+    });
+
+    try {
+      final Future<WellnessJournalResponse> journalFuture =
+          apiClient.getWellnessJournal();
+      final Future<WellnessSyncStatusResponse?> syncFuture = apiClient
+          .getWellnessSyncStatus()
+          .then<WellnessSyncStatusResponse?>((v) => v)
+          .catchError((_) => null);
+
+      final WellnessJournalResponse journal = await journalFuture;
+      final WellnessSyncStatusResponse? syncStatus = await syncFuture;
+
+      if (!mounted ||
+          _wellnessFetchEpoch != fetchEpoch ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != initialVaultEpoch) {
+        return;
+      }
+
+      final bool samePatient = _wellnessJournalPatientId == patientId;
+      setState(() {
+        _wellnessJournal = journal;
+        _wellnessJournalPatientId = patientId;
+        _wellnessSyncStatus =
+            syncStatus ?? (samePatient ? _wellnessSyncStatus : null);
+        _isLoadingWellnessJournal = false;
+        _wellnessJournalError = null;
+      });
+    } on AegisNetworkException catch (e) {
+      if (mounted &&
+          _wellnessFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingWellnessJournal = false;
+          _wellnessJournalError = 'Network error loading Wellness Journal: ${e.message}';
+        });
+      }
+    } on AegisTimeoutException {
+      if (mounted &&
+          _wellnessFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingWellnessJournal = false;
+          _wellnessJournalError = 'Wellness Journal sync timed out. Please try again.';
+        });
+      }
+    } on AegisApiException catch (e) {
+      if (mounted &&
+          _wellnessFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        if (e.statusCode == 404) {
+          setState(() {
+            _wellnessJournal = null;
+            _wellnessJournalPatientId = patientId;
+            _wellnessSyncStatus = null;
+            _isLoadingWellnessJournal = false;
+            _wellnessJournalError = null;
+          });
+        } else {
+          setState(() {
+            _isLoadingWellnessJournal = false;
+            _wellnessJournalError = e.message;
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted &&
+          _wellnessFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingWellnessJournal = false;
+          _wellnessJournalError = 'Unable to sync Wellness Journal right now.';
+        });
+      }
+    }
+  }
+
+  /// Fetches a specific day's CLIENT_FACING User Wellness Report from Backend.
+  Future<WellnessDailyReportDetailResponse> _handleFetchWellnessDailyReport(
+    int calendarWeek,
+    int calendarDay,
+  ) async {
+    final authManager = context.read<AuthSessionManager>();
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (!authManager.isAuthenticated || patientId == null) {
+      throw Exception('Authentication required to read Wellness reports.');
+    }
+    final apiClient = context.read<AegisApiClient>();
+    return apiClient.getWellnessDailyReport(
+      calendarWeek: calendarWeek,
+      calendarDay: calendarDay,
+    );
+  }
+
+  /// Persists local v1 read status for a CLIENT_FACING report strictly after
+  /// successful fetch & Level 3 render.
+  Future<void> _handleMarkWellnessReportRead({
+    required String cycleId,
+    required int calendarWeek,
+    required int calendarDay,
+    required String reportId,
+    String? updatedAtUtc,
+  }) async {
+    final String? patientId =
+        _authSessionManager?.confirmedAttributionPatientId;
+    if (patientId == null || patientId.trim().isEmpty) return;
+    await _wellnessReadStore.markReportRead(
+      patientId: patientId,
+      cycleId: cycleId,
+      calendarWeek: calendarWeek,
+      calendarDay: calendarDay,
+      reportId: reportId,
+      updatedAtUtc: updatedAtUtc,
+    );
+  }
+
+  /// Opens the Uploads & Labs HUD without zooming the anatomical camera and
+  /// synchronizes the server-authoritative LabLedger + scheduling status.
+  void _openUploadsLabsHud() {
+    if (!mounted || _isUploadsLabsHudOpen) return;
+    setState(() {
+      _isUploadsLabsHudOpen = true;
+      _labUploadSyncError = null;
+    });
+    _refreshUploadsLabsFromServer();
+  }
+
+  Future<void> _refreshUploadsLabsFromServer() async {
+    await Future.wait<void>(<Future<void>>[
+      _fetchLabLedgerState(force: true),
+      _fetchLabSchedulingStatus(),
+    ]);
+  }
+
+  Future<void> _fetchLabSchedulingStatus() async {
+    if (!mounted) return;
+    final authManager = context.read<AuthSessionManager>();
+    if (!authManager.isAuthenticated) return;
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (patientId == null) return;
+
+    final apiClient = context.read<AegisApiClient>();
+    final vaultService = context.read<VaultService>();
+    final int fetchEpoch = ++_labSchedulingFetchEpoch;
+    final int initialVaultEpoch = vaultService.sessionEpoch;
+
+    try {
+      final status = await apiClient.getLabSchedulingStatus();
+      if (!mounted ||
+          _labSchedulingFetchEpoch != fetchEpoch ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != initialVaultEpoch) {
+        return;
+      }
+      setState(() {
+        _labSchedulingStatus = status;
+        _labSchedulingStatusPatientId = patientId;
+      });
+    } catch (_) {
+      // Non-fatal: scheduling status enhances sync indicator without blocking ledger browsing.
+    }
+  }
+
+  Future<void> _handleLabManualMutation(
+    List<Map<String, dynamic>> mutations,
+  ) async {
+    final authManager = context.read<AuthSessionManager>();
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (!authManager.isAuthenticated || patientId == null) {
+      throw Exception('Authentication required to update laboratory markers.');
+    }
+
+    final apiClient = context.read<AegisApiClient>();
+    await apiClient.submitManualLabEdit(mutations: mutations);
+    if (!mounted) return;
+    await _refreshUploadsLabsFromServer();
+  }
+
+  static String _inferLabUploadMimeType(String filename) {
+    final lower = filename.toLowerCase();
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
+      return 'image/heic';
+    }
+    return 'image/jpeg';
+  }
+
+  Future<void> _handleLabUploadRequested() async {
+    if (!mounted || _isUploadingLabFiles) return;
+
+    final String? sourceChoice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: UploadsLabsHudPalette.cardSurface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18.0)),
+        side: BorderSide(color: UploadsLabsHudPalette.borderSubtle),
+      ),
+      builder: (BuildContext sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18.0, 14.0, 18.0, 18.0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const Text(
+                  'UPLOAD LAB RESULTS',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.0,
+                    letterSpacing: 1.4,
+                    color: UploadsLabsHudPalette.cyanTag,
+                  ),
+                ),
+                const SizedBox(height: 12.0),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.photo_library_outlined,
+                    color: UploadsLabsHudPalette.cyanAccent,
+                  ),
+                  title: const Text(
+                    'Photo Library',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textPrimary,
+                      fontSize: 15.0,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Select one or more lab report photos',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textMuted,
+                      fontSize: 12.0,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('gallery'),
+                ),
+                const Divider(
+                  height: 1.0,
+                  color: UploadsLabsHudPalette.borderSubtle,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.camera_alt_outlined,
+                    color: UploadsLabsHudPalette.cyanAccent,
+                  ),
+                  title: const Text(
+                    'Take Photo',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textPrimary,
+                      fontSize: 15.0,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Capture a printed lab sheet',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textMuted,
+                      fontSize: 12.0,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('camera'),
+                ),
+                const Divider(
+                  height: 1.0,
+                  color: UploadsLabsHudPalette.borderSubtle,
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.description_outlined,
+                    color: UploadsLabsHudPalette.cyanAccent,
+                  ),
+                  title: const Text(
+                    'Files (PDF or Images)',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textPrimary,
+                      fontSize: 15.0,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Choose PDF reports or image files',
+                    style: TextStyle(
+                      color: UploadsLabsHudPalette.textMuted,
+                      fontSize: 12.0,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('files'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (!mounted || sourceChoice == null) return;
+
+    final List<LabUploadFileItem> selectedFiles = <LabUploadFileItem>[];
+    try {
+      if (sourceChoice == 'gallery') {
+        final picker = ImagePicker();
+        final images = await picker.pickMultiImage();
+        for (final img in images) {
+          final bytes = await img.readAsBytes();
+          if (bytes.isNotEmpty) {
+            selectedFiles.add(
+              LabUploadFileItem(
+                filename: img.name,
+                bytes: bytes,
+                mimeType: _inferLabUploadMimeType(img.name),
+              ),
+            );
+          }
+        }
+      } else if (sourceChoice == 'camera') {
+        final picker = ImagePicker();
+        final img = await picker.pickImage(source: ImageSource.camera);
+        if (img != null) {
+          final bytes = await img.readAsBytes();
+          if (bytes.isNotEmpty) {
+            selectedFiles.add(
+              LabUploadFileItem(
+                filename: img.name,
+                bytes: bytes,
+                mimeType: _inferLabUploadMimeType(img.name),
+              ),
+            );
+          }
+        }
+      } else if (sourceChoice == 'files') {
+        final result = await FilePicker.platform.pickFiles(
+          allowMultiple: true,
+          withData: true,
+          type: FileType.custom,
+          allowedExtensions: const <String>[
+            'pdf',
+            'jpg',
+            'jpeg',
+            'png',
+            'webp',
+            'heic',
           ],
+        );
+        if (result != null) {
+          for (final f in result.files) {
+            Uint8List? bytes = f.bytes;
+            if ((bytes == null || bytes.isEmpty) &&
+                f.path != null &&
+                f.path!.isNotEmpty) {
+              bytes = await File(f.path!).readAsBytes();
+            }
+            if (bytes != null && bytes.isNotEmpty) {
+              selectedFiles.add(
+                LabUploadFileItem(
+                  filename: f.name,
+                  bytes: bytes,
+                  mimeType: _inferLabUploadMimeType(f.name),
+                ),
+              );
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _labUploadSyncError = 'Could not read selected file.';
+      });
+      return;
+    }
+
+    if (!mounted || selectedFiles.isEmpty) return;
+
+    // Non-blocking upload: starts server OCR intake while allowing user to browse/edit/close HUD.
+    unawaited(_uploadLabFilesNonBlocking(selectedFiles));
+  }
+
+  Future<void> _uploadLabFilesNonBlocking(
+    List<LabUploadFileItem> files,
+  ) async {
+    if (!mounted) return;
+    final authManager = context.read<AuthSessionManager>();
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (!authManager.isAuthenticated || patientId == null) return;
+
+    final apiClient = context.read<AegisApiClient>();
+    final vaultService = context.read<VaultService>();
+    final int capturedEpoch = vaultService.sessionEpoch;
+
+    setState(() {
+      _isUploadingLabFiles = true;
+      _uploadingLabFilesCount = files.length;
+      _labUploadSyncError = null;
+    });
+
+    try {
+      final intakeResp = await apiClient.uploadLabDocuments(files: files);
+      if (!mounted ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != capturedEpoch) {
+        return;
+      }
+      // Refresh authoritative server ledger immediately after OCR intake finishes
+      try {
+        await _refreshUploadsLabsFromServer();
+      } catch (_) {
+        // Safe fallback if GET fails transiently right after POST
+        vaultService.updateLabLedgerFromIntakeResponse(intakeResp);
+      }
+      if (!mounted) return;
+      setState(() {
+        _isUploadingLabFiles = false;
+        _uploadingLabFilesCount = 0;
+        _labUploadSyncError = null;
+      });
+    } on AegisApiException catch (e) {
+      if (!mounted ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != capturedEpoch) {
+        return;
+      }
+      setState(() {
+        _isUploadingLabFiles = false;
+        _uploadingLabFilesCount = 0;
+        _labUploadSyncError = e.message;
+      });
+      await _refreshUploadsLabsFromServer();
+    } catch (_) {
+      if (!mounted ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != capturedEpoch) {
+        return;
+      }
+      setState(() {
+        _isUploadingLabFiles = false;
+        _uploadingLabFilesCount = 0;
+        _labUploadSyncError = 'Upload interrupted. Checking server status...';
+      });
+      await _refreshUploadsLabsFromServer();
+    }
+  }
+
+  /// Resolves the authoritative published medical cycle for the read-only Summary HUD.
+  /// - While a NEO cycle is still `pending_reassessment` or `prepared` (NOT yet activated),
+  ///   resolves strictly to the previous active cycle so unactivated NEO results never leak.
+  /// - After `/activate-neo` completes, resolves strictly to the newly activated NEO cycle.
+  String? _resolveEffectiveSummaryCycleId(VaultService vault) {
+    final status = _latestCascadeStatus;
+    if (status != null) {
+      final bool isUnactivatedNeo = status.isNeoReassessment &&
+          !status.isPrimaryConsiliumCompleted &&
+          (status.activeCycleStatus == 'pending_reassessment' ||
+              status.reassessmentStatus == 'pending_reassessment' ||
+              status.reassessmentStatus == 'prepared');
+      if (isUnactivatedNeo) {
+        final prevFromStatus = status.previousCycleId?.trim();
+        if (prevFromStatus != null && prevFromStatus.isNotEmpty) {
+          return prevFromStatus;
+        }
+        final prevFromVault = vault.neoPreviousCycleId?.trim();
+        if (prevFromVault != null && prevFromVault.isNotEmpty) {
+          return prevFromVault;
+        }
+        final published = _publishedSummaryCycleId?.trim();
+        if (published != null &&
+            published.isNotEmpty &&
+            published != status.activeCycleId?.trim()) {
+          return published;
+        }
+        return null;
+      }
+      final activeId = status.activeCycleId?.trim();
+      if (status.hasActiveCycle && activeId != null && activeId.isNotEmpty) {
+        return activeId;
+      }
+    }
+
+    if (vault.isNeoReassessment && !vault.isConsiliumCompleted) {
+      final prev = vault.neoPreviousCycleId?.trim();
+      if (prev != null && prev.isNotEmpty) return prev;
+    }
+
+    final published = _publishedSummaryCycleId?.trim();
+    if (published != null && published.isNotEmpty) return published;
+    return vault.consiliumCycleId;
+  }
+
+  /// Opens the read-only Clinical Reports HUD (`Summary`) without zooming the anatomical
+  /// camera and triggers passive read-only GET synchronization (zero AI calls).
+  void _openClinicalReportsHud() {
+    if (!mounted || _isClinicalReportsHudOpen) return;
+    setState(() {
+      _isClinicalReportsHudOpen = true;
+    });
+    _fetchPrimaryConsiliumReports(force: true);
+    _fetchClinicalDocuments();
+  }
+
+  /// Fetches all Chief referral PDF documents across all cycles for the authenticated
+  /// patient (`GET /api/v1/client/referral/documents`). Strictly patient- and epoch-fenced.
+  Future<void> _fetchClinicalDocuments() async {
+    if (!mounted) return;
+    final authManager = context.read<AuthSessionManager>();
+    if (!authManager.isAuthenticated) {
+      setState(() {
+        _isLoadingClinicalDocuments = false;
+        _clinicalDocuments = const [];
+        _clinicalDocumentsPatientId = null;
+        _clinicalDocumentsError = null;
+      });
+      return;
+    }
+
+    final String? patientId = authManager.confirmedAttributionPatientId;
+    if (patientId == null || patientId.isEmpty) {
+      return;
+    }
+
+    final vaultService = context.read<VaultService>();
+    final apiClient = context.read<AegisApiClient>();
+    final int initialVaultEpoch = vaultService.sessionEpoch;
+    final int fetchEpoch = ++_clinicalDocumentsFetchEpoch;
+
+    setState(() {
+      _isLoadingClinicalDocuments = true;
+      _clinicalDocumentsError = null;
+    });
+
+    try {
+      final res = await apiClient.getReferralDocuments();
+      if (!mounted ||
+          _clinicalDocumentsFetchEpoch != fetchEpoch ||
+          authManager.confirmedAttributionPatientId != patientId ||
+          vaultService.sessionEpoch != initialVaultEpoch) {
+        return;
+      }
+
+      // Patient-isolation guard: never display another patient's document archive.
+      final resPatientId = res.patientId.trim();
+      if (resPatientId.isNotEmpty && resPatientId != patientId) {
+        setState(() {
+          _isLoadingClinicalDocuments = false;
+          _clinicalDocuments = const [];
+          _clinicalDocumentsPatientId = null;
+          _clinicalDocumentsError = 'Session attribution mismatch while loading documents.';
+        });
+        return;
+      }
+
+      setState(() {
+        _clinicalDocuments = List<ClientReferralDocumentItem>.unmodifiable(res.documents);
+        _clinicalDocumentsPatientId = patientId;
+        _isLoadingClinicalDocuments = false;
+        _clinicalDocumentsError = null;
+      });
+    } on AegisNetworkException catch (e) {
+      if (mounted &&
+          _clinicalDocumentsFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingClinicalDocuments = false;
+          _clinicalDocumentsError = 'Network error loading clinical documents: ${e.message}';
+        });
+      }
+    } on AegisTimeoutException catch (_) {
+      if (mounted &&
+          _clinicalDocumentsFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingClinicalDocuments = false;
+          _clinicalDocumentsError = 'Request timed out loading clinical documents.';
+        });
+      }
+    } on AegisApiException catch (e) {
+      if (mounted &&
+          _clinicalDocumentsFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingClinicalDocuments = false;
+          _clinicalDocumentsError = e.message;
+        });
+      }
+    } catch (e) {
+      if (mounted &&
+          _clinicalDocumentsFetchEpoch == fetchEpoch &&
+          authManager.confirmedAttributionPatientId == patientId) {
+        setState(() {
+          _isLoadingClinicalDocuments = false;
+          _clinicalDocumentsError = 'Failed to load clinical documents: $e';
+        });
+      }
+    }
+  }
+
+  /// Marks [doc] as viewed in the active patient's encrypted Vault and pushes
+  /// the existing [DoctorDocumentViewScreen] preview.
+  Future<void> _openClinicalDocumentViewer(ClientReferralDocumentItem doc) async {
+    if (!mounted) return;
+    final authManager = context.read<AuthSessionManager>();
+    final vault = context.read<VaultService>();
+    final patientId = authManager.confirmedAttributionPatientId;
+    await vault.markReferralDocumentViewed(
+      doc.reportId,
+      expectedPatientId: patientId,
+    );
+    if (!mounted || authManager.confirmedAttributionPatientId != patientId) {
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (context) => DoctorDocumentViewScreen(
+          reportId: doc.reportId,
+          customPdfSaver: widget.customPdfSaver,
         ),
       ),
     );
   }
-}
 
-// ⌚ VITALS CONTROLLER WIDGET (ABOVE SILHOUETTE HEAD)
-class VitalsHeaderCard extends StatelessWidget {
-  const VitalsHeaderCard({super.key});
+  /// Downloads the real Chief referral PDF via authenticated Backend export
+  /// (`GET /api/v1/client/referral/documents/{report_id}/export?format=pdf`)
+  /// and saves it to native storage via [ClinicalDocumentDownloader].
+  Future<ClinicalDocumentSaveResult?> _downloadClinicalDocumentPdf(
+    ClientReferralDocumentItem doc,
+  ) async {
+    final authManager = context.read<AuthSessionManager>();
+    final patientId = authManager.confirmedAttributionPatientId;
+    if (!authManager.isAuthenticated || patientId == null || patientId.isEmpty) {
+      throw StateError('Authentication required to download clinical PDF.');
+    }
 
-  /// Public method for direct modal call (for 1-tap interaction)
-  static void showQuickEditModal(BuildContext context) {
-    final vault = Provider.of<VaultService>(context, listen: false);
-    final sysController = TextEditingController(text: vault.systolic?.toString() ?? '');
-    final diaController = TextEditingController(text: vault.diastolic?.toString() ?? '');
-    final pulseController = TextEditingController(text: vault.pulse?.toString() ?? '');
-    final spo2Controller = TextEditingController(text: vault.spo2?.toString() ?? '');
-
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: const Color(0xFF0D1117),
-      isScrollControlled: true, // 👈 Allow modal to take up screen height
-      shape: const RoundedRectangleBorder(
-        side: BorderSide(color: Colors.cyanAccent, width: 1),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (context) {
-        return Container(
-          // Limit maximum height to 85% of screen
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.85,
-          ),
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(context).viewInsets.bottom + 20,
-            left: 20,
-            right: 20,
-            top: 20,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Top indicator bar
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Colors.white24,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 15),
-              const Center(
-                child: Text(
-                  "VITALS FORM (SMART WATCH) ⌚",
-                  style: TextStyle(
-                    color: Colors.cyanAccent,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    letterSpacing: 1.1,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 15),
-
-              // 📜 ALL CONTENT WRAPPED IN EXPANDED + SINGLECHILDSCROLLVIEW
-              Expanded(
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // 🛡️ Aegis Cloud Profile & Device Pairing Tile
-                      Consumer<AuthSessionManager>(
-                        builder: (context, authManager, child) {
-                          final isPaired = authManager.status == AuthSessionStatus.authenticated;
-                          final isExpired = authManager.status == AuthSessionStatus.expired;
-                          final Color badgeColor = isPaired
-                              ? Colors.greenAccent
-                              : (isExpired ? Colors.amberAccent : Colors.white38);
-                          final String statusLabel = isPaired
-                              ? "Connected"
-                              : (isExpired ? "Session Expired" : "Not Paired");
-
-                          return Container(
-                            width: double.infinity,
-                            margin: const EdgeInsets.only(bottom: 16),
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF161B22),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: badgeColor.withValues(alpha: 0.5),
-                                width: 1,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      isPaired ? Icons.cloud_done_rounded : Icons.cloud_outlined,
-                                      color: badgeColor,
-                                      size: 18,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        const Text(
-                                          "Aegis Cloud Profile",
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Row(
-                                          children: [
-                                            Container(
-                                              width: 6,
-                                              height: 6,
-                                              decoration: BoxDecoration(
-                                                color: badgeColor,
-                                                shape: BoxShape.circle,
-                                              ),
-                                            ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              statusLabel,
-                                              style: TextStyle(
-                                                color: badgeColor,
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w500,
-                                              ),
-                                            ),
-                                            if (isPaired && authManager.confirmedAttributionPatientId != null) ...[
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                "(${authManager.confirmedAttributionPatientId})",
-                                                style: const TextStyle(
-                                                  color: Colors.white54,
-                                                  fontSize: 10,
-                                                ),
-                                              ),
-                                            ],
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                                OutlinedButton(
-                                  key: const Key('open_pairing_modal_button'),
-                                  style: OutlinedButton.styleFrom(
-                                    side: BorderSide(color: badgeColor, width: 1),
-                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                    minimumSize: Size.zero,
-                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                  ),
-                                  onPressed: () {
-                                    AegisDevicePairingModal.show(context);
-                                  },
-                                  child: Text(
-                                    isPaired ? "Manage" : "Pair",
-                                    style: TextStyle(
-                                      color: badgeColor,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-
-                      // Vitals input fields
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: sysController,
-                              keyboardType: TextInputType.number,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                labelText: "Sys",
-                                labelStyle: TextStyle(color: Colors.white54),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: TextField(
-                              controller: diaController,
-                              keyboardType: TextInputType.number,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                labelText: "Dia",
-                                labelStyle: TextStyle(color: Colors.white54),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: TextField(
-                              controller: pulseController,
-                              keyboardType: TextInputType.number,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                labelText: "Pulse",
-                                labelStyle: TextStyle(color: Colors.white54),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: TextField(
-                              controller: spo2Controller,
-                              keyboardType: TextInputType.number,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                labelText: "SpO2",
-                                labelStyle: TextStyle(color: Colors.white54),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      // Vision ECG digitization block
-                      if (vault.ecgSummary != null && vault.ecgSummary!.isNotEmpty) ...[
-                        const SizedBox(height: 15),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: const Color(0x66000000),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: Colors.greenAccent.withOpacity(0.3)),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Text(
-                                    "VISION DIGITIZATION (ECG):",
-                                    style: TextStyle(
-                                      color: Colors.greenAccent,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  InkWell(
-                                    onTap: () {
-                                      vault.updateSmartWatchMetrics(ecgSummary: "");
-                                      Navigator.pop(context);
-                                    },
-                                    child: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 14),
-                                  )
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                vault.ecgSummary!,
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 11,
-                                  fontFamily: 'Courier',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-
-              const SizedBox(height: 15),
-
-              // Save button at the bottom
-              SizedBox(
-                width: double.maxFinite,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.cyanAccent,
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  onPressed: () {
-                    final int? pulse = int.tryParse(pulseController.text);
-                    final int? sys = int.tryParse(sysController.text);
-                    final int? dia = int.tryParse(diaController.text);
-                    final int? spo2 = int.tryParse(spo2Controller.text);
-
-                    // 🚀 Dispatch manual vitals entry via HealthDataProvider
-                    context.read<HealthDataProvider>().dispatchManualInput(
-                      pulse: pulse,
-                      systolic: sys,
-                      diastolic: dia,
-                      spo2: spo2,
-                    );
-
-                    Navigator.pop(context);
-                  },
-                  child: const Text(
-                    "SAVE",
-                    style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
-                  ),
-                ),
-              )
-            ],
-          ),
-        );
-      },
+    final apiClient = context.read<AegisApiClient>();
+    final bytes = await apiClient.exportReferralDocumentBytes(
+      doc.reportId,
+      format: 'pdf',
     );
-  }
+    if (!mounted || authManager.confirmedAttributionPatientId != patientId) {
+      return null;
+    }
 
-  @override
-  Widget build(BuildContext context) {
-    return Consumer2<VaultService, AuthSessionManager>(
-      builder: (context, vault, authManager, child) {
-        final hasEcg = vault.ecgSummary != null && vault.ecgSummary!.isNotEmpty;
-        Color authDotColor;
-        switch (authManager.status) {
-          case AuthSessionStatus.authenticated:
-            authDotColor = Colors.greenAccent;
-            break;
-          case AuthSessionStatus.expired:
-            authDotColor = Colors.amberAccent;
-            break;
-          case AuthSessionStatus.rateLimited:
-            authDotColor = Colors.orangeAccent;
-            break;
-          case AuthSessionStatus.unauthenticated:
-            authDotColor = Colors.white24;
-            break;
-        }
+    final cleanDate = doc.reportDate.replaceAll(RegExp(r'[^0-9]'), '');
+    final shortId = doc.reportId.length > 8 ? doc.reportId.substring(0, 8) : doc.reportId;
+    final fileName = cleanDate.isNotEmpty
+        ? 'aegis_clinical_report_${cleanDate}_$shortId.pdf'
+        : 'aegis_clinical_report_$shortId.pdf';
 
-        return GestureDetector(
-          onTap: () => showQuickEditModal(context),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: const Color(0xFF161B22).withOpacity(0.9),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.cyanAccent.withOpacity(0.4), width: 1),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.cyanAccent.withOpacity(0.12),
-                  blurRadius: 10,
-                  spreadRadius: 1,
-                )
-              ],
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.watch_rounded, color: Colors.cyanAccent, size: 16),
-                const SizedBox(width: 6),
-                const Text(
-                  "Smart Watch",
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Container(
-                  key: const Key('vitals_card_auth_dot'),
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: authDotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                if (hasEcg) ...[
-                  const SizedBox(width: 6),
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: const BoxDecoration(
-                      color: Colors.greenAccent,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        );
-      },
+    return ClinicalDocumentDownloader.saveDocument(
+      bytes: Uint8List.fromList(bytes),
+      fileName: fileName,
+      format: 'pdf',
+      customSaver: widget.customPdfSaver,
     );
   }
 }
