@@ -1,11 +1,24 @@
+import os
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import Field, model_validator
 
 BACKEND_ROOT: Path = Path(__file__).resolve().parent.parent
 CANONICAL_PRIMARY_VAULT_PATH: Path = (BACKEND_ROOT / "aegis_private_vault.db").resolve()
+PROTECTED_PRIMARY_VAULT_PATHS: frozenset[Path] = frozenset({
+    CANONICAL_PRIMARY_VAULT_PATH,
+    (BACKEND_ROOT / "data" / "local_pairing_test.db").resolve(),
+    (BACKEND_ROOT.parent / "aegis_private_vault.db").resolve(),
+})
+ISOLATED_ENV_LABELS: frozenset[str] = frozenset({"testing", "test", "mock", "e2e"})
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def is_forbid_primary_vault_env() -> bool:
+    """Returns True when AEGIS_FORBID_PRIMARY_VAULT is enabled via environment."""
+    return os.environ.get("AEGIS_FORBID_PRIMARY_VAULT", "").strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def resolve_sqlite_path(
@@ -116,6 +129,10 @@ class Settings(BaseSettings):
     database_url: str = Field(
         default="sqlite:///./aegis_private_vault.db",
         alias="AEGIS_DATABASE_URL",
+    )
+    forbid_primary_vault: bool = Field(
+        default=False,
+        alias="AEGIS_FORBID_PRIMARY_VAULT",
     )
     backup_dir: Optional[str] = Field(
         default=None,
@@ -540,6 +557,53 @@ class Settings(BaseSettings):
         default="",
         alias="AEGIS_ACTIVE_BLIND_INDEX_KID",
     )
+
+    @model_validator(mode="after")
+    def _validate_database_isolation_config(self) -> "Settings":
+        env_aegis_db = os.environ.get("AEGIS_DATABASE_URL")
+        if env_aegis_db is not None and not env_aegis_db.strip():
+            raise ValueError(
+                "AEGIS_DATABASE_URL is set in the environment but empty. "
+                "Provide an explicit database URL or unset it."
+            )
+
+        if not isinstance(self.database_url, str) or not self.database_url.strip():
+            raise ValueError(
+                "AEGIS_DATABASE_URL (database_url) must not be empty."
+            )
+
+        env_legacy_db = os.environ.get("DATABASE_URL")
+        if env_legacy_db is not None and env_legacy_db.strip():
+            if env_aegis_db is None or not env_aegis_db.strip():
+                raise ValueError(
+                    "Misconfigured database environment: 'DATABASE_URL' is set without "
+                    "'AEGIS_DATABASE_URL'. Set 'AEGIS_DATABASE_URL' explicitly so AEGIS "
+                    "cannot silently fall back to the canonical primary vault."
+                )
+            if resolve_database_url(env_legacy_db.strip()) != resolve_database_url(
+                env_aegis_db.strip()
+            ):
+                raise ValueError(
+                    "Conflicting 'DATABASE_URL' and 'AEGIS_DATABASE_URL' environment "
+                    "variables detected. Unset 'DATABASE_URL' or align both to the same "
+                    "database target."
+                )
+
+        forbid_primary = bool(self.forbid_primary_vault) or is_forbid_primary_vault_env()
+        isolated_env = (self.env or "").strip().lower() in ISOLATED_ENV_LABELS
+        if forbid_primary or isolated_env:
+            resolved_path = resolve_sqlite_path(self.database_url)
+            if (
+                resolved_path is not None
+                and resolved_path.resolve() in PROTECTED_PRIMARY_VAULT_PATHS
+            ):
+                raise ValueError(
+                    f"Refusing to configure Settings against protected primary vault "
+                    f"'{resolved_path.name}' in isolated/mock context "
+                    f"(AEGIS_ENV={self.env!r}, AEGIS_FORBID_PRIMARY_VAULT={forbid_primary}). "
+                    "Set AEGIS_DATABASE_URL to an explicit isolated database path or sqlite:///:memory:."
+                )
+        return self
 
     @property
     def parsed_google_client_ids(self) -> list[str]:

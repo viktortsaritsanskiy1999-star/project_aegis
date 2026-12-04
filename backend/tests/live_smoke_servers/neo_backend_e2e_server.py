@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import os
 import shutil
 import sys
 import tempfile
@@ -27,11 +28,20 @@ import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+TMP_DIR = Path(tempfile.mkdtemp(prefix="aegis_neo_e2e_"))
+DB_PATH = (TMP_DIR / "neo_backend_e2e.db").resolve()
+
+# Fail-closed DB isolation MUST be configured BEFORE importing any app.* module
+os.environ["AEGIS_ENV"] = "e2e"
+os.environ["AEGIS_FORBID_PRIMARY_VAULT"] = "1"
+os.environ["AEGIS_DATABASE_URL"] = f"sqlite:///{DB_PATH.as_posix()}"
+os.environ.pop("DATABASE_URL", None)
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from app.config import settings
-from app.database import get_db, init_db
+from app.config import resolve_sqlite_path, settings
+from app.database import get_db, init_db, is_protected_primary_vault_engine
 from app.main import app
 from app.models.medical_cycle import MedicalCycle
 from app.models.pairing_code import PairingCode
@@ -89,9 +99,11 @@ class RealUtcClock:
         return self.now().isoformat().replace("+00:00", "Z")
 
 
-TMP_DIR = Path(tempfile.mkdtemp(prefix="aegis_neo_e2e_"))
-DB_PATH = TMP_DIR / "neo_backend_e2e.db"
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+assert resolve_sqlite_path(settings.database_url) == DB_PATH, (
+    f"DB isolation guard failed: {settings.database_url!r} != {DB_PATH}"
+)
+engine = create_engine(f"sqlite:///{DB_PATH.as_posix()}", connect_args={"check_same_thread": False})
+assert not is_protected_primary_vault_engine(engine), "Refusing to run E2E server on protected primary vault"
 init_db(engine)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

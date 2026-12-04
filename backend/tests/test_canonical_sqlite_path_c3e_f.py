@@ -2,13 +2,19 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
+from typing import Optional
+from pydantic import ValidationError
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 
 from app.config import (
     BACKEND_ROOT,
     CANONICAL_PRIMARY_VAULT_PATH,
+    Settings,
     resolve_alembic_database_url,
     resolve_database_url,
     resolve_sqlite_path,
@@ -17,9 +23,11 @@ from app.config import (
 from app.database import (
     _PROTECTED_PRIMARY_VAULT_PATHS,
     assert_safe_migration_target,
+    assert_safe_sqlite_connection_target,
     get_engine_sqlite_path,
     init_db,
     is_protected_primary_vault_engine,
+    is_test_execution_context,
 )
 from app.services.backup_service import (
     create_sqlite_backup,
@@ -246,7 +254,7 @@ def test_c3e_f_e_and_f_explicit_absolute_temp_sqlite_and_in_memory_sqlite_preser
             conn = sqlite3.connect(f"file:{tmp_db.as_posix()}?mode=ro", uri=True)
             try:
                 rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-                assert rev == "0008_encrypted_measurements_and_blind_index"
+                assert rev == "0009_measurement_dedup_and_deletion"
             finally:
                 conn.close()
         finally:
@@ -255,11 +263,15 @@ def test_c3e_f_e_and_f_explicit_absolute_temp_sqlite_and_in_memory_sqlite_preser
 
 def test_c3e_f_h_existing_databases_remain_untouched_and_encryption_isolation_intact(
     monkeypatch: pytest.MonkeyPatch,
+    session_start_protected_db_snapshots: dict[Path, Optional[tuple[int, int, str]]],
 ):
     """
     Scenario H:
-    Confirms that both existing project SQLite files remain 100% untouched (exact size and SHA-256)
-    and that AEAD encryption / AAD isolation works identically on an isolated temporary DB.
+    Confirms that all protected primary SQLite databases remain 100% untouched relative to
+    the read-only snapshot captured before the start of the pytest session (exact size,
+    mtime_ns, and SHA-256), pass strictly read-only PRAGMA integrity_check &
+    PRAGMA foreign_key_check without altering file fingerprints, and that AEAD encryption /
+    AAD isolation remains intact.
     """
     from app.security.encryption import (
         EncryptionContext,
@@ -267,18 +279,35 @@ def test_c3e_f_h_existing_databases_remain_untouched_and_encryption_isolation_in
         EncryptionService,
     )
 
-    backend_db = CANONICAL_PRIMARY_VAULT_PATH
-    root_db = (BACKEND_ROOT.parent / "aegis_private_vault.db").resolve()
+    assert set(session_start_protected_db_snapshots.keys()) == set(
+        _PROTECTED_PRIMARY_VAULT_PATHS
+    )
 
-    if backend_db.exists():
-        size_b, _, sha_b = _file_fingerprint(backend_db)
-        assert size_b == 352256
-        assert sha_b == "4e8bae9be263340f06a842d1148a9b83bfbea30c772f5d96a8c0705fc57e3b66"
+    for db_path, initial_fp in session_start_protected_db_snapshots.items():
+        if initial_fp is None:
+            assert not db_path.exists(), (
+                f"Protected DB '{db_path}' was unexpectedly created during pytest session"
+            )
+            continue
 
-    if root_db.exists():
-        size_r, _, sha_r = _file_fingerprint(root_db)
-        assert size_r == 331776
-        assert sha_r == "85f5a322e50b1bf5c67c24217dd2439ae2a3de494ea18f355b4b6b9c164aa733"
+        assert db_path.exists(), (
+            f"Protected DB '{db_path}' was unexpectedly removed during pytest session"
+        )
+        assert _file_fingerprint(db_path) == initial_fp, (
+            f"Protected DB '{db_path}' changed since pytest session start"
+        )
+
+        # Strictly read-only SQLite health inspection (never creates WAL/SHM or mutates mtime)
+        ro_conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            assert ro_conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert ro_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            ro_conn.close()
+
+        assert _file_fingerprint(db_path) == initial_fp, (
+            f"Read-only PRAGMA check altered fingerprint of '{db_path}'"
+        )
 
     test_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     monkeypatch.setattr(settings, "data_encryption_keys", f"k1:{test_key_hex}")
@@ -308,3 +337,262 @@ def test_c3e_f_h_existing_databases_remain_untouched_and_encryption_isolation_in
     }
     with pytest.raises(EncryptionDecryptionError):
         enc_svc.decrypt_json(env, context=ctx_b)
+
+
+def test_c3e_f_i_settings_fail_closed_on_misconfigured_empty_and_conflicting_db_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    """
+    Negative configuration tests for fail-closed SQLite isolation in `Settings`:
+    1. Misnamed `DATABASE_URL` without `AEGIS_DATABASE_URL` MUST raise ValidationError.
+    2. Empty / whitespace `AEGIS_DATABASE_URL` MUST raise ValidationError.
+    3. Conflicting `DATABASE_URL` and `AEGIS_DATABASE_URL` MUST raise ValidationError.
+    4. Isolated env labels (`mock`, `e2e`, `testing`) or `AEGIS_FORBID_PRIMARY_VAULT=1`
+       without an explicit isolated DB path MUST refuse canonical/protected primary vaults.
+    5. Normal `development` and `production` startup without `DATABASE_URL` or
+       `AEGIS_FORBID_PRIMARY_VAULT` continues to resolve cleanly to the canonical primary vault.
+    """
+    isolated_a = (tmp_path / "isolated_a.db").resolve()
+    isolated_b = (tmp_path / "isolated_b.db").resolve()
+    url_a = f"sqlite:///{isolated_a.as_posix()}"
+    url_b = f"sqlite:///{isolated_b.as_posix()}"
+
+    # 1. Misnamed DATABASE_URL without AEGIS_DATABASE_URL -> fail closed
+    monkeypatch.setenv("AEGIS_ENV", "development")
+    monkeypatch.delenv("AEGIS_FORBID_PRIMARY_VAULT", raising=False)
+    monkeypatch.delenv("AEGIS_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", url_a)
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        Settings(_env_file=None)
+
+    # 2. Empty / whitespace AEGIS_DATABASE_URL -> fail closed
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("AEGIS_DATABASE_URL", "   ")
+    with pytest.raises(ValidationError, match="AEGIS_DATABASE_URL"):
+        Settings(_env_file=None)
+
+    # 3. Conflicting DATABASE_URL and AEGIS_DATABASE_URL -> fail closed
+    monkeypatch.setenv("DATABASE_URL", url_a)
+    monkeypatch.setenv("AEGIS_DATABASE_URL", url_b)
+    with pytest.raises(ValidationError, match="Conflicting"):
+        Settings(_env_file=None)
+
+    # 4a. AEGIS_ENV=mock without explicit isolated DB -> default resolves to canonical vault -> fail closed
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("AEGIS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("AEGIS_FORBID_PRIMARY_VAULT", raising=False)
+    for isolated_label in ("mock", "e2e", "testing"):
+        monkeypatch.setenv("AEGIS_ENV", isolated_label)
+        with pytest.raises(ValidationError, match="protected primary vault"):
+            Settings(_env_file=None)
+
+    # 4b. AEGIS_FORBID_PRIMARY_VAULT=1 with default or explicit protected primary vault -> fail closed
+    monkeypatch.setenv("AEGIS_ENV", "development")
+    monkeypatch.setenv("AEGIS_FORBID_PRIMARY_VAULT", "1")
+    monkeypatch.delenv("AEGIS_DATABASE_URL", raising=False)
+    with pytest.raises(ValidationError, match="protected primary vault"):
+        Settings(_env_file=None)
+
+    for protected_path in _PROTECTED_PRIMARY_VAULT_PATHS:
+        monkeypatch.setenv("AEGIS_DATABASE_URL", f"sqlite:///{protected_path.as_posix()}")
+        with pytest.raises(ValidationError, match="protected primary vault"):
+            Settings(_env_file=None)
+
+    # 4c. Valid isolated mock configuration with AEGIS_FORBID_PRIMARY_VAULT=1 -> succeeds
+    monkeypatch.setenv("AEGIS_ENV", "mock")
+    monkeypatch.setenv("AEGIS_FORBID_PRIMARY_VAULT", "1")
+    monkeypatch.setenv("AEGIS_DATABASE_URL", url_a)
+    mock_cfg = Settings(_env_file=None)
+    assert resolve_sqlite_path(mock_cfg.database_url) == isolated_a
+    assert mock_cfg.forbid_primary_vault is True
+
+    # 5. Normal dev & production startup without misconfigured env vars -> no regression
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("AEGIS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("AEGIS_FORBID_PRIMARY_VAULT", raising=False)
+    for normal_env in ("development", "production"):
+        monkeypatch.setenv("AEGIS_ENV", normal_env)
+        normal_cfg = Settings(_env_file=None)
+        assert normal_cfg.resolved_database_url == f"sqlite:///{CANONICAL_PRIMARY_VAULT_PATH.as_posix()}"
+        assert normal_cfg.forbid_primary_vault is False
+
+
+def test_c3e_f_j_direct_sqlite_connect_and_session_blocked_on_protected_primary_dbs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Negative connect-level tests:
+    1. Direct SQLAlchemy `engine.connect()` and `Session()` against ANY protected primary
+       database (absolute URL, relative URL, and custom sqlite3 creator) MUST fail closed
+       with RuntimeError without mutating or touching protected DB files.
+    2. Standalone non-pytest subprocess with `AEGIS_FORBID_PRIMARY_VAULT=1` or `AEGIS_ENV=mock`
+       also fails closed at import/connect time, while normal `development`/`production`
+       startup without isolation flags has `is_test_execution_context() == False`.
+    """
+    pre_fingerprints = {
+        p: _file_fingerprint(p) if p.exists() else None
+        for p in _PROTECTED_PRIMARY_VAULT_PATHS
+    }
+
+    assert is_test_execution_context() is True
+
+    # 1. Direct engine.connect() and Session() blocked for every protected primary DB
+    for protected_path in _PROTECTED_PRIMARY_VAULT_PATHS:
+        with pytest.raises(RuntimeError, match="protected primary database"):
+            assert_safe_sqlite_connection_target(protected_path)
+
+        direct_engine = create_engine(
+            f"sqlite:///{protected_path.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        try:
+            with pytest.raises(RuntimeError, match="protected primary database"):
+                with direct_engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+
+            direct_session = sessionmaker(bind=direct_engine)()
+            try:
+                with pytest.raises(RuntimeError, match="protected primary database"):
+                    direct_session.execute(text("SELECT 1"))
+            finally:
+                direct_session.close()
+        finally:
+            direct_engine.dispose()
+
+    # 2. Relative URL direct connect blocked from both BACKEND_ROOT and repo root
+    repo_root = BACKEND_ROOT.parent.resolve()
+    try:
+        for cwd_target in (BACKEND_ROOT, repo_root):
+            monkeypatch.chdir(cwd_target)
+            rel_engine = create_engine("sqlite:///./aegis_private_vault.db")
+            try:
+                with pytest.raises(RuntimeError, match="protected primary database"):
+                    with rel_engine.connect() as conn:
+                        conn.execute(text("SELECT 1"))
+            finally:
+                rel_engine.dispose()
+    finally:
+        monkeypatch.chdir(BACKEND_ROOT)
+
+    # 3. Defense-in-depth connect listener blocks even custom creator bypassing do_connect cargs
+    if CANONICAL_PRIMARY_VAULT_PATH.exists():
+        creator_engine = create_engine(
+            "sqlite://",
+            creator=lambda: sqlite3.connect(
+                f"file:{CANONICAL_PRIMARY_VAULT_PATH.as_posix()}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+            ),
+        )
+        try:
+            with pytest.raises(RuntimeError, match="protected primary database"):
+                with creator_engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+        finally:
+            creator_engine.dispose()
+
+    # 4. Non-pytest subprocess checks (clean Python interpreter without pytest in sys.modules)
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "PYTEST_CURRENT_TEST",
+            "DATABASE_URL",
+            "AEGIS_DATABASE_URL",
+            "AEGIS_ENV",
+            "AEGIS_FORBID_PRIMARY_VAULT",
+        }
+    }
+
+    # 4a. Non-pytest standalone script with DATABASE_URL (missing AEGIS_DATABASE_URL) fails closed on import
+    misnamed_env = dict(clean_env)
+    misnamed_env["AEGIS_ENV"] = "development"
+    misnamed_env["DATABASE_URL"] = "sqlite:///C:/temp/should_not_silently_fallback.db"
+    res_misnamed = subprocess.run(
+        [sys.executable, "-c", "import app.config"],
+        cwd=str(BACKEND_ROOT),
+        env=misnamed_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_misnamed.returncode != 0
+    assert "DATABASE_URL" in res_misnamed.stderr
+
+    # 4b. Non-pytest standalone script with AEGIS_FORBID_PRIMARY_VAULT=1 and direct connect to canonical DB fails closed
+    forbid_env = dict(clean_env)
+    forbid_env["AEGIS_ENV"] = "development"
+    forbid_env["AEGIS_FORBID_PRIMARY_VAULT"] = "1"
+    forbid_env["AEGIS_DATABASE_URL"] = "sqlite:///:memory:"
+    probe_code = (
+        "from sqlalchemy import create_engine, text; "
+        "from app.config import CANONICAL_PRIMARY_VAULT_PATH; "
+        "import app.database; "
+        "e = create_engine(f'sqlite:///{CANONICAL_PRIMARY_VAULT_PATH.as_posix()}'); "
+        "conn = e.connect(); conn.execute(text('SELECT 1'))"
+    )
+    res_forbid = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(BACKEND_ROOT),
+        env=forbid_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_forbid.returncode != 0
+    assert "protected primary database" in res_forbid.stderr
+
+    # 4c. Non-pytest normal development & production startup -> succeeds with is_test_execution_context() == False
+    for normal_env_name in ("development", "production"):
+        normal_env = dict(clean_env)
+        normal_env["AEGIS_ENV"] = normal_env_name
+        check_code = (
+            "from app.config import CANONICAL_PRIMARY_VAULT_PATH, settings; "
+            "from app.database import is_test_execution_context; "
+            "assert not is_test_execution_context(), 'must be False in normal dev/prod'; "
+            "assert settings.resolved_database_url == f'sqlite:///{CANONICAL_PRIMARY_VAULT_PATH.as_posix()}'"
+        )
+        res_normal = subprocess.run(
+            [sys.executable, "-c", check_code],
+            cwd=str(BACKEND_ROOT),
+            env=normal_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert res_normal.returncode == 0, res_normal.stderr
+
+    # Confirm zero mutation of any protected primary DB after all negative attempts
+    for p, before_fp in pre_fingerprints.items():
+        if before_fp is None:
+            assert not p.exists()
+        else:
+            assert _file_fingerprint(p) == before_fp
+
+
+def test_c3e_f_k_mock_and_e2e_harnesses_enforce_isolated_db_and_forbid_primary_vault():
+    """
+    Verifies that tracked standalone mock/E2E server harnesses configure both an explicit
+    isolated `AEGIS_DATABASE_URL` and `AEGIS_FORBID_PRIMARY_VAULT = "1"` BEFORE importing
+    any `app.*` module.
+    """
+    harness_files = (
+        BACKEND_ROOT / "tests" / "live_smoke_servers" / "neo_backend_e2e_server.py",
+        BACKEND_ROOT / "tests" / "live_smoke_servers" / "stage1_live_local_server.py",
+    )
+    for harness_path in harness_files:
+        src = harness_path.read_text(encoding="utf-8")
+        idx_forbid = src.find('os.environ["AEGIS_FORBID_PRIMARY_VAULT"] = "1"')
+        idx_db_url = src.find('os.environ["AEGIS_DATABASE_URL"]')
+        idx_app_import = src.find("from app.")
+        assert idx_forbid != -1, f"{harness_path.name} must set AEGIS_FORBID_PRIMARY_VAULT=1"
+        assert idx_db_url != -1, f"{harness_path.name} must set explicit AEGIS_DATABASE_URL"
+        assert idx_app_import != -1
+        assert idx_forbid < idx_app_import, (
+            f"{harness_path.name} must set AEGIS_FORBID_PRIMARY_VAULT before importing app.*"
+        )
+        assert idx_db_url < idx_app_import, (
+            f"{harness_path.name} must set AEGIS_DATABASE_URL before importing app.*"
+        )

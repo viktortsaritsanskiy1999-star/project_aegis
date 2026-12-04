@@ -4,13 +4,18 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
+from urllib.parse import unquote
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import sessionmaker, Session
 from app.config import (
     BACKEND_ROOT,
     CANONICAL_PRIMARY_VAULT_PATH,
+    ISOLATED_ENV_LABELS,
+    PROTECTED_PRIMARY_VAULT_PATHS,
+    is_forbid_primary_vault_env,
     resolve_database_url,
+    resolve_sqlite_path,
     settings,
 )
 from app.models.base import Base
@@ -19,11 +24,7 @@ from app.services.backup_service import create_sqlite_backup, get_sqlite_path
 logger = logging.getLogger("aegis.database")
 
 _BACKEND_ROOT = BACKEND_ROOT
-_PROTECTED_PRIMARY_VAULT_PATHS = frozenset({
-    CANONICAL_PRIMARY_VAULT_PATH,
-    (_BACKEND_ROOT / "data" / "local_pairing_test.db").resolve(),
-    (_BACKEND_ROOT.parent / "aegis_private_vault.db").resolve(),
-})
+_PROTECTED_PRIMARY_VAULT_PATHS = PROTECTED_PRIMARY_VAULT_PATHS
 
 
 def get_engine_sqlite_path(target_engine: Optional[Engine]) -> Optional[Path]:
@@ -47,10 +48,16 @@ def get_engine_sqlite_path(target_engine: Optional[Engine]) -> Optional[Path]:
 
 def is_test_execution_context() -> bool:
     """
-    Detects whether execution is occurring inside a test suite or testing environment.
+    Detects whether execution is occurring inside a test suite, mock/E2E harness,
+    or explicit primary-vault-forbidden isolation context.
     """
+    env_label = (settings.env or "").strip().lower()
+    os_env_label = os.environ.get("AEGIS_ENV", "").strip().lower()
     return (
-        settings.env == "testing"
+        env_label in ISOLATED_ENV_LABELS
+        or os_env_label in ISOLATED_ENV_LABELS
+        or bool(settings.forbid_primary_vault)
+        or is_forbid_primary_vault_env()
         or "pytest" in sys.modules
         or bool(os.environ.get("PYTEST_CURRENT_TEST"))
     )
@@ -65,29 +72,116 @@ def is_protected_primary_vault_engine(target_engine: Optional[Engine]) -> bool:
     return db_path is not None and db_path.resolve() in _PROTECTED_PRIMARY_VAULT_PATHS
 
 
-def assert_safe_migration_target(db_path: Optional[Path]) -> None:
+def assert_safe_sqlite_connection_target(
+    db_path: Optional[Path],
+    *,
+    operation: str = "connect to",
+) -> None:
     """
-    Fail-closed guard preventing test runners or test clients from migrating or
-    modifying the primary local SQLite database(s).
+    Fail-closed guard preventing test runners, mock/E2E harnesses, or
+    AEGIS_FORBID_PRIMARY_VAULT processes from connecting to or modifying
+    the primary local SQLite database(s).
     """
     if db_path is None:
         return
     if is_test_execution_context() and db_path.resolve() in _PROTECTED_PRIMARY_VAULT_PATHS:
         raise RuntimeError(
-            f"Refusing to run init_db/Alembic migrations against protected primary database "
-            f"'{db_path.name}' inside a test context. Use an isolated temporary or :memory: database."
+            f"Refusing to {operation} protected primary database "
+            f"'{db_path.name}' inside a test/isolated context. "
+            "Use an isolated temporary or :memory: database."
+        )
+
+
+def assert_safe_migration_target(db_path: Optional[Path]) -> None:
+    """
+    Fail-closed guard preventing test runners or test clients from migrating or
+    modifying the primary local SQLite database(s).
+    """
+    assert_safe_sqlite_connection_target(
+        db_path,
+        operation="run init_db/Alembic migrations against",
+    )
+
+
+def _extract_sqlite_connect_candidate_paths(raw_target: Any) -> List[Path]:
+    """
+    Extracts candidate resolved filesystem Paths for a raw sqlite3.connect() target
+    (checking both cwd-relative resolution and BACKEND_ROOT-relative canonicalization).
+    """
+    if not isinstance(raw_target, (str, os.PathLike)):
+        return []
+    raw_str = os.fspath(raw_target).strip()
+    if not raw_str or raw_str == ":memory:" or ":memory:" in raw_str:
+        return []
+
+    cleaned = raw_str
+    if cleaned.startswith("file:"):
+        cleaned = cleaned[len("file:"):]
+    cleaned = unquote(cleaned.split("?", 1)[0]).strip()
+    if not cleaned or cleaned == ":memory:" or ":memory:" in cleaned:
+        return []
+    if len(cleaned) >= 3 and cleaned[0] in ("/", "\\") and cleaned[2] == ":":
+        cleaned = cleaned[1:]
+
+    candidates: List[Path] = []
+    try:
+        candidates.append(Path(cleaned).resolve())
+    except OSError:
+        pass
+    canonical = resolve_sqlite_path(f"sqlite:///{cleaned}")
+    if canonical is not None and canonical not in candidates:
+        candidates.append(canonical)
+    return candidates
+
+
+@event.listens_for(Engine, "do_connect")
+def _guard_sqlite_do_connect(dialect, _conn_rec, cargs, cparams) -> None:
+    """
+    Pre-connect fail-closed guard: blocks SQLAlchemy SQLite connections targeting a
+    protected primary vault BEFORE sqlite3.connect() opens or touches the OS file.
+    """
+    if dialect.name != "sqlite" or not is_test_execution_context():
+        return
+    raw_target = cargs[0] if cargs else cparams.get("database")
+    for candidate_path in _extract_sqlite_connect_candidate_paths(raw_target):
+        assert_safe_sqlite_connection_target(
+            candidate_path,
+            operation="open SQLite connection to",
         )
 
 
 @event.listens_for(Engine, "connect")
 def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
-    """Enforces referential integrity (PRAGMA foreign_keys=ON), secure_delete=ON, and busy_timeout on SQLite."""
+    """
+    Defense-in-depth connect-level primary vault guard plus SQLite PRAGMA enforcement
+    (foreign_keys=ON, secure_delete=ON, busy_timeout=5000).
+    """
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA secure_delete=ON")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
+        try:
+            if is_test_execution_context():
+                for row in cursor.execute("PRAGMA database_list").fetchall():
+                    attached_file = row[2] if len(row) > 2 else ""
+                    if attached_file:
+                        try:
+                            assert_safe_sqlite_connection_target(
+                                Path(attached_file).resolve(),
+                                operation="open SQLite connection to",
+                            )
+                        except RuntimeError:
+                            try:
+                                cursor.close()
+                            finally:
+                                dbapi_connection.close()
+                            raise
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA secure_delete=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
 
 
 # SQLite optimization: allow multithreaded queries in FastAPI

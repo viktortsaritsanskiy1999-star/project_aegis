@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import os
 import shutil
 import sys
 import tempfile
@@ -22,11 +23,20 @@ import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+tmp_dir = Path(tempfile.mkdtemp(prefix="aegis_stage1_live_"))
+db_path = (tmp_dir / "stage1_live_smoke.db").resolve()
+
+# Fail-closed DB isolation MUST be configured BEFORE importing any app.* module
+os.environ["AEGIS_ENV"] = "mock"
+os.environ["AEGIS_FORBID_PRIMARY_VAULT"] = "1"
+os.environ["AEGIS_DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
+os.environ.pop("DATABASE_URL", None)
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from app.config import settings
-from app.database import get_db, init_db
+from app.config import resolve_sqlite_path, settings
+from app.database import get_db, init_db, is_protected_primary_vault_engine
 from app.main import app
 from app.models.pairing_code import PairingCode
 from app.models.patient import Patient
@@ -67,9 +77,11 @@ settings.gemini_base_url = "http://mock-gemini.invalid/v1beta"
 if not settings.pairing_secret:
     settings.pairing_secret = "stage1-mock-pairing-secret-001"
 
-tmp_dir = Path(tempfile.mkdtemp(prefix="aegis_stage1_live_"))
-db_path = tmp_dir / "stage1_live_smoke.db"
-engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+assert resolve_sqlite_path(settings.database_url) == db_path, (
+    f"DB isolation guard failed: {settings.database_url!r} != {db_path}"
+)
+engine = create_engine(f"sqlite:///{db_path.as_posix()}", connect_args={"check_same_thread": False})
+assert not is_protected_primary_vault_engine(engine), "Refusing to run mock server on protected primary vault"
 init_db(engine)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

@@ -1,13 +1,41 @@
+import hashlib
 import os
+from pathlib import Path
 import sys
+from typing import Generator, Optional
+
+# Capture strictly read-only pre-session fingerprints of all protected primary SQLite
+# databases BEFORE setting env vars or importing any application module.
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+_PROTECTED_DB_CANDIDATES: tuple[Path, ...] = (
+    (_BACKEND_DIR / "aegis_private_vault.db").resolve(),
+    (_BACKEND_DIR / "data" / "local_pairing_test.db").resolve(),
+    (_BACKEND_DIR.parent / "aegis_private_vault.db").resolve(),
+)
+
+
+def capture_file_fingerprint(db_path: Path) -> tuple[int, int, str]:
+    st = db_path.stat()
+    digest = hashlib.sha256()
+    with db_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return (st.st_size, st.st_mtime_ns, digest.hexdigest())
+
+
+SESSION_START_PROTECTED_DB_SNAPSHOTS: dict[Path, Optional[tuple[int, int, str]]] = {
+    p: capture_file_fingerprint(p) if p.exists() else None
+    for p in _PROTECTED_DB_CANDIDATES
+}
 
 # Strictly isolate test environment before importing application modules
 os.environ["AEGIS_ENV"] = "testing"
 os.environ["AEGIS_DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["AEGIS_FORBID_PRIMARY_VAULT"] = "1"
+os.environ.pop("DATABASE_URL", None)
 
 import httpx
 import pytest
-from typing import Generator
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
@@ -40,6 +68,35 @@ TestingSessionLocal = sessionmaker(
     autoflush=False,
     bind=test_engine,
 )
+
+
+@pytest.fixture(scope="session")
+def session_start_protected_db_snapshots() -> dict[Path, Optional[tuple[int, int, str]]]:
+    """Returns read-only (size, mtime_ns, sha256) snapshots captured before pytest imported app.*."""
+    return dict(SESSION_START_PROTECTED_DB_SNAPSHOTS)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def verify_protected_dbs_untouched_throughout_session():
+    """
+    Session-level fail-closed check verifying that no test anywhere in the suite
+    created, modified, or touched any protected primary SQLite database.
+    """
+    yield
+    for db_path, initial_fp in SESSION_START_PROTECTED_DB_SNAPSHOTS.items():
+        if initial_fp is None:
+            assert not db_path.exists(), (
+                f"Protected primary database '{db_path}' was unexpectedly created during pytest session."
+            )
+        else:
+            assert db_path.exists(), (
+                f"Protected primary database '{db_path}' was unexpectedly deleted during pytest session."
+            )
+            current_fp = capture_file_fingerprint(db_path)
+            assert current_fp == initial_fp, (
+                f"Protected primary database '{db_path}' was mutated during pytest session: "
+                f"before={initial_fp}, after={current_fp}"
+            )
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -82,6 +139,7 @@ def configure_test_settings():
     original_secret = settings.api_secret
     original_env = settings.env
     original_db_url = settings.database_url
+    original_forbid_primary_vault = settings.forbid_primary_vault
     original_backup_dir = settings.backup_dir
     original_gemini_api_key = settings.gemini_api_key
     original_data_encryption_keys = settings.data_encryption_keys
@@ -97,6 +155,8 @@ def configure_test_settings():
         for k in (
             "AEGIS_ENV",
             "AEGIS_DATABASE_URL",
+            "AEGIS_FORBID_PRIMARY_VAULT",
+            "DATABASE_URL",
             "AEGIS_BACKUP_DIR",
             "AEGIS_API_SECRET",
             "GEMINI_API_KEY",
@@ -112,6 +172,7 @@ def configure_test_settings():
     settings.api_secret = TEST_API_SECRET
     settings.env = "testing"
     settings.database_url = TEST_DATABASE_URL
+    settings.forbid_primary_vault = True
     settings.gemini_api_key = ""
     settings.data_encryption_keys = ""
     settings.active_encryption_kid = ""
@@ -119,6 +180,8 @@ def configure_test_settings():
     settings.allow_plaintext_legacy_read = False
     settings.blind_index_keys = ""
     settings.active_blind_index_kid = ""
+    os.environ["AEGIS_FORBID_PRIMARY_VAULT"] = "1"
+    os.environ.pop("DATABASE_URL", None)
     for env_key in (
         "GEMINI_API_KEY",
         "AEGIS_DATA_ENCRYPTION_KEYS",
@@ -138,6 +201,7 @@ def configure_test_settings():
         settings.api_secret = original_secret
         settings.env = original_env
         settings.database_url = original_db_url
+        settings.forbid_primary_vault = original_forbid_primary_vault
         settings.backup_dir = original_backup_dir
         settings.gemini_api_key = original_gemini_api_key
         settings.data_encryption_keys = original_data_encryption_keys
