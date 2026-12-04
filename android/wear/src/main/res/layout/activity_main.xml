@@ -117,6 +117,18 @@
             android:textColor="#E2E8F0"
             android:textSize="11sp" />
 
+        <!-- Background FGS & Data Layer Transport Status -->
+        <TextView
+            android:id="@+id/tv_transport_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#0F172A"
+            android:padding="8dp"
+            android:text="BG FGS: OFF | Queue: 0"
+            android:textColor="#93C5FD"
+            android:textSize="11sp" />
+
         <!-- Controls -->
         <Button
             android:id="@+id/btn_permissions"
@@ -124,6 +136,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:text="Grant Sensor Permissions"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_toggle_fgs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Start BG Monitoring (FGS)"
             android:textSize="11sp" />
 
         <Button

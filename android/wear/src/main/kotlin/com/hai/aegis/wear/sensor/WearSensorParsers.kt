@@ -10,8 +10,12 @@ import kotlin.math.sqrt
  */
 object WearSensorParsers {
     const val PERMISSION_BODY_SENSORS = "android.permission.BODY_SENSORS"
+    const val PERMISSION_BODY_SENSORS_BACKGROUND = "android.permission.BODY_SENSORS_BACKGROUND"
     const val PERMISSION_READ_HEART_RATE = "android.permission.health.READ_HEART_RATE"
     const val PERMISSION_READ_OXYGEN_SATURATION = "android.permission.health.READ_OXYGEN_SATURATION"
+    const val PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND =
+        "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
+    const val PERMISSION_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
 
     // Android 16 / Wear OS 6 (API 36 / BAKLAVA) granular health permission cutoff.
     const val GRANULAR_HEALTH_PERMISSIONS_API_LEVEL = 36
@@ -126,9 +130,26 @@ object WearSensorParsers {
             PERMISSION_BODY_SENSORS
         }
 
+    fun requiredBackgroundSensorPermission(sdkInt: Int): String? = when {
+        sdkInt >= GRANULAR_HEALTH_PERMISSIONS_API_LEVEL -> PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
+        sdkInt >= 33 -> PERMISSION_BODY_SENSORS_BACKGROUND
+        else -> null
+    }
+
     fun requiredPermissionsForApiLevel(sdkInt: Int): List<String> =
         listOf(
             requiredHeartRatePermission(sdkInt),
             requiredSpO2Permission(sdkInt),
         ).distinct()
+
+    /**
+     * Background health permissions must be requested in a second step AFTER foreground
+     * sensor permissions are granted (Android 13+ / Wear OS 6 platform rule).
+     */
+    fun backgroundStepPermissionsForApiLevel(sdkInt: Int): List<String> = buildList {
+        requiredBackgroundSensorPermission(sdkInt)?.let { add(it) }
+        if (sdkInt >= 33) {
+            add(PERMISSION_POST_NOTIFICATIONS)
+        }
+    }
 }

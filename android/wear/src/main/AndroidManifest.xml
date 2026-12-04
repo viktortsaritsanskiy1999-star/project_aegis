@@ -4,14 +4,24 @@
     <!-- Target Wear OS devices (Galaxy Watch8 Classic, Wear OS 6 / API 36) -->
     <uses-feature android:name="android.hardware.type.watch" />
 
-    <!-- Wear OS 4–5 (API <= 35) sensor permission -->
+    <!-- Wear OS 4–5 (API <= 35) sensor permissions -->
     <uses-permission
         android:name="android.permission.BODY_SENSORS"
+        android:maxSdkVersion="35" />
+    <uses-permission
+        android:name="android.permission.BODY_SENSORS_BACKGROUND"
         android:maxSdkVersion="35" />
 
     <!-- Wear OS 6 / Android 16 (API 36+) granular health sensor permissions -->
     <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
     <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION" />
+    <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
+
+    <!-- Official Wear OS Foreground Service (health) & notification permissions -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Explicit visibility for Samsung Health Sensor Service & Galaxy/Play Store resolution -->
     <queries>
@@ -26,7 +36,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AegisWear">
 
-        <!-- Standalone allows direct S4-A diagnostic installation & testing on Galaxy Watch8 Classic -->
+        <!-- Standalone allows direct installation while still supporting companion Data Layer API -->
         <meta-data
             android:name="com.google.android.wearable.standalone"
             android:value="true" />
@@ -40,6 +50,39 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Supported Wear OS 6 health Foreground Service for screen-off HR/IBI batching & SpO2 commands -->
+        <service
+            android:name=".service.WearSensorForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="health" />
+
+        <!-- Wear OS Data Layer listener receiving commands & telemetry ACKs from paired Galaxy phone -->
+        <service
+            android:name=".service.AegisWearCommandListenerService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/aegis/s4b/"
+                    android:scheme="wear" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/aegis/s4b/"
+                    android:scheme="wear" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CAPABILITY_CHANGED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/aegis_phone_relay_node_v1"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

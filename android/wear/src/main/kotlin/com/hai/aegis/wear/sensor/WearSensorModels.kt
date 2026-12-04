@@ -29,9 +29,14 @@ data class PermissionStatus(
     val heartRateGranted: Boolean,
     val spo2Permission: String,
     val spo2Granted: Boolean,
+    val backgroundSensorPermission: String? = null,
+    val backgroundSensorGranted: Boolean = true,
 ) {
     val allRequiredGranted: Boolean
         get() = heartRateGranted && spo2Granted
+
+    val allBackgroundGranted: Boolean
+        get() = allRequiredGranted && backgroundSensorGranted
 }
 
 data class TrackerAvailability(

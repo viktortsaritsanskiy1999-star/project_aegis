@@ -32,8 +32,21 @@ import kotlinx.coroutines.flow.update
 class SamsungHealthSensorManager(
     context: Context,
 ) {
+    interface SensorEventObserver {
+        fun onHeartRateReading(reading: HeartRateReading)
+        fun onSpO2Reading(reading: SpO2Reading)
+        fun onSpO2TerminalError(error: SdkErrorInfo)
+        fun onSdkConnected()
+    }
+
     private val appContext: Context = context.applicationContext
     private val stateLock = Any()
+    @Volatile
+    private var eventObserver: SensorEventObserver? = null
+
+    fun setEventObserver(observer: SensorEventObserver?) {
+        eventObserver = observer
+    }
 
     private var healthTrackingService: HealthTrackingService? = null
     private var heartRateTracker: HealthTracker? = null
@@ -68,8 +81,13 @@ class SamsungHealthSensorManager(
     }
 
     fun missingPermissions(): List<String> {
-        val required = WearSensorParsers.requiredPermissionsForApiLevel(Build.VERSION.SDK_INT)
-        return required.filter { perm ->
+        val foreground = WearSensorParsers.requiredPermissionsForApiLevel(Build.VERSION.SDK_INT)
+        val missingFg = foreground.filter { perm ->
+            ContextCompat.checkSelfPermission(appContext, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingFg.isNotEmpty()) return missingFg
+        val bg = WearSensorParsers.backgroundStepPermissionsForApiLevel(Build.VERSION.SDK_INT)
+        return bg.filter { perm ->
             ContextCompat.checkSelfPermission(appContext, perm) != PackageManager.PERMISSION_GRANTED
         }
     }
@@ -363,6 +381,7 @@ class SamsungHealthSensorManager(
     private fun readPermissionStatus(): PermissionStatus {
         val hrPerm = WearSensorParsers.requiredHeartRatePermission(Build.VERSION.SDK_INT)
         val spo2Perm = WearSensorParsers.requiredSpO2Permission(Build.VERSION.SDK_INT)
+        val bgPerm = WearSensorParsers.requiredBackgroundSensorPermission(Build.VERSION.SDK_INT)
         return PermissionStatus(
             heartRatePermission = hrPerm,
             heartRateGranted = ContextCompat.checkSelfPermission(
@@ -373,6 +392,11 @@ class SamsungHealthSensorManager(
             spo2Granted = ContextCompat.checkSelfPermission(
                 appContext,
                 spo2Perm,
+            ) == PackageManager.PERMISSION_GRANTED,
+            backgroundSensorPermission = bgPerm,
+            backgroundSensorGranted = bgPerm == null || ContextCompat.checkSelfPermission(
+                appContext,
+                bgPerm,
             ) == PackageManager.PERMISSION_GRANTED,
         )
     }
@@ -468,6 +492,7 @@ class SamsungHealthSensorManager(
                             "supported=${availability.supportedTrackers.size}, " +
                             "hr=${availability.heartRateTrackerType}, spo2=${availability.spo2TrackerType}"
                     )
+                    eventObserver?.onSdkConnected()
                 } catch (t: Throwable) {
                     Log.e(TAG, "Connected but failed to query trackingCapability", t)
                     _state.update {
@@ -589,6 +614,35 @@ class SamsungHealthSensorManager(
                             lastError = null,
                         )
                     }
+                    // Notify observer for every valid datapoint in this batch (supports hardware batching)
+                    for (dp in dataPoints) {
+                        val hrStatus = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE_STATUS) ?: 0
+                        val (q, lbl) = WearSensorParsers.classifyHeartRateStatus(hrStatus)
+                        val rawBpm = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE)
+                        val validBpm = if (q == SensorQualityLevel.VALID) rawBpm?.takeIf { it > 0 } else null
+                        if (validBpm != null) {
+                            val ibis = safeGetValue(dp, ValueKey.HeartRateSet.IBI_LIST).orEmpty()
+                            val ibiStatuses = safeGetValue(dp, ValueKey.HeartRateSet.IBI_STATUS_LIST).orEmpty()
+                            val validIbis = WearSensorParsers.extractValidIbiValues(ibis, ibiStatuses)
+                            eventObserver?.onHeartRateReading(
+                                HeartRateReading(
+                                    bpm = validBpm,
+                                    statusCode = hrStatus,
+                                    statusLabel = lbl,
+                                    quality = q,
+                                    rawIbiMsList = ibis,
+                                    rawIbiStatusList = ibiStatuses,
+                                    validIbiMsList = validIbis,
+                                    diagnosticRmssdMs = WearSensorParsers.computeDiagnosticRmssdMs(
+                                        recentValidIbiWindow.toList()
+                                    ),
+                                    totalValidIbiCount = recentValidIbiWindow.size,
+                                    timestampEpochMs = dp.timestamp,
+                                    sampleCount = hrSampleCount,
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -640,6 +694,7 @@ class SamsungHealthSensorManager(
                     if (latestSpO2.isTerminal) {
                         stopSpO2Locked()
                     }
+                    eventObserver?.onSpO2Reading(latestSpO2)
                 }
             }
         }
@@ -676,6 +731,9 @@ class SamsungHealthSensorManager(
             }
             Log.e(TAG, "Tracker error [$source]: ${trackerError.name}")
             _state.update { it.copy(lastError = errorInfo) }
+            if (source == "SPO2") {
+                eventObserver?.onSpO2TerminalError(errorInfo)
+            }
         }
     }
 

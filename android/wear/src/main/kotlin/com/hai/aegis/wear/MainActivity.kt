@@ -15,6 +15,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.hai.aegis.wear.sensor.SamsungHealthSensorManager
 import com.hai.aegis.wear.sensor.SdkConnectionState
 import com.hai.aegis.wear.sensor.SensorDiagnosticsSnapshot
+import com.hai.aegis.wear.service.WearSensorForegroundService
+import com.hai.aegis.wear.service.WearSensorRuntime
+import com.hai.aegis.wear.service.WearTransportRuntimeStatus
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -22,17 +26,13 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * AEGIS S4-A Wear OS Diagnostic Activity for Galaxy Watch8 Classic.
+ * AEGIS S4-A / S4-B Wear OS Diagnostic & Background Service Control Activity for Galaxy Watch8 Classic.
  *
- * Provides a clean on-watch verification interface for Samsung Health Sensor SDK v1.4.1:
- * - Service connection & Health Sensor Service version
- * - Granular Wear OS 6 (API 36) / legacy (API <= 35) permission status
- * - Supported sensor availability (HR, IBI, SpO2, full tracker inventory)
- * - Live Heart Rate, IBI list, diagnostic RMSSD preview, and sensor quality status
- * - On-demand SpO2 (~30s) measurement and status codes
- * - Clear Developer Mode / permission / unsupported-sensor error handling
+ * Uses shared [WearSensorRuntime] so background `FOREGROUND_SERVICE_HEALTH` monitoring continues
+ * seamlessly when the screen turns off or the user leaves the Activity.
  */
 class MainActivity : ComponentActivity() {
+    private lateinit var runtime: WearSensorRuntime
     private lateinit var sensorManager: SamsungHealthSensorManager
 
     private lateinit var tvConnectionStatus: TextView
@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvCapabilities: TextView
     private lateinit var tvHrSection: TextView
     private lateinit var tvSpo2Section: TextView
+    private lateinit var tvTransportStatus: TextView
     private lateinit var btnPermissions: Button
+    private lateinit var btnToggleFgs: Button
     private lateinit var btnReconnect: Button
     private lateinit var btnToggleHr: Button
     private lateinit var btnFlushHr: Button
@@ -69,30 +71,45 @@ class MainActivity : ComponentActivity() {
         tvCapabilities = findViewById(R.id.tv_capabilities)
         tvHrSection = findViewById(R.id.tv_hr_section)
         tvSpo2Section = findViewById(R.id.tv_spo2_section)
+        tvTransportStatus = findViewById(R.id.tv_transport_status)
         btnPermissions = findViewById(R.id.btn_permissions)
+        btnToggleFgs = findViewById(R.id.btn_toggle_fgs)
         btnReconnect = findViewById(R.id.btn_reconnect)
         btnToggleHr = findViewById(R.id.btn_toggle_hr)
         btnFlushHr = findViewById(R.id.btn_flush_hr)
         btnToggleSpo2 = findViewById(R.id.btn_toggle_spo2)
 
-        sensorManager = SamsungHealthSensorManager(this)
+        runtime = WearSensorRuntime.getInstance(this)
+        sensorManager = runtime.sensorManager
 
         btnPermissions.setOnClickListener { requestMissingPermissions() }
+        btnToggleFgs.setOnClickListener {
+            if (runtime.transportStatus.value.foregroundServiceRunning) {
+                WearSensorForegroundService.stopMonitoring(this)
+            } else {
+                WearSensorForegroundService.startMonitoring(this, autoStartHr = true)
+            }
+        }
         btnReconnect.setOnClickListener { sensorManager.connect() }
         btnResolveSdk.setOnClickListener { sensorManager.resolveConnectionError(this) }
         btnToggleHr.setOnClickListener {
             if (sensorManager.state.value.isHeartRateTracking) {
+                runtime.queueStore.setHrDesiredActive(false)
                 sensorManager.stopHeartRateTracking()
             } else {
+                runtime.queueStore.setHrDesiredActive(true)
                 sensorManager.startHeartRateTracking()
             }
         }
-        btnFlushHr.setOnClickListener { sensorManager.flushHeartRate() }
+        btnFlushHr.setOnClickListener {
+            sensorManager.flushHeartRate()
+            runtime.triggerReconnectFlush()
+        }
         btnToggleSpo2.setOnClickListener {
             if (sensorManager.state.value.isSpO2Measuring) {
-                sensorManager.stopSpO2Measurement()
+                runtime.stopSpO2FromLocalUi()
             } else {
-                sensorManager.startSpO2Measurement()
+                runtime.startSpO2FromLocalUi()
             }
         }
 
@@ -100,13 +117,15 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                sensorManager.state.collect { snapshot ->
-                    renderSnapshot(snapshot)
+                combine(sensorManager.state, runtime.transportStatus) { snap, transport ->
+                    snap to transport
+                }.collect { (snapshot, transport) ->
+                    renderSnapshot(snapshot, transport)
                 }
             }
         }
 
-        sensorManager.connect()
+        runtime.ensureSdkConnected()
     }
 
     override fun onResume() {
@@ -116,14 +135,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Protect watch battery when leaving diagnostic UI during S4-A.
-        sensorManager.stopAllTrackers()
+        // Never keep screen forced on after Activity leaves foreground; keep sensors running
+        // ONLY when the official Wear OS health Foreground Service is active.
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (!runtime.transportStatus.value.foregroundServiceRunning) {
+            sensorManager.stopAllTrackers()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        sensorManager.disconnect()
+        if (!runtime.transportStatus.value.foregroundServiceRunning) {
+            sensorManager.disconnect()
+        }
     }
 
     private fun requestMissingPermissions() {
@@ -135,9 +159,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun renderSnapshot(s: SensorDiagnosticsSnapshot) {
-        val isAnySensorActive = s.isHeartRateTracking || s.isSpO2Measuring
-        if (isAnySensorActive) {
+    private fun renderSnapshot(
+        s: SensorDiagnosticsSnapshot,
+        t: WearTransportRuntimeStatus,
+    ) {
+        // Keep screen on ONLY for interactive foreground SpO2 measurement (not for background HR FGS!)
+        if (s.isSpO2Measuring) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -151,12 +178,16 @@ class MainActivity : ComponentActivity() {
 
         val hrPermShort = s.permissions.heartRatePermission.substringAfterLast('.')
         val spo2PermShort = s.permissions.spo2Permission.substringAfterLast('.')
+        val bgPermShort = s.permissions.backgroundSensorPermission?.substringAfterLast('.')
         tvPermissionsStatus.text = buildString {
             append("Permissions:\n")
             append("• $hrPermShort: ${if (s.permissions.heartRateGranted) "GRANTED" else "MISSING"}\n")
             append("• $spo2PermShort: ${if (s.permissions.spo2Granted) "GRANTED" else "MISSING"}")
+            if (bgPermShort != null) {
+                append("\n• $bgPermShort: ${if (s.permissions.backgroundSensorGranted) "GRANTED" else "MISSING"}")
+            }
         }
-        btnPermissions.visibility = if (s.permissions.allRequiredGranted) View.GONE else View.VISIBLE
+        btnPermissions.visibility = if (s.permissions.allBackgroundGranted) View.GONE else View.VISIBLE
 
         val err = s.lastError
         if (err != null) {
@@ -164,7 +195,7 @@ class MainActivity : ComponentActivity() {
             tvErrorBanner.text = buildString {
                 append("[${err.code}]\n${err.message}")
                 if (err.developerModeHint) {
-                    append("\nHint: Watch Settings -> Apps -> Health Sensor Service -> tap title 10x -> Developer mode ON.")
+                    append("\nHint: Watch Settings -> Apps -> Health Platform -> tap title 10x -> [Dev mode].")
                 }
             }
             btnResolveSdk.visibility = if (err.hasResolution) View.VISIBLE else View.GONE
@@ -220,7 +251,21 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        tvTransportStatus.text = buildString {
+            append("BG FGS: ${if (t.foregroundServiceRunning) "ACTIVE" else "OFF"} | Queue: ${t.pendingTelemetryCount}\n")
+            append("Patient: ${t.boundPatientHash?.take(8) ?: "unbound"} | Flush: ${t.flushCadenceSeconds}s")
+            if (!t.lastCommandSummary.isNullOrBlank()) {
+                append("\nCmd: ${t.lastCommandSummary}")
+            }
+            if (t.lastBatchSentAtUtcMs != null) {
+                append("\nSent: ${formatUtc(t.lastBatchSentAtUtcMs)}")
+            }
+        }
+
         val connected = s.connectionState == SdkConnectionState.CONNECTED
+        btnToggleFgs.text = if (t.foregroundServiceRunning) "Stop BG Monitoring (FGS)" else "Start BG Monitoring (FGS)"
+        btnToggleFgs.isEnabled = s.permissions.heartRateGranted
+
         btnToggleHr.text = if (s.isHeartRateTracking) "Stop HR + IBI" else "Start HR + IBI"
         btnToggleHr.isEnabled = connected && s.availability.hasHeartRate
 
