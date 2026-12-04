@@ -95,6 +95,15 @@ def has_valid_standalone_wellness_metadata(raw_metadata: Optional[Dict[str, Any]
     if _is_finite_number_in_range(raw_metadata.get("stress_score"), 0, 100):
         return True
 
+    extra = raw_metadata.get("extra_metrics")
+    if isinstance(extra, dict) and extra:
+        for cal_key in ("active_calories_kcal", "total_calories_kcal"):
+            if cal_key in extra:
+                raw_cal = extra[cal_key]
+                cal_val = raw_cal.get("value") if isinstance(raw_cal, dict) else raw_cal
+                if _is_finite_number_in_range(cal_val, 0, 25000):
+                    return True
+
     return False
 
 
@@ -352,3 +361,39 @@ class VitalsStreamResponse(BaseModel):
         default="unknown",
         description="Safe telemetry actuality status: 'no_data' or 'unknown'",
     )
+
+
+class HealthMeasurementReconcileRequest(BaseModel):
+    """
+    S3 Health Connect incremental sync reconciliation request.
+    Soft-deletes non-historical records matching Health Connect DeletionChange or
+    UpsertionChange record IDs strictly inside the authenticated patient's target cycle.
+    """
+    cycle_id: str = Field(
+        ...,
+        min_length=3,
+        max_length=64,
+        description="Target medical cycle identifier",
+    )
+    deleted_record_ids: List[str] = Field(
+        default_factory=list,
+        max_length=2000,
+        description="Health Connect record IDs removed via DeletionChange",
+    )
+    replaced_record_ids: List[str] = Field(
+        default_factory=list,
+        max_length=2000,
+        description="Health Connect record IDs superseded via UpsertionChange before updated samples are ingested",
+    )
+    exclude_idempotency_keys: List[str] = Field(
+        default_factory=list,
+        max_length=2000,
+        description="Optional idempotency keys of newly uploaded updated versions that must NEVER be soft-deleted during replacement reconciliation",
+    )
+
+
+class HealthMeasurementReconcileResponse(BaseModel):
+    """Summary of soft-deleted and superseded records during Health Connect reconciliation."""
+    cycle_id: str
+    soft_deleted_count: int = 0
+    replaced_count: int = 0

@@ -1121,14 +1121,16 @@ class ClinicalDossierService:
                     }
                     ecg_items.append(eb)
 
-        # Objective Health Measurements
-        measurements = list(
-            self.db.scalars(
+        # Objective Health Measurements (excluding S3 soft-deleted tombstones)
+        measurements = [
+            m
+            for m in self.db.scalars(
                 select(HealthMeasurement)
                 .where(HealthMeasurement.cycle_id == clean_cyc)
                 .order_by(HealthMeasurement.measured_at.asc())
             ).all()
-        )
+            if not bool(m.is_deleted)
+        ]
         pulses = [m.pulse for m in measurements if m.pulse is not None]
         systolics = [m.systolic for m in measurements if m.systolic is not None]
         diastolics = [m.diastolic for m in measurements if m.diastolic is not None]

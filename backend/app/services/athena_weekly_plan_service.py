@@ -407,7 +407,9 @@ class AthenaWeeklyPlanService:
                 .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
                 .all()
             )
-            if not m.is_simulated and m.source not in ("test_chip", "simulated")
+            if not m.is_simulated
+            and not bool(m.is_deleted)
+            and m.source not in ("test_chip", "simulated")
         ]
 
         parts: List[str] = []
@@ -421,8 +423,6 @@ class AthenaWeeklyPlanService:
                 parts.append(f"Последние замеры АД: {', '.join(bps[-3:])}")
             if spo2s:
                 parts.append(f"Сатурация SpO2: {spo2s[-1]}%")
-            if not parts:
-                parts.append("Базовые измерения в норме.")
 
         try:
             lab_ctx = assemble_consilium_laboratory_context(self.db, cycle_id)
@@ -460,7 +460,15 @@ class AthenaWeeklyPlanService:
 
         gaps: List[str] = []
         has_real_vitals = any(
-            not m.is_simulated and m.source not in ("test_chip", "simulated")
+            not m.is_simulated
+            and not bool(m.is_deleted)
+            and m.source not in ("test_chip", "simulated")
+            and (
+                m.pulse is not None
+                or m.systolic is not None
+                or m.diastolic is not None
+                or m.spo2 is not None
+            )
             for m in (
                 self.db.query(HealthMeasurement)
                 .filter(

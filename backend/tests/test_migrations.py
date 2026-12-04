@@ -61,8 +61,13 @@ def test_alembic_migrations_apply_cleanly_on_fresh_database():
             hm_cols = {c["name"]: c for c in inspector.get_columns("health_measurements")}
             assert "record_uuid" in hm_cols
             assert "encrypted_payload" in hm_cols
+            assert "idempotency_key_hash" in hm_cols
+            assert "external_record_hash" in hm_cols
+            assert "is_deleted" in hm_cols
             hm_indexes = {idx["name"] for idx in inspector.get_indexes("health_measurements")}
             assert "ix_health_measurements_record_uuid" in hm_indexes
+            assert "ix_health_measurements_cycle_idem_hash" in hm_indexes
+            assert "ix_health_measurements_cycle_ext_hash" in hm_indexes
 
             bw_cols = {c["name"]: c for c in inspector.get_columns("beta_access_whitelist")}
             assert "identifier_blind_index" in bw_cols

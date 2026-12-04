@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import uuid
@@ -532,6 +533,77 @@ def _decrypt_loaded_health_measurement(
         legacy_set.add(target)
 
 
+def compute_health_measurement_index_hash(
+    *,
+    cycle_id: str,
+    field_type: str,
+    raw_value: Optional[str],
+    svc: Optional[EncryptionService] = None,
+) -> Optional[str]:
+    """
+    Computes an O(1) deterministic indexed hash for HealthMeasurement lookup keys
+    (`idempotency_key` or `external_record_id` / `hc_record_id`), scoped strictly to `cycle_id`.
+    Uses rotatable keyed HMAC-SHA256 blind index when encryption is active, or
+    SHA-256 hex digest when encryption is disabled.
+    """
+    clean_cycle = (cycle_id or "").strip()
+    clean_val = (raw_value or "").strip()
+    if not clean_cycle or not clean_val:
+        return None
+    scoped = f"{clean_cycle}:{clean_val}"
+    active_svc = svc if svc is not None else get_active_encryption_service()
+    if active_svc is not None:
+        return active_svc.compute_blind_index(
+            table="health_measurements",
+            field_type=field_type,
+            normalized_value=scoped,
+        )
+    digest = hashlib.sha256(f"aegis-hm-idx-v1:{field_type}:{scoped}".encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def compute_health_measurement_index_candidates(
+    *,
+    cycle_id: str,
+    field_type: str,
+    raw_value: Optional[str],
+    svc: Optional[EncryptionService] = None,
+) -> List[str]:
+    """
+    Returns all valid lookup index hash candidates (across all configured blind index
+    keys plus plaintext sha256 fallback) so O(1) lookups remain valid across key rotation.
+    """
+    clean_cycle = (cycle_id or "").strip()
+    clean_val = (raw_value or "").strip()
+    if not clean_cycle or not clean_val:
+        return []
+    scoped = f"{clean_cycle}:{clean_val}"
+    candidates: List[str] = []
+    active_svc = svc if svc is not None else get_active_encryption_service()
+    if active_svc is not None:
+        candidates.extend(
+            active_svc.compute_blind_index_candidates(
+                table="health_measurements",
+                field_type=field_type,
+                normalized_value=scoped,
+            )
+        )
+    sha_token = f"sha256:{hashlib.sha256(f'aegis-hm-idx-v1:{field_type}:{scoped}'.encode('utf-8')).hexdigest()}"
+    if sha_token not in candidates:
+        candidates.append(sha_token)
+    return candidates
+
+
+def _extract_measurement_lookup_keys(raw_metadata: Any) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(raw_metadata, dict):
+        return None, None
+    idem_raw = raw_metadata.get("idempotency_key")
+    idem_key = str(idem_raw).strip() if idem_raw is not None and str(idem_raw).strip() else None
+    ext_raw = raw_metadata.get("hc_record_id") or raw_metadata.get("external_record_id")
+    ext_key = str(ext_raw).strip() if ext_raw is not None and str(ext_raw).strip() else None
+    return idem_key, ext_key
+
+
 def _prepare_health_measurement_for_flush(
     session: Session,
     instance: Any,
@@ -562,6 +634,25 @@ def _prepare_health_measurement_for_flush(
         return
 
     ctx = build_health_measurement_context(instance, ensure_record_id=True)
+    # Refresh O(1) blind-index lookup hashes before clearing plaintext raw_metadata
+    cycle_scope = (getattr(instance, "cycle_id", None) or "").strip()
+    if cycle_scope and isinstance(instance.raw_metadata, dict):
+        idem_key, ext_key = _extract_measurement_lookup_keys(instance.raw_metadata)
+        if idem_key:
+            instance.idempotency_key_hash = compute_health_measurement_index_hash(
+                cycle_id=cycle_scope,
+                field_type="idempotency_key",
+                raw_value=idem_key,
+                svc=svc,
+            )
+        if ext_key:
+            instance.external_record_hash = compute_health_measurement_index_hash(
+                cycle_id=cycle_scope,
+                field_type="external_record_id",
+                raw_value=ext_key,
+                svc=svc,
+            )
+
     payload = {
         "pulse": instance.pulse,
         "systolic": instance.systolic,

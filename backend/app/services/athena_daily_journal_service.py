@@ -645,6 +645,8 @@ class AthenaDailyJournalService:
             r_type = (r.report_type or "").lower()
             if "wellness" in r_type and r_type not in (
                 ATHENA_DAILY_JOURNAL_REPORT_TYPE,
+                "user_wellness_daily_status",
+                "user_wellness_daily_report",
             ):
                 c = r.content or {}
                 rep_w = c.get("calendar_week")
@@ -713,6 +715,8 @@ class AthenaDailyJournalService:
             is_historical=False,
             is_simulated=False,
             limit=2000,
+            measured_at_gte=norm_start,
+            measured_at_lt=norm_end,
         )
 
         records_in_window: List[HealthMeasurement] = []
@@ -803,11 +807,25 @@ class AthenaDailyJournalService:
                 f"No confirmed sleep duration or quality recorded for Day {calendar_day}."
             )
 
-        steps_summary = (
-            step_records[-1]
-            if step_records
-            else {"status": "missing", "detail": f"No step count recorded for Day {calendar_day}"}
-        )
+        if step_records:
+            # S3 P2-3: When multiple incremental Health Connect step buckets exist (distinct step_record_id),
+            # compute deduplicated total daily steps instead of showing only the last small interval bucket.
+            inc_by_id: Dict[str, int] = {}
+            for sr in step_records:
+                rid = str(sr.get("step_record_id") or "").strip()
+                val = sr.get("steps") if sr.get("steps") is not None else sr.get("step_count")
+                if rid and isinstance(val, (int, float)) and not isinstance(val, bool):
+                    inc_by_id[rid] = int(val)
+            if len(inc_by_id) > 1:
+                steps_summary = {
+                    "steps": sum(inc_by_id.values()),
+                    "bucket_count": len(inc_by_id),
+                    "aggregation_mode": "incremental_dedup_sum",
+                }
+            else:
+                steps_summary = step_records[-1]
+        else:
+            steps_summary = {"status": "missing", "detail": f"No step count recorded for Day {calendar_day}"}
         if not step_records:
             missing_declarations.append(
                 f"No step count telemetry recorded for Day {calendar_day}."

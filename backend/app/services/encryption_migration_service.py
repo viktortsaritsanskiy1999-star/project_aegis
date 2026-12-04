@@ -42,7 +42,7 @@ from app.services.backup_service import create_sqlite_backup, restore_sqlite_bac
 
 logger = logging.getLogger("aegis.encryption_migration")
 
-TARGET_ALEMBIC_REVISION = "0008_encrypted_measurements_and_blind_index"
+TARGET_ALEMBIC_REVISION = "0009_measurement_dedup_and_deletion"
 ENCRYPTED_BACKUP_MAGIC = b"AEGIS_ENC_SQLITE_BK_V1\n"
 
 

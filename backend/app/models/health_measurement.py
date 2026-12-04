@@ -1,17 +1,31 @@
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
-from sqlalchemy import String, Integer, Boolean, DateTime, ForeignKey, JSON, TypeDecorator
+from sqlalchemy import String, Integer, Boolean, DateTime, ForeignKey, Index, JSON, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base
 
 
 class _OmitNoneString(TypeDecorator):
     """
-    String(64) type that omits unset NULL values from ORM INSERT statements
-    to preserve backward compatibility with pre-0008 historical migration tests.
+    String type that omits unset NULL values from ORM INSERT statements
+    to preserve backward compatibility with pre-0008/pre-0009 historical migration tests.
     """
 
-    impl = String(64)
+    impl = String
+    cache_ok = True
+    should_evaluate_none = True
+
+    def __init__(self, length: int = 64):
+        super().__init__(length=length)
+
+
+class _OmitNoneBoolean(TypeDecorator):
+    """
+    Boolean type that omits unset NULL values from ORM INSERT statements
+    to preserve backward compatibility with pre-0009 historical migration tests.
+    """
+
+    impl = Boolean
     cache_ok = True
     should_evaluate_none = True
 
@@ -28,6 +42,10 @@ class HealthMeasurement(Base):
     - source: watch_sensor, manual_input, test_chip, simulated, unknown
     """
     __tablename__ = "health_measurements"
+    __table_args__ = (
+        Index("ix_health_measurements_cycle_idem_hash", "cycle_id", "idempotency_key_hash"),
+        Index("ix_health_measurements_cycle_ext_hash", "cycle_id", "external_record_hash"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[str | None] = mapped_column(
@@ -61,12 +79,27 @@ class HealthMeasurement(Base):
 
     # Stage 3.2B.2 authenticated encryption storage (populated on flush when encryption is enabled)
     record_uuid: Mapped[str | None] = mapped_column(
-        _OmitNoneString(),
+        _OmitNoneString(64),
         nullable=True,
         unique=True,
         index=True,
     )
     encrypted_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # S3 (Alembic 0009): O(1) indexed deduplication blind indexes & Health Connect deletion tombstone
+    idempotency_key_hash: Mapped[str | None] = mapped_column(
+        _OmitNoneString(128),
+        nullable=True,
+    )
+    external_record_hash: Mapped[str | None] = mapped_column(
+        _OmitNoneString(128),
+        nullable=True,
+    )
+    is_deleted: Mapped[bool | None] = mapped_column(
+        _OmitNoneBoolean(),
+        nullable=True,
+        default=None,
+    )
 
     # Relationships
     session: Mapped["WorkoutSession | None"] = relationship("WorkoutSession", back_populates="measurements")
@@ -75,10 +108,12 @@ class HealthMeasurement(Base):
     @property
     def is_medically_admissible(self) -> bool:
         """
-        True only if the measurement is genuine, live biometric data admissible for clinical evaluation.
-        Synthetic test data (test_chip, simulated, is_simulated=True) and historical retrospective imports
-        (is_historical=True) are strictly inadmissible for real-time consilium inference.
+        True only if the measurement is genuine, non-deleted, live biometric data admissible for clinical evaluation.
+        Synthetic test data (test_chip, simulated, is_simulated=True), historical retrospective imports
+        (is_historical=True), and soft-deleted Health Connect tombstones (is_deleted=True) are strictly inadmissible.
         """
+        if bool(self.is_deleted):
+            return False
         if self.is_simulated or self.source in ("test_chip", "simulated"):
             return False
         if self.is_historical:

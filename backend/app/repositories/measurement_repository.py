@@ -11,6 +11,9 @@ _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
     "steps",
     "daily_steps",
     "step_record_id",
+    "steps_window_start",
+    "steps_window_end",
+    "sleep_session_id",
     "sleep_hours",
     "sleep_start",
     "sleep_end",
@@ -18,7 +21,9 @@ _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
     "rem_hours",
     "light_hours",
     "awake_hours",
+    "awakenings_count",
     "activity_minutes",
+    "activity_record_id",
     "sedentary_minutes",
     "workout_duration_minutes",
     "workout_type",
@@ -27,8 +32,10 @@ _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
     "respiratory_rate",
     "skin_temperature_c",
     "stress_score",
+    "extra_metrics",
     "event",
     "external_record_id",
+    "hc_record_id",
 )
 
 
@@ -53,6 +60,36 @@ class HealthMeasurementRepository:
     def _is_sqlite(self) -> bool:
         bind = self.db.get_bind()
         return bind is not None and bind.dialect.name == "sqlite"
+
+    @staticmethod
+    def _compute_index_hash(
+        *,
+        cycle_id: Optional[str],
+        field_type: str,
+        raw_value: Optional[str],
+    ) -> Optional[str]:
+        from app.security.orm_encryption import compute_health_measurement_index_hash
+
+        return compute_health_measurement_index_hash(
+            cycle_id=cycle_id,
+            field_type=field_type,
+            raw_value=raw_value,
+        )
+
+    @staticmethod
+    def _compute_index_candidates(
+        *,
+        cycle_id: Optional[str],
+        field_type: str,
+        raw_value: Optional[str],
+    ) -> List[str]:
+        from app.security.orm_encryption import compute_health_measurement_index_candidates
+
+        return compute_health_measurement_index_candidates(
+            cycle_id=cycle_id,
+            field_type=field_type,
+            raw_value=raw_value,
+        )
 
     @staticmethod
     def _normalize_dt(dt: Union[datetime, str]) -> datetime:
@@ -125,11 +162,38 @@ class HealthMeasurementRepository:
             pulse, systolic, diastolic, spo2, raw_metadata
         )
 
+        not_deleted_clause = or_(
+            HealthMeasurement.is_deleted.is_(None),
+            HealthMeasurement.is_deleted.is_(False),
+        )
+
         if idempotency_key:
-            stmt_idem = select(HealthMeasurement).where(
-                HealthMeasurement.cycle_id == cycle_id,
+            # S3 O(1) indexed blind-index lookup first (avoids O(N) full-cycle AEAD decryption scan)
+            idem_candidates = self._compute_index_candidates(
+                cycle_id=cycle_id,
+                field_type="idempotency_key",
+                raw_value=idempotency_key,
             )
-            for candidate in self.db.execute(stmt_idem).scalars().all():
+            indexed_rows: List[HealthMeasurement] = []
+            if idem_candidates:
+                stmt_idx = select(HealthMeasurement).where(
+                    HealthMeasurement.cycle_id == cycle_id,
+                    not_deleted_clause,
+                    HealthMeasurement.idempotency_key_hash.in_(idem_candidates),
+                )
+                indexed_rows = list(self.db.execute(stmt_idx).scalars().all())
+
+            # Legacy fallback ONLY for pre-0009 rows whose idempotency_key_hash is NULL
+            legacy_rows: List[HealthMeasurement] = []
+            if not indexed_rows:
+                stmt_legacy = select(HealthMeasurement).where(
+                    HealthMeasurement.cycle_id == cycle_id,
+                    not_deleted_clause,
+                    HealthMeasurement.idempotency_key_hash.is_(None),
+                )
+                legacy_rows = list(self.db.execute(stmt_legacy).scalars().all())
+
+            for candidate in (indexed_rows or legacy_rows):
                 if (
                     candidate.raw_metadata
                     and isinstance(candidate.raw_metadata, dict)
@@ -172,6 +236,7 @@ class HealthMeasurementRepository:
 
         stmt = select(HealthMeasurement).where(
             HealthMeasurement.cycle_id == cycle_id,
+            not_deleted_clause,
             HealthMeasurement.measured_at == norm_dt,
             HealthMeasurement.source == source,
             HealthMeasurement.is_historical == is_historical,
@@ -240,6 +305,21 @@ class HealthMeasurementRepository:
 
         norm_measured_at = self._normalize_dt(m.measured_at)
         now_ingested = datetime.now(timezone.utc).replace(tzinfo=None)
+        ext_record_key = (
+            (merged_metadata.get("hc_record_id") or merged_metadata.get("external_record_id"))
+            if isinstance(merged_metadata, dict)
+            else None
+        )
+        idem_hash = self._compute_index_hash(
+            cycle_id=target_cycle,
+            field_type="idempotency_key",
+            raw_value=str(idempotency_key) if idempotency_key else None,
+        )
+        ext_hash = self._compute_index_hash(
+            cycle_id=target_cycle,
+            field_type="external_record_id",
+            raw_value=str(ext_record_key) if ext_record_key else None,
+        )
 
         rec = HealthMeasurement(
             session_id=m.session_id,
@@ -256,6 +336,8 @@ class HealthMeasurementRepository:
             phase=m.phase,
             note=m.note,
             raw_metadata=merged_metadata,
+            idempotency_key_hash=idem_hash,
+            external_record_hash=ext_hash,
         )
         try:
             self.db.add(rec)
@@ -398,6 +480,21 @@ class HealthMeasurementRepository:
                     is_new_flags.append(False)
                 else:
                     batch_seen_keys.add(dedup_key)
+                    ext_record_key = (
+                        (merged_metadata.get("hc_record_id") or merged_metadata.get("external_record_id"))
+                        if isinstance(merged_metadata, dict)
+                        else None
+                    )
+                    idem_hash = self._compute_index_hash(
+                        cycle_id=target_cycle,
+                        field_type="idempotency_key",
+                        raw_value=str(idempotency_key) if idempotency_key else None,
+                    )
+                    ext_hash = self._compute_index_hash(
+                        cycle_id=target_cycle,
+                        field_type="external_record_id",
+                        raw_value=str(ext_record_key) if ext_record_key else None,
+                    )
                     rec = HealthMeasurement(
                         session_id=target_session,
                         cycle_id=target_cycle,
@@ -413,6 +510,8 @@ class HealthMeasurementRepository:
                         phase=m.phase,
                         note=m.note,
                         raw_metadata=merged_metadata,
+                        idempotency_key_hash=idem_hash,
+                        external_record_hash=ext_hash,
                     )
                     self.db.add(rec)
                     records.append(rec)
@@ -503,15 +602,96 @@ class HealthMeasurementRepository:
             self.db.rollback()
             raise
 
-    def list_by_session(self, session_id: str) -> List[HealthMeasurement]:
+    def list_by_session(self, session_id: str, *, include_deleted: bool = False) -> List[HealthMeasurement]:
+        filters: List[Any] = [HealthMeasurement.session_id == session_id]
+        if not include_deleted:
+            filters.append(
+                or_(
+                    HealthMeasurement.is_deleted.is_(None),
+                    HealthMeasurement.is_deleted.is_(False),
+                )
+            )
         records = list(self.db.execute(
             select(HealthMeasurement)
-            .where(HealthMeasurement.session_id == session_id)
+            .where(*filters)
             .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
         ).scalars().all())
         if self._is_sqlite():
             records.sort(key=lambda r: (self._normalize_dt(r.measured_at), r.id or 0))
         return records
+
+    def soft_delete_by_external_record_ids(
+        self,
+        cycle_id: str,
+        record_ids: List[str],
+        *,
+        non_historical_only: bool = True,
+        exclude_idempotency_keys: Optional[List[str]] = None,
+    ) -> int:
+        """
+        S3 O(1) indexed soft-deletion of HealthMeasurement rows matching Health Connect
+        DeletionChange or UpsertionChange record IDs strictly inside `cycle_id`.
+        Optionally preserves newly uploaded replacement rows listed in `exclude_idempotency_keys`.
+        """
+        clean_ids = [str(rid).strip() for rid in record_ids if rid is not None and str(rid).strip()]
+        if not clean_ids:
+            return 0
+
+        excluded_idem_set = {
+            str(k).strip()
+            for k in (exclude_idempotency_keys or [])
+            if k is not None and str(k).strip()
+        }
+
+        all_candidates: List[str] = []
+        seen_candidates: set[str] = set()
+        for rid in clean_ids:
+            for cand in self._compute_index_candidates(
+                cycle_id=cycle_id,
+                field_type="external_record_id",
+                raw_value=rid,
+            ):
+                if cand not in seen_candidates:
+                    seen_candidates.add(cand)
+                    all_candidates.append(cand)
+
+        if not all_candidates:
+            return 0
+
+        filters: List[Any] = [
+            HealthMeasurement.cycle_id == cycle_id,
+            or_(
+                HealthMeasurement.is_deleted.is_(None),
+                HealthMeasurement.is_deleted.is_(False),
+            ),
+            HealthMeasurement.external_record_hash.in_(all_candidates),
+        ]
+        if non_historical_only:
+            filters.append(HealthMeasurement.is_historical.is_(False))
+
+        stmt = select(HealthMeasurement).where(*filters)
+        rows = list(self.db.execute(stmt).scalars().all())
+        if not rows:
+            return 0
+
+        clean_set = set(clean_ids)
+        deleted_count = 0
+        try:
+            for row in rows:
+                meta = row.raw_metadata if isinstance(row.raw_metadata, dict) else {}
+                row_idem = str(meta.get("idempotency_key") or "").strip()
+                if row_idem and row_idem in excluded_idem_set:
+                    continue
+                row_ext = str(meta.get("hc_record_id") or meta.get("external_record_id") or "").strip()
+                if not row_ext or row_ext in clean_set:
+                    row.is_deleted = True
+                    deleted_count += 1
+            if deleted_count > 0:
+                self.db.commit()
+            return deleted_count
+        except Exception:
+            self.db.rollback()
+            raise
 
     def list_by_cycle(
         self,
@@ -521,6 +701,7 @@ class HealthMeasurementRepository:
         limit: int = 1000,
         measured_at_gte: Optional[datetime] = None,
         measured_at_lt: Optional[datetime] = None,
+        include_deleted: bool = False,
     ) -> List[HealthMeasurement]:
         """
         Retrieves measurements for a cycle within optional [measured_at_gte, measured_at_lt)
@@ -540,6 +721,13 @@ class HealthMeasurementRepository:
             return []
 
         base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
+        if not include_deleted:
+            base_filters.append(
+                or_(
+                    HealthMeasurement.is_deleted.is_(None),
+                    HealthMeasurement.is_deleted.is_(False),
+                )
+            )
         if is_historical is not None:
             base_filters.append(HealthMeasurement.is_historical == is_historical)
         if is_simulated is not None:

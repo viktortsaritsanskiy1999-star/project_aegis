@@ -43,6 +43,8 @@ from app.schemas.wellness import (
     WellnessDayStatus,
     WellnessJournalResponse,
     WellnessSyncStatusResponse,
+    WellnessTimezoneResponse,
+    WellnessTimezoneUpdateRequest,
 )
 from app.security.auth import (
     GENERIC_REPORT_ACCESS_DENIED_DETAIL,
@@ -50,7 +52,8 @@ from app.security.auth import (
     require_device_session,
     require_scopes,
 )
-from app.security.tokens import SCOPE_REPORTS_READ
+from app.security.tokens import SCOPE_REPORTS_READ, SCOPE_VITALS_WRITE
+from app.services.weekly_consilium_service import ConsiliumCycleInactiveError
 from app.services.wellness_daily_service import (
     USER_WELLNESS_DAILY_REPORT_TYPE,
     WellnessDailyService,
@@ -238,3 +241,45 @@ def get_client_wellness_sync_status_endpoint(
 ) -> WellnessSyncStatusResponse:
     svc = WellnessDailyService(db=db, now_provider=now_provider)
     return svc.build_wellness_sync_status(cycle_id=active_cycle.cycle_id)
+
+
+@router.put(
+    "/timezone",
+    response_model=WellnessTimezoneResponse,
+    summary="Synchronize patient's IANA timezone for Wellness Daily local-day attribution (S3)",
+    description=(
+        "Validates and persists the authenticated patient's IANA timezone (e.g., 'Europe/Moscow') "
+        "on the server-resolved active medical cycle using existing WellnessDailyService.save_patient_timezone()."
+    ),
+)
+def put_client_wellness_timezone_endpoint(
+    payload: WellnessTimezoneUpdateRequest,
+    db: Session = Depends(get_db),
+    session: DeviceSession = Depends(require_device_session),
+    _scopes=Depends(require_scopes(SCOPE_VITALS_WRITE)),
+    active_cycle: MedicalCycle = Depends(_resolve_active_cycle),
+    now_provider: Callable[[], datetime] = Depends(get_wellness_now_provider),
+) -> WellnessTimezoneResponse:
+    svc = WellnessDailyService(db=db, now_provider=now_provider)
+    try:
+        setting = svc.save_patient_timezone(
+            cycle_id=active_cycle.cycle_id,
+            timezone_name=payload.timezone,
+            patient_id=session.patient_id,
+            commit=True,
+        )
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ve),
+        ) from ve
+    except ConsiliumCycleInactiveError as cie:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(cie),
+        ) from cie
+    return WellnessTimezoneResponse(
+        cycle_id=setting.cycle_id,
+        timezone=setting.timezone,
+        updated_at_utc=setting.updated_at_utc,
+    )

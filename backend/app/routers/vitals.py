@@ -14,6 +14,8 @@ from app.schemas.health import (
     HealthMeasurementBatchResponse,
     HealthMeasurementCreate,
     HealthMeasurementCreateBatch,
+    HealthMeasurementReconcileRequest,
+    HealthMeasurementReconcileResponse,
     HealthMeasurementResponse,
     VitalsStreamResponse,
 )
@@ -453,6 +455,47 @@ async def ingest_batch_endpoint(
         recorded_count=recorded_count,
         deduplicated_count=deduplicated_count,
         items=items,
+    )
+
+
+@router.post(
+    "/sync-reconcile",
+    response_model=HealthMeasurementReconcileResponse,
+    summary="Reconcile Health Connect deletions and updated records for a medical cycle (S3)",
+    description=(
+        "Soft-deletes non-historical measurements matching Health Connect DeletionChange or "
+        "UpsertionChange record IDs inside the authenticated patient's target cycle so edited "
+        "or deleted watch records are excluded from Wellness Daily without affecting S2 historical baselines."
+    ),
+)
+def reconcile_vitals_sync_endpoint(
+    payload: HealthMeasurementReconcileRequest,
+    db: Session = Depends(get_db),
+    session: AuthSession = Depends(require_scopes("vitals:write")),
+) -> HealthMeasurementReconcileResponse:
+    cycle = verify_cycle_access_for_session(db, session, payload.cycle_id)
+    if cycle.status == "archived":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Medical cycle '{payload.cycle_id}' is archived (status='archived').",
+        )
+
+    meas_repo = HealthMeasurementRepository(db)
+    soft_deleted = meas_repo.soft_delete_by_external_record_ids(
+        cycle_id=payload.cycle_id,
+        record_ids=payload.deleted_record_ids,
+        non_historical_only=True,
+    )
+    replaced = meas_repo.soft_delete_by_external_record_ids(
+        cycle_id=payload.cycle_id,
+        record_ids=payload.replaced_record_ids,
+        non_historical_only=True,
+        exclude_idempotency_keys=payload.exclude_idempotency_keys,
+    )
+    return HealthMeasurementReconcileResponse(
+        cycle_id=payload.cycle_id,
+        soft_deleted_count=soft_deleted,
+        replaced_count=replaced,
     )
 
 

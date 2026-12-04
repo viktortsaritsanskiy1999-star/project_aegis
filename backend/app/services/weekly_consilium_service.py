@@ -3804,7 +3804,13 @@ class WeeklyConsiliumService:
                 )
 
         # Load latest vitals measurements (strictly excluding historical data from live stream)
-        measurements = self.measurement_repo.list_by_cycle(cycle_id=cycle_id, is_historical=False, is_simulated=False, limit=100)
+        measurements = self.measurement_repo.list_by_cycle(
+            cycle_id=cycle_id,
+            is_historical=False,
+            is_simulated=False,
+            limit=2000,
+            measured_at_lt=as_of,
+        )
         systolic = next((m.systolic for m in reversed(measurements) if m.systolic is not None), None)
         diastolic = next((m.diastolic for m in reversed(measurements) if m.diastolic is not None), None)
         pulse = next((m.pulse for m in reversed(measurements) if m.pulse is not None), None)

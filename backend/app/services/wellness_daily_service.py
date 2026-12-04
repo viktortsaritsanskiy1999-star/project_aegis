@@ -640,6 +640,7 @@ class WellnessDailyService:
                     is_historical=False,
                     is_simulated=False,
                     limit=200,
+                    measured_at_lt=norm_before,
                 )
                 prior_hr_vals = [
                     r.pulse
@@ -1483,6 +1484,9 @@ class WellnessDailyService:
         skin_temp_vals: List[float] = []
         stress_vals: List[float] = []
         extra_metric_buckets: Dict[str, Tuple[str, List[float]]] = {}
+        # S3 P2-3: Deduplicated additive interval energy buckets (active_calories_kcal / total_calories_kcal)
+        additive_calorie_keys = frozenset({"active_calories_kcal", "total_calories_kcal"})
+        additive_calorie_seen: Dict[str, set[str]] = {}
 
         for m in deduped:
             src = m.source or "unknown"
@@ -1696,14 +1700,36 @@ class WellnessDailyService:
 
             extra_m = meta.get("extra_metrics")
             if isinstance(extra_m, dict):
+                ext_rec_id = str(
+                    meta.get("hc_record_id") or meta.get("external_record_id") or ""
+                ).strip()
                 for ek, ev in extra_m.items():
+                    ek_str = str(ek)
+                    val_num: Optional[float] = None
+                    unit_lbl = "units"
                     if isinstance(ev, (int, float)) and not isinstance(ev, bool):
-                        unit_lbl, bucket = extra_metric_buckets.setdefault(str(ek), ("units", []))
-                        bucket.append(float(ev))
-                    elif isinstance(ev, dict) and isinstance(ev.get("value"), (int, float)):
+                        val_num = float(ev)
+                    elif (
+                        isinstance(ev, dict)
+                        and isinstance(ev.get("value"), (int, float))
+                        and not isinstance(ev.get("value"), bool)
+                    ):
+                        val_num = float(ev["value"])
                         unit_lbl = str(ev.get("unit") or "units")
-                        _, bucket = extra_metric_buckets.setdefault(str(ek), (unit_lbl, []))
-                        bucket.append(float(ev["value"]))
+                    if val_num is None:
+                        continue
+                    if ek_str in additive_calorie_keys:
+                        dedup_token = (
+                            f"rid:{ext_rec_id}"
+                            if ext_rec_id
+                            else f"ts:{int(m_dt_utc.timestamp())}:{round(val_num, 2)}"
+                        )
+                        seen_set = additive_calorie_seen.setdefault(ek_str, set())
+                        if dedup_token in seen_set:
+                            continue
+                        seen_set.add(dedup_token)
+                    _, bucket = extra_metric_buckets.setdefault(ek_str, (unit_lbl, []))
+                    bucket.append(val_num)
 
         # Reconcile total steps (cumulative max per counter day vs deduplicated incremental sum)
         final_step_count: Optional[int] = None
@@ -1924,6 +1950,10 @@ class WellnessDailyService:
             for ek, (unit_lbl, vals) in extra_metric_buckets.items():
                 dist = self._compute_scalar_distribution(vals, unit=unit_lbl)
                 if dist is not None:
+                    if ek in additive_calorie_keys:
+                        dist = dist.model_copy(
+                            update={"total_value": round(float(sum(vals)), 1)}
+                        )
                     add_metrics[ek] = dist
             other_metrics = OtherWatchMetricsSummary(
                 hrv_rmssd_ms=self._compute_scalar_distribution(hrv_vals, unit="ms"),

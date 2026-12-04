@@ -50,6 +50,27 @@ class PatientTimezoneSetting(BaseModel):
     )
 
 
+class WellnessTimezoneUpdateRequest(BaseModel):
+    """Client request to synchronize the patient's IANA timezone for Wellness Daily."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    timezone: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="Valid IANA timezone identifier (e.g., 'Europe/Moscow', 'UTC')",
+    )
+
+
+class WellnessTimezoneResponse(BaseModel):
+    """Confirmed patient timezone response for the active medical cycle."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    cycle_id: str
+    timezone: str
+    updated_at_utc: str
+
+
 class WellnessTimeWindow(BaseModel):
     """Temporal boundaries of the analyzed wellness period."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -287,6 +308,10 @@ class ScalarMetricDistribution(BaseModel):
     median_value: float
     avg_value: float
     max_value: float
+    total_value: Optional[float] = Field(
+        default=None,
+        description="Deduplicated daily sum populated strictly for additive interval metrics (e.g. active_calories_kcal, total_calories_kcal).",
+    )
     sample_count: int = Field(..., ge=1)
     unit: str
     is_device_estimate: bool = False
