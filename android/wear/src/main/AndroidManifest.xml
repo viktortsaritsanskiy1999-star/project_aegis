@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Target Wear OS devices (Galaxy Watch8 Classic, Wear OS 6 / API 36) -->
+    <uses-feature android:name="android.hardware.type.watch" />
+
+    <!-- Wear OS 4–5 (API <= 35) sensor permission -->
+    <uses-permission
+        android:name="android.permission.BODY_SENSORS"
+        android:maxSdkVersion="35" />
+
+    <!-- Wear OS 6 / Android 16 (API 36+) granular health sensor permissions -->
+    <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
+    <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION" />
+
+    <!-- Explicit visibility for Samsung Health Sensor Service & Galaxy/Play Store resolution -->
+    <queries>
+        <package android:name="com.samsung.android.service.health" />
+        <package android:name="com.sec.android.app.samsungapps" />
+        <package android:name="com.android.vending" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AegisWear">
+
+        <!-- Standalone allows direct S4-A diagnostic installation & testing on Galaxy Watch8 Classic -->
+        <meta-data
+            android:name="com.google.android.wearable.standalone"
+            android:value="true" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

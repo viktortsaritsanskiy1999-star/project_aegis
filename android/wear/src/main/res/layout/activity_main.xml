@@ -1,0 +1,162 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/scroll_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:fillViewport="true"
+    android:focusable="true"
+    android:focusableInTouchMode="true">
+
+    <!-- Generous insets prevent text clipping on circular Galaxy Watch8 Classic display -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="24dp"
+        android:paddingEnd="24dp"
+        android:paddingTop="28dp"
+        android:paddingBottom="40dp">
+
+        <TextView
+            android:id="@+id/tv_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="AEGIS S4-A"
+            android:textColor="#38BDF8"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tv_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:layout_marginBottom="10dp"
+            android:text="Samsung Health Sensor SDK 1.4.1"
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
+
+        <!-- Connection & Permissions -->
+        <TextView
+            android:id="@+id/tv_connection_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#111827"
+            android:padding="8dp"
+            android:text="SDK: DISCONNECTED"
+            android:textColor="#F1F5F9"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/tv_permissions_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="#111827"
+            android:padding="8dp"
+            android:text="Permissions: checking..."
+            android:textColor="#CBD5E1"
+            android:textSize="11sp" />
+
+        <!-- Error / Developer Mode Hint Banner -->
+        <TextView
+            android:id="@+id/tv_error_banner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="#3F1D2E"
+            android:padding="8dp"
+            android:textColor="#FDA4AF"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btn_resolve_sdk"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Resolve SDK Error"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <!-- Supported Trackers -->
+        <TextView
+            android:id="@+id/tv_capabilities"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#0F172A"
+            android:padding="8dp"
+            android:text="Trackers: awaiting SDK connection"
+            android:textColor="#CBD5E1"
+            android:textSize="11sp" />
+
+        <!-- Live Heart Rate & IBI -->
+        <TextView
+            android:id="@+id/tv_hr_section"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#0F172A"
+            android:padding="8dp"
+            android:text="HR / IBI: idle"
+            android:textColor="#E2E8F0"
+            android:textSize="11sp" />
+
+        <!-- On-Demand SpO2 -->
+        <TextView
+            android:id="@+id/tv_spo2_section"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#0F172A"
+            android:padding="8dp"
+            android:text="SpO2 (On-Demand): idle"
+            android:textColor="#E2E8F0"
+            android:textSize="11sp" />
+
+        <!-- Controls -->
+        <Button
+            android:id="@+id/btn_permissions"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Grant Sensor Permissions"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_reconnect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Reconnect Sensor SDK"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_toggle_hr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Start HR + IBI"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_flush_hr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Flush HR Buffer"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_toggle_spo2"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Measure SpO2 (30s)"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+</ScrollView>

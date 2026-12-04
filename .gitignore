@@ -72,3 +72,11 @@ stop_aegis_mock.ps1
 reset_aegis_mock.ps1
 design_references/
 aegis_health_dashboard_final_design_engineering_spec .md
+
+# Proprietary Samsung Health Sensor SDK binaries & local unpacked archive (never commit to Git)
+/1.4.1/
+android/wear/libs/*.aar
+android/wear/libs/*.jar
+android/wear/libs/*.zip
+android/wear/libs/*LICENSE*
+android/wear/libs/*EULA*

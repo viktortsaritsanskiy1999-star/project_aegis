@@ -24,3 +24,6 @@ plugins {
 }
 
 include(":app")
+if (file("wear/build.gradle.kts").exists()) {
+    include(":wear")
+}
