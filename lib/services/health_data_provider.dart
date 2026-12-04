@@ -345,6 +345,8 @@ class HealthDataProvider extends ChangeNotifier {
     HealthMeasurement measurement, {
     bool triggerLiveMonitoring = true,
     String? externalEventId,
+    String? phaseOverride,
+    bool attachActiveWorkoutSession = true,
   }) async {
     // If tagged as historical data, route directly to historical ingestion
     if (measurement.isHistorical) {
@@ -354,6 +356,9 @@ class HealthDataProvider extends ChangeNotifier {
       );
     }
 
+    final bool isSyncBackfill =
+        measurement.metadata['ingestion_mode']?.toString().trim() == 'sync_backfill';
+
     _latestMeasurement = measurement;
 
     // 1. Broadcast live measurement to any active async stream subscribers
@@ -361,9 +366,10 @@ class HealthDataProvider extends ChangeNotifier {
       _vitalsStreamController.add(measurement);
     }
 
-    // 2. Route live pulse into VitalsMonitorService (with exact measurement timestamp)
+    // 2. Route live pulse into VitalsMonitorService (with exact measurement timestamp).
+    //    NEVER route delayed Health Connect sync_backfill into live Mode 2 monitoring!
     if (measurement.pulse != null) {
-      if (triggerLiveMonitoring) {
+      if (triggerLiveMonitoring && !isSyncBackfill) {
         _vitalsMonitorService.onNewPulseRead(
           measurement.pulse!,
           timestamp: measurement.timestamp, // Original measurement timestamp
@@ -373,15 +379,16 @@ class HealthDataProvider extends ChangeNotifier {
         );
       }
 
-      // If in standby/idle mode, persist the pulse sample to SmartWatch Vault heart_rate_samples
+      // If in standby/idle mode or sync_backfill, persist the pulse sample to SmartWatch Vault heart_rate_samples
       if (!triggerLiveMonitoring ||
+          isSyncBackfill ||
           _vitalsMonitorService.currentState == AlertState.idle ||
           _vitalsMonitorService.currentState == AlertState.trackingInBackground) {
         _vaultService.addHeartRateSample(
           timestamp: measurement.timestamp,
           ingestedAt: measurement.ingestedAt,
           pulse: measurement.pulse!,
-          phase: 'standby',
+          phase: phaseOverride ?? 'standby',
           source: measurement.source.rawValue,
           isSimulated: measurement.isSimulated,
           note: measurement.note,
@@ -408,11 +415,15 @@ class HealthDataProvider extends ChangeNotifier {
     bool enqueueSuccess = true;
     if (syncQueue != null) {
       try {
-        final currentSessionId = _vitalsMonitorService.currentSessionId;
-        final phase = _vitalsMonitorService.currentState == AlertState.workoutActive
-            ? 'workout'
-            : (_vitalsMonitorService.currentState == AlertState.postWorkoutRecovery
-                ? 'recovery'
+        final bool bindActiveSession = attachActiveWorkoutSession && !isSyncBackfill;
+        final currentSessionId = bindActiveSession ? _vitalsMonitorService.currentSessionId : null;
+        final phase = phaseOverride ??
+            (bindActiveSession
+                ? (_vitalsMonitorService.currentState == AlertState.workoutActive
+                    ? 'workout'
+                    : (_vitalsMonitorService.currentState == AlertState.postWorkoutRecovery
+                        ? 'recovery'
+                        : 'standby'))
                 : 'standby');
         await syncQueue!.enqueue(
           measurement,

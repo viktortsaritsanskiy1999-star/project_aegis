@@ -34,6 +34,7 @@ import 'widgets/emergency_medical_modal.dart';
 import 'services/health_data_provider.dart';
 import 'services/watch_vitals_provider.dart';
 import 'services/watch/health_connect_watch_provider.dart';
+import 'services/watch/health_connect_sync_service.dart';
 import 'services/watch/watch_connection_state.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/api/vitals_api_models.dart';
@@ -156,6 +157,27 @@ void main() => runApp(
       ProxyProvider<HealthConnectWatchProvider, WatchVitalsProvider>(
         update: (_, hcProvider, _) => hcProvider,
       ),
+
+      // 🔄 HealthConnectSyncService: S3 automatic incremental & WorkManager background sync
+      ChangeNotifierProvider<HealthConnectSyncService>(
+        lazy: false,
+        create: (context) {
+          final healthProvider = context.read<HealthDataProvider>();
+          final hcWatchProvider = context.read<HealthConnectWatchProvider>();
+          final syncService = HealthConnectSyncService(
+            apiClient: context.read<AegisApiClient>(),
+            vaultService: context.read<VaultService>(),
+            healthDataProvider: healthProvider,
+            syncQueue: context.read<VitalsSyncQueue>(),
+            authSessionManager: context.read<AuthSessionManager>(),
+          );
+          healthProvider.onPatientSessionReset = () {
+            hcWatchProvider.resetPatientScopedState();
+            unawaited(syncService.resetForPatientSwitch());
+          };
+          return syncService;
+        },
+      ),
     ],
     child: const AegisApp(),
   ),
@@ -249,6 +271,12 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
               hcProvider.refreshConnectionState().catchError((_) {
                 return const WatchConnectionState.unavailable();
               }),
+            );
+          } catch (_) {}
+          try {
+            final hcSync = context.read<HealthConnectSyncService>();
+            unawaited(
+              hcSync.onActiveSessionReady().catchError((_) {}),
             );
           } catch (_) {}
           break;

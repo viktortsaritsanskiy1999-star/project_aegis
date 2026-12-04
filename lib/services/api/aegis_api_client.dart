@@ -741,6 +741,57 @@ class AegisApiClient {
     }
   }
 
+  /// S3 Health Connect incremental sync reconciliation (`POST /api/v1/vitals/sync-reconcile`).
+  /// Soft-deletes non-historical Health Connect records removed via DeletionChange or
+  /// superseded via UpsertionChange strictly inside [cycleId].
+  Future<Map<String, dynamic>> reconcileVitalsSync({
+    required String cycleId,
+    List<String> deletedRecordIds = const [],
+    List<String> replacedRecordIds = const [],
+    List<String> excludeIdempotencyKeys = const [],
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/vitals/sync-reconcile');
+    final payloadJson = json.encode({
+      'cycle_id': cycleId,
+      'deleted_record_ids': deletedRecordIds,
+      'replaced_record_ids': replacedRecordIds,
+      if (excludeIdempotencyKeys.isNotEmpty)
+        'exclude_idempotency_keys': excludeIdempotencyKeys,
+    });
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log(
+            'POST $uri (deleted=${deletedRecordIds.length}, replaced=${replacedRecordIds.length} for cycle $cycleId)',
+          );
+          return await _client
+              .post(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        return json.decode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Vitals sync reconciliation timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
   /// Atomically ingest a batch of measurements
   Future<HealthMeasurementBatchResponse> postVitalsBatch(
     HealthMeasurementCreateBatch batch, {
@@ -1795,6 +1846,45 @@ class AegisApiClient {
       _log('Timeout on $uri: $e');
       throw AegisTimeoutException(
         'Wellness daily report request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Synchronize authenticated patient's IANA timezone for Wellness Daily
+  /// (`PUT /api/v1/client/wellness/timezone`).
+  Future<Map<String, dynamic>> updateWellnessTimezone(
+    String timezone, {
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/wellness/timezone');
+    final payloadJson = json.encode({'timezone': timezone.trim()});
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('PUT $uri (timezone=${timezone.trim()})');
+          return await _client
+              .put(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        return json.decode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Wellness timezone update timed out after ${_formatTimeoutLabel(requestTimeout)}',
       );
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');

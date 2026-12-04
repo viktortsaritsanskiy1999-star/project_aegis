@@ -1359,6 +1359,43 @@ class VaultService extends ChangeNotifier {
   int get sessionEpoch => _sessionEpoch;
   int get hydrationRevision => _hydrationRevision;
 
+  /// Reads a patient-scoped encrypted auxiliary JSON record from [IVaultStorage]
+  /// (used by S3 HealthConnectSyncService for per-patient ChangesToken & sync cursor).
+  Future<Map<String, dynamic>> readPatientScopedAuxState(
+    String namespace, {
+    String? patientIdOverride,
+  }) async {
+    final pid = (patientIdOverride ?? _activePatientId)?.trim();
+    if (pid == null || pid.isEmpty) return const <String, dynamic>{};
+    final key = 'aegis_aux_${sha256Hex('$pid|$namespace').substring(0, 32)}';
+    try {
+      return await _storage.loadPatientVault(key);
+    } catch (e) {
+      debugPrint('[VaultService] Warning: failed to read aux state "$namespace": $e');
+      return const <String, dynamic>{};
+    }
+  }
+
+  /// Writes (or clears when [data] is null/empty) a patient-scoped encrypted auxiliary JSON record.
+  Future<void> writePatientScopedAuxState(
+    String namespace,
+    Map<String, dynamic>? data, {
+    String? patientIdOverride,
+  }) async {
+    final pid = (patientIdOverride ?? _activePatientId)?.trim();
+    if (pid == null || pid.isEmpty) return;
+    final key = 'aegis_aux_${sha256Hex('$pid|$namespace').substring(0, 32)}';
+    try {
+      if (data == null || data.isEmpty) {
+        await _storage.clearPatientVault(key);
+      } else {
+        await _storage.savePatientVault(key, data);
+      }
+    } catch (e) {
+      debugPrint('[VaultService] Warning: failed to write aux state "$namespace": $e');
+    }
+  }
+
   // Client-facing Primary Consilium reports
   final Map<String, ClientModelReportResponse> _clientSystemReports = {};
   ClientModelReportResponse? _clientOverallReport;

@@ -57,6 +57,7 @@ class HealthConnectBridge(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var pendingPermissionMode: String = "baseline"
     private var permissionLauncher: ActivityResultLauncher<Set<String>>? = null
     private var attachedChannel: MethodChannel? = null
 
@@ -68,18 +69,38 @@ class HealthConnectBridge(
         val contract = PermissionController.createRequestPermissionResultContract()
         permissionLauncher = activity.registerForActivityResult(contract) { granted ->
             val callback = pendingPermissionResult
+            val mode = pendingPermissionMode
             pendingPermissionResult = null
+            pendingPermissionMode = "baseline"
             if (callback != null) {
                 val hasHr = granted.contains(PERM_READ_HEART_RATE)
                 val hasSpo2 = granted.contains(PERM_READ_OXYGEN_SATURATION)
-                callback.success(
-                    mapOf(
-                        "grantedPermissions" to granted.toList().sorted(),
-                        "hasHeartRatePermission" to hasHr,
-                        "hasSpo2Permission" to hasSpo2,
-                        "hasBaselineVitalsPermissions" to (hasHr && hasSpo2),
-                    ),
-                )
+                if (mode == "wellness") {
+                    val hasAny = HealthConnectSyncEngine.SUPPORTED_METRICS.any {
+                        granted.contains(it.permission)
+                    }
+                    callback.success(
+                        mapOf(
+                            "grantedPermissions" to granted.toList().sorted(),
+                            "metricPermissions" to HealthConnectSyncEngine.buildPermissionsMap(granted),
+                            "hasAnyReadPermission" to hasAny,
+                            "hasBackgroundPermission" to granted.contains(HealthConnectSyncEngine.PERM_READ_BACKGROUND),
+                            "grantedTypesSignature" to HealthConnectSyncEngine.buildGrantedTypesSignature(granted),
+                            "hasHeartRatePermission" to hasHr,
+                            "hasSpo2Permission" to hasSpo2,
+                            "hasBaselineVitalsPermissions" to (hasHr && hasSpo2),
+                        ),
+                    )
+                } else {
+                    callback.success(
+                        mapOf(
+                            "grantedPermissions" to granted.toList().sorted(),
+                            "hasHeartRatePermission" to hasHr,
+                            "hasSpo2Permission" to hasSpo2,
+                            "hasBaselineVitalsPermissions" to (hasHr && hasSpo2),
+                        ),
+                    )
+                }
             }
         }
     }
@@ -106,10 +127,25 @@ class HealthConnectBridge(
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            // S2 Baseline Auto-Fill methods
             "getStatus" -> handleGetStatus(result)
-            "requestBaselinePermissions" -> handleRequestBaselinePermissions(result)
+            "requestBaselinePermissions" -> handleRequestPermissions(BASELINE_PERMISSIONS, "baseline", result)
             "openHealthConnectSettings" -> handleOpenSettings(result)
             "readBaselineVitals" -> handleReadBaselineVitals(call, result)
+            // S3 Background Sync & Wellness Daily methods
+            "getWellnessSyncStatus" -> handleGetWellnessSyncStatus(result)
+            "requestWellnessPermissions" -> handleRequestPermissions(
+                HealthConnectSyncEngine.ALL_WELLNESS_READ_PERMISSIONS,
+                "wellness",
+                result,
+            )
+            "pullIncrementalChanges" -> handlePullIncrementalChanges(call, result)
+            "scheduleBackgroundSync" -> handleScheduleBackgroundSync(call, result)
+            "cancelBackgroundSync" -> handleCancelBackgroundSync(result)
+            "drainBackgroundBuffer" -> handleDrainBackgroundBuffer(call, result)
+            "acknowledgeBackgroundBuffer" -> handleAcknowledgeBackgroundBuffer(call, result)
+            "clearPatientBackgroundState" -> handleClearPatientBackgroundState(result)
+            "runBackgroundWorkerNow" -> handleRunBackgroundWorkerNow(call, result)
             else -> result.notImplemented()
         }
     }
@@ -187,7 +223,11 @@ class HealthConnectBridge(
         }
     }
 
-    private fun handleRequestBaselinePermissions(result: MethodChannel.Result) {
+    private fun handleRequestPermissions(
+        permissions: Set<String>,
+        mode: String,
+        result: MethodChannel.Result,
+    ) {
         val sdkStatus = getSdkStatusString()
         if (sdkStatus != "available") {
             result.error(
@@ -216,16 +256,160 @@ class HealthConnectBridge(
         }
 
         pendingPermissionResult = result
+        pendingPermissionMode = mode
         try {
-            launcher.launch(BASELINE_PERMISSIONS)
+            launcher.launch(permissions)
         } catch (e: Exception) {
             pendingPermissionResult = null
+            pendingPermissionMode = "baseline"
             result.error(
                 "HC_PERMISSION_LAUNCH_ERROR",
                 e.message ?: "Failed to launch Health Connect permissions UI.",
                 null,
             )
         }
+    }
+
+    private fun handleGetWellnessSyncStatus(result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val status = withContext(Dispatchers.IO) {
+                    HealthConnectSyncEngine.getWellnessSyncStatus(activity.applicationContext)
+                }
+                result.success(status)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                result.error(
+                    "HC_WELLNESS_STATUS_ERROR",
+                    e.message ?: "Failed to query Health Connect wellness sync status.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun handlePullIncrementalChanges(call: MethodCall, result: MethodChannel.Result) {
+        val changesToken = call.argument<String>("changesToken")
+        val previousSig = call.argument<String>("previousGrantedTypesSignature")
+        val lookbackHours = call.argument<Number>("fallbackLookbackHours")?.toInt()
+            ?: HealthConnectSyncEngine.DEFAULT_FALLBACK_LOOKBACK_HOURS
+
+        scope.launch {
+            try {
+                // P1-2: Do NOT advance WorkManager's seeded token here!
+                // Token advancement happens strictly via acknowledgeBackgroundBuffer /
+                // scheduleBackgroundSync AFTER Flutter enqueues & persists into Vault.
+                val payload = withContext(Dispatchers.IO) {
+                    HealthConnectSyncEngine.pullIncrementalChanges(
+                        context = activity.applicationContext,
+                        changesToken = changesToken,
+                        previousGrantedTypesSignature = previousSig,
+                        fallbackLookbackHours = lookbackHours,
+                        requireBackgroundPermission = false,
+                    )
+                }
+                result.success(payload)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                result.error(
+                    "HC_PERMISSION_DENIED",
+                    e.message ?: "Health Connect read permission denied.",
+                    null,
+                )
+            } catch (e: Exception) {
+                result.error(
+                    "HC_INCREMENTAL_SYNC_ERROR",
+                    e.message ?: "Failed to pull Health Connect incremental changes.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun handleScheduleBackgroundSync(call: MethodCall, result: MethodChannel.Result) {
+        val patientId = call.argument<String>("patientId")?.trim() ?: ""
+        val intervalMinutes = call.argument<Number>("intervalMinutes")?.toLong() ?: 30L
+        val seedToken = call.argument<String>("seedChangesToken")
+        val seedSig = call.argument<String>("seedGrantedSignature")
+        if (patientId.isEmpty()) {
+            result.success(false)
+            return
+        }
+        val ok = HealthConnectBackgroundWorker.schedulePeriodicSync(
+            context = activity.applicationContext,
+            patientId = patientId,
+            intervalMinutes = intervalMinutes,
+            seedChangesToken = seedToken,
+            seedGrantedSignature = seedSig,
+        )
+        result.success(ok)
+    }
+
+    private fun handleCancelBackgroundSync(result: MethodChannel.Result) {
+        HealthConnectBackgroundWorker.cancelAndClearPatientState(activity.applicationContext)
+        result.success(true)
+    }
+
+    private fun handleDrainBackgroundBuffer(call: MethodCall, result: MethodChannel.Result) {
+        val patientId = call.argument<String>("patientId")?.trim() ?: ""
+        scope.launch {
+            try {
+                val drained = withContext(Dispatchers.IO) {
+                    HealthConnectBackgroundWorker.drainBufferForPatient(
+                        context = activity.applicationContext,
+                        expectedPatientId = patientId,
+                    )
+                }
+                result.success(drained)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                result.error(
+                    "HC_DRAIN_ERROR",
+                    e.message ?: "Failed to drain Health Connect background buffer.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun handleAcknowledgeBackgroundBuffer(call: MethodCall, result: MethodChannel.Result) {
+        val patientId = call.argument<String>("patientId")?.trim() ?: ""
+        val snapshotSeq = call.argument<Number>("snapshotSeq")?.toLong() ?: 0L
+        val nextToken = call.argument<String>("nextChangesToken")
+        val nextSig = call.argument<String>("nextGrantedSignature")
+        val ok = HealthConnectBackgroundWorker.acknowledgeBufferForPatient(
+            context = activity.applicationContext,
+            expectedPatientId = patientId,
+            snapshotSeq = snapshotSeq,
+            nextChangesToken = nextToken,
+            nextGrantedSignature = nextSig,
+        )
+        result.success(ok)
+    }
+
+    private fun handleClearPatientBackgroundState(result: MethodChannel.Result) {
+        HealthConnectBackgroundWorker.cancelAndClearPatientState(activity.applicationContext)
+        result.success(true)
+    }
+
+    private fun handleRunBackgroundWorkerNow(call: MethodCall, result: MethodChannel.Result) {
+        val patientId = call.argument<String>("patientId")?.trim() ?: ""
+        val seedToken = call.argument<String>("seedChangesToken")
+        val seedSig = call.argument<String>("seedGrantedSignature")
+        if (patientId.isEmpty()) {
+            result.success(false)
+            return
+        }
+        val ok = HealthConnectBackgroundWorker.enqueueOneShotNow(
+            context = activity.applicationContext,
+            patientId = patientId,
+            seedChangesToken = seedToken,
+            seedGrantedSignature = seedSig,
+        )
+        result.success(ok)
     }
 
     private fun handleOpenSettings(result: MethodChannel.Result) {
