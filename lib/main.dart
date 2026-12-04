@@ -35,6 +35,7 @@ import 'services/health_data_provider.dart';
 import 'services/watch_vitals_provider.dart';
 import 'services/watch/health_connect_watch_provider.dart';
 import 'services/watch/health_connect_sync_service.dart';
+import 'services/watch/wear_sensor_sync_service.dart';
 import 'services/watch/watch_connection_state.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/api/vitals_api_models.dart';
@@ -176,6 +177,29 @@ void main() => runApp(
             unawaited(syncService.resetForPatientSwitch());
           };
           return syncService;
+        },
+      ),
+
+      // 📡 WearSensorSyncService: S4-B live Wear OS Data Layer transport (HR/IBI/SpO2)
+      ChangeNotifierProvider<WearSensorSyncService>(
+        lazy: false,
+        create: (context) {
+          final healthProvider = context.read<HealthDataProvider>();
+          final hcWatchProvider = context.read<HealthConnectWatchProvider>();
+          final hcSyncService = context.read<HealthConnectSyncService>();
+          final wearSync = WearSensorSyncService(
+            apiClient: context.read<AegisApiClient>(),
+            vaultService: context.read<VaultService>(),
+            healthDataProvider: healthProvider,
+            syncQueue: context.read<VitalsSyncQueue>(),
+            authSessionManager: context.read<AuthSessionManager>(),
+          );
+          healthProvider.onPatientSessionReset = () {
+            hcWatchProvider.resetPatientScopedState();
+            unawaited(hcSyncService.resetForPatientSwitch());
+            unawaited(wearSync.resetForPatientSwitch());
+          };
+          return wearSync;
         },
       ),
     ],

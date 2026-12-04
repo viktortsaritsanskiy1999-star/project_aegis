@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import com.hai.aegis.health.HealthConnectBridge
+import com.hai.aegis.wear.WearDataLayerBridge
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -21,6 +22,10 @@ class MainActivity : FlutterFragmentActivity() {
         HealthConnectBridge(this)
     }
 
+    private val wearDataLayerBridge: WearDataLayerBridge by lazy {
+        WearDataLayerBridge(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // P1-1: Register HealthConnectBridge & ActivityResultLauncher BEFORE super.onCreate()
         // because FlutterFragmentActivity.onCreate() may synchronously restore FlutterFragment
@@ -31,6 +36,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         healthConnectBridge.dispose()
+        wearDataLayerBridge.dispose()
         super.onDestroy()
     }
 
@@ -41,6 +47,13 @@ class MainActivity : FlutterFragmentActivity() {
             MethodChannel(
                 flutterEngine.dartExecutor.binaryMessenger,
                 HealthConnectBridge.CHANNEL_NAME,
+            ),
+        )
+
+        wearDataLayerBridge.attachChannel(
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                WearDataLayerBridge.CHANNEL_NAME,
             ),
         )
 

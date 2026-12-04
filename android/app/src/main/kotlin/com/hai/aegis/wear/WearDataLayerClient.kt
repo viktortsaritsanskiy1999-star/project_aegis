@@ -1,0 +1,214 @@
+package com.hai.aegis.wear
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.PutDataMapRequest
+import com.google.android.gms.wearable.Wearable
+import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
+
+/**
+ * Shared Wear OS Data Layer client on the Smartphone (`:app`).
+ */
+object WearDataLayerClient {
+    private const val TAG = "AegisPhoneWearClient"
+
+    const val CAPABILITY_WATCH_SENSOR_NODE = "aegis_wear_sensor_node_v1"
+    const val PATH_COMMAND_MESSAGE = "/aegis/s4b/command"
+    const val PATH_COMMAND_STATE = "/aegis/s4b/command_state"
+    const val PATH_TELEMETRY_ACK = "/aegis/s4b/telemetry_ack"
+    const val PATH_ACK_MESSAGE = "/aegis/s4b/ack"
+    const val PATH_ACK_DATA_PREFIX = "/aegis/s4b/ack_state/"
+    const val PATH_TELEMETRY_BATCH = "/aegis/s4b/telemetry_batch"
+    const val PATH_TELEMETRY_PENDING_PREFIX = "/aegis/s4b/telemetry_pending/"
+    const val DATA_KEY_PAYLOAD_JSON = "payload_json"
+    const val DATA_KEY_UPDATED_AT_MS = "updated_at_ms"
+
+    suspend fun getTransportStatus(context: Context): Map<String, Any?> {
+        val appContext = context.applicationContext
+        val gmsStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
+        val gmsAvailable = gmsStatus == ConnectionResult.SUCCESS
+
+        var connectedNodes: List<Map<String, Any?>> = emptyList()
+        var capableNodes: List<Map<String, Any?>> = emptyList()
+        var transportError: String? = null
+
+        if (gmsAvailable) {
+            try {
+                val nodes = Wearable.getNodeClient(appContext).connectedNodes.await()
+                connectedNodes = nodes.map { n ->
+                    mapOf(
+                        "id" to n.id,
+                        "displayName" to n.displayName,
+                        "isNearby" to n.isNearby,
+                    )
+                }
+                val cap = Wearable.getCapabilityClient(appContext)
+                    .getCapability(CAPABILITY_WATCH_SENSOR_NODE, CapabilityClient.FILTER_REACHABLE)
+                    .await()
+                capableNodes = cap.nodes.map { n ->
+                    mapOf(
+                        "id" to n.id,
+                        "displayName" to n.displayName,
+                        "isNearby" to n.isNearby,
+                    )
+                }
+            } catch (t: Throwable) {
+                transportError = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "Unable to query Wear Data Layer nodes: $transportError")
+            }
+        }
+
+        val recentAcks = WearRelayStorage.getRecentAcks(appContext).map { it.toString() }
+        val lastTelemetryMs = WearRelayStorage.getLastTelemetryReceivedMs(appContext)
+
+        return mapOf(
+            "available" to gmsAvailable,
+            "applicationId" to appContext.packageName,
+            "signingCertSha256" to readAppSigningSha256(appContext),
+            "connectedWatchNodes" to connectedNodes,
+            "capableWatchNodes" to capableNodes,
+            "watchLiveConnected" to capableNodes.isNotEmpty(),
+            "boundPatientHash" to WearRelayStorage.getBoundPatientHash(appContext),
+            "bufferedRecordCount" to WearRelayStorage.getBufferedRecordCount(appContext),
+            "lastTelemetryReceivedUtcMs" to if (lastTelemetryMs > 0L) lastTelemetryMs else null,
+            "lastWatchModel" to WearRelayStorage.getLastWatchModel(appContext),
+            "recentAcksJson" to recentAcks,
+            "error" to transportError,
+        )
+    }
+
+    suspend fun sendCommand(
+        context: Context,
+        commandType: String,
+        cadenceSeconds: Int = 60,
+        ttlSeconds: Int = 300,
+        explicitPatientHash: String? = null,
+    ): Map<String, Any?> {
+        val appContext = context.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val patientHash = explicitPatientHash ?: WearRelayStorage.getBoundPatientHash(appContext).orEmpty()
+        val commandId = "cmd_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val seq = WearRelayStorage.nextCommandSeq(appContext)
+        val payload = JSONObject().apply {
+            put("schema_version", 1)
+            put("command_id", commandId)
+            put("command_seq", seq)
+            put("command_type", commandType)
+            put("patient_hash", patientHash)
+            put("issued_at_utc_ms", nowMs)
+            put("expires_at_utc_ms", nowMs + (ttlSeconds.coerceIn(30, 3600) * 1000L))
+            put("cadence_seconds", cadenceSeconds.coerceIn(15, 600))
+        }.toString()
+        val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+
+        var sentViaMessage = false
+        var sentViaDataClient = false
+        var targetNodeId: String? = null
+        var errorMsg: String? = null
+
+        try {
+            val cap = Wearable.getCapabilityClient(appContext)
+                .getCapability(CAPABILITY_WATCH_SENSOR_NODE, CapabilityClient.FILTER_REACHABLE)
+                .await()
+            val target = cap.nodes.firstOrNull { it.isNearby }
+                ?: cap.nodes.firstOrNull()
+                ?: Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()
+
+            if (target != null) {
+                targetNodeId = target.id
+                Wearable.getMessageClient(appContext)
+                    .sendMessage(target.id, PATH_COMMAND_MESSAGE, bytes)
+                    .await()
+                sentViaMessage = true
+                Log.i(TAG, "Sent command $commandType ($commandId, seq=$seq) via MessageClient to ${target.displayName}")
+            }
+        } catch (t: Throwable) {
+            errorMsg = t.message ?: t.javaClass.simpleName
+            Log.w(TAG, "MessageClient sendCommand($commandType) failed: $errorMsg")
+        }
+
+        // Persist stateful commands via DataClient so Watch recovers after Bluetooth disconnect.
+        val isStateful = commandType in setOf(
+            "START_HR_MONITORING",
+            "STOP_HR_MONITORING",
+            "RESET_PATIENT_BINDING",
+        )
+        if (isStateful || !sentViaMessage) {
+            try {
+                val req = PutDataMapRequest.create(PATH_COMMAND_STATE).apply {
+                    dataMap.putString(DATA_KEY_PAYLOAD_JSON, payload)
+                    dataMap.putLong(DATA_KEY_UPDATED_AT_MS, nowMs)
+                }.asPutDataRequest().setUrgent()
+                Wearable.getDataClient(appContext).putDataItem(req).await()
+                sentViaDataClient = true
+            } catch (t: Throwable) {
+                if (errorMsg == null) errorMsg = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "DataClient mirror for $commandType failed: ${t.message}")
+            }
+        }
+
+        return mapOf(
+            "commandId" to commandId,
+            "commandSeq" to seq,
+            "commandType" to commandType,
+            "sent" to (sentViaMessage || sentViaDataClient),
+            "sentViaMessage" to sentViaMessage,
+            "sentViaDataClient" to sentViaDataClient,
+            "targetNodeId" to targetNodeId,
+            "error" to errorMsg,
+        )
+    }
+
+    suspend fun sendTelemetryAck(
+        context: Context,
+        targetNodeId: String?,
+        batchId: String,
+        status: String,
+    ) {
+        val appContext = context.applicationContext
+        val payload = JSONObject().apply {
+            put("batch_id", batchId)
+            put("status", status)
+            put("acked_at_utc_ms", System.currentTimeMillis())
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        try {
+            val resolvedNodeId = targetNodeId
+                ?: Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
+                ?: return
+            Wearable.getMessageClient(appContext)
+                .sendMessage(resolvedNodeId, PATH_TELEMETRY_ACK, payload)
+                .await()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to send telemetry ACK for batch $batchId: ${t.message}")
+        }
+    }
+
+    private fun readAppSigningSha256(context: Context): String? {
+        return try {
+            val pm = context.packageManager
+            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return null
+            val digest = MessageDigest.getInstance("SHA-256").digest(certBytes)
+            digest.joinToString(":") { String.format("%02X", it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
