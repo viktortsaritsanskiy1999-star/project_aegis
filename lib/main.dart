@@ -32,6 +32,9 @@ import 'package:aegis_health/widgets/vitals_activity_check_modal.dart';
 import 'widgets/workout_session_modal.dart';
 import 'widgets/emergency_medical_modal.dart';
 import 'services/health_data_provider.dart';
+import 'services/watch_vitals_provider.dart';
+import 'services/watch/health_connect_watch_provider.dart';
+import 'services/watch/watch_connection_state.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/api/vitals_api_models.dart';
 import 'services/api/medical_ai_api_models.dart';
@@ -133,6 +136,26 @@ void main() => runApp(
                 syncQueue: syncQueue,
               ),
       ),
+
+      // ⌚ HealthConnectWatchProvider: Real Android Health Connect adapter (S2 Contour A)
+      Provider<HealthConnectWatchProvider>(
+        create: (context) {
+          final healthProvider = context.read<HealthDataProvider>();
+          final hcProvider = HealthConnectWatchProvider(
+            onConnectionStateChanged: (state) {
+              try {
+                healthProvider.updateWatchConnectionState(state);
+              } catch (_) {}
+            },
+          );
+          healthProvider.onPatientSessionReset =
+              hcProvider.resetPatientScopedState;
+          return hcProvider;
+        },
+      ),
+      ProxyProvider<HealthConnectWatchProvider, WatchVitalsProvider>(
+        update: (_, hcProvider, _) => hcProvider,
+      ),
     ],
     child: const AegisApp(),
   ),
@@ -219,6 +242,14 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
                 ),
               );
             }
+          } catch (_) {}
+          try {
+            final hcProvider = context.read<HealthConnectWatchProvider>();
+            unawaited(
+              hcProvider.refreshConnectionState().catchError((_) {
+                return const WatchConnectionState.unavailable();
+              }),
+            );
           } catch (_) {}
           break;
         case AppLifecycleState.inactive:
@@ -1052,7 +1083,23 @@ class AtlasScreenState extends State<AtlasScreen>
       _fetchPrimaryConsiliumReports();
       _fetchLabLedgerState();
       _refreshWellnessJournalFromServer();
+      _refreshWatchConnectionState();
     });
+  }
+
+  void _refreshWatchConnectionState() {
+    if (!mounted) return;
+    try {
+      final hcProvider = Provider.of<HealthConnectWatchProvider>(
+        context,
+        listen: false,
+      );
+      unawaited(
+        hcProvider.refreshConnectionState().catchError((_) {
+          return const WatchConnectionState.unavailable();
+        }),
+      );
+    } catch (_) {}
   }
 
   void _onWellnessReadStateChanged() {
@@ -1110,6 +1157,11 @@ class AtlasScreenState extends State<AtlasScreen>
       _wellnessSyncStatus = null;
       _isLoadingWellnessJournal = false;
       _wellnessJournalError = null;
+      try {
+        Provider.of<HealthConnectWatchProvider>(context, listen: false)
+            .resetPatientScopedState();
+      } catch (_) {}
+      _refreshWatchConnectionState();
       if (_isClinicalReportsHudOpen ||
           _isUploadsLabsHudOpen ||
           _isWellnessHudOpen ||
@@ -2364,6 +2416,7 @@ class AtlasScreenState extends State<AtlasScreen>
       _fetchPrimaryConsiliumReports(force: true);
       _fetchLabLedgerState(force: true);
       _refreshWellnessJournalFromServer();
+      _refreshWatchConnectionState();
     }
   }
 
@@ -2752,6 +2805,12 @@ class AtlasScreenState extends State<AtlasScreen>
       patientId: activePatientId,
       journal: scopedWellnessJournal,
     );
+    WatchConnectionState watchConnectionState =
+        const WatchConnectionState.disconnected();
+    try {
+      watchConnectionState =
+          Provider.of<HealthDataProvider>(context).watchConnectionState;
+    } catch (_) {}
 
     return Scaffold(
       backgroundColor: HealthDashboardPalette.bgPrimary,
@@ -2770,6 +2829,7 @@ class AtlasScreenState extends State<AtlasScreen>
                 systemData: systemData,
                 hasUnreadAthenaMessage: vault.hasUnreadAthenaMessage,
                 wellnessUnreadCount: wellnessUnreadCount,
+                watchConnectionState: watchConnectionState,
                 onSmartWatchTap: _openWellnessJournalHud,
                 onTimeTap:
                     _isDebugToolsEnabled ? () => _openTimeControls(context) : null,

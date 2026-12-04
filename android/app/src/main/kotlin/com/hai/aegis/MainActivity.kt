@@ -2,21 +2,47 @@ package com.hai.aegis
 
 import android.content.ContentValues
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import io.flutter.embedding.android.FlutterActivity
+import com.hai.aegis.health.HealthConnectBridge
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val DOWNLOADS_CHANNEL = "com.hai.aegis/downloads"
     }
 
+    private val healthConnectBridge: HealthConnectBridge by lazy {
+        HealthConnectBridge(this)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // P1-1: Register HealthConnectBridge & ActivityResultLauncher BEFORE super.onCreate()
+        // because FlutterFragmentActivity.onCreate() may synchronously restore FlutterFragment
+        // and invoke configureFlutterEngine() inside super.onCreate() on Activity recreation.
+        healthConnectBridge.registerActivityResultLauncher()
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onDestroy() {
+        healthConnectBridge.dispose()
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        healthConnectBridge.attachChannel(
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                HealthConnectBridge.CHANNEL_NAME,
+            ),
+        )
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

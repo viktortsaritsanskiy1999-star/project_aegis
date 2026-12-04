@@ -136,8 +136,8 @@ void main() {
           prevRightY = center.dy;
         }
 
-        // 3. Top bar & bottom bar (strictly no robot icon on ATHENA button)
-        expect(find.text('SMART WATCH  •  ACTIVE'), findsOneWidget);
+        // 3. Top bar & bottom bar (honest default watch status when disconnected; no robot icon on ATHENA)
+        expect(find.text('SMART WATCH  •  OFFLINE'), findsOneWidget);
         expect(find.byKey(const Key('atlas_time_oval')), findsOneWidget);
         expect(find.text('Uploads'), findsOneWidget);
         expect(find.text('ATHENA'), findsOneWidget);

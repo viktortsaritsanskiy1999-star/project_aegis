@@ -6,6 +6,7 @@ import '../api/aegis_api_client.dart';
 import '../api/vitals_api_models.dart';
 import '../auth/auth_session_manager.dart';
 import '../health_data_provider.dart';
+import '../vault_storage_service.dart';
 
 /// Exception thrown when local queue state persistence fails
 class VitalsQueuePersistenceException implements Exception {
@@ -1743,6 +1744,7 @@ class VitalsSyncQueue extends ChangeNotifier {
     String? cycleId,
     String? sessionId,
     String? phase,
+    String? externalEventId,
   }) async {
     // If initialization was requested, ensure it completes before mutating queue
     if (_initFuture != null) {
@@ -1781,9 +1783,54 @@ class VitalsSyncQueue extends ChangeNotifier {
               ? cycleId
               : ((_isCycleConfirmedByServer && isCurrentlyAuthenticated) ? _activeCycleId : null));
 
-      final nowMicro = DateTime.now().microsecondsSinceEpoch;
-      _eventCounter++;
-      final eventId = 'evt_${nowMicro}_$_eventCounter';
+      final String? rawExternalId = (externalEventId ??
+              measurement.metadata['external_record_id']?.toString() ??
+              measurement.metadata['watch_sample_id']?.toString())
+          ?.trim();
+      final bool hasExternalId = rawExternalId != null && rawExternalId.isNotEmpty;
+
+      final String? resolvedIngestionMode =
+          measurement.metadata['ingestion_mode']?.toString().trim().isNotEmpty == true
+              ? measurement.metadata['ingestion_mode'].toString().trim()
+              : (measurement.isHistorical ? 'historical' : null);
+
+      final String eventId;
+      if (hasExternalId) {
+        // P1-3: Scope deterministic external eventId by patient + ingestion class and hash via
+        // SHA-256 so (1) trailing timestamps are never truncated, (2) two patients on the same
+        // phone never share an eventId, and (3) historical auto-fill vs sync_backfill never
+        // collide on backend idempotency_key.
+        final String modeScope =
+            resolvedIngestionMode ?? (measurement.isHistorical ? 'historical' : 'live');
+        final String modeTag = modeScope == 'historical'
+            ? 'hist'
+            : (modeScope == 'sync_backfill' ? 'sync' : 'live');
+        final String patientScope =
+            (itemPatientId != null && itemPatientId.isNotEmpty)
+                ? itemPatientId
+                : 'unbound';
+        final String digest =
+            sha256Hex('$patientScope|$modeScope|$rawExternalId').substring(0, 24);
+        eventId = 'ext_${modeTag}_$digest';
+      } else {
+        final nowMicro = DateTime.now().microsecondsSinceEpoch;
+        _eventCounter++;
+        eventId = 'evt_${nowMicro}_$_eventCounter';
+      }
+
+      // Local deterministic deduplication for external Health Connect / watch record IDs:
+      // prevents enqueueing identical pending records multiple times for the same patient/cycle/mode.
+      if (hasExternalId && !shouldQuarantineUnbound) {
+        for (final existing in _pendingItems) {
+          if (existing.eventId == eventId &&
+              existing.patientId == itemPatientId &&
+              existing.cycleId == effectiveCycleId &&
+              existing.dto.isHistorical == measurement.isHistorical &&
+              existing.dto.ingestionMode == resolvedIngestionMode) {
+            return existing;
+          }
+        }
+      }
 
       final idempotencyKey = effectiveCycleId != null
           ? 'idem_${effectiveCycleId}_$eventId'
@@ -1811,6 +1858,7 @@ class VitalsSyncQueue extends ChangeNotifier {
             measurement.source == HealthDataSource.testChip ||
             measurement.source == HealthDataSource.simulated,
         isHistorical: measurement.isHistorical,
+        ingestionMode: resolvedIngestionMode,
         phase: phase ?? (measurement.isHistorical ? 'historical' : 'standby'),
         note: measurement.note,
         rawMetadata: metadata.isNotEmpty ? metadata : null,
@@ -2403,7 +2451,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           _nextRetryAllowedAfter = DateTime.now().add(Duration(seconds: delaySeconds));
         }
         for (int i = 0; i < _pendingItems.length; i++) {
-          if (batchItems.any((b) => b.eventId == _pendingItems[i].eventId)) {
+          if (batchItems.any((b) => _matchesQueueItem(b, _pendingItems[i]))) {
             _pendingItems[i] = _pendingItems[i].copyWith(
               retryCount: _pendingItems[i].retryCount + 1,
               lastError: _lastSyncError,
@@ -2563,7 +2611,7 @@ class VitalsSyncQueue extends ChangeNotifier {
 
       // Server successfully acknowledged delivery of `items`: remove those exact items from pending
       final prevPending = List<VitalsQueueItem>.from(_pendingItems);
-      _pendingItems.removeWhere((item) => items.any((b) => b.eventId == item.eventId));
+      _pendingItems.removeWhere((item) => items.any((b) => _matchesQueueItem(b, item)));
       if (!isStaleSession) {
         _consecutiveFailures = 0;
         _nextRetryAllowedAfter = null;
@@ -2654,7 +2702,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         isQuarantined: true,
         lastError: '$errorLabel: $errorMessage',
       ));
-      _pendingItems.removeWhere((item) => item.eventId == failedItem.eventId);
+      _pendingItems.removeWhere((item) => _matchesQueueItem(item, failedItem));
 
       try {
         await _persist(sessionEpoch: sessionEpoch);
@@ -2782,7 +2830,7 @@ class VitalsSyncQueue extends ChangeNotifier {
     if (isStale) {
       debugPrint('[VitalsSyncQueue] Discarding retryable error from stale session: $errorMsg');
       for (int i = 0; i < _pendingItems.length; i++) {
-        if (batchItems.any((b) => b.eventId == _pendingItems[i].eventId)) {
+        if (batchItems.any((b) => _matchesQueueItem(b, _pendingItems[i]))) {
           _pendingItems[i] = _pendingItems[i].copyWith(
             retryCount: _pendingItems[i].retryCount + 1,
             lastError: errorMsg,
@@ -2813,7 +2861,7 @@ class VitalsSyncQueue extends ChangeNotifier {
     _nextRetryAllowedAfter = DateTime.now().add(Duration(seconds: delaySeconds));
 
     for (int i = 0; i < _pendingItems.length; i++) {
-      if (batchItems.any((b) => b.eventId == _pendingItems[i].eventId)) {
+      if (batchItems.any((b) => _matchesQueueItem(b, _pendingItems[i]))) {
         _pendingItems[i] = _pendingItems[i].copyWith(
           retryCount: _pendingItems[i].retryCount + 1,
           lastError: errorMsg,
@@ -2896,6 +2944,12 @@ class VitalsSyncQueue extends ChangeNotifier {
   void cancelScheduledFlush() {
     _debouncedFlushTimer?.cancel();
     _debouncedFlushTimer = null;
+  }
+
+  static bool _matchesQueueItem(VitalsQueueItem a, VitalsQueueItem b) {
+    return a.eventId == b.eventId &&
+        a.patientId == b.patientId &&
+        a.cycleId == b.cycleId;
   }
 
   /// Starts periodic background/runtime sync while app is active

@@ -25,6 +25,7 @@ class WatchVitalSample {
   final bool isReliableQuality;
   final String? sampleId;
   final String? sourceDevice;
+  final Map<String, dynamic> metadata;
 
   const WatchVitalSample({
     required this.value,
@@ -34,6 +35,7 @@ class WatchVitalSample {
     this.isReliableQuality = true,
     this.sampleId,
     this.sourceDevice,
+    this.metadata = const {},
   });
 
   WatchVitalSample copyWith({
@@ -44,6 +46,7 @@ class WatchVitalSample {
     bool? isReliableQuality,
     String? sampleId,
     String? sourceDevice,
+    Map<String, dynamic>? metadata,
   }) {
     return WatchVitalSample(
       value: value ?? this.value,
@@ -53,6 +56,7 @@ class WatchVitalSample {
       isReliableQuality: isReliableQuality ?? this.isReliableQuality,
       sampleId: sampleId ?? this.sampleId,
       sourceDevice: sourceDevice ?? this.sourceDevice,
+      metadata: metadata ?? this.metadata,
     );
   }
 }

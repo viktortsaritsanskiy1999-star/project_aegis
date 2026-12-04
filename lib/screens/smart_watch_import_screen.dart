@@ -1363,10 +1363,14 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
                 isHistorical: true,
                 note: 'baseline_watch_autofill',
                 metadata: {
+                  ...sample.metadata,
                   if (sample.sampleId != null)
                     'watch_sample_id': sample.sampleId,
+                  if (sample.sampleId != null)
+                    'external_record_id': sample.sampleId,
                   if (sample.sourceDevice != null)
                     'source_device': sample.sourceDevice,
+                  'ingestion_mode': 'historical',
                   'metric': 'pulse',
                 },
               ),
@@ -1389,10 +1393,14 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
                 isHistorical: true,
                 note: 'baseline_watch_autofill',
                 metadata: {
+                  ...sample.metadata,
                   if (sample.sampleId != null)
                     'watch_sample_id': sample.sampleId,
+                  if (sample.sampleId != null)
+                    'external_record_id': sample.sampleId,
                   if (sample.sourceDevice != null)
                     'source_device': sample.sourceDevice,
+                  'ingestion_mode': 'historical',
                   'metric': 'spo2',
                 },
               ),

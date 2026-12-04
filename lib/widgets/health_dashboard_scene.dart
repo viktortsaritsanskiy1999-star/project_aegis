@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/health_dashboard_models.dart';
 import '../services/time_service.dart';
+import '../services/watch/watch_connection_state.dart';
 import 'clinical_system_hud.dart';
 import 'health_dashboard_focus_controller.dart';
 import 'neo_floating_capsule.dart';
@@ -334,6 +335,7 @@ class HealthDashboardView extends StatefulWidget {
     this.overlayOpacity,
     this.hasUnreadAthenaMessage = false,
     this.wellnessUnreadCount = 0,
+    this.watchConnectionState = const WatchConnectionState.disconnected(),
     this.onSmartWatchTap,
     this.onTimeTap,
     this.onUploadsTap,
@@ -380,6 +382,7 @@ class HealthDashboardView extends StatefulWidget {
 
   final bool hasUnreadAthenaMessage;
   final int wellnessUnreadCount;
+  final WatchConnectionState watchConnectionState;
   final VoidCallback? onSmartWatchTap;
   final VoidCallback? onTimeTap;
   final VoidCallback? onUploadsTap;
@@ -881,6 +884,8 @@ class _HealthDashboardViewState extends State<HealthDashboardView>
                                           formattedTime: formattedTime,
                                           wellnessUnreadCount:
                                               widget.wellnessUnreadCount,
+                                          watchConnectionState:
+                                              widget.watchConnectionState,
                                           onSmartWatchTap:
                                               widget.onSmartWatchTap,
                                           onTimeTap: widget.onTimeTap,
@@ -1382,18 +1387,20 @@ class OrganSystemCapsule extends StatelessWidget {
   }
 }
 
-/// Top matte status bar: `SMART WATCH • ACTIVE` on the left and device time `HH:mm` on the right.
+/// Top matte status bar: honest `SMART WATCH • <STATUS>` on the left and device time `HH:mm` on the right.
 class HealthDashboardTopBar extends StatelessWidget {
   const HealthDashboardTopBar({
     super.key,
     required this.formattedTime,
     this.wellnessUnreadCount = 0,
+    this.watchConnectionState = const WatchConnectionState.disconnected(),
     this.onSmartWatchTap,
     this.onTimeTap,
   });
 
   final String formattedTime;
   final int wellnessUnreadCount;
+  final WatchConnectionState watchConnectionState;
   final VoidCallback? onSmartWatchTap;
   final VoidCallback? onTimeTap;
 
@@ -1403,11 +1410,12 @@ class HealthDashboardTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bool hasUnread = wellnessUnreadCount > 0;
+    final bool isWatchLinked = watchConnectionState.isLinked;
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
-        // Left: SMART WATCH • ACTIVE matte pill (tight-fitting like reference)
+        // Left: honest SMART WATCH status matte pill (tight-fitting like reference)
         // Wrapped in Stack(clipBehavior: Clip.none) so the top-right cyan unread badge is never clipped.
         Flexible(
           child: Align(
@@ -1432,7 +1440,9 @@ class HealthDashboardTopBar extends StatelessWidget {
                       border: Border.all(
                         color: hasUnread
                             ? _kWellnessCyan.withValues(alpha: 0.45)
-                            : HealthDashboardPalette.borderSubtle,
+                            : (isWatchLinked
+                                ? _kWellnessCyan.withValues(alpha: 0.25)
+                                : HealthDashboardPalette.borderSubtle),
                         width: 1.0,
                       ),
                       boxShadow: const <BoxShadow>[
@@ -1443,7 +1453,7 @@ class HealthDashboardTopBar extends StatelessWidget {
                         ),
                       ],
                     ),
-                    child: const Row(
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: <Widget>[
@@ -1451,10 +1461,10 @@ class HealthDashboardTopBar extends StatelessWidget {
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
                             child: Text(
-                              'SMART WATCH  •  ACTIVE',
+                              watchConnectionState.pillLabel,
                               maxLines: 1,
                               softWrap: false,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 color: HealthDashboardPalette.textSecondary,
                                 fontSize: 12.0,
                                 fontWeight: FontWeight.w500,

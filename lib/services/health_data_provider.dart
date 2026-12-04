@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'vault_service.dart';
 import 'sync/vitals_sync_queue.dart';
 import 'vitals_monitor_service.dart';
+import 'watch/watch_connection_state.dart';
 
 /// Explicit sources for all incoming biometric health data
 enum HealthDataSource {
@@ -155,6 +156,7 @@ class HealthDataProvider extends ChangeNotifier {
       _latestMeasurement = null;
       _lastEnqueueError = null;
       _lastEnqueueErrorAt = null;
+      _resetPatientScopedWatchSyncState();
     }
     _trackedQueueGeneration = currentGen;
     notifyListeners();
@@ -167,9 +169,37 @@ class HealthDataProvider extends ChangeNotifier {
       _latestMeasurement = null;
       _lastEnqueueError = null;
       _lastEnqueueErrorAt = null;
+      _resetPatientScopedWatchSyncState();
       notifyListeners();
     }
     _trackedVitalsEpoch = currentEpoch;
+  }
+
+  void Function()? _onPatientSessionReset;
+
+  /// Optional callback invoked whenever the active patient session / queue generation
+  /// changes so external watch providers can purge patient-scoped cached state.
+  set onPatientSessionReset(void Function()? callback) {
+    _onPatientSessionReset = callback;
+  }
+
+  void _resetPatientScopedWatchSyncState() {
+    final prev = _watchConnectionState;
+    final nextStatus = prev.status == WatchConnectionStatus.stale
+        ? (prev.hasHeartRatePermission || prev.hasSpo2Permission
+            ? WatchConnectionStatus.healthConnectLinked
+            : WatchConnectionStatus.disconnected)
+        : prev.status;
+    if (prev.lastSyncAtUtc != null ||
+        prev.deviceName != null ||
+        prev.status != nextStatus) {
+      _watchConnectionState = prev.copyWith(
+        status: nextStatus,
+        clearLastSyncAtUtc: true,
+        clearDeviceName: true,
+      );
+    }
+    _onPatientSessionReset?.call();
   }
 
   void _attachVitalsListener(VitalsMonitorService service) {
@@ -201,6 +231,17 @@ class HealthDataProvider extends ChangeNotifier {
 
   HealthMeasurement? _latestMeasurement;
   HealthMeasurement? get latestMeasurement => _latestMeasurement;
+
+  WatchConnectionState _watchConnectionState =
+      const WatchConnectionState.disconnected();
+  WatchConnectionState get watchConnectionState => _watchConnectionState;
+
+  /// Updates the real smartwatch / Health Connect link state surfaced by Dashboard UI.
+  void updateWatchConnectionState(WatchConnectionState state) {
+    if (_isDisposed || _watchConnectionState == state) return;
+    _watchConnectionState = state;
+    notifyListeners();
+  }
 
   Object? _lastEnqueueError;
   DateTime? _lastEnqueueErrorAt;
@@ -303,10 +344,14 @@ class HealthDataProvider extends ChangeNotifier {
   Future<bool> ingestMeasurement(
     HealthMeasurement measurement, {
     bool triggerLiveMonitoring = true,
+    String? externalEventId,
   }) async {
     // If tagged as historical data, route directly to historical ingestion
     if (measurement.isHistorical) {
-      return await ingestHistoricalMeasurement(measurement);
+      return await ingestHistoricalMeasurement(
+        measurement,
+        externalEventId: externalEventId,
+      );
     }
 
     _latestMeasurement = measurement;
@@ -373,6 +418,7 @@ class HealthDataProvider extends ChangeNotifier {
           measurement,
           sessionId: currentSessionId,
           phase: phase,
+          externalEventId: externalEventId,
         );
         _lastEnqueueError = null;
         _lastEnqueueErrorAt = null;
@@ -393,7 +439,10 @@ class HealthDataProvider extends ChangeNotifier {
 
   /// Ingest an individual historical measurement directly into SmartWatch Vault
   /// Preserves measurement timestamp without launching current tachycardia alarms or workouts
-  Future<bool> ingestHistoricalMeasurement(HealthMeasurement measurement) async {
+  Future<bool> ingestHistoricalMeasurement(
+    HealthMeasurement measurement, {
+    String? externalEventId,
+  }) async {
     // 1. Broadcast to any subscribers interested in historical stream
     if (!_vitalsStreamController.isClosed) {
       _vitalsStreamController.add(measurement);
@@ -419,6 +468,7 @@ class HealthDataProvider extends ChangeNotifier {
         await syncQueue!.enqueue(
           measurement,
           phase: 'historical',
+          externalEventId: externalEventId,
         );
         _lastEnqueueError = null;
         _lastEnqueueErrorAt = null;

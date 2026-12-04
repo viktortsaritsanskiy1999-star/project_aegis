@@ -240,6 +240,7 @@ class HealthMeasurementCreate {
   final String? sessionId;
   final bool isSimulated;
   final bool? isHistorical;
+  final String? ingestionMode;
   final String phase;
   final String note;
   final Map<String, dynamic>? rawMetadata;
@@ -255,6 +256,7 @@ class HealthMeasurementCreate {
     this.sessionId,
     this.isSimulated = false,
     this.isHistorical,
+    this.ingestionMode,
     this.phase = 'standby',
     this.note = '',
     this.rawMetadata,
@@ -275,6 +277,9 @@ class HealthMeasurementCreate {
     if (spo2 != null) map['spo2'] = spo2;
     if (sessionId != null) map['session_id'] = sessionId;
     if (isHistorical != null) map['is_historical'] = isHistorical;
+    if (ingestionMode != null && ingestionMode!.trim().isNotEmpty) {
+      map['ingestion_mode'] = ingestionMode!.trim();
+    }
     if (rawMetadata != null && rawMetadata!.isNotEmpty) {
       map['raw_metadata'] = rawMetadata;
     }
@@ -293,6 +298,7 @@ class HealthMeasurementCreate {
       sessionId: json['session_id'] as String?,
       isSimulated: json['is_simulated'] == true,
       isHistorical: json['is_historical'] as bool?,
+      ingestionMode: json['ingestion_mode'] as String?,
       phase: json['phase'] as String? ?? 'standby',
       note: json['note'] as String? ?? '',
       rawMetadata: json['raw_metadata'] != null
@@ -312,6 +318,7 @@ class HealthMeasurementCreate {
     String? sessionId,
     bool? isSimulated,
     bool? isHistorical,
+    String? ingestionMode,
     String? phase,
     String? note,
     Map<String, dynamic>? rawMetadata,
@@ -327,6 +334,7 @@ class HealthMeasurementCreate {
       sessionId: sessionId ?? this.sessionId,
       isSimulated: isSimulated ?? this.isSimulated,
       isHistorical: isHistorical ?? this.isHistorical,
+      ingestionMode: ingestionMode ?? this.ingestionMode,
       phase: phase ?? this.phase,
       note: note ?? this.note,
       rawMetadata: rawMetadata ?? this.rawMetadata,
@@ -339,11 +347,15 @@ class HealthMeasurementCreate {
     String? idempotencyKey,
     String? sessionId,
     String? phase,
+    String? ingestionMode,
   }) {
     final metadata = Map<String, dynamic>.from(measurement.metadata);
     if (idempotencyKey != null) {
       metadata['idempotency_key'] = idempotencyKey;
     }
+    final resolvedIngestionMode = ingestionMode ??
+        metadata['ingestion_mode']?.toString() ??
+        (measurement.isHistorical ? 'historical' : null);
     return HealthMeasurementCreate(
       cycleId: cycleId,
       measuredAt: measurement.timestamp.toUtc(),
@@ -357,6 +369,7 @@ class HealthMeasurementCreate {
           measurement.source == HealthDataSource.testChip ||
           measurement.source == HealthDataSource.simulated,
       isHistorical: measurement.isHistorical,
+      ingestionMode: resolvedIngestionMode,
       phase: phase ?? (measurement.isHistorical ? 'historical' : 'standby'),
       note: measurement.note,
       rawMetadata: metadata.isNotEmpty ? metadata : null,
