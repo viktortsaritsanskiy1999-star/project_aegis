@@ -467,6 +467,15 @@ class Settings(BaseSettings):
         default=False,
         alias="AEGIS_ENABLE_MODE2_MONITORING",
     )
+    # S2 Guardrail: Maximum age (in seconds) of a live vitals measurement eligible
+    # to trigger operational Mode 2 monitoring. Older / backfilled watch sync records
+    # remain admissible for Wellness Daily but never trigger live Mode 2 alerts.
+    mode2_live_max_staleness_seconds: int = Field(
+        default=180,
+        ge=30,
+        le=3600,
+        alias="AEGIS_MODE2_LIVE_MAX_STALENESS_SECONDS",
+    )
     # Stage 6 Background Lab Revision automation flag
     enable_lab_revision: bool = Field(
         default=False,

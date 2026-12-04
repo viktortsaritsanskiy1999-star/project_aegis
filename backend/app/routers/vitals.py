@@ -55,6 +55,54 @@ def _to_utc_datetime(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _resolve_record_ingestion_mode(rec: Any) -> Optional[str]:
+    meta = getattr(rec, "raw_metadata", None)
+    if isinstance(meta, dict):
+        raw = meta.get("ingestion_mode")
+        if raw is not None:
+            norm = str(raw).strip().lower()
+            if norm:
+                return norm
+    return None
+
+
+def _is_eligible_for_live_mode2(
+    *,
+    cycle_status: str,
+    rec: Any,
+    server_now: datetime,
+    is_archival_delayed: bool,
+) -> bool:
+    """
+    S2 Mode 2 Live Staleness & Backfill Guard:
+    Ensures ONLY fresh, live, medically admissible measurements on an ACTIVE cycle
+    can trigger operational Mode 2 / Emergency ATHENA.
+    Blocks:
+    - Non-active cycles (including pending_reassessment, completed, archived)
+    - Historical or simulated measurements
+    - sync_backfill / historical ingestion_mode (still admissible for Wellness Daily!)
+    - Stale measurements older than settings.mode2_live_max_staleness_seconds (default 180s)
+    - Standalone non-vital records without a valid pulse
+    """
+    if cycle_status != "active" or is_archival_delayed:
+        return False
+    if not getattr(rec, "is_medically_admissible", False):
+        return False
+    pulse = getattr(rec, "pulse", None)
+    if pulse is None or pulse <= 0:
+        return False
+    ingestion_mode = _resolve_record_ingestion_mode(rec)
+    if ingestion_mode in ("sync_backfill", "historical"):
+        return False
+    meas_dt = _to_utc_datetime(getattr(rec, "measured_at", None))
+    if meas_dt is None:
+        return False
+    age_seconds = (server_now - meas_dt).total_seconds()
+    if age_seconds > settings.mode2_live_max_staleness_seconds:
+        return False
+    return True
+
+
 def _build_mode2_summary_response(ep: Any) -> Mode2EpisodeSummaryResponse:
     last_reply = ep.athena_events[-1].athena_reply if ep.athena_events else None
     last_emergency = bool(ep.athena_events[-1].emergency_trigger) if ep.athena_events else False
@@ -173,8 +221,18 @@ async def ingest_measurement_endpoint(
             detail=str(ve),
         )
 
-    # Mode 2: Trigger operational vitals monitoring ONLY for new live medically admissible measurements (never simulated/historical/delayed archival)
-    if is_new and rec.is_medically_admissible and not is_archival_delayed and settings.enable_mode2_monitoring:
+    # Mode 2: Trigger operational vitals monitoring ONLY for new, fresh, live medically admissible
+    # measurements on an active cycle (never simulated, historical, sync_backfill, stale, or pending_reassessment)
+    if (
+        is_new
+        and settings.enable_mode2_monitoring
+        and _is_eligible_for_live_mode2(
+            cycle_status=cycle.status,
+            rec=rec,
+            server_now=server_now,
+            is_archival_delayed=is_archival_delayed,
+        )
+    ):
         mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
         await mode2_svc.process_measurement(
             cycle_id=rec.cycle_id or payload.cycle_id,
@@ -188,6 +246,8 @@ async def ingest_measurement_endpoint(
             note=rec.note,
             phase=rec.phase,
             session_id=rec.session_id,
+            ingestion_mode=_resolve_record_ingestion_mode(rec),
+            enforce_live_freshness=True,
         )
 
     response.status_code = status.HTTP_201_CREATED if is_new else status.HTTP_200_OK
@@ -328,11 +388,26 @@ async def ingest_batch_endpoint(
     recorded_count = sum(1 for f in is_new_flags if f)
     deduplicated_count = len(is_new_flags) - recorded_count
 
-    # Mode 2: Trigger operational vitals monitoring ONLY for new live medically admissible measurements (never simulated/historical/delayed archival)
-    if not is_archival_delayed and settings.enable_mode2_monitoring:
-        mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
-        for rec, is_new in zip(records, is_new_flags):
-            if is_new and rec.is_medically_admissible:
+    # Mode 2: Trigger operational vitals monitoring ONLY for new, fresh, live medically admissible
+    # measurements on an active cycle, evaluated strictly in chronological measured_at ASC order.
+    if cycle.status == "active" and not is_archival_delayed and settings.enable_mode2_monitoring:
+        eligible_live = [
+            rec
+            for rec, is_new in zip(records, is_new_flags)
+            if is_new
+            and _is_eligible_for_live_mode2(
+                cycle_status=cycle.status,
+                rec=rec,
+                server_now=server_now,
+                is_archival_delayed=is_archival_delayed,
+            )
+        ]
+        if eligible_live:
+            eligible_live.sort(
+                key=lambda r: _to_utc_datetime(r.measured_at) or datetime.min.replace(tzinfo=timezone.utc)
+            )
+            mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
+            for rec in eligible_live:
                 await mode2_svc.process_measurement(
                     cycle_id=rec.cycle_id or payload.cycle_id,
                     pulse=rec.pulse,
@@ -345,6 +420,8 @@ async def ingest_batch_endpoint(
                     note=rec.note,
                     phase=rec.phase,
                     session_id=rec.session_id,
+                    ingestion_mode=_resolve_record_ingestion_mode(rec),
+                    enforce_live_freshness=True,
                 )
 
     response.status_code = status.HTTP_201_CREATED if recorded_count > 0 else status.HTTP_200_OK
@@ -405,21 +482,8 @@ def get_latest_vitals_stream_endpoint(
         cycle_id=cycle_id,
         is_historical=False,
         is_simulated=is_sim_filter,
-        limit=50,
+        limit=200,
     )
-
-    if not live_measurements:
-        # Zero measurements found: is_live is strictly False, recency_status is 'no_data'
-        return VitalsStreamResponse(
-            cycle_id=cycle_id,
-            blood_pressure="--/-- mmHg",
-            heart_rate="-- bpm",
-            spo2="--%",
-            latest_measured_at=None,
-            source=None,
-            is_live=False,
-            recency_status="no_data",
-        )
 
     systolic: Optional[int] = None
     diastolic: Optional[int] = None
@@ -429,6 +493,14 @@ def get_latest_vitals_stream_endpoint(
     latest_source: Optional[str] = None
 
     for m in reversed(live_measurements):
+        has_core_vital = (
+            m.systolic is not None
+            or m.diastolic is not None
+            or m.pulse is not None
+            or m.spo2 is not None
+        )
+        if not has_core_vital:
+            continue
         if systolic is None and m.systolic is not None:
             systolic = m.systolic
         if diastolic is None and m.diastolic is not None:
@@ -442,6 +514,19 @@ def get_latest_vitals_stream_endpoint(
             latest_source = m.source
         if all(v is not None for v in (systolic, diastolic, pulse, spo2)):
             break
+
+    if latest_dt is None:
+        # Zero core vital measurements found: is_live is strictly False, recency_status is 'no_data'
+        return VitalsStreamResponse(
+            cycle_id=cycle_id,
+            blood_pressure="--/-- mmHg",
+            heart_rate="-- bpm",
+            spo2="--%",
+            latest_measured_at=None,
+            source=None,
+            is_live=False,
+            recency_status="no_data",
+        )
 
     return VitalsStreamResponse(
         cycle_id=cycle_id,

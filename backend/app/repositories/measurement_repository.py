@@ -1,9 +1,35 @@
 from datetime import datetime, timedelta, timezone
+import json
 from typing import List, Optional, Dict, Any, Tuple, Union
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, select
 from app.models.health_measurement import HealthMeasurement
 from app.schemas.health import HealthMeasurementCreate
+
+
+_STANDALONE_WELLNESS_SIGNATURE_KEYS = (
+    "steps",
+    "daily_steps",
+    "step_record_id",
+    "sleep_hours",
+    "sleep_start",
+    "sleep_end",
+    "deep_hours",
+    "rem_hours",
+    "light_hours",
+    "awake_hours",
+    "activity_minutes",
+    "sedentary_minutes",
+    "workout_duration_minutes",
+    "workout_type",
+    "workout_session_id",
+    "hrv_rmssd_ms",
+    "respiratory_rate",
+    "skin_temperature_c",
+    "stress_score",
+    "event",
+    "external_record_id",
+)
 
 
 class IdempotencyKeyConflictError(ValueError):
@@ -39,6 +65,40 @@ class HealthMeasurementRepository:
             return dt.astimezone(timezone.utc).replace(tzinfo=None)
         return dt
 
+    @staticmethod
+    def _prepare_raw_metadata(m: HealthMeasurementCreate) -> Optional[Dict[str, Any]]:
+        base = dict(m.raw_metadata) if isinstance(m.raw_metadata, dict) else None
+        if m.ingestion_mode is not None:
+            if base is None:
+                base = {}
+            base["ingestion_mode"] = (
+                m.ingestion_mode.value
+                if hasattr(m.ingestion_mode, "value")
+                else str(m.ingestion_mode)
+            )
+        return base
+
+    @staticmethod
+    def _standalone_wellness_signature(
+        pulse: Optional[int],
+        systolic: Optional[int],
+        diastolic: Optional[int],
+        spo2: Optional[int],
+        raw_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if pulse is not None or systolic is not None or diastolic is not None or spo2 is not None:
+            return None
+        if not isinstance(raw_metadata, dict):
+            return None
+        extracted = {
+            k: raw_metadata[k]
+            for k in _STANDALONE_WELLNESS_SIGNATURE_KEYS
+            if k in raw_metadata and raw_metadata[k] is not None
+        }
+        if not extracted:
+            return None
+        return json.dumps(extracted, sort_keys=True, separators=(",", ":"), default=str)
+
     def find_duplicate(
         self,
         cycle_id: str,
@@ -51,14 +111,19 @@ class HealthMeasurementRepository:
         is_historical: bool = False,
         is_simulated: bool = False,
         idempotency_key: Optional[str] = None,
+        raw_metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[HealthMeasurement]:
         """
         Locates an existing identical measurement to protect against duplicate delivery.
         Matches either by client-provided idempotency_key in raw_metadata or by exact
         physical attributes (cycle_id, normalized measured_at, source, pulse, systolic,
-        diastolic, spo2, is_historical, is_simulated).
+        diastolic, spo2, is_historical, is_simulated, and standalone wellness signature
+        when all 4 core vitals are None).
         """
         norm_dt = self._normalize_dt(measured_at)
+        incoming_wellness_sig = self._standalone_wellness_signature(
+            pulse, systolic, diastolic, spo2, raw_metadata
+        )
 
         if idempotency_key:
             stmt_idem = select(HealthMeasurement).where(
@@ -73,6 +138,13 @@ class HealthMeasurementRepository:
                     cand_dt = self._normalize_dt(candidate.measured_at)
                     cand_hist = bool(candidate.is_historical)
                     cand_sim = bool(candidate.is_simulated)
+                    cand_wellness_sig = self._standalone_wellness_signature(
+                        candidate.pulse,
+                        candidate.systolic,
+                        candidate.diastolic,
+                        candidate.spo2,
+                        candidate.raw_metadata,
+                    )
                     is_identical = (
                         candidate.cycle_id == cycle_id
                         and cand_dt == norm_dt
@@ -83,6 +155,7 @@ class HealthMeasurementRepository:
                         and candidate.spo2 == spo2
                         and cand_hist == is_historical
                         and cand_sim == is_simulated
+                        and cand_wellness_sig == incoming_wellness_sig
                     )
                     if is_identical:
                         return candidate
@@ -111,7 +184,15 @@ class HealthMeasurementRepository:
                 and candidate.diastolic == diastolic
                 and candidate.spo2 == spo2
             ):
-                return candidate
+                cand_wellness_sig = self._standalone_wellness_signature(
+                    candidate.pulse,
+                    candidate.systolic,
+                    candidate.diastolic,
+                    candidate.spo2,
+                    candidate.raw_metadata,
+                )
+                if cand_wellness_sig == incoming_wellness_sig:
+                    return candidate
         return None
 
     def ingest_single(
@@ -134,9 +215,10 @@ class HealthMeasurementRepository:
         hist_flag = m.is_historical if m.is_historical is not None else False
         sim_flag = True if (m.is_simulated or src_str in ("test_chip", "simulated")) else False
 
+        merged_metadata = self._prepare_raw_metadata(m)
         idempotency_key = (
-            m.raw_metadata.get("idempotency_key")
-            if m.raw_metadata and isinstance(m.raw_metadata, dict)
+            merged_metadata.get("idempotency_key")
+            if merged_metadata and isinstance(merged_metadata, dict)
             else None
         )
 
@@ -151,6 +233,7 @@ class HealthMeasurementRepository:
             is_historical=hist_flag,
             is_simulated=sim_flag,
             idempotency_key=idempotency_key,
+            raw_metadata=merged_metadata,
         )
         if existing:
             return existing, False
@@ -172,7 +255,7 @@ class HealthMeasurementRepository:
             ingested_at=now_ingested,
             phase=m.phase,
             note=m.note,
-            raw_metadata=m.raw_metadata,
+            raw_metadata=merged_metadata,
         )
         try:
             self.db.add(rec)
@@ -231,10 +314,14 @@ class HealthMeasurementRepository:
                 sim_flag = True if (m.is_simulated or src_str in ("test_chip", "simulated")) else False
                 norm_dt = self._normalize_dt(m.measured_at)
 
+                merged_metadata = self._prepare_raw_metadata(m)
                 idempotency_key = (
-                    m.raw_metadata.get("idempotency_key")
-                    if m.raw_metadata and isinstance(m.raw_metadata, dict)
+                    merged_metadata.get("idempotency_key")
+                    if merged_metadata and isinstance(merged_metadata, dict)
                     else None
+                )
+                wellness_sig = self._standalone_wellness_signature(
+                    m.pulse, m.systolic, m.diastolic, m.spo2, merged_metadata
                 )
 
                 dedup_key = (
@@ -247,6 +334,7 @@ class HealthMeasurementRepository:
                     m.spo2,
                     hist_flag,
                     sim_flag,
+                    wellness_sig,
                 )
 
                 # Check intra-batch idempotency key conflict
@@ -272,6 +360,7 @@ class HealthMeasurementRepository:
                     is_historical=hist_flag,
                     is_simulated=sim_flag,
                     idempotency_key=idempotency_key,
+                    raw_metadata=merged_metadata,
                 )
 
                 if existing is not None:
@@ -294,6 +383,9 @@ class HealthMeasurementRepository:
                                 and r.spo2 == m.spo2
                                 and r.is_historical == hist_flag
                                 and r.is_simulated == sim_flag
+                                and self._standalone_wellness_signature(
+                                    r.pulse, r.systolic, r.diastolic, r.spo2, r.raw_metadata
+                                ) == wellness_sig
                             )
                             or (
                                 idempotency_key
@@ -320,7 +412,7 @@ class HealthMeasurementRepository:
                         ingested_at=now_ingested,
                         phase=m.phase,
                         note=m.note,
-                        raw_metadata=m.raw_metadata,
+                        raw_metadata=merged_metadata,
                     )
                     self.db.add(rec)
                     records.append(rec)

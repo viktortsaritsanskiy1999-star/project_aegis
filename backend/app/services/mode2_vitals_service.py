@@ -11,6 +11,7 @@ from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models.model_report import ModelReport
 from app.models.workout_session import WorkoutSession
 from app.repositories.cycle_repository import MedicalCycleRepository
@@ -1267,6 +1268,8 @@ class Mode2VitalsMonitoringService:
         note: Optional[str] = None,
         phase: Optional[str] = None,
         session_id: Optional[str] = None,
+        ingestion_mode: Optional[str] = None,
+        enforce_live_freshness: bool = False,
     ) -> Optional[Mode2EpisodeRecord]:
         """
         Core operational ingestion method.
@@ -1294,6 +1297,22 @@ class Mode2VitalsMonitoringService:
         # Simulated / synthetic test telemetry must NEVER trigger or mutate clinical Mode 2 episodes
         if bool(is_simulated) or norm_source in SIMULATED_MEASUREMENT_SOURCES:
             return None
+
+        # S2 Guardrail (defense-in-depth): Backfilled watch sync & historical records
+        # MUST NEVER trigger or mutate live operational Mode 2 episodes.
+        norm_ingestion_mode = (ingestion_mode or "").strip().lower()
+        if norm_ingestion_mode in ("sync_backfill", "historical"):
+            return None
+
+        if enforce_live_freshness:
+            server_now = self._now_utc()
+            if server_now.tzinfo is None:
+                server_now = server_now.replace(tzinfo=timezone.utc)
+            if (server_now - now_dt).total_seconds() > settings.mode2_live_max_staleness_seconds:
+                return None
+            cycle = self.cycle_repo.get(cycle_id)
+            if cycle is None or cycle.status != "active":
+                return None
 
         async def _op(lease_owner_id: str) -> Optional[Mode2EpisodeRecord]:
             return await self._process_measurement_locked(
