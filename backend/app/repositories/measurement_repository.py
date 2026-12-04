@@ -258,6 +258,73 @@ class HealthMeasurementRepository:
                 )
                 if cand_wellness_sig == incoming_wellness_sig:
                     return candidate
+
+        # S4-B Cross-Pipeline Dedup:
+        # Prevent double-counting the exact same physical watch HR/SpO2 measurement when it arrives
+        # via BOTH Samsung Health Sensor SDK (millisecond precision) and Health Connect (second-rounded
+        # with up to +-2s quantization drift). Strictly scoped to differing watch transport pipelines
+        # with identical vital values and zero impact on same-pipeline or standalone Wellness rows.
+        incoming_origin = self._classify_watch_transport_origin(raw_metadata)
+        if incoming_origin is not None and (pulse is not None or spo2 is not None):
+            window_start = norm_dt - timedelta(seconds=3)
+            window_end = norm_dt + timedelta(seconds=3)
+            time_filters = (
+                [
+                    func.julianday(HealthMeasurement.measured_at)
+                    >= func.julianday(window_start.strftime("%Y-%m-%d %H:%M:%S.%f")),
+                    func.julianday(HealthMeasurement.measured_at)
+                    <= func.julianday(window_end.strftime("%Y-%m-%d %H:%M:%S.%f")),
+                ]
+                if self._is_sqlite()
+                else [
+                    HealthMeasurement.measured_at >= window_start,
+                    HealthMeasurement.measured_at <= window_end,
+                ]
+            )
+            stmt_cross = select(HealthMeasurement).where(
+                HealthMeasurement.cycle_id == cycle_id,
+                not_deleted_clause,
+                HealthMeasurement.source == source,
+                HealthMeasurement.is_historical == is_historical,
+                HealthMeasurement.is_simulated == is_simulated,
+                *time_filters,
+            )
+            for candidate in self.db.execute(stmt_cross).scalars().all():
+                if (
+                    candidate.pulse == pulse
+                    and candidate.systolic == systolic
+                    and candidate.diastolic == diastolic
+                    and candidate.spo2 == spo2
+                ):
+                    cand_origin = self._classify_watch_transport_origin(
+                        candidate.raw_metadata
+                    )
+                    if cand_origin is not None and cand_origin != incoming_origin:
+                        cand_dt = self._normalize_dt(candidate.measured_at)
+                        if abs((cand_dt - norm_dt).total_seconds()) <= 2.0:
+                            return candidate
+        return None
+
+    @staticmethod
+    def _classify_watch_transport_origin(
+        raw_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if not isinstance(raw_metadata, dict):
+            return None
+        origin = str(raw_metadata.get("transport_origin") or "").strip().lower()
+        if origin == "samsung_health_sensor_sdk":
+            return "samsung_health_sensor_sdk"
+        if origin == "health_connect":
+            return "health_connect"
+        ext_id = str(
+            raw_metadata.get("external_record_id")
+            or raw_metadata.get("idempotency_key")
+            or ""
+        ).strip().lower()
+        if ext_id.startswith("wsdk:"):
+            return "samsung_health_sensor_sdk"
+        if ext_id.startswith("hc:") or raw_metadata.get("hc_record_id"):
+            return "health_connect"
         return None
 
     def ingest_single(
