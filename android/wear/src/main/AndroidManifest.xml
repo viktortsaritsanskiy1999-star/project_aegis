@@ -22,6 +22,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <!-- Explicit visibility for Samsung Health Sensor Service & Galaxy/Play Store resolution -->
     <queries>
@@ -44,6 +45,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -56,6 +58,16 @@
             android:name=".service.WearSensorForegroundService"
             android:exported="false"
             android:foregroundServiceType="health" />
+
+        <!-- S4-C Wear OS interactive notification action receiver (YES / NO) -->
+        <receiver
+            android:name=".service.WearWorkoutReplyReceiver"
+            android:exported="false" />
+
+        <!-- HR-02 Doze-resilient AlarmManager receiver for scheduled HR batch flush -->
+        <receiver
+            android:name=".service.WearFlushAlarmReceiver"
+            android:exported="false" />
 
         <!-- Wear OS Data Layer listener receiving commands & telemetry ACKs from paired Galaxy phone -->
         <service

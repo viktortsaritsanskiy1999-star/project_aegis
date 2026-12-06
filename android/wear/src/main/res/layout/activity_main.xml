@@ -1,182 +1,294 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/scroll_root"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root_watch_container"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000"
-    android:fillViewport="true"
-    android:focusable="true"
-    android:focusableInTouchMode="true">
+    android:clipChildren="true"
+    android:clipToPadding="true">
 
-    <!-- Generous insets prevent text clipping on circular Galaxy Watch8 Classic display -->
-    <LinearLayout
+    <!-- Pure OLED #000000 ambient ring / segmented amber ring / top amber alert glow -->
+    <com.hai.aegis.wear.ui.AegisWearRingView
+        android:id="@+id/wear_ring_view"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:paddingStart="24dp"
-        android:paddingEnd="24dp"
-        android:paddingTop="28dp"
-        android:paddingBottom="40dp">
+        android:layout_height="match_parent" />
 
-        <TextView
-            android:id="@+id/tv_title"
+    <!-- Safe-area container (dynamically padded 9% on all sides in MainActivity) -->
+    <FrameLayout
+        android:id="@+id/safe_content_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <!-- 1. Monitoring Active (Spec 2/2: OLED black, no buttons/graphs/HR/menus) -->
+        <LinearLayout
+            android:id="@+id/panel_monitoring_active"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
             android:gravity="center"
-            android:text="AEGIS S4-A"
-            android:textColor="#38BDF8"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tv_subtitle"
+            <ImageView
+                android:id="@+id/iv_monitoring_shield"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:contentDescription="AEGIS"
+                android:src="@drawable/ic_aegis_shield_heart" />
+
+            <TextView
+                android:id="@+id/tv_monitoring_brand"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.22"
+                android:text="AEGIS"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_monitoring_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:lineSpacingMultiplier="0.95"
+                android:text="Monitoring\nActive"
+                android:textColor="#FFFFFF"
+                android:textSize="22sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <View
+                    android:id="@+id/view_status_green_dot"
+                    android:layout_width="7dp"
+                    android:layout_height="7dp"
+                    android:background="@drawable/dot_status_green" />
+
+                <TextView
+                    android:id="@+id/tv_monitoring_phone_status"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="Phone connected"
+                    android:textColor="#94A3B8"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 2. Disconnected / Permission Required / Sensors Paused (Spec 2/2) -->
+        <LinearLayout
+            android:id="@+id/panel_status_action"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
             android:gravity="center"
-            android:layout_marginBottom="10dp"
-            android:text="Samsung Health Sensor SDK 1.4.1"
-            android:textColor="#94A3B8"
-            android:textSize="11sp" />
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <!-- Connection & Permissions -->
-        <TextView
-            android:id="@+id/tv_connection_status"
+            <ImageView
+                android:id="@+id/iv_status_icon"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:contentDescription="Status"
+                android:src="@drawable/ic_wear_bt_disconnected" />
+
+            <TextView
+                android:id="@+id/tv_status_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:lineSpacingMultiplier="0.96"
+                android:text="Disconnected"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp" />
+
+            <TextView
+                android:id="@+id/tv_status_subtitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:text="Phone unreachable"
+                android:textColor="#94A3B8"
+                android:textSize="13sp" />
+
+            <FrameLayout
+                android:id="@+id/btn_status_action"
+                android:layout_width="136dp"
+                android:layout_height="41dp"
+                android:layout_marginTop="14dp"
+                android:background="@drawable/bg_wear_capsule_amber_outline"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/tv_status_action_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.06"
+                    android:text="Retry"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <ProgressBar
+                    android:id="@+id/progress_status_action"
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:indeterminateTint="#F5A623"
+                    android:visibility="gone" />
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- 3. Circular Workout Confirmation Alert Screen (Spec 1/2 Section 3) -->
+        <LinearLayout
+            android:id="@+id/panel_workout_alert"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="#111827"
-            android:padding="8dp"
-            android:text="SDK: DISCONNECTED"
-            android:textColor="#F1F5F9"
-            android:textSize="11sp" />
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tv_permissions_status"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="#111827"
-            android:padding="8dp"
-            android:text="Permissions: checking..."
-            android:textColor="#CBD5E1"
-            android:textSize="11sp" />
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-        <!-- Error / Developer Mode Hint Banner -->
-        <TextView
-            android:id="@+id/tv_error_banner"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="#3F1D2E"
-            android:padding="8dp"
-            android:textColor="#FDA4AF"
-            android:textSize="11sp"
-            android:visibility="gone" />
+                <ImageView
+                    android:id="@+id/iv_alert_heart"
+                    android:layout_width="21dp"
+                    android:layout_height="21dp"
+                    android:contentDescription="Heart rate alert"
+                    android:src="@drawable/ic_wear_heart" />
 
-        <Button
-            android:id="@+id/btn_resolve_sdk"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Resolve SDK Error"
-            android:textSize="11sp"
-            android:visibility="gone" />
+                <TextView
+                    android:id="@+id/tv_alert_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.10"
+                    android:text="AEGIS ALERT"
+                    android:textColor="#F5A623"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
-        <!-- Supported Trackers -->
-        <TextView
-            android:id="@+id/tv_capabilities"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#0F172A"
-            android:padding="8dp"
-            android:text="Trackers: awaiting SDK connection"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp" />
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:baselineAligned="true"
+                android:gravity="bottom|center_horizontal"
+                android:orientation="horizontal">
 
-        <!-- Live Heart Rate & IBI -->
-        <TextView
-            android:id="@+id/tv_hr_section"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#0F172A"
-            android:padding="8dp"
-            android:text="HR / IBI: idle"
-            android:textColor="#E2E8F0"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tv_alert_hr_value"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFeatureSettings="tnum"
+                    android:includeFontPadding="false"
+                    android:text="--"
+                    android:textColor="#FFFFFF"
+                    android:textSize="36sp"
+                    android:textStyle="bold" />
 
-        <!-- On-Demand SpO2 -->
-        <TextView
-            android:id="@+id/tv_spo2_section"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#0F172A"
-            android:padding="8dp"
-            android:text="SpO2 (On-Demand): idle"
-            android:textColor="#E2E8F0"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tv_alert_bpm_unit"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:includeFontPadding="false"
+                    android:text="BPM"
+                    android:textColor="#F5A623"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
-        <!-- Background FGS & Data Layer Transport Status -->
-        <TextView
-            android:id="@+id/tv_transport_status"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#0F172A"
-            android:padding="8dp"
-            android:text="BG FGS: OFF | Queue: 0"
-            android:textColor="#93C5FD"
-            android:textSize="11sp" />
+            <TextView
+                android:id="@+id/tv_alert_question"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Exercising?"
+                android:textColor="#CBD5E1"
+                android:textSize="13sp" />
 
-        <!-- Controls -->
-        <Button
-            android:id="@+id/btn_permissions"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="Grant Sensor Permissions"
-            android:textSize="11sp" />
+            <!-- YES: cyan capsule, 76-80% width, 42-44 dp height -->
+            <FrameLayout
+                android:id="@+id/btn_alert_yes"
+                android:layout_width="172dp"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_wear_capsule_cyan"
+                android:clickable="true"
+                android:focusable="true">
 
-        <Button
-            android:id="@+id/btn_toggle_fgs"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Start BG Monitoring (FGS)"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tv_alert_yes_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:letterSpacing="0.08"
+                    android:text="YES"
+                    android:textColor="#080B10"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
 
-        <Button
-            android:id="@+id/btn_reconnect"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Reconnect Sensor SDK"
-            android:textSize="11sp" />
+                <ProgressBar
+                    android:id="@+id/progress_alert_yes"
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:indeterminateTint="#080B10"
+                    android:visibility="gone" />
+            </FrameLayout>
 
-        <Button
-            android:id="@+id/btn_toggle_hr"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Start HR + IBI"
-            android:textSize="11sp" />
+            <!-- NO: dark capsule with amber outline, 62-66% width, 40-42 dp height -->
+            <FrameLayout
+                android:id="@+id/btn_alert_no"
+                android:layout_width="142dp"
+                android:layout_height="40dp"
+                android:layout_marginTop="7dp"
+                android:background="@drawable/bg_wear_capsule_amber_outline"
+                android:clickable="true"
+                android:focusable="true">
 
-        <Button
-            android:id="@+id/btn_flush_hr"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Flush HR Buffer"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tv_alert_no_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:letterSpacing="0.08"
+                    android:text="NO"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
 
-        <Button
-            android:id="@+id/btn_toggle_spo2"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Measure SpO2 (30s)"
-            android:textSize="11sp" />
+                <ProgressBar
+                    android:id="@+id/progress_alert_no"
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:indeterminateTint="#F5A623"
+                    android:visibility="gone" />
+            </FrameLayout>
+        </LinearLayout>
 
-    </LinearLayout>
-</ScrollView>
+    </FrameLayout>
+</FrameLayout>

@@ -21,13 +21,23 @@ class AegisWearCommandListenerService : WearableListenerService() {
         val path = messageEvent.path
         val payload = String(messageEvent.data, StandardCharsets.UTF_8)
         val runtime = WearSensorRuntime.getInstance(this)
+        runtime.markPhoneReachable(true)
         when (path) {
             WearTransportPaths.PATH_COMMAND_MESSAGE -> {
                 Log.i(TAG, "Received Data Layer command message from ${messageEvent.sourceNodeId}")
-                runtime.handleIncomingCommandJson(payload)
+                val isFlushCommand = payload.contains("\"FLUSH_HR\"")
+                if (isFlushCommand) {
+                    // HR-02B Hypothesis C: hold bounded handoff PARTIAL_WAKE_LOCK (<= 15s) across
+                    // GMS IPC -> coroutine flush handoff so Watch AP CPU cannot re-suspend mid-flush.
+                    WearFlushWakeLockHandoff.acquireBounded(this)
+                }
+                runtime.handleIncomingCommandJson(payload, releaseFlushWakeLockOnFinish = isFlushCommand)
             }
             WearTransportPaths.PATH_TELEMETRY_ACK -> {
                 runtime.handleTelemetryAckJson(payload)
+            }
+            WearTransportPaths.PATH_WORKOUT_REPLY_ACK -> {
+                runtime.handleWorkoutReplyAckJson(payload)
             }
             else -> super.onMessageReceived(messageEvent)
         }
@@ -38,11 +48,13 @@ class AegisWearCommandListenerService : WearableListenerService() {
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
             val path = event.dataItem.uri.path ?: continue
-            if (path == WearTransportPaths.PATH_COMMAND_STATE) {
+            if (path == WearTransportPaths.PATH_COMMAND_STATE ||
+                path.startsWith("${WearTransportPaths.PATH_COMMAND_STATE}/")
+            ) {
                 val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
                 val payload = dataMap.getString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON)
                 if (!payload.isNullOrBlank()) {
-                    Log.i(TAG, "Received persistent command_state DataItem")
+                    Log.i(TAG, "Received persistent command_state DataItem ($path)")
                     runtime.handleIncomingCommandJson(payload)
                 }
             }
@@ -50,11 +62,16 @@ class AegisWearCommandListenerService : WearableListenerService() {
     }
 
     override fun onCapabilityChanged(capabilityInfo: CapabilityInfo) {
-        if (capabilityInfo.name == WearTransportPaths.CAPABILITY_PHONE_RELAY_NODE &&
-            capabilityInfo.nodes.isNotEmpty()
-        ) {
-            Log.i(TAG, "Phone relay node reachable (${capabilityInfo.nodes.size}); flushing watch queue")
-            WearSensorRuntime.getInstance(this).triggerReconnectFlush()
+        if (capabilityInfo.name == WearTransportPaths.CAPABILITY_PHONE_RELAY_NODE) {
+            val runtime = WearSensorRuntime.getInstance(this)
+            if (capabilityInfo.nodes.isNotEmpty()) {
+                Log.i(TAG, "Phone relay node reachable (${capabilityInfo.nodes.size}); flushing watch queue")
+                runtime.markPhoneReachable(true)
+                runtime.triggerReconnectFlush()
+            } else {
+                Log.i(TAG, "Phone relay capability lost; verifying Data Layer reachability")
+                runtime.refreshPhoneReachabilityAsync()
+            }
         }
     }
 

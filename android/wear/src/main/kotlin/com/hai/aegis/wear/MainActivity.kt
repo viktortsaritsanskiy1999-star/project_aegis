@@ -1,126 +1,145 @@
 package com.hai.aegis.wear
 
-import android.os.Build
+import android.content.Intent
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.View
-import android.view.WindowManager
-import android.widget.Button
-import android.widget.ScrollView
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.CapabilityInfo
+import com.google.android.gms.wearable.Wearable
 import com.hai.aegis.wear.sensor.SamsungHealthSensorManager
-import com.hai.aegis.wear.sensor.SdkConnectionState
-import com.hai.aegis.wear.sensor.SensorDiagnosticsSnapshot
+import com.hai.aegis.wear.service.WearNotificationManager
 import com.hai.aegis.wear.service.WearSensorForegroundService
 import com.hai.aegis.wear.service.WearSensorRuntime
-import com.hai.aegis.wear.service.WearTransportRuntimeStatus
+import com.hai.aegis.wear.transport.WearTransportPaths
+import com.hai.aegis.wear.transport.WearWorkoutConfirmationRequest
+import com.hai.aegis.wear.ui.AegisWearRingView
+import com.hai.aegis.wear.ui.WearCompanionUiState
+import com.hai.aegis.wear.ui.WearCompanionUiStateResolver
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * AEGIS S4-A / S4-B Wear OS Diagnostic & Background Service Control Activity for Galaxy Watch8 Classic.
+ * Minimalist AEGIS Wear OS Companion APK Activity (Design Specifications 1/2 & 2/2).
  *
- * Uses shared [WearSensorRuntime] so background `FOREGROUND_SERVICE_HEALTH` monitoring continues
- * seamlessly when the screen turns off or the user leaves the Activity.
+ * Displays authentic Companion states (`Monitoring Active`, `Disconnected`, `Permission Required`,
+ * `Sensors Paused`) and hosts the circular Live Telemetry Alert (`Workout Confirmation`) screen
+ * when opened via 1-tap on the approved Local Wear OS Notification.
+ *
+ * Power & safety guarantees:
+ * - Pure OLED `#000000`, non-scrolling, circular 9% safe area.
+ * - Zero `FLAG_KEEP_SCREEN_ON`, zero AOD/timeout/system-setting overrides.
+ * - Zero background UI animations: ring animators run ONLY while resumed and visible.
+ * - Background `FOREGROUND_SERVICE_HEALTH` monitoring continues untouched when Activity stops.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedListener {
     private lateinit var runtime: WearSensorRuntime
     private lateinit var sensorManager: SamsungHealthSensorManager
+    private val capabilityClient by lazy { Wearable.getCapabilityClient(this) }
 
-    private lateinit var tvConnectionStatus: TextView
-    private lateinit var tvPermissionsStatus: TextView
-    private lateinit var tvErrorBanner: TextView
-    private lateinit var btnResolveSdk: Button
-    private lateinit var tvCapabilities: TextView
-    private lateinit var tvHrSection: TextView
-    private lateinit var tvSpo2Section: TextView
-    private lateinit var tvTransportStatus: TextView
-    private lateinit var btnPermissions: Button
-    private lateinit var btnToggleFgs: Button
-    private lateinit var btnReconnect: Button
-    private lateinit var btnToggleHr: Button
-    private lateinit var btnFlushHr: Button
-    private lateinit var btnToggleSpo2: Button
+    private lateinit var rootWatchContainer: FrameLayout
+    private lateinit var ringView: AegisWearRingView
+    private lateinit var safeContentContainer: FrameLayout
 
-    private val utcTimeFormatter = SimpleDateFormat("HH:mm:ss 'UTC'", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-    }
+    private lateinit var panelMonitoringActive: View
+    private lateinit var panelStatusAction: View
+    private lateinit var panelWorkoutAlert: View
+
+    private lateinit var ivStatusIcon: ImageView
+    private lateinit var tvStatusTitle: TextView
+    private lateinit var tvStatusSubtitle: TextView
+    private lateinit var btnStatusAction: FrameLayout
+    private lateinit var tvStatusActionLabel: TextView
+    private lateinit var progressStatusAction: ProgressBar
+
+    private lateinit var tvAlertHrValue: TextView
+    private lateinit var btnAlertYes: FrameLayout
+    private lateinit var tvAlertYesLabel: TextView
+    private lateinit var progressAlertYes: ProgressBar
+    private lateinit var btnAlertNo: FrameLayout
+    private lateinit var tvAlertNoLabel: TextView
+    private lateinit var progressAlertNo: ProgressBar
+
+    private val openedWorkoutAlert = MutableStateFlow<WearWorkoutConfirmationRequest?>(null)
+    private val isStatusActionBusy = MutableStateFlow(false)
+
+    private var activePanel: View? = null
+    private var currentUiState: WearCompanionUiState? = null
+    private var lastObservedTelemetryAckMs: Long? = null
+    private var lastTappedAlertIsWorkout: Boolean? = null
+    private var lastSizedDiameterPx: Int = 0
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         sensorManager.refreshPermissions()
+        if (sensorManager.state.value.permissions.allBackgroundGranted) {
+            runtime.ensureSdkConnected()
+            if (!runtime.transportStatus.value.foregroundServiceRunning) {
+                runCatching { WearSensorForegroundService.startMonitoring(this, autoStartHr = true) }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        tvConnectionStatus = findViewById(R.id.tv_connection_status)
-        tvPermissionsStatus = findViewById(R.id.tv_permissions_status)
-        tvErrorBanner = findViewById(R.id.tv_error_banner)
-        btnResolveSdk = findViewById(R.id.btn_resolve_sdk)
-        tvCapabilities = findViewById(R.id.tv_capabilities)
-        tvHrSection = findViewById(R.id.tv_hr_section)
-        tvSpo2Section = findViewById(R.id.tv_spo2_section)
-        tvTransportStatus = findViewById(R.id.tv_transport_status)
-        btnPermissions = findViewById(R.id.btn_permissions)
-        btnToggleFgs = findViewById(R.id.btn_toggle_fgs)
-        btnReconnect = findViewById(R.id.btn_reconnect)
-        btnToggleHr = findViewById(R.id.btn_toggle_hr)
-        btnFlushHr = findViewById(R.id.btn_flush_hr)
-        btnToggleSpo2 = findViewById(R.id.btn_toggle_spo2)
-
         runtime = WearSensorRuntime.getInstance(this)
         sensorManager = runtime.sensorManager
+        lastObservedTelemetryAckMs = runtime.transportStatus.value.lastTelemetryAckAtUtcMs
 
-        btnPermissions.setOnClickListener { requestMissingPermissions() }
-        btnToggleFgs.setOnClickListener {
-            if (runtime.transportStatus.value.foregroundServiceRunning) {
-                WearSensorForegroundService.stopMonitoring(this)
-            } else {
-                WearSensorForegroundService.startMonitoring(this, autoStartHr = true)
-            }
-        }
-        btnReconnect.setOnClickListener { sensorManager.connect() }
-        btnResolveSdk.setOnClickListener { sensorManager.resolveConnectionError(this) }
-        btnToggleHr.setOnClickListener {
-            if (sensorManager.state.value.isHeartRateTracking) {
-                runtime.queueStore.setHrDesiredActive(false)
-                sensorManager.stopHeartRateTracking()
-            } else {
-                runtime.queueStore.setHrDesiredActive(true)
-                sensorManager.startHeartRateTracking()
-            }
-        }
-        btnFlushHr.setOnClickListener {
-            sensorManager.flushHeartRate()
-            runtime.triggerReconnectFlush()
-        }
-        btnToggleSpo2.setOnClickListener {
-            if (sensorManager.state.value.isSpO2Measuring) {
-                runtime.stopSpO2FromLocalUi()
-            } else {
-                runtime.startSpO2FromLocalUi()
-            }
-        }
-
-        findViewById<ScrollView>(R.id.scroll_root).requestFocus()
+        bindViews()
+        applyDynamicRoundGeometry()
+        bindClickListeners()
+        handleIntent(intent)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                combine(sensorManager.state, runtime.transportStatus) { snap, transport ->
-                    snap to transport
-                }.collect { (snapshot, transport) ->
-                    renderSnapshot(snapshot, transport)
+                combine(
+                    sensorManager.state,
+                    runtime.transportStatus,
+                    openedWorkoutAlert,
+                    isStatusActionBusy,
+                ) { sensorSnap, transportSnap, openedAlert, actionBusy ->
+                    val resolved = WearCompanionUiStateResolver.resolve(
+                        sensor = sensorSnap,
+                        transport = transportSnap,
+                        openedWorkoutAlertRequest = openedAlert,
+                        nowUtcMs = System.currentTimeMillis(),
+                    )
+                    Triple(resolved, transportSnap.lastTelemetryAckAtUtcMs, actionBusy)
+                }.collect { (state, lastAckMs, actionBusy) ->
+                    // Automatically clear opened alert handle once Backend confirms/dismisses or expires it
+                    if (openedWorkoutAlert.value != null && state !is WearCompanionUiState.WorkoutAlert) {
+                        openedWorkoutAlert.value = null
+                        lastTappedAlertIsWorkout = null
+                    }
+                    renderUiState(state, actionBusy)
+
+                    // Trigger brief 380 ms cyan glow boost ONLY on actual successful telemetry delivery
+                    if (lastAckMs != null &&
+                        lastAckMs != lastObservedTelemetryAckMs &&
+                        state is WearCompanionUiState.MonitoringActive
+                    ) {
+                        lastObservedTelemetryAckMs = lastAckMs
+                        ringView.triggerTelemetryPulse()
+                    } else if (lastAckMs != null) {
+                        lastObservedTelemetryAckMs = lastAckMs
+                    }
                 }
             }
         }
@@ -128,25 +147,171 @@ class MainActivity : ComponentActivity() {
         runtime.ensureSdkConnected()
     }
 
-    override fun onResume() {
-        super.onResume()
-        sensorManager.refreshPermissions()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
     }
 
-    override fun onStop() {
-        super.onStop()
-        // Never keep screen forced on after Activity leaves foreground; keep sensors running
-        // ONLY when the official Wear OS health Foreground Service is active.
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (!runtime.transportStatus.value.foregroundServiceRunning) {
-            sensorManager.stopAllTrackers()
+    override fun onStart() {
+        super.onStart()
+        runCatching {
+            capabilityClient.addListener(this, WearTransportPaths.CAPABILITY_PHONE_RELAY_NODE)
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        sensorManager.refreshPermissions()
+        runtime.refreshPhoneReachabilityAsync()
+        ringView.setAnimationsEnabled(true)
+    }
+
+    override fun onPause() {
+        ringView.setAnimationsEnabled(false)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        ringView.setAnimationsEnabled(false)
+        runCatching {
+            capabilityClient.removeListener(this, WearTransportPaths.CAPABILITY_PHONE_RELAY_NODE)
+        }
+        // Keep sensors running ONLY when the official Wear OS health Foreground Service is active.
+        if (!runtime.transportStatus.value.foregroundServiceRunning) {
+            sensorManager.stopAllTrackers()
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
         if (!runtime.transportStatus.value.foregroundServiceRunning) {
             sensorManager.disconnect()
+        }
+        super.onDestroy()
+    }
+
+    override fun onCapabilityChanged(capabilityInfo: CapabilityInfo) {
+        if (capabilityInfo.name == WearTransportPaths.CAPABILITY_PHONE_RELAY_NODE) {
+            if (capabilityInfo.nodes.isNotEmpty()) {
+                runtime.markPhoneReachable(true)
+                runtime.triggerReconnectFlush()
+            } else {
+                runtime.refreshPhoneReachabilityAsync()
+            }
+        }
+    }
+
+    private fun bindViews() {
+        rootWatchContainer = findViewById(R.id.root_watch_container)
+        ringView = findViewById(R.id.wear_ring_view)
+        safeContentContainer = findViewById(R.id.safe_content_container)
+
+        panelMonitoringActive = findViewById(R.id.panel_monitoring_active)
+        panelStatusAction = findViewById(R.id.panel_status_action)
+        panelWorkoutAlert = findViewById(R.id.panel_workout_alert)
+
+        ivStatusIcon = findViewById(R.id.iv_status_icon)
+        tvStatusTitle = findViewById(R.id.tv_status_title)
+        tvStatusSubtitle = findViewById(R.id.tv_status_subtitle)
+        btnStatusAction = findViewById(R.id.btn_status_action)
+        tvStatusActionLabel = findViewById(R.id.tv_status_action_label)
+        progressStatusAction = findViewById(R.id.progress_status_action)
+
+        tvAlertHrValue = findViewById(R.id.tv_alert_hr_value)
+        btnAlertYes = findViewById(R.id.btn_alert_yes)
+        tvAlertYesLabel = findViewById(R.id.tv_alert_yes_label)
+        progressAlertYes = findViewById(R.id.progress_alert_yes)
+        btnAlertNo = findViewById(R.id.btn_alert_no)
+        tvAlertNoLabel = findViewById(R.id.tv_alert_no_label)
+        progressAlertNo = findViewById(R.id.progress_alert_no)
+    }
+
+    /**
+     * Applies exact circular 9% safe-area padding (spec: 8-10%) and proportional capsule widths
+     * so every element sits comfortably inside the circular viewport with zero scroll or clipping.
+     */
+    private fun applyDynamicRoundGeometry() {
+        rootWatchContainer.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val diameter = min(right - left, bottom - top)
+            if (diameter <= 0 || diameter == lastSizedDiameterPx) return@addOnLayoutChangeListener
+            lastSizedDiameterPx = diameter
+
+            val safeInsetPx = (diameter * SAFE_AREA_INSET_FRACTION).roundToInt()
+            safeContentContainer.setPadding(safeInsetPx, safeInsetPx, safeInsetPx, safeInsetPx)
+
+            val maxInnerWidth = (diameter - safeInsetPx * 2).coerceAtLeast(1)
+            setCapsuleWidth(btnStatusAction, (diameter * STATUS_CAPSULE_WIDTH_FRACTION).roundToInt().coerceAtMost(maxInnerWidth))
+            setCapsuleWidth(btnAlertYes, (diameter * ALERT_YES_CAPSULE_WIDTH_FRACTION).roundToInt().coerceAtMost(maxInnerWidth))
+            setCapsuleWidth(btnAlertNo, (diameter * ALERT_NO_CAPSULE_WIDTH_FRACTION).roundToInt().coerceAtMost(maxInnerWidth))
+        }
+    }
+
+    private fun setCapsuleWidth(view: View, widthPx: Int) {
+        val lp = view.layoutParams
+        if (lp.width != widthPx) {
+            lp.width = widthPx
+            view.layoutParams = lp
+        }
+    }
+
+    private fun bindClickListeners() {
+        btnStatusAction.setOnClickListener { view ->
+            if (isStatusActionBusy.value) return@setOnClickListener
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            when (val state = currentUiState) {
+                is WearCompanionUiState.PermissionRequired -> requestMissingPermissions()
+                is WearCompanionUiState.Disconnected -> retryPhoneReconnect()
+                is WearCompanionUiState.SensorsPaused -> {
+                    if (state.hasSdkResolution) {
+                        sensorManager.resolveConnectionError(this)
+                    } else {
+                        resumeMonitoring()
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        btnAlertYes.setOnClickListener { view ->
+            val alertState = currentUiState as? WearCompanionUiState.WorkoutAlert ?: return@setOnClickListener
+            if (alertState.isSubmitting) return@setOnClickListener
+            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            submitWorkoutAlertAnswer(alertState.request, isWorkout = true)
+        }
+
+        btnAlertNo.setOnClickListener { view ->
+            val alertState = currentUiState as? WearCompanionUiState.WorkoutAlert ?: return@setOnClickListener
+            if (alertState.isSubmitting) return@setOnClickListener
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            submitWorkoutAlertAnswer(alertState.request, isWorkout = false)
+        }
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action != WearNotificationManager.ACTION_OPEN_WORKOUT_ALERT) return
+        val requestId = intent.getStringExtra(WearNotificationManager.EXTRA_REQUEST_ID)?.trim().orEmpty()
+        val episodeId = intent.getStringExtra(WearNotificationManager.EXTRA_EPISODE_ID)?.trim().orEmpty()
+        val triggerPulse = intent.getIntExtra(WearNotificationManager.EXTRA_TRIGGER_PULSE, 0)
+        val baselinePulse = intent.getIntExtra(WearNotificationManager.EXTRA_BASELINE_PULSE, 70)
+        val expiresAtUtcMs = intent.getLongExtra(WearNotificationManager.EXTRA_EXPIRES_AT_MS, 0L)
+        val emergencyChatId = intent.getStringExtra(WearNotificationManager.EXTRA_EMERGENCY_CHAT_ID)
+            ?.trim()
+            ?.ifBlank { null }
+
+        if (requestId.isEmpty() || episodeId.isEmpty() || triggerPulse <= 0) return
+
+        val req = WearWorkoutConfirmationRequest(
+            requestId = requestId,
+            episodeId = episodeId,
+            triggerPulse = triggerPulse,
+            baselinePulse = baselinePulse,
+            measuredAtUtcMs = System.currentTimeMillis(),
+            expiresAtUtcMs = expiresAtUtcMs,
+            emergencyChatId = emergencyChatId,
+        )
+        if (runtime.restoreWorkoutConfirmationFromNotificationTap(req)) {
+            openedWorkoutAlert.value = req
         }
     }
 
@@ -159,124 +324,214 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun renderSnapshot(
-        s: SensorDiagnosticsSnapshot,
-        t: WearTransportRuntimeStatus,
-    ) {
-        // Keep screen on ONLY for interactive foreground SpO2 measurement (not for background HR FGS!)
-        if (s.isSpO2Measuring) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-
-        val serviceVer = s.availability.serviceVersion ?: "--"
-        tvConnectionStatus.text = buildString {
-            append("SDK: ${s.connectionState.name}\n")
-            append("API: ${Build.VERSION.SDK_INT} | HSS: $serviceVer")
-        }
-
-        val hrPermShort = s.permissions.heartRatePermission.substringAfterLast('.')
-        val spo2PermShort = s.permissions.spo2Permission.substringAfterLast('.')
-        val bgPermShort = s.permissions.backgroundSensorPermission?.substringAfterLast('.')
-        tvPermissionsStatus.text = buildString {
-            append("Permissions:\n")
-            append("• $hrPermShort: ${if (s.permissions.heartRateGranted) "GRANTED" else "MISSING"}\n")
-            append("• $spo2PermShort: ${if (s.permissions.spo2Granted) "GRANTED" else "MISSING"}")
-            if (bgPermShort != null) {
-                append("\n• $bgPermShort: ${if (s.permissions.backgroundSensorGranted) "GRANTED" else "MISSING"}")
-            }
-        }
-        btnPermissions.visibility = if (s.permissions.allBackgroundGranted) View.GONE else View.VISIBLE
-
-        val err = s.lastError
-        if (err != null) {
-            tvErrorBanner.visibility = View.VISIBLE
-            tvErrorBanner.text = buildString {
-                append("[${err.code}]\n${err.message}")
-                if (err.developerModeHint) {
-                    append("\nHint: Watch Settings -> Apps -> Health Platform -> tap title 10x -> [Dev mode].")
+    private fun retryPhoneReconnect() {
+        lifecycleScope.launch {
+            isStatusActionBusy.value = true
+            try {
+                val reachable = runtime.refreshPhoneReachability()
+                runtime.ensureSdkConnected()
+                if (reachable) {
+                    runtime.triggerReconnectFlush()
                 }
-            }
-            btnResolveSdk.visibility = if (err.hasResolution) View.VISIBLE else View.GONE
-        } else {
-            tvErrorBanner.visibility = View.GONE
-            btnResolveSdk.visibility = View.GONE
-        }
-
-        tvCapabilities.text = if (s.connectionState == SdkConnectionState.CONNECTED) {
-            val av = s.availability
-            buildString {
-                append("Sensors (${av.supportedTrackers.size} total):\n")
-                append("• HR: ${av.heartRateTrackerType ?: "UNSUPPORTED"}\n")
-                append("• IBI/HRV: ${if (av.hasIbiCapableHr) "AVAILABLE (via HR)" else "UNSUPPORTED"}\n")
-                append("• SpO2: ${av.spo2TrackerType ?: "UNSUPPORTED"}")
-            }
-        } else {
-            "Sensors: waiting for SDK connection..."
-        }
-
-        val hr = s.lastHeartRate
-        tvHrSection.text = buildString {
-            append("HR + IBI [${if (s.isHeartRateTracking) "ACTIVE" else "IDLE"}]\n")
-            if (hr == null) {
-                append("No samples yet.")
-            } else {
-                append("BPM: ${hr.bpm?.toString() ?: "--"} | ${hr.statusLabel}\n")
-                val ibiSummary = if (hr.validIbiMsList.isNotEmpty()) {
-                    hr.validIbiMsList.joinToString(",") + " ms"
-                } else {
-                    "none (raw=${hr.rawIbiMsList.size})"
-                }
-                append("IBI: $ibiSummary\n")
-                val rmssdStr = hr.diagnosticRmssdMs?.let { "${it} ms (n=${hr.totalValidIbiCount})" }
-                    ?: "-- (n=${hr.totalValidIbiCount})"
-                append("RMSSD preview: $rmssdStr\n")
-                append("Samples: ${hr.sampleCount} | ${formatUtc(hr.timestampEpochMs)}")
-            }
-            if (!s.lastFlushStatus.isNullOrBlank()) {
-                append("\nFlush: ${s.lastFlushStatus}")
+                delay(450L)
+            } finally {
+                isStatusActionBusy.value = false
             }
         }
-
-        val spo2 = s.lastSpO2
-        tvSpo2Section.text = buildString {
-            append("SpO2 On-Demand [${if (s.isSpO2Measuring) "MEASURING" else "IDLE"}]\n")
-            if (spo2 == null) {
-                append("No measurement yet. Keep wrist still (~30s).")
-            } else {
-                append("SpO2: ${spo2.spo2Percent?.let { "$it%" } ?: "--"} | ${spo2.statusLabel}\n")
-                append("HR: ${spo2.heartRateBpm ?: "--"} bpm | AccFlag: ${spo2.accuracyFlag ?: "--"}\n")
-                append("Time: ${formatUtc(spo2.timestampEpochMs)}")
-            }
-        }
-
-        tvTransportStatus.text = buildString {
-            append("BG FGS: ${if (t.foregroundServiceRunning) "ACTIVE" else "OFF"} | Queue: ${t.pendingTelemetryCount}\n")
-            append("Patient: ${t.boundPatientHash?.take(8) ?: "unbound"} | Flush: ${t.flushCadenceSeconds}s")
-            if (!t.lastCommandSummary.isNullOrBlank()) {
-                append("\nCmd: ${t.lastCommandSummary}")
-            }
-            if (t.lastBatchSentAtUtcMs != null) {
-                append("\nSent: ${formatUtc(t.lastBatchSentAtUtcMs)}")
-            }
-        }
-
-        val connected = s.connectionState == SdkConnectionState.CONNECTED
-        btnToggleFgs.text = if (t.foregroundServiceRunning) "Stop BG Monitoring (FGS)" else "Start BG Monitoring (FGS)"
-        btnToggleFgs.isEnabled = s.permissions.heartRateGranted
-
-        btnToggleHr.text = if (s.isHeartRateTracking) "Stop HR + IBI" else "Start HR + IBI"
-        btnToggleHr.isEnabled = connected && s.availability.hasHeartRate
-
-        btnFlushHr.isEnabled = connected && s.isHeartRateTracking
-
-        btnToggleSpo2.text = if (s.isSpO2Measuring) "Stop SpO2" else "Measure SpO2 (30s)"
-        btnToggleSpo2.isEnabled = connected && s.availability.hasSpO2
     }
 
-    private fun formatUtc(epochMs: Long): String {
-        if (epochMs <= 0L) return "--"
-        return utcTimeFormatter.format(Date(epochMs))
+    private fun resumeMonitoring() {
+        lifecycleScope.launch {
+            isStatusActionBusy.value = true
+            try {
+                runtime.ensureSdkConnected()
+                runtime.queueStore.setHrDesiredActive(true)
+                runCatching {
+                    WearSensorForegroundService.startMonitoring(this@MainActivity, autoStartHr = true)
+                }
+                if (sensorManager.state.value.connectionState == com.hai.aegis.wear.sensor.SdkConnectionState.CONNECTED &&
+                    !sensorManager.state.value.isHeartRateTracking &&
+                    !sensorManager.state.value.isSpO2Measuring
+                ) {
+                    sensorManager.startHeartRateTracking()
+                }
+                runtime.refreshPhoneReachability()
+                delay(650L)
+            } finally {
+                isStatusActionBusy.value = false
+            }
+        }
+    }
+
+    private fun submitWorkoutAlertAnswer(
+        req: WearWorkoutConfirmationRequest,
+        isWorkout: Boolean,
+    ) {
+        lastTappedAlertIsWorkout = isWorkout
+        runtime.handleWearWorkoutConfirmationTap(
+            requestId = req.requestId,
+            episodeId = req.episodeId,
+            isWorkout = isWorkout,
+            expiresAtUtcMs = req.expiresAtUtcMs,
+            emergencyChatId = req.emergencyChatId,
+            onFinished = {},
+        )
+    }
+
+    private fun renderUiState(state: WearCompanionUiState, actionBusy: Boolean) {
+        val previousState = currentUiState
+        currentUiState = state
+
+        val targetPanel: View
+        val transitionDurationMs: Long
+
+        when (state) {
+            is WearCompanionUiState.MonitoringActive -> {
+                ringView.setMode(AegisWearRingView.Mode.MONITORING_ACTIVE)
+                targetPanel = panelMonitoringActive
+                transitionDurationMs = if (previousState is WearCompanionUiState.WorkoutAlert) {
+                    WORKOUT_ALERT_FADE_MS
+                } else {
+                    COMPANION_CROSSFADE_MS
+                }
+            }
+            is WearCompanionUiState.Disconnected -> {
+                ringView.setMode(AegisWearRingView.Mode.STATUS_WARNING)
+                ivStatusIcon.setImageResource(R.drawable.ic_wear_bt_disconnected)
+                tvStatusTitle.text = "Disconnected"
+                tvStatusSubtitle.text = "Phone unreachable"
+                bindStatusActionButton(label = "Retry", busy = actionBusy)
+                targetPanel = panelStatusAction
+                transitionDurationMs = if (previousState is WearCompanionUiState.WorkoutAlert) {
+                    WORKOUT_ALERT_FADE_MS
+                } else {
+                    COMPANION_CROSSFADE_MS
+                }
+            }
+            is WearCompanionUiState.PermissionRequired -> {
+                ringView.setMode(AegisWearRingView.Mode.STATUS_WARNING)
+                ivStatusIcon.setImageResource(R.drawable.ic_wear_permission)
+                tvStatusTitle.text = "Permission\nRequired"
+                tvStatusSubtitle.text = "Sensor access needed"
+                bindStatusActionButton(label = "Grant", busy = false)
+                targetPanel = panelStatusAction
+                transitionDurationMs = if (previousState is WearCompanionUiState.WorkoutAlert) {
+                    WORKOUT_ALERT_FADE_MS
+                } else {
+                    COMPANION_CROSSFADE_MS
+                }
+            }
+            is WearCompanionUiState.SensorsPaused -> {
+                ringView.setMode(AegisWearRingView.Mode.STATUS_WARNING)
+                ivStatusIcon.setImageResource(R.drawable.ic_wear_sensor_paused)
+                tvStatusTitle.text = "Sensors\nPaused"
+                tvStatusSubtitle.text = if (state.hasSdkResolution) {
+                    "Sensor service issue"
+                } else {
+                    "Monitoring inactive"
+                }
+                bindStatusActionButton(
+                    label = if (state.hasSdkResolution) "Resolve" else "Resume",
+                    busy = actionBusy,
+                )
+                targetPanel = panelStatusAction
+                transitionDurationMs = if (previousState is WearCompanionUiState.WorkoutAlert) {
+                    WORKOUT_ALERT_FADE_MS
+                } else {
+                    COMPANION_CROSSFADE_MS
+                }
+            }
+            is WearCompanionUiState.WorkoutAlert -> {
+                ringView.setMode(AegisWearRingView.Mode.WORKOUT_ALERT)
+                tvAlertHrValue.text = state.request.triggerPulse.toString()
+                bindAlertButtons(isSubmitting = state.isSubmitting)
+                targetPanel = panelWorkoutAlert
+                transitionDurationMs = WORKOUT_ALERT_FADE_MS
+            }
+        }
+
+        switchVisiblePanel(targetPanel, transitionDurationMs)
+    }
+
+    private fun bindStatusActionButton(label: String, busy: Boolean) {
+        btnStatusAction.isEnabled = !busy
+        btnStatusAction.alpha = if (busy) 0.85f else 1f
+        tvStatusActionLabel.text = label
+        tvStatusActionLabel.visibility = if (busy) View.INVISIBLE else View.VISIBLE
+        progressStatusAction.visibility = if (busy) View.VISIBLE else View.GONE
+    }
+
+    private fun bindAlertButtons(isSubmitting: Boolean) {
+        btnAlertYes.isEnabled = !isSubmitting
+        btnAlertNo.isEnabled = !isSubmitting
+
+        val showYesSpinner = isSubmitting && lastTappedAlertIsWorkout != false
+        val showNoSpinner = isSubmitting && lastTappedAlertIsWorkout == false
+
+        tvAlertYesLabel.visibility = if (showYesSpinner) View.INVISIBLE else View.VISIBLE
+        progressAlertYes.visibility = if (showYesSpinner) View.VISIBLE else View.GONE
+        btnAlertYes.alpha = if (isSubmitting && !showYesSpinner) 0.45f else 1f
+
+        tvAlertNoLabel.visibility = if (showNoSpinner) View.INVISIBLE else View.VISIBLE
+        progressAlertNo.visibility = if (showNoSpinner) View.VISIBLE else View.GONE
+        btnAlertNo.alpha = if (isSubmitting && !showNoSpinner) 0.45f else 1f
+    }
+
+    private fun switchVisiblePanel(target: View, durationMs: Long) {
+        val current = activePanel
+        if (current === target) {
+            if (target.visibility != View.VISIBLE) {
+                target.visibility = View.VISIBLE
+                target.alpha = 1f
+            }
+            return
+        }
+        activePanel = target
+
+        val allPanels = listOf(panelMonitoringActive, panelStatusAction, panelWorkoutAlert)
+        if (current == null) {
+            for (panel in allPanels) {
+                panel.animate().cancel()
+                panel.visibility = if (panel === target) View.VISIBLE else View.GONE
+                panel.alpha = if (panel === target) 1f else 0f
+            }
+            return
+        }
+
+        for (panel in allPanels) {
+            if (panel !== target && panel !== current) {
+                panel.animate().cancel()
+                panel.visibility = View.GONE
+                panel.alpha = 0f
+            }
+        }
+
+        current.animate().cancel()
+        current.animate()
+            .alpha(0f)
+            .setDuration(durationMs)
+            .withEndAction {
+                if (activePanel !== current) {
+                    current.visibility = View.GONE
+                }
+            }
+            .start()
+
+        target.animate().cancel()
+        target.alpha = 0f
+        target.visibility = View.VISIBLE
+        target.animate()
+            .alpha(1f)
+            .setDuration(durationMs)
+            .start()
+    }
+
+    companion object {
+        private const val SAFE_AREA_INSET_FRACTION = 0.09f // Spec: 8-10%
+        private const val STATUS_CAPSULE_WIDTH_FRACTION = 0.62f // Spec: 58-64%
+        private const val ALERT_YES_CAPSULE_WIDTH_FRACTION = 0.78f // Spec: 76-80%
+        private const val ALERT_NO_CAPSULE_WIDTH_FRACTION = 0.64f // Spec: 62-66%
+        private const val COMPANION_CROSSFADE_MS = 250L // Spec: 250 ms
+        private const val WORKOUT_ALERT_FADE_MS = 200L // Spec: 200 ms
     }
 }

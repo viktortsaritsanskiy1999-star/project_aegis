@@ -1,0 +1,79 @@
+package com.hai.aegis.wear.ui
+
+import com.hai.aegis.wear.sensor.SdkConnectionState
+import com.hai.aegis.wear.sensor.SensorDiagnosticsSnapshot
+import com.hai.aegis.wear.service.WearTransportRuntimeStatus
+import com.hai.aegis.wear.transport.WearWorkoutConfirmationRequest
+
+/**
+ * Minimalist Wear OS Companion APK visual states (Design Spec 1/2 & 2/2).
+ *
+ * Strictly reflects real sensor, permission, Data Layer phone reachability, and active
+ * backend workout confirmation state — never fabricates MonitoringActive from Bluetooth
+ * or permissions alone.
+ */
+sealed class WearCompanionUiState {
+    data class WorkoutAlert(
+        val request: WearWorkoutConfirmationRequest,
+        val isSubmitting: Boolean,
+    ) : WearCompanionUiState()
+
+    data object MonitoringActive : WearCompanionUiState()
+
+    data object Disconnected : WearCompanionUiState()
+
+    data object PermissionRequired : WearCompanionUiState()
+
+    data class SensorsPaused(
+        val hasSdkResolution: Boolean,
+    ) : WearCompanionUiState()
+}
+
+object WearCompanionUiStateResolver {
+    fun resolve(
+        sensor: SensorDiagnosticsSnapshot,
+        transport: WearTransportRuntimeStatus,
+        openedWorkoutAlertRequest: WearWorkoutConfirmationRequest?,
+        nowUtcMs: Long,
+    ): WearCompanionUiState {
+        // 1. Circular Workout Confirmation Alert Screen (only when explicitly opened via
+        //    notification tap AND still active/unexpired in runtime state).
+        if (openedWorkoutAlertRequest != null) {
+            val active = transport.activeWorkoutConfirmation
+            val matchesActive = active != null && active.requestId == openedWorkoutAlertRequest.requestId
+            val notExpired = openedWorkoutAlertRequest.expiresAtUtcMs <= 0L ||
+                nowUtcMs <= openedWorkoutAlertRequest.expiresAtUtcMs
+            if (matchesActive && notExpired) {
+                return WearCompanionUiState.WorkoutAlert(
+                    request = active,
+                    isSubmitting = transport.workoutReplyInFlightRequestId == active.requestId,
+                )
+            }
+        }
+
+        // 2. Missing required health/background sensor permissions.
+        if (!sensor.permissions.allBackgroundGranted) {
+            return WearCompanionUiState.PermissionRequired
+        }
+
+        // 3. Phone unreachable via real Wear Data Layer (not just Bluetooth state).
+        if (!transport.phoneReachable) {
+            return WearCompanionUiState.Disconnected
+        }
+
+        // 4. Monitoring Active ONLY when monitoring is actually running:
+        //    permissions granted + phone reachable + health FGS running + SDK connected + active tracker.
+        val monitoringActuallyRunning = transport.foregroundServiceRunning &&
+            sensor.connectionState == SdkConnectionState.CONNECTED &&
+            (sensor.isHeartRateTracking || sensor.isSpO2Measuring)
+
+        if (monitoringActuallyRunning) {
+            return WearCompanionUiState.MonitoringActive
+        }
+
+        // 5. Permissions granted & phone reachable, but sensors/FGS are currently paused or SDK error.
+        return WearCompanionUiState.SensorsPaused(
+            hasSdkResolution = sensor.lastError?.hasResolution == true,
+        )
+    }
+}

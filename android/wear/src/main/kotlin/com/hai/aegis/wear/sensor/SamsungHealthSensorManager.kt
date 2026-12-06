@@ -34,6 +34,20 @@ class SamsungHealthSensorManager(
 ) {
     interface SensorEventObserver {
         fun onHeartRateReading(reading: HeartRateReading)
+        fun onHeartRateBatch(readings: List<HeartRateReading>, callbackReceivedAtUtcMs: Long) {
+            for (reading in readings) {
+                onHeartRateReading(reading)
+            }
+        }
+        fun onHeartRateBatch(
+            readings: List<HeartRateReading>,
+            callbackReceivedAtUtcMs: Long,
+            metrics: HeartRateCallbackMetrics,
+        ) {
+            onHeartRateBatch(readings, callbackReceivedAtUtcMs)
+        }
+        fun onHeartRateFlushCompleted(completedAtUtcMs: Long) {}
+        fun onHeartRateTrackerStopped() {}
         fun onSpO2Reading(reading: SpO2Reading)
         fun onSpO2TerminalError(error: SdkErrorInfo)
         fun onSdkConnected()
@@ -412,6 +426,9 @@ class SamsungHealthSensorManager(
             }
         }
         _state.update { it.copy(isHeartRateTracking = false) }
+        if (tracker != null) {
+            eventObserver?.onHeartRateTrackerStopped()
+        }
     }
 
     private fun stopSpO2Locked() {
@@ -564,10 +581,17 @@ class SamsungHealthSensorManager(
     private val heartRateListener = object : HealthTracker.TrackerEventListener {
         override fun onDataReceived(dataPoints: List<DataPoint>) {
             if (dataPoints.isEmpty()) return
+            val callbackReceivedAtUtcMs = System.currentTimeMillis()
+            val validReadings = mutableListOf<HeartRateReading>()
+            val rawCount = dataPoints.size
+            var invalidCount = 0
             synchronized(stateLock) {
                 // Guard against stale in-flight Binder callbacks arriving after tracker stop.
                 if (heartRateTracker == null) return
                 var latestReading: HeartRateReading? = null
+                // HR-02: Single chronological pass so per-point diagnostic RMSSD never leaks
+                // future batch IBIs onto earlier points, AND enforce technical bounds 20..300 BPM
+                // + explicit VALID (status == 1) BEFORE any runtime observation or queueing.
                 for (dp in dataPoints) {
                     val bpm = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE)
                     val hrStatus = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE_STATUS) ?: 0
@@ -583,14 +607,14 @@ class SamsungHealthSensorManager(
                     }
 
                     val (quality, statusLabel) = WearSensorParsers.classifyHeartRateStatus(hrStatus)
-                    // Only surface BPM when Samsung HR status is explicitly VALID (1).
+                    // Technical admissibility: explicit Samsung VALID status (1) AND 20..300 BPM.
                     val validBpm = if (quality == SensorQualityLevel.VALID) {
-                        bpm?.takeIf { it > 0 }
+                        bpm?.takeIf { it in 20..300 }
                     } else {
                         null
                     }
                     hrSampleCount += 1L
-                    latestReading = HeartRateReading(
+                    val reading = HeartRateReading(
                         bpm = validBpm,
                         statusCode = hrStatus,
                         statusLabel = statusLabel,
@@ -605,6 +629,12 @@ class SamsungHealthSensorManager(
                         timestampEpochMs = dp.timestamp,
                         sampleCount = hrSampleCount,
                     )
+                    latestReading = reading
+                    if (validBpm != null && dp.timestamp > 0L) {
+                        validReadings.add(reading)
+                    } else {
+                        invalidCount += 1
+                    }
                 }
 
                 if (latestReading != null) {
@@ -614,44 +644,30 @@ class SamsungHealthSensorManager(
                             lastError = null,
                         )
                     }
-                    // Notify observer for every valid datapoint in this batch (supports hardware batching)
-                    for (dp in dataPoints) {
-                        val hrStatus = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE_STATUS) ?: 0
-                        val (q, lbl) = WearSensorParsers.classifyHeartRateStatus(hrStatus)
-                        val rawBpm = safeGetValue(dp, ValueKey.HeartRateSet.HEART_RATE)
-                        val validBpm = if (q == SensorQualityLevel.VALID) rawBpm?.takeIf { it > 0 } else null
-                        if (validBpm != null) {
-                            val ibis = safeGetValue(dp, ValueKey.HeartRateSet.IBI_LIST).orEmpty()
-                            val ibiStatuses = safeGetValue(dp, ValueKey.HeartRateSet.IBI_STATUS_LIST).orEmpty()
-                            val validIbis = WearSensorParsers.extractValidIbiValues(ibis, ibiStatuses)
-                            eventObserver?.onHeartRateReading(
-                                HeartRateReading(
-                                    bpm = validBpm,
-                                    statusCode = hrStatus,
-                                    statusLabel = lbl,
-                                    quality = q,
-                                    rawIbiMsList = ibis,
-                                    rawIbiStatusList = ibiStatuses,
-                                    validIbiMsList = validIbis,
-                                    diagnosticRmssdMs = WearSensorParsers.computeDiagnosticRmssdMs(
-                                        recentValidIbiWindow.toList()
-                                    ),
-                                    totalValidIbiCount = recentValidIbiWindow.size,
-                                    timestampEpochMs = dp.timestamp,
-                                    sampleCount = hrSampleCount,
-                                )
-                            )
-                        }
-                    }
                 }
             }
+            val metrics = HeartRateCallbackMetrics(
+                rawCount = rawCount,
+                invalidCount = invalidCount,
+                validCount = validReadings.size,
+                callbackReceivedAtUtcMs = callbackReceivedAtUtcMs,
+            )
+            if (rawCount > 1 || invalidCount > 0) {
+                Log.d(
+                    TAG,
+                    "HR SDK callback summary: raw=$rawCount valid=${validReadings.size} invalid=$invalidCount",
+                )
+            }
+            eventObserver?.onHeartRateBatch(validReadings, callbackReceivedAtUtcMs, metrics)
         }
 
         override fun onFlushCompleted() {
+            val completedAtUtcMs = System.currentTimeMillis()
             synchronized(stateLock) {
                 if (heartRateTracker == null) return
                 _state.update { it.copy(lastFlushStatus = "Flush completed") }
             }
+            eventObserver?.onHeartRateFlushCompleted(completedAtUtcMs)
         }
 
         override fun onError(trackerError: HealthTracker.TrackerError) {

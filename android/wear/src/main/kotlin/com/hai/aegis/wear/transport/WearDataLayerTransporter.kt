@@ -9,6 +9,18 @@ import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.tasks.await
 import java.nio.charset.StandardCharsets
 
+data class WorkoutReplySendResult(
+    val sentViaMessage: Boolean,
+    val queuedViaDataClient: Boolean,
+) {
+    val acceptedByTransport: Boolean get() = sentViaMessage || queuedViaDataClient
+}
+
+data class TelemetryBatchSendResult(
+    val sent: Boolean,
+    val usedDataClient: Boolean,
+)
+
 /**
  * Watch -> Phone Wear OS Data Layer transporter (`MessageClient` primary + `DataClient` durable fallback).
  */
@@ -42,37 +54,44 @@ class WearDataLayerTransporter(context: Context) {
     suspend fun sendCommandAck(ack: WearCommandAck): Boolean {
         val json = ack.toJson().toString()
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
-        var delivered = false
 
         val nodeId = findReachablePhoneNodeId()
         if (nodeId != null) {
             try {
                 messageClient.sendMessage(nodeId, WearTransportPaths.PATH_ACK_MESSAGE, bytes).await()
-                delivered = true
+                return true
             } catch (t: Throwable) {
-                Log.w(TAG, "ACK MessageClient failed for ${ack.commandId}: ${t.message}")
+                Log.w(TAG, "ACK MessageClient failed for ${ack.commandId}, falling back to DataClient: ${t.message}")
             }
         }
 
-        // Also mirror latest ACK in a single rolling DataClient URI so reconnects receive terminal state without unbounded DataItem growth.
-        try {
+        // Step 4: Mirror ACK in DataClient ONLY when MessageClient fails or phone is unreachable
+        // (eliminates 2x duplicate ACK writes while preserving reconnect visibility).
+        return try {
             val req = PutDataMapRequest.create("${WearTransportPaths.PATH_ACK_DATA_PREFIX}latest").apply {
                 dataMap.putString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON, json)
                 dataMap.putLong(WearTransportPaths.DATA_KEY_UPDATED_AT_MS, System.currentTimeMillis())
             }.asPutDataRequest().setUrgent()
             dataClient.putDataItem(req).await()
-            delivered = true
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "ACK DataClient mirror failed for ${ack.commandId}: ${t.message}")
+            false
         }
-        return delivered
     }
 
+    /**
+     * Step 4: Sends a telemetry batch using MessageClient first without redundant DataClient writes,
+     * while preserving durable local queue (`WearTelemetryQueueStore`) until end-to-end Phone ACK.
+     * Because `MessageClient.sendMessage()` alone is NOT proof of receipt/persistence, any retry
+     * (`batch.attempts > 1`, i.e. prior send went un-ACKed) or failed/unreachable MessageClient
+     * escalates to the durable DataClient fallback.
+     */
     suspend fun sendTelemetryBatch(
         batch: PendingTelemetryBatch,
         watchModel: String,
         sdkVersion: String,
-    ): Boolean {
+    ): TelemetryBatchSendResult {
         val nowMs = System.currentTimeMillis()
         val json = batch.toWirePayloadJson(
             watchModel = watchModel,
@@ -82,29 +101,68 @@ class WearDataLayerTransporter(context: Context) {
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
 
         val nodeId = findReachablePhoneNodeId()
+        var messageSent = false
         if (nodeId != null) {
             try {
                 messageClient.sendMessage(nodeId, WearTransportPaths.PATH_TELEMETRY_BATCH, bytes).await()
-                Log.i(TAG, "Sent telemetry batch ${batch.batchId} (${batch.records.size} rec) via MessageClient to $nodeId")
-                return true
+                messageSent = true
+                Log.i(TAG, "Sent telemetry batch ${batch.batchId} (${batch.records.size} rec, attempt=${batch.attemptCount}) via MessageClient to $nodeId")
+                if (batch.attemptCount <= 1) {
+                    return TelemetryBatchSendResult(sent = true, usedDataClient = false)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "MessageClient send failed for batch ${batch.batchId}, falling back to DataClient: ${t.message}")
             }
         }
 
-        // Durable DataClient fallback: Wear OS syncs DataItem automatically on Bluetooth reconnect.
+        // Durable DataClient fallback: used whenever MessageClient failed, phone unreachable,
+        // or a previous attempt was not confirmed by end-to-end Phone ACK (attemptCount > 1).
         return try {
             val req = PutDataMapRequest.create("${WearTransportPaths.PATH_TELEMETRY_PENDING_PREFIX}${batch.batchId}").apply {
                 dataMap.putString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON, json)
                 dataMap.putLong(WearTransportPaths.DATA_KEY_UPDATED_AT_MS, nowMs)
             }.asPutDataRequest().setUrgent()
             dataClient.putDataItem(req).await()
-            Log.i(TAG, "Queued telemetry batch ${batch.batchId} (${batch.records.size} rec) via DataClient fallback")
-            true
+            Log.i(TAG, "Queued telemetry batch ${batch.batchId} (${batch.records.size} rec, attempt=${batch.attemptCount}) via DataClient fallback")
+            TelemetryBatchSendResult(sent = true, usedDataClient = true)
         } catch (t: Throwable) {
             Log.e(TAG, "DataClient fallback failed for batch ${batch.batchId}: ${t.message}")
-            false
+            TelemetryBatchSendResult(sent = messageSent, usedDataClient = false)
         }
+    }
+
+    suspend fun sendWorkoutConfirmationReply(reply: WearWorkoutConfirmationReply): WorkoutReplySendResult {
+        val json = reply.toJson().toString()
+        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+        var sentViaMessage = false
+        var queuedViaDataClient = false
+
+        val nodeId = findReachablePhoneNodeId()
+        if (nodeId != null) {
+            try {
+                messageClient.sendMessage(nodeId, WearTransportPaths.PATH_WORKOUT_REPLY_MESSAGE, bytes).await()
+                sentViaMessage = true
+                Log.i(TAG, "Sent workout confirmation reply (${reply.requestId}, isWorkout=${reply.isWorkout}) via MessageClient")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Workout reply MessageClient failed for ${reply.requestId}: ${t.message}")
+            }
+        }
+
+        // Durable DataClient fallback so reply survives transient Bluetooth interruption.
+        try {
+            val req = PutDataMapRequest.create(WearTransportPaths.PATH_WORKOUT_REPLY_DATA).apply {
+                dataMap.putString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON, json)
+                dataMap.putLong(WearTransportPaths.DATA_KEY_UPDATED_AT_MS, System.currentTimeMillis())
+            }.asPutDataRequest().setUrgent()
+            dataClient.putDataItem(req).await()
+            queuedViaDataClient = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Workout reply DataClient fallback failed for ${reply.requestId}: ${t.message}")
+        }
+        return WorkoutReplySendResult(
+            sentViaMessage = sentViaMessage,
+            queuedViaDataClient = queuedViaDataClient,
+        )
     }
 
     suspend fun deletePendingBatchDataItem(batchId: String) {
