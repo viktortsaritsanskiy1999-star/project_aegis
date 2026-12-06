@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:aegis_health/models/health_dashboard_models.dart';
 import 'package:aegis_health/screens/smart_watch_import_screen.dart';
 import 'package:aegis_health/services/api/aegis_api_client.dart';
@@ -14,6 +16,8 @@ import 'package:aegis_health/widgets/health_dashboard_scene.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -543,11 +547,62 @@ void main() {
         },
       );
 
+      Map<String, dynamic>? capturedBaselinePost;
+      final mockHttp = MockClient((http.Request req) async {
+        if (req.url.path.endsWith('/api/v1/vitals/clinical-baseline')) {
+          if (req.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'patient_id': 'pat_s2_hc',
+                'cycle_id': 'cyc_s2_hc',
+                'version': 0,
+                'status': 'not_found',
+                'completeness_status': 'not_found',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (req.method == 'POST') {
+            capturedBaselinePost =
+                jsonDecode(req.body) as Map<String, dynamic>;
+            final samples =
+                (capturedBaselinePost!['samples'] as List).cast<Map<String, dynamic>>();
+            final values = samples.map((s) => s['bpm'] as int).toList()..sort();
+            final double exact = values.length.isOdd
+                ? values[values.length ~/ 2].toDouble()
+                : (values[values.length ~/ 2 - 1] + values[values.length ~/ 2]) / 2.0;
+            return http.Response(
+              jsonEncode({
+                'schema_version': 1,
+                'patient_id': 'pat_s2_hc',
+                'cycle_id': 'cyc_s2_hc',
+                'version': 1,
+                'status': 'ready',
+                'origin': 'watch_24h_history',
+                'median_hr_bpm': exact.round(),
+                'median_hr_bpm_exact': exact,
+                'valid_measurement_count': values.length,
+                'completeness_status': 'minimal',
+              }),
+              201,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+        }
+        return http.Response('{}', 200);
+      });
+      final apiClient = AegisApiClient(
+        baseUrl: 'http://127.0.0.1:9',
+        client: mockHttp,
+      );
+
       final vault = VaultService();
       final timeService = TimeService();
       final vitalsMonitor = VitalsMonitorService(timeService, vault);
       final syncQueue = VitalsSyncQueue(
-        apiClient: AegisApiClient(baseUrl: 'http://127.0.0.1:9'),
+        apiClient: apiClient,
+        activeCycleId: 'cyc_s2_hc',
         enforcePatientIsolation: false,
       );
       await syncQueue.init();
@@ -573,6 +628,7 @@ void main() {
       await tester.pumpWidget(
         MultiProvider(
           providers: [
+            Provider<AegisApiClient>.value(value: apiClient),
             ChangeNotifierProvider<VaultService>.value(value: vault),
             ChangeNotifierProvider<TimeService>.value(value: timeService),
             ChangeNotifierProvider<VitalsMonitorService>.value(
@@ -587,6 +643,7 @@ void main() {
           child: MaterialApp(
             home: SmartWatchImportScreen(
               key: screenKey,
+              apiClient: apiClient,
               watchReferenceTime: refTime,
               onNavigateToAtlas: () {},
             ),
@@ -598,9 +655,17 @@ void main() {
       await screenKey.currentState!.autoFillFromWatch();
       await tester.pumpAndSettle();
 
-      // Median of [148, 152] = 150, SpO2 = 98
+      // Server-computed median of [148, 152] = 150, SpO2 = 98
       expect(screenKey.currentState!.isPulseCurrentlyAutoFilled, isTrue);
       expect(screenKey.currentState!.isSpo2CurrentlyAutoFilled, isTrue);
+      expect(capturedBaselinePost, isNotNull);
+      final sentPulseSamples =
+          (capturedBaselinePost!['samples'] as List).cast<Map<String, dynamic>>();
+      expect(sentPulseSamples.length, 2);
+      for (final s in sentPulseSamples) {
+        expect(s['is_simulated'], isFalse);
+        expect(s['data_origin'], 'com.sec.android.app.shealth');
+      }
       expect(
         healthProvider.watchConnectionState.status,
         WatchConnectionStatus.healthConnectLinked,
@@ -613,7 +678,8 @@ void main() {
       await tester.pump();
 
       expect(vitalsMonitor.currentState, AlertState.idle);
-      expect(syncQueue.pendingCount, 3); // 2 raw pulse + 1 raw spo2 samples
+      // 1 raw SpO2 sample queued in VitalsSyncQueue (the 2 raw pulse samples were persisted by Backend via /clinical-baseline)
+      expect(syncQueue.pendingCount, 1);
       for (final item in syncQueue.pendingItems) {
         expect(item.dto.isHistorical, isTrue);
         expect(item.dto.ingestionMode, 'historical');

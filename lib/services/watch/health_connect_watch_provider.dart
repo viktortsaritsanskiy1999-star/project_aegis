@@ -366,11 +366,24 @@ class HealthConnectWatchProvider implements WatchVitalsProvider {
         ),
       );
 
+      final double? samsungAvgHrBpm =
+          readRaw['samsungAverageHrBpm'] is num
+              ? (readRaw['samsungAverageHrBpm'] as num).toDouble()
+              : null;
+      final String? rawSamsungAvgSrc =
+          readRaw['samsungAverageSource']?.toString().trim();
+      final String? samsungAvgSource =
+          (rawSamsungAvgSrc != null && rawSamsungAvgSrc.isNotEmpty)
+              ? rawSamsungAvgSrc
+              : null;
+
       if (pulseSamples.isEmpty && spo2Samples.isEmpty) {
-        final int windowMinutes = window.inMinutes;
+        final String windowLabel = window.inHours >= 1
+            ? 'last ${window.inHours}h'
+            : 'last ${window.inMinutes} min';
         final String hint = samsungInstalled
-            ? 'No recent Pulse or SpO2 records found in Health Connect (last $windowMinutes min). Measure on Galaxy Watch and allow Samsung Health to sync, or enter manually.'
-            : 'No recent Pulse or SpO2 records found in Health Connect (last $windowMinutes min). Enable Health Connect sync in Samsung Health or enter manually.';
+            ? 'No recent Pulse or SpO2 records found in Health Connect ($windowLabel). Measure on Galaxy Watch and allow Samsung Health to sync, or enter manually.'
+            : 'No recent Pulse or SpO2 records found in Health Connect ($windowLabel). Enable Health Connect sync in Samsung Health or enter manually.';
         return WatchVitalsReadResult.noData(
           providerName: providerName,
           source: HealthDataSource.watchSensor,
@@ -386,6 +399,8 @@ class HealthConnectWatchProvider implements WatchVitalsProvider {
         source: HealthDataSource.watchSensor,
         isSimulated: false,
         providerName: providerName,
+        samsungAverageHrBpm: samsungAvgHrBpm,
+        samsungAverageSource: samsungAvgSource,
       );
     } on MissingPluginException {
       const msg =

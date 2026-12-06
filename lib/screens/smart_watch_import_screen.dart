@@ -77,6 +77,8 @@ class SmartWatchImportScreen extends StatefulWidget {
     this.managedByRootGate = false,
   });
 
+  static const Duration clinicalBaselineHrWindow = Duration(hours: 24);
+
   static bool isValidBloodPressure(int? sys, int? dia) {
     if (sys == null || dia == null) return false;
     return sys >= 40 && sys <= 300 && dia >= 20 && dia <= 200 && sys > dia;
@@ -158,15 +160,19 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
   bool _wasNumericallyReady = false;
   bool _isRestoringFromVault = false;
 
-  // Watch Auto-Fill state (C4-C)
+  // Watch Auto-Fill & HR-01 Authoritative Clinical Baseline state
   bool _isAutoFillingWatch = false;
   bool _isApplyingWatchAutoFill = false;
   int? _autoFilledPulseMedian;
-  BaselineMetricMedianResult? _autoFilledPulseResult;
+  ClinicalBaselineResponseDto? _authoritativePulseBaseline;
   int? _autoFilledSpo2Median;
   BaselineMetricMedianResult? _autoFilledSpo2Result;
   String? _watchStatusMessage;
   bool _watchStatusIsError = false;
+
+  /// Latest server-computed authoritative clinical HR baseline (HR-01).
+  ClinicalBaselineResponseDto? get authoritativePulseBaseline =>
+      _authoritativePulseBaseline;
 
   // Session/cycle isolation tracking
   VaultService? _observedVault;
@@ -216,6 +222,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         if (!mounted) return;
         _restoreSavedCycleVitalsAndEcgIfAny();
         _restorePendingEcgStateIfAny();
+        unawaited(_hydrateAuthoritativeClinicalBaselineIfAny());
       });
     }
   }
@@ -276,7 +283,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       _stopEcgPulse();
       setState(() {
         _autoFilledPulseMedian = null;
-        _autoFilledPulseResult = null;
+        _authoritativePulseBaseline = null;
         _autoFilledSpo2Median = null;
         _autoFilledSpo2Result = null;
         _watchStatusMessage = null;
@@ -370,7 +377,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     if (_autoFilledPulseMedian != null &&
         trimmed != _autoFilledPulseMedian.toString()) {
       _autoFilledPulseMedian = null;
-      _autoFilledPulseResult = null;
+      _authoritativePulseBaseline = null;
     }
     if (!_isRestoringFromVault) {
       _pulseSpo2ErrorHighlighted = false;
@@ -753,11 +760,89 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     return candidate;
   }
 
+  AegisApiClient? _tryReadApiClient() {
+    if (widget.apiClient != null) return widget.apiClient;
+    try {
+      return Provider.of<AegisApiClient>(context, listen: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _resolveBaselineCycleId({
+    required VaultService vault,
+    required VitalsSyncQueue? syncQueue,
+  }) async {
+    final String? direct = syncQueue?.activeCycleId?.trim().isNotEmpty == true
+        ? syncQueue!.activeCycleId!.trim()
+        : (vault.activeOnboardingCycleId?.trim().isNotEmpty == true
+            ? vault.activeOnboardingCycleId!.trim()
+            : (vault.consiliumCycleId?.trim().isNotEmpty == true
+                ? vault.consiliumCycleId!.trim()
+                : null));
+    if (direct != null) return direct;
+    if (syncQueue != null) {
+      try {
+        await syncQueue.resolveActiveCycle();
+        final resolved = syncQueue.activeCycleId?.trim();
+        if (resolved != null && resolved.isNotEmpty) return resolved;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> _hydrateAuthoritativeClinicalBaselineIfAny() async {
+    if (!mounted) return;
+    final apiClient = _tryReadApiClient();
+    if (apiClient == null) return;
+    final vault = Provider.of<VaultService>(context, listen: false);
+    final syncQueue = _tryReadSyncQueue();
+    final String? capturedPatientId = vault.activePatientId;
+    final int capturedEpoch = vault.sessionEpoch;
+    final String? cycleId = await _resolveBaselineCycleId(
+      vault: vault,
+      syncQueue: syncQueue,
+    );
+    if (!mounted || cycleId == null || cycleId.isEmpty) return;
+
+    try {
+      final resp = await apiClient.getClinicalBaseline(cycleId: cycleId);
+      if (!mounted) return;
+      if (vault.activePatientId != capturedPatientId ||
+          vault.sessionEpoch != capturedEpoch) {
+        return;
+      }
+      if (resp.isReady && resp.medianHrBpm != null) {
+        final bool shouldFillField = _pulseController.text.trim().isEmpty ||
+            _pulseController.text.trim() == resp.medianHrBpm.toString();
+        if (shouldFillField) {
+          _isApplyingWatchAutoFill = true;
+          try {
+            _authoritativePulseBaseline = resp;
+            _autoFilledPulseMedian =
+                resp.isWatch24hOrigin ? resp.medianHrBpm : null;
+            if (_pulseController.text.trim().isEmpty) {
+              _pulseController.text = resp.medianHrBpm.toString();
+            }
+          } finally {
+            _isApplyingWatchAutoFill = false;
+          }
+          setState(() {});
+          _checkAndTriggerActiveCtaFeedback();
+        }
+      }
+    } catch (_) {
+      // Best-effort hydration; never blocks manual entry or navigation.
+    }
+  }
+
   bool get isPulseCurrentlyAutoFilled {
     final int? parsed = int.tryParse(_pulseController.text.trim());
     return parsed != null &&
         _autoFilledPulseMedian != null &&
-        _autoFilledPulseResult != null &&
+        _authoritativePulseBaseline != null &&
+        _authoritativePulseBaseline!.isReady &&
+        _authoritativePulseBaseline!.isWatch24hOrigin &&
         parsed == _autoFilledPulseMedian;
   }
 
@@ -769,9 +854,14 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         parsed == _autoFilledSpo2Median;
   }
 
-  /// One-shot Baseline Vitals Auto-Fill from WatchVitalsProvider (C4-C / C4-E.1).
-  /// Calculates mathematical median via [BaselineVitalsMedianCalculator] and
-  /// populates Pulse and SpO2 fields while keeping manual editing open.
+  /// One-shot Baseline Vitals Sync from WatchVitalsProvider (HR-01).
+  ///
+  /// - Reads raw 24-hour smartwatch HR samples (plus optional Samsung Health average HR
+  ///   when available via existing Health Connect integration) and submits them to Backend
+  ///   `POST /api/v1/vitals/clinical-baseline`, which is the SINGLE authoritative source
+  ///   of truth for the clinical median HR baseline.
+  /// - Eliminates independent client-side HR median calculation as baseline source.
+  /// - Preserves existing SpO2 auto-fill and manual editing flows intact.
   Future<void> autoFillFromWatch() async {
     if (_isAutoFillingWatch || _isEcgAnalyzing || _isSaving) return;
 
@@ -779,6 +869,8 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     final authMgr =
         widget.authSessionManager ?? (mounted ? _tryReadAuthManager() : null);
     final provider = _resolveWatchVitalsProvider();
+    final apiClient = _tryReadApiClient();
+    final syncQueue = _tryReadSyncQueue();
 
     final String? capturedPatientId = vault.activePatientId;
     final int capturedEpoch = vault.sessionEpoch;
@@ -796,9 +888,13 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     });
 
     try {
+      final DateTime refUtc = (widget.watchReferenceTime ?? DateTime.now()).toUtc();
+      final DateTime windowStartUtc =
+          refUtc.subtract(SmartWatchImportScreen.clinicalBaselineHrWindow);
+
       final readResult = await provider.readBaselineVitals(
-        window: BaselineVitalsMedianCalculator.defaultWindow,
-        now: widget.watchReferenceTime,
+        window: SmartWatchImportScreen.clinicalBaselineHrWindow,
+        now: refUtc,
       );
 
       if (!mounted) return;
@@ -829,32 +925,106 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         return;
       }
 
-      final summary = BaselineVitalsMedianCalculator.calculateFromReadResult(
-        readResult,
-        referenceTime: widget.watchReferenceTime,
+      // 1. HR-01: Submit raw 24-hour HR samples to Backend for authoritative median calculation
+      ClinicalBaselineResponseDto? serverHrBaseline;
+      String? serverHrWarning;
+      if (readResult.pulseSamples.isNotEmpty) {
+        final String? cycleId = await _resolveBaselineCycleId(
+          vault: vault,
+          syncQueue: syncQueue,
+        );
+        if (!mounted) return;
+        if (apiClient == null || cycleId == null || cycleId.isEmpty) {
+          serverHrWarning =
+              'Server baseline service unavailable — enter Pulse manually.';
+        } else {
+          final List<ClinicalBaselineHrSampleDto> rawHrDtos =
+              <ClinicalBaselineHrSampleDto>[];
+          for (final sample in readResult.pulseSamples) {
+            if (kReleaseMode &&
+                (sample.isSimulated ||
+                    sample.source == HealthDataSource.simulated)) {
+              continue;
+            }
+            rawHrDtos.add(
+              ClinicalBaselineHrSampleDto(
+                bpm: sample.value,
+                measuredAt: sample.timestamp.toUtc(),
+                sampleId: sample.sampleId,
+                dataOrigin: sample.metadata['data_origin']?.toString(),
+                recordingMethod:
+                    sample.metadata['recording_method']?.toString(),
+                sourceDevice: sample.sourceDevice,
+                isReliableQuality: sample.isReliableQuality,
+                isSimulated: sample.isSimulated ||
+                    sample.source == HealthDataSource.simulated,
+              ),
+            );
+          }
+
+          serverHrBaseline = await apiClient.submitClinicalBaseline(
+            ClinicalBaselineCreateRequestDto(
+              cycleId: cycleId,
+              mode: 'watch_24h_history',
+              samples: rawHrDtos,
+              windowStartUtc: windowStartUtc,
+              windowEndUtc: refUtc,
+              samsungAverageHrBpm: readResult.samsungAverageHrBpm,
+              samsungAverageSource: readResult.samsungAverageSource,
+            ),
+          );
+
+          if (!mounted) return;
+          if (vault.activePatientId != capturedPatientId ||
+              vault.sessionEpoch != capturedEpoch ||
+              vault.consiliumCycleId != capturedCycleId ||
+              (authMgr != null &&
+                  authMgr.confirmedAttributionPatientId !=
+                      capturedAuthPatientId)) {
+            setState(() {
+              _isAutoFillingWatch = false;
+              _watchStatusIsError = true;
+              _watchStatusMessage =
+                  'Patient session changed during baseline calculation. Auto-fill discarded.';
+            });
+            return;
+          }
+        }
+      }
+
+      // 2. SpO2: preserve existing auto-fill mechanism unchanged
+      final BaselineMetricMedianResult spo2Result =
+          BaselineVitalsMedianCalculator.calculateSpo2Median(
+        readResult.spo2Samples,
+        referenceTime: refUtc,
+        window: SmartWatchImportScreen.clinicalBaselineHrWindow,
       );
 
-      if (!summary.hasAnyValidMedian) {
+      final bool hasServerPulse =
+          serverHrBaseline != null && serverHrBaseline.isReady;
+      final bool hasSpo2 = spo2Result.hasValidMedian;
+
+      if (!hasServerPulse && !hasSpo2) {
         setState(() {
           _isAutoFillingWatch = false;
-          _watchStatusIsError = false;
-          _watchStatusMessage =
-              'No admissible watch measurements in window. Manual entry remains available.';
+          _watchStatusIsError = serverHrWarning != null;
+          _watchStatusMessage = serverHrWarning ??
+              'No admissible watch measurements in 24h window. Manual entry remains available.';
         });
         return;
       }
 
       _isApplyingWatchAutoFill = true;
       try {
-        if (summary.pulse.hasValidMedian) {
-          _autoFilledPulseMedian = summary.pulse.medianValue;
-          _autoFilledPulseResult = summary.pulse;
-          _pulseController.text = summary.pulse.medianValue.toString();
+        if (hasServerPulse) {
+          _authoritativePulseBaseline = serverHrBaseline;
+          _autoFilledPulseMedian = serverHrBaseline.medianHrBpm;
+          _pulseController.text = serverHrBaseline.medianHrBpm.toString();
         }
-        if (summary.spo2.hasValidMedian) {
-          _autoFilledSpo2Median = summary.spo2.medianValue;
-          _autoFilledSpo2Result = summary.spo2;
-          _spo2Controller.text = summary.spo2.medianValue.toString();
+        if (hasSpo2) {
+          _autoFilledSpo2Median = spo2Result.medianValue;
+          _autoFilledSpo2Result = spo2Result;
+          _spo2Controller.text = spo2Result.medianValue.toString();
         }
       } finally {
         _isApplyingWatchAutoFill = false;
@@ -863,21 +1033,21 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       _persistDraftVitalsInVault();
 
       final List<String> appliedParts = <String>[];
-      if (summary.pulse.hasValidMedian) {
+      if (hasServerPulse) {
         appliedParts.add(
-          'Pulse ${summary.pulse.medianValue} bpm (${summary.pulse.admissibleSamples.length} samples)',
+          'Pulse ${serverHrBaseline.medianHrBpm} bpm (${serverHrBaseline.validMeasurementCount} samples)',
         );
       }
-      if (summary.spo2.hasValidMedian) {
+      if (hasSpo2) {
         appliedParts.add(
-          'SpO2 ${summary.spo2.medianValue}% (${summary.spo2.admissibleSamples.length} samples)',
+          'SpO2 ${spo2Result.medianValue}% (${spo2Result.admissibleSamples.length} samples)',
         );
       }
-      final String missingHint = !summary.pulse.hasValidMedian
-          ? ' Pulse unavailable — enter manually.'
-          : (!summary.spo2.hasValidMedian
-              ? ' SpO2 unavailable — enter manually.'
-              : '');
+      final String missingHint = !hasServerPulse
+          ? (serverHrWarning != null
+              ? ' $serverHrWarning'
+              : ' Pulse unavailable — enter manually.')
+          : (!hasSpo2 ? ' SpO2 unavailable — enter manually.' : '');
 
       setState(() {
         _isAutoFillingWatch = false;
@@ -896,7 +1066,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         _isAutoFillingWatch = false;
         _watchStatusIsError = true;
         _watchStatusMessage =
-            'Smartwatch read failed: $e. Manual entry remains available.';
+            'Smartwatch baseline sync failed: $e. Manual entry remains available.';
       });
     }
   }
@@ -1294,10 +1464,12 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       _pendingEcgOp = null;
     }
 
-    // 4. Determine source attribution for Pulse and SpO2 (Watch Auto-Fill vs Manual Input)
+    // 4. Determine source attribution for Pulse and SpO2 (HR-01 Authoritative Backend Baseline vs Manual Input)
     final bool pulseFromWatch = validPulse != null &&
         _autoFilledPulseMedian != null &&
-        _autoFilledPulseResult != null &&
+        _authoritativePulseBaseline != null &&
+        _authoritativePulseBaseline!.isReady &&
+        _authoritativePulseBaseline!.isWatch24hOrigin &&
         validPulse == _autoFilledPulseMedian;
     final bool spo2FromWatch = validSpo2 != null &&
         _autoFilledSpo2Median != null &&
@@ -1312,7 +1484,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     // 5. Dispatch to server sync queue if valid vitals are present
     if (hasValidVitals) {
       final String pulseSourceTag = pulseFromWatch
-          ? 'watch:${_autoFilledPulseResult!.admissibleSamples.length}'
+          ? 'server_baseline_v${_authoritativePulseBaseline!.version}:${_authoritativePulseBaseline!.validMeasurementCount}'
           : 'manual';
       final String spo2SourceTag = spo2FromWatch
           ? 'watch:${_autoFilledSpo2Result!.admissibleSamples.length}'
@@ -1335,6 +1507,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       try {
         final healthProvider = _tryReadHealthDataProvider();
         final syncQueue = _tryReadSyncQueue();
+        final apiClient = _tryReadApiClient();
 
         if (healthProvider != null &&
             healthProvider.syncQueue == null &&
@@ -1342,41 +1515,40 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
           healthProvider.syncQueue = syncQueue;
         }
 
-        // 5A. Ingest raw watch samples for unmodified auto-filled metrics
-        // without duplicating the aggregated median as a separate sensor event
-        // and without triggering Mode 2 (isHistorical: true, phase: 'historical').
-        final List<HealthMeasurement> rawWatchMeasurements =
-            <HealthMeasurement>[];
-        if (pulseFromWatch) {
-          for (final sample in _autoFilledPulseResult!.admissibleSamples) {
-            if (kReleaseMode &&
-                (sample.isSimulated ||
-                    sample.source == HealthDataSource.simulated)) {
-              continue;
+        // 5A-HR01. For manual or manually-edited Pulse, explicitly persist
+        // `origin='manual_input'` on Backend so it has distinct provenance and
+        // is never misrepresented as a 24-hour smartwatch median.
+        if (manualPulse != null && apiClient != null) {
+          final String? cycleId = await _resolveBaselineCycleId(
+            vault: vault,
+            syncQueue: syncQueue,
+          );
+          if (cycleId != null && cycleId.isNotEmpty) {
+            try {
+              final manualBaselineResp = await apiClient.submitClinicalBaseline(
+                ClinicalBaselineCreateRequestDto(
+                  cycleId: cycleId,
+                  mode: 'manual_input',
+                  manualPulseBpm: manualPulse,
+                  measuredAt: DateTime.now().toUtc(),
+                ),
+              );
+              if (manualBaselineResp.isReady) {
+                _authoritativePulseBaseline = manualBaselineResp;
+              }
+            } catch (e) {
+              debugPrint(
+                '[SmartWatchImportScreen] Manual clinical baseline API submit deferred to VitalsSyncQueue: $e',
+              );
             }
-            rawWatchMeasurements.add(
-              HealthMeasurement(
-                timestamp: sample.timestamp,
-                pulse: sample.value,
-                source: sample.source,
-                isSimulated: sample.isSimulated,
-                isHistorical: true,
-                note: 'baseline_watch_autofill',
-                metadata: {
-                  ...sample.metadata,
-                  if (sample.sampleId != null)
-                    'watch_sample_id': sample.sampleId,
-                  if (sample.sampleId != null)
-                    'external_record_id': sample.sampleId,
-                  if (sample.sourceDevice != null)
-                    'source_device': sample.sourceDevice,
-                  'ingestion_mode': 'historical',
-                  'metric': 'pulse',
-                },
-              ),
-            );
           }
         }
+
+        // 5A. Ingest raw watch samples for unmodified auto-filled SpO2
+        // (Pulse raw 24h watch samples were already persisted by Backend
+        //  in `POST /api/v1/vitals/clinical-baseline` as historical, zero Mode 2).
+        final List<HealthMeasurement> rawWatchMeasurements =
+            <HealthMeasurement>[];
         if (spo2FromWatch) {
           for (final sample in _autoFilledSpo2Result!.admissibleSamples) {
             if (kReleaseMode &&

@@ -243,6 +243,70 @@ void main() {
       bool hasPreparatoryLabsOnServer = false,
     }) {
       final mockHttp = MockClient((request) async {
+        if (request.url.path.endsWith('/api/v1/vitals/clinical-baseline')) {
+          if (request.method == 'GET') {
+            return http.Response(
+              json.encode({
+                'patient_id': 'patient_c4e1_A',
+                'cycle_id': 'cycle_c4e1_01',
+                'version': 0,
+                'status': 'not_found',
+                'completeness_status': 'not_found',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.method == 'POST') {
+            final body = json.decode(request.body) as Map<String, dynamic>;
+            final mode = body['mode']?.toString() ?? 'watch_24h_history';
+            if (mode == 'manual_input') {
+              final int pulse = (body['manual_pulse_bpm'] as num).toInt();
+              return http.Response(
+                json.encode({
+                  'schema_version': 1,
+                  'patient_id': 'patient_c4e1_A',
+                  'cycle_id': body['cycle_id'] ?? 'cycle_c4e1_01',
+                  'version': 1,
+                  'status': 'ready',
+                  'origin': 'manual_input',
+                  'median_hr_bpm': pulse,
+                  'median_hr_bpm_exact': pulse.toDouble(),
+                  'valid_measurement_count': 1,
+                  'completeness_status': 'manual_single_reading',
+                }),
+                201,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            final samples =
+                (body['samples'] as List? ?? const []).cast<Map<String, dynamic>>();
+            final values = samples.map((s) => (s['bpm'] as num).toInt()).toList()
+              ..sort();
+            final double exact = values.isEmpty
+                ? 0.0
+                : (values.length.isOdd
+                    ? values[values.length ~/ 2].toDouble()
+                    : (values[values.length ~/ 2 - 1] + values[values.length ~/ 2]) /
+                        2.0);
+            return http.Response(
+              json.encode({
+                'schema_version': 1,
+                'patient_id': 'patient_c4e1_A',
+                'cycle_id': body['cycle_id'] ?? 'cycle_c4e1_01',
+                'version': 1,
+                'status': values.isEmpty ? 'insufficient_data' : 'ready',
+                'origin': 'watch_24h_history',
+                'median_hr_bpm': values.isEmpty ? null : exact.round(),
+                'median_hr_bpm_exact': values.isEmpty ? null : exact,
+                'valid_measurement_count': values.length,
+                'completeness_status': values.isEmpty ? 'empty' : 'minimal',
+              }),
+              201,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+        }
         if (request.url.path.endsWith('/api/v1/vitals/batch') &&
             request.method == 'POST') {
           capturedBatchRequests.add(request);

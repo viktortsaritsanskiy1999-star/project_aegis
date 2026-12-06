@@ -55,6 +55,24 @@ class SyncResult {
   static const SyncResult idle = SyncResult(status: SyncStatus.idle);
 }
 
+/// Batch entry for [VitalsSyncQueue.enqueueBatch] so multi-record ingestion performs ONE
+/// atomic persistence snapshot instead of rewriting SharedPreferences per measurement.
+class VitalsBatchEnqueueEntry {
+  final HealthMeasurement measurement;
+  final String? cycleId;
+  final String? sessionId;
+  final String? phase;
+  final String? externalEventId;
+
+  const VitalsBatchEnqueueEntry({
+    required this.measurement,
+    this.cycleId,
+    this.sessionId,
+    this.phase,
+    this.externalEventId,
+  });
+}
+
 /// An immutable item in the persistent sync queue
 @immutable
 class VitalsQueueItem {
@@ -341,6 +359,10 @@ class VitalsSyncQueue extends ChangeNotifier {
   String? get lastSyncError => _lastSyncError;
   DateTime? get lastSyncAttemptAt => _lastSyncAttemptAt;
   DateTime? get lastSyncSuccessAt => _lastSyncSuccessAt;
+
+  /// Optional S4-C callback invoked when `POST /api/v1/vitals/batch` returns an
+  /// authoritative server-driven `monitoring_directive` for the active session.
+  void Function(Map<String, dynamic> directive)? onMonitoringDirectiveReceived;
 
   VitalsSyncQueue({
     required AegisApiClient apiClient,
@@ -1922,6 +1944,192 @@ class VitalsSyncQueue extends ChangeNotifier {
     });
   }
 
+  /// HR-02A: Enqueue a batch of measurements atomically with ONE single snapshot persistence
+  /// write and ONE summary log line (preventing O(N) SharedPreferences rewrites).
+  Future<List<VitalsQueueItem>> enqueueBatch(
+    List<VitalsBatchEnqueueEntry> entries,
+  ) async {
+    if (entries.isEmpty) return const <VitalsQueueItem>[];
+    if (_initFuture != null) {
+      try {
+        await _initFuture;
+      } catch (_) {}
+    } else if (!_isInitialized) {
+      try {
+        await init();
+      } catch (_) {}
+    }
+
+    return await _synchronized(() async {
+      if (!_isInitialized) {
+        throw VitalsQueuePersistenceException(
+          'Cannot enqueue measurement batch: VitalsSyncQueue is not initialized or storage snapshot restoration failed',
+          _initError,
+        );
+      }
+
+      if (_authSessionManager != null) {
+        _patientIsolationEnabled = true;
+        _activePatientId = _authSessionManager!.confirmedAttributionPatientId;
+      }
+
+      final itemPatientId = _activePatientId;
+      final shouldQuarantineUnbound = _patientIsolationEnabled &&
+          (itemPatientId == null || itemPatientId.trim().isEmpty);
+      final isCurrentlyAuthenticated = _authSessionManager == null ||
+          _authSessionManager!.status == AuthSessionStatus.authenticated;
+
+      String? quarantineReason;
+      if (shouldQuarantineUnbound) {
+        if (_authSessionManager != null) {
+          if (_authSessionManager!.status == AuthSessionStatus.unauthenticated) {
+            quarantineReason = 'Quarantined: device unauthenticated or session revoked (R1)';
+          } else if (_authSessionManager!.status == AuthSessionStatus.expired) {
+            quarantineReason = 'Quarantined: session expired without confirmed device binding (R1)';
+          } else if (_authSessionManager!.isRefreshIndeterminate) {
+            quarantineReason = 'Quarantined: indeterminate session refresh without confirmed device binding (R1)';
+          } else {
+            quarantineReason = 'Quarantined: no confirmed patient attribution (R1)';
+          }
+        } else {
+          quarantineReason = 'Quarantined: recorded without active or prior patient_id binding';
+        }
+      }
+
+      final prevPending = List<VitalsQueueItem>.from(_pendingItems);
+      final prevQuarantined = List<VitalsQueueItem>.from(_quarantinedItems);
+
+      final existingByKey = <String, VitalsQueueItem>{};
+      if (!shouldQuarantineUnbound) {
+        for (final existing in _pendingItems) {
+          final k = '${existing.eventId}|${existing.patientId}|${existing.cycleId}|${existing.dto.isHistorical}|${existing.dto.ingestionMode}';
+          existingByKey[k] = existing;
+        }
+      }
+
+      final results = <VitalsQueueItem>[];
+      int addedCount = 0;
+      final now = DateTime.now();
+
+      for (final entry in entries) {
+        final measurement = entry.measurement;
+        final effectiveCycleId = shouldQuarantineUnbound
+            ? null
+            : ((entry.cycleId != null && entry.cycleId!.isNotEmpty)
+                ? entry.cycleId
+                : ((_isCycleConfirmedByServer && isCurrentlyAuthenticated) ? _activeCycleId : null));
+
+        final String? rawExternalId = (entry.externalEventId ??
+                measurement.metadata['external_record_id']?.toString() ??
+                measurement.metadata['watch_sample_id']?.toString())
+            ?.trim();
+        final bool hasExternalId = rawExternalId != null && rawExternalId.isNotEmpty;
+
+        final String? resolvedIngestionMode =
+            measurement.metadata['ingestion_mode']?.toString().trim().isNotEmpty == true
+                ? measurement.metadata['ingestion_mode'].toString().trim()
+                : (measurement.isHistorical ? 'historical' : null);
+
+        final String eventId;
+        if (hasExternalId) {
+          final String modeScope =
+              resolvedIngestionMode ?? (measurement.isHistorical ? 'historical' : 'live');
+          final String modeTag = modeScope == 'historical'
+              ? 'hist'
+              : (modeScope == 'sync_backfill' ? 'sync' : 'live');
+          final String patientScope =
+              (itemPatientId != null && itemPatientId.isNotEmpty) ? itemPatientId : 'unbound';
+          final String digest =
+              sha256Hex('$patientScope|$modeScope|$rawExternalId').substring(0, 24);
+          eventId = 'ext_${modeTag}_$digest';
+        } else {
+          final nowMicro = DateTime.now().microsecondsSinceEpoch;
+          _eventCounter++;
+          eventId = 'evt_${nowMicro}_$_eventCounter';
+        }
+
+        final dedupKey =
+            '$eventId|$itemPatientId|$effectiveCycleId|${measurement.isHistorical}|$resolvedIngestionMode';
+        if (hasExternalId && !shouldQuarantineUnbound && existingByKey.containsKey(dedupKey)) {
+          results.add(existingByKey[dedupKey]!);
+          continue;
+        }
+
+        final idempotencyKey =
+            effectiveCycleId != null ? 'idem_${effectiveCycleId}_$eventId' : null;
+
+        final metadata = Map<String, dynamic>.from(measurement.metadata);
+        metadata['event_id'] = eventId;
+        if (idempotencyKey != null) {
+          metadata['idempotency_key'] = idempotencyKey;
+        }
+        if (itemPatientId != null && itemPatientId.isNotEmpty) {
+          metadata['patient_id'] = itemPatientId;
+        }
+
+        final dto = HealthMeasurementCreate(
+          cycleId: effectiveCycleId,
+          measuredAt: measurement.timestamp.toUtc(),
+          source: measurement.source.rawValue,
+          pulse: measurement.pulse,
+          systolic: measurement.systolic,
+          diastolic: measurement.diastolic,
+          spo2: measurement.spo2,
+          sessionId: entry.sessionId,
+          isSimulated: measurement.isSimulated ||
+              measurement.source == HealthDataSource.testChip ||
+              measurement.source == HealthDataSource.simulated,
+          isHistorical: measurement.isHistorical,
+          ingestionMode: resolvedIngestionMode,
+          phase: entry.phase ?? (measurement.isHistorical ? 'historical' : 'standby'),
+          note: measurement.note,
+          rawMetadata: metadata.isNotEmpty ? metadata : null,
+        );
+
+        final queueItem = VitalsQueueItem(
+          eventId: eventId,
+          idempotencyKey: idempotencyKey,
+          cycleId: effectiveCycleId,
+          patientId: itemPatientId,
+          dto: dto,
+          enqueuedAt: now,
+          isQuarantined: shouldQuarantineUnbound,
+          lastError: quarantineReason,
+        );
+
+        if (shouldQuarantineUnbound) {
+          _quarantinedItems.add(queueItem);
+        } else {
+          _pendingItems.add(queueItem);
+          if (hasExternalId) {
+            existingByKey[dedupKey] = queueItem;
+          }
+        }
+        results.add(queueItem);
+        addedCount++;
+      }
+
+      if (addedCount > 0) {
+        try {
+          await _persist();
+        } catch (e) {
+          _pendingItems
+            ..clear()
+            ..addAll(prevPending);
+          _quarantinedItems
+            ..clear()
+            ..addAll(prevQuarantined);
+          rethrow;
+        }
+        notifyListeners();
+        debugPrint(
+          '[VitalsSyncQueue] Batch enqueued $addedCount/${entries.length} items (patient: $itemPatientId, quarantined: $shouldQuarantineUnbound). Pending: ${_pendingItems.length}',
+        );
+      }
+      return results;
+    });
+  }
+
   /// Flush pending items sequentially in batches with deterministic 409 conflict isolation.
   Future<SyncResult> flush({
     int maxBatchSize = 50,
@@ -2647,6 +2855,15 @@ class VitalsSyncQueue extends ChangeNotifier {
       }
 
       debugPrint('[VitalsSyncQueue] Successfully flushed ${items.length} items (recorded: ${response.recordedCount}, deduplicated: ${response.deduplicatedCount}). Pending: ${_pendingItems.length}');
+
+      final directive = response.monitoringDirective;
+      if (directive != null && onMonitoringDirectiveReceived != null) {
+        try {
+          onMonitoringDirectiveReceived!(Map<String, dynamic>.from(directive));
+        } catch (cbErr) {
+          debugPrint('[VitalsSyncQueue] onMonitoringDirectiveReceived callback error: $cbErr');
+        }
+      }
 
       return SyncResult(
         status: SyncStatus.success,

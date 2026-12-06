@@ -415,7 +415,7 @@ void main() {
 
       await tester.tap(find.text('Open Workout Modal'));
       await tester.pumpAndSettle();
-      expect(find.text('WORKOUT IN PROGRESS'), findsOneWidget);
+      expect(find.text('Workout Monitoring'), findsOneWidget);
 
       // 2. Switch from Patient A to Patient B during active workout
       authManager.setSessionForTesting(

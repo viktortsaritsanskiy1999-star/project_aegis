@@ -180,7 +180,7 @@ void main() => runApp(
         },
       ),
 
-      // 📡 WearSensorSyncService: S4-B live Wear OS Data Layer transport (HR/IBI/SpO2)
+      // 📡 WearSensorSyncService: S4-B / S4-C live Wear OS Data Layer transport & scenario sync
       ChangeNotifierProvider<WearSensorSyncService>(
         lazy: false,
         create: (context) {
@@ -193,6 +193,8 @@ void main() => runApp(
             healthDataProvider: healthProvider,
             syncQueue: context.read<VitalsSyncQueue>(),
             authSessionManager: context.read<AuthSessionManager>(),
+            vitalsMonitorService: context.read<VitalsMonitorService>(),
+            enableLiveMedicalTriggers: true,
           );
           healthProvider.onPatientSessionReset = () {
             hcWatchProvider.resetPatientScopedState();
@@ -301,6 +303,12 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
             final hcSync = context.read<HealthConnectSyncService>();
             unawaited(
               hcSync.onActiveSessionReady().catchError((_) {}),
+            );
+          } catch (_) {}
+          try {
+            final wearSync = context.read<WearSensorSyncService>();
+            unawaited(
+              wearSync.onAppResumed().catchError((_) {}),
             );
           } catch (_) {}
           break;
@@ -1068,6 +1076,8 @@ class AtlasScreenState extends State<AtlasScreen>
   bool _isActivityModalOpen = false;
   bool _isWorkoutModalOpen = false;
   bool _isCriticalModalOpen = false;
+  AppLifecycleState _appLifecycleState =
+      WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
 
   @override
   void initState() {
@@ -1136,6 +1146,83 @@ class AtlasScreenState extends State<AtlasScreen>
       _fetchLabLedgerState();
       _refreshWellnessJournalFromServer();
       _refreshWatchConnectionState();
+      _attachWearScenarioDeepLinkHandler();
+    });
+  }
+
+  void _attachWearScenarioDeepLinkHandler() {
+    if (!mounted) return;
+    try {
+      final wearSync = Provider.of<WearSensorSyncService>(context, listen: false);
+      wearSync.onOpenAthenaChatDeepLink = _openAthenaChatFromDeepLink;
+      final pending = wearSync.takePendingDeepLink();
+      if (pending != null) {
+        _openAthenaChatFromDeepLink(pending);
+      } else {
+        unawaited(wearSync.checkPendingAthenaDeepLink());
+      }
+      unawaited(wearSync.syncMonitoringDirectiveFromBackend());
+    } catch (_) {}
+  }
+
+  String? _lastHandledDeepLinkKey;
+  DateTime? _lastHandledDeepLinkAt;
+
+  void _openAthenaChatFromDeepLink(AthenaChatDeepLinkRequest req) {
+    if (!mounted) return;
+    // P1-7: Gate deep link navigation strictly on active authenticated patient session,
+    // ignore untrusted external emergency_trigger, and deduplicate warm-start double triggers.
+    final auth = _authSessionManager;
+    if (auth == null || !auth.isAuthenticated) return;
+    final activePatientId = auth.confirmedAttributionPatientId?.trim();
+    if (activePatientId == null || activePatientId.isEmpty) return;
+
+    // P1-1: If this critical Mode 2 escalation episode was already handled in-app via
+    // syncMonitoringDirectiveFromBackend (which already closed WorkoutSessionModal, pushed
+    // CuratorChatScreen, and opened EmergencyMedicalModal on top), skip duplicate deep-link push.
+    if (req.episodeId != null &&
+        _vitalsService?.hasHandledServerEscalationEpisode(req.episodeId) == true) {
+      return;
+    }
+
+    final dedupKey = '${req.requestId ?? ''}|${req.chatId ?? ''}';
+    final now = DateTime.now();
+    if (dedupKey.isNotEmpty &&
+        _lastHandledDeepLinkKey == dedupKey &&
+        _lastHandledDeepLinkAt != null &&
+        now.difference(_lastHandledDeepLinkAt!).inSeconds < 5) {
+      return;
+    }
+    _lastHandledDeepLinkKey = dedupKey;
+    _lastHandledDeepLinkAt = now;
+
+    // Validate chat_id belongs to active cycle if supplied
+    final activeCycleId = _vitalsService?.activeCycleId?.trim() ??
+        Provider.of<VaultService>(context, listen: false).activeOnboardingCycleId?.trim();
+    String? validatedChatId = req.chatId?.trim();
+    if (validatedChatId != null && validatedChatId.isNotEmpty) {
+      final matchesCycle = activeCycleId == null ||
+          activeCycleId.isEmpty ||
+          validatedChatId.contains(activeCycleId);
+      if (!matchesCycle) {
+        validatedChatId = null;
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_authSessionManager?.confirmedAttributionPatientId?.trim() != activePatientId) {
+        return;
+      }
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => CuratorChatScreen(
+            initialChatId: validatedChatId,
+            // Never trust unauthenticated external intent emergency_trigger; use server-verified monitor state
+            initialEmergencyTrigger: _vitalsService?.pendingEmergencyTrigger == true,
+          ),
+        ),
+      );
     });
   }
 
@@ -2347,16 +2434,25 @@ class AtlasScreenState extends State<AtlasScreen>
 
     final state = _vitalsService?.currentState;
 
-    if (state == AlertState.waitingUserResponse && !_isActivityModalOpen) {
+    if (state == AlertState.waitingUserResponse &&
+        !_isActivityModalOpen &&
+        _appLifecycleState == AppLifecycleState.resumed) {
       _isActivityModalOpen = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           VitalsActivityCheckModal.show(context).then((_) {
             _isActivityModalOpen = false;
+            if (mounted &&
+                _vitalsService?.currentState == AlertState.workoutActive &&
+                !_isWorkoutModalOpen) {
+              _onVitalsStateChanged();
+            }
           });
         }
       });
-    } else if (state == AlertState.workoutActive && !_isWorkoutModalOpen) {
+    } else if (state == AlertState.workoutActive &&
+        !_isWorkoutModalOpen &&
+        !_isActivityModalOpen) {
       _isWorkoutModalOpen = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -2368,6 +2464,28 @@ class AtlasScreenState extends State<AtlasScreen>
           });
         }
       });
+    } else if (_vitalsService?.pendingWorkoutEmergencyEscalation != null &&
+        !_isWorkoutModalOpen) {
+      final escalation = _vitalsService!.consumePendingWorkoutEmergencyEscalation();
+      if (escalation != null) {
+        final int capturedEpoch = _vitalsService!.sessionEpoch;
+        final String? capturedPatientId = _vitalsService!.activePatientId;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (_vitalsService?.sessionEpoch != capturedEpoch ||
+              _vitalsService?.activePatientId != capturedPatientId) {
+            return;
+          }
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => CuratorChatScreen(
+                initialChatId: escalation.emergencyChatId,
+                initialEmergencyTrigger: escalation.emergencyTrigger,
+              ),
+            ),
+          );
+        });
+      }
     } else if (state == AlertState.criticalAnomaly && !_isCriticalModalOpen) {
       _isCriticalModalOpen = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2458,18 +2576,39 @@ class AtlasScreenState extends State<AtlasScreen>
     }
     _authSessionManager?.removeListener(_onAuthSessionChanged);
     _vitalsService?.removeListener(_onVitalsStateChanged);
+    try {
+      Provider.of<WearSensorSyncService>(context, listen: false)
+          .onOpenAthenaChatDeepLink = null;
+    } catch (_) {}
     _athenaTriggerService.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appLifecycleState = state;
     if (state == AppLifecycleState.resumed && mounted) {
       _fetchPrimaryConsiliumReports(force: true);
       _fetchLabLedgerState(force: true);
       _refreshWellnessJournalFromServer();
       _refreshWatchConnectionState();
+      unawaited(_syncWearScenarioOnResume());
     }
+  }
+
+  Future<void> _syncWearScenarioOnResume() async {
+    try {
+      final wearSync = Provider.of<WearSensorSyncService>(context, listen: false);
+      await wearSync.syncMonitoringDirectiveFromBackend();
+      if (!mounted) return;
+      await wearSync.checkPendingAthenaDeepLink();
+      if (mounted &&
+          _appLifecycleState == AppLifecycleState.resumed &&
+          _vitalsService?.currentState == AlertState.waitingUserResponse &&
+          !_isActivityModalOpen) {
+        _onVitalsStateChanged();
+      }
+    } catch (_) {}
   }
 
   @visibleForTesting

@@ -532,7 +532,7 @@ void main() {
       expect(find.byKey(const Key('workout_retry_mode2_btn')), findsNothing);
 
       // Tap "ТРЕНИРОВКА ЗАВЕРШЕНА" -> finishes locally with 0 clinical workout-finish POSTs & 0 queued finishes!
-      await tester.tap(find.text('ТРЕНИРОВКА ЗАВЕРШЕНА'));
+      await tester.tap(find.text('FINISH WORKOUT'));
       await tester.pumpAndSettle();
 
       expect(h.vitalsService.currentState, AlertState.postWorkoutRecovery);
@@ -621,7 +621,7 @@ void main() {
       await tester.tap(find.text('Open Workout'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('ТРЕНИРОВКА ЗАВЕРШЕНА'));
+      await tester.tap(find.text('FINISH WORKOUT'));
       await tester.pumpAndSettle();
 
       expect(finishSessionId, startSessionId);

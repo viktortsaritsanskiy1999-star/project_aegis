@@ -791,10 +791,10 @@ void main() {
       expect(find.byKey(const Key('debug_time_panel_root')), findsNothing);
 
       // Real workout UI remains 100% functional and visible
-      expect(find.text('WORKOUT IN PROGRESS'), findsOneWidget);
-      expect(find.text('128 bpm'), findsOneWidget);
-      expect(find.text('ПОМИНУТНЫЙ ЖУРНАЛ ЗАМЕРОВ'), findsOneWidget);
-      expect(find.text('ТРЕНИРОВКА ЗАВЕРШЕНА'), findsOneWidget);
+      expect(find.text('AEGIS // TELEMETRY'), findsOneWidget);
+      expect(find.text('Workout Monitoring'), findsOneWidget);
+      expect(find.byKey(const Key('workout_current_hr_value')), findsOneWidget);
+      expect(find.text('FINISH WORKOUT'), findsOneWidget);
       vault.dispose();
     });
 

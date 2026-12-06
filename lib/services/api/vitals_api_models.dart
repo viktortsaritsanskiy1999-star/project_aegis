@@ -466,6 +466,7 @@ class HealthMeasurementBatchResponse {
   final int recordedCount;
   final int deduplicatedCount;
   final List<HealthMeasurementResponse> items;
+  final Map<String, dynamic>? monitoringDirective;
 
   const HealthMeasurementBatchResponse({
     required this.cycleId,
@@ -473,9 +474,11 @@ class HealthMeasurementBatchResponse {
     required this.recordedCount,
     required this.deduplicatedCount,
     required this.items,
+    this.monitoringDirective,
   });
 
   factory HealthMeasurementBatchResponse.fromJson(Map<String, dynamic> json) {
+    final rawDir = json['monitoring_directive'];
     return HealthMeasurementBatchResponse(
       cycleId: json['cycle_id'] as String? ?? '',
       totalReceived: json['total_received'] as int? ?? 0,
@@ -484,6 +487,9 @@ class HealthMeasurementBatchResponse {
       items: (json['items'] as List<dynamic>? ?? [])
           .map((i) => HealthMeasurementResponse.fromJson(i as Map<String, dynamic>))
           .toList(),
+      monitoringDirective: rawDir is Map
+          ? rawDir.map((k, v) => MapEntry(k.toString(), v))
+          : null,
     );
   }
 }
@@ -736,6 +742,204 @@ class Mode2EpisodeSummaryResponse {
           : null,
       emergencyTrigger: json['emergency_trigger'] == true,
       idempotentReplay: json['idempotent_replay'] == true,
+    );
+  }
+}
+
+// =============================================================================
+// HR-01: AUTHORITATIVE CLINICAL BASELINE API MODELS
+// =============================================================================
+
+/// Single raw timestamped HR reading sent to Backend for authoritative
+/// clinical baseline calculation (HR-01).
+class ClinicalBaselineHrSampleDto {
+  final int bpm;
+  final DateTime measuredAt;
+  final String? sampleId;
+  final String? dataOrigin;
+  final String? recordingMethod;
+  final String? sourceDevice;
+  final bool isReliableQuality;
+  final bool isSimulated;
+
+  const ClinicalBaselineHrSampleDto({
+    required this.bpm,
+    required this.measuredAt,
+    this.sampleId,
+    this.dataOrigin,
+    this.recordingMethod,
+    this.sourceDevice,
+    this.isReliableQuality = true,
+    this.isSimulated = false,
+  });
+
+  Map<String, dynamic> toJson() {
+    final map = <String, dynamic>{
+      'bpm': bpm,
+      'measured_at': measuredAt.toUtc().toIso8601String(),
+      'is_reliable_quality': isReliableQuality,
+      'is_simulated': isSimulated,
+    };
+    if (sampleId != null && sampleId!.trim().isNotEmpty) {
+      map['sample_id'] = sampleId!.trim();
+    }
+    if (dataOrigin != null && dataOrigin!.trim().isNotEmpty) {
+      map['data_origin'] = dataOrigin!.trim();
+    }
+    if (recordingMethod != null && recordingMethod!.trim().isNotEmpty) {
+      map['recording_method'] = recordingMethod!.trim();
+    }
+    if (sourceDevice != null && sourceDevice!.trim().isNotEmpty) {
+      map['source_device'] = sourceDevice!.trim();
+    }
+    return map;
+  }
+}
+
+/// Request payload for `POST /api/v1/vitals/clinical-baseline` (HR-01).
+class ClinicalBaselineCreateRequestDto {
+  final String cycleId;
+  final String mode; // 'watch_24h_history' | 'manual_input'
+  final List<ClinicalBaselineHrSampleDto> samples;
+  final DateTime? windowStartUtc;
+  final DateTime? windowEndUtc;
+  final double? samsungAverageHrBpm;
+  final String? samsungAverageSource;
+  final int? manualPulseBpm;
+  final DateTime? measuredAt;
+
+  const ClinicalBaselineCreateRequestDto({
+    required this.cycleId,
+    required this.mode,
+    this.samples = const [],
+    this.windowStartUtc,
+    this.windowEndUtc,
+    this.samsungAverageHrBpm,
+    this.samsungAverageSource,
+    this.manualPulseBpm,
+    this.measuredAt,
+  });
+
+  Map<String, dynamic> toJson() {
+    final map = <String, dynamic>{
+      'cycle_id': cycleId,
+      'mode': mode,
+      'samples': samples.map((s) => s.toJson()).toList(),
+    };
+    if (windowStartUtc != null) {
+      map['window_start_utc'] = windowStartUtc!.toUtc().toIso8601String();
+    }
+    if (windowEndUtc != null) {
+      map['window_end_utc'] = windowEndUtc!.toUtc().toIso8601String();
+    }
+    if (samsungAverageHrBpm != null) {
+      map['samsung_average_hr_bpm'] = samsungAverageHrBpm;
+    }
+    if (samsungAverageSource != null &&
+        samsungAverageSource!.trim().isNotEmpty) {
+      map['samsung_average_source'] = samsungAverageSource!.trim();
+    }
+    if (manualPulseBpm != null) {
+      map['manual_pulse_bpm'] = manualPulseBpm;
+    }
+    if (measuredAt != null) {
+      map['measured_at'] = measuredAt!.toUtc().toIso8601String();
+    }
+    return map;
+  }
+}
+
+/// Authoritative server response for `POST/GET /api/v1/vitals/clinical-baseline` (HR-01).
+class ClinicalBaselineResponseDto {
+  final int schemaVersion;
+  final String patientId;
+  final String cycleId;
+  final int version;
+  final String status; // 'ready' | 'insufficient_data' | 'not_found'
+  final String? origin; // 'watch_24h_history' | 'manual_input'
+  final int? medianHrBpm;
+  final double? medianHrBpmExact;
+  final double? samsungAverageHrBpm;
+  final String? samsungAverageSource;
+  final DateTime? measurementPeriodStartUtc;
+  final DateTime? measurementPeriodEndUtc;
+  final int validMeasurementCount;
+  final int rawSubmittedCount;
+  final int excludedInvalidCount;
+  final int excludedDuplicateCount;
+  final double temporalCoverageHours;
+  final int coveredHourBuckets;
+  final int totalHourBuckets;
+  final double coverageRatio;
+  final String completenessStatus;
+  final String completenessNote;
+  final DateTime? computedAtUtc;
+
+  const ClinicalBaselineResponseDto({
+    this.schemaVersion = 1,
+    required this.patientId,
+    required this.cycleId,
+    this.version = 0,
+    required this.status,
+    this.origin,
+    this.medianHrBpm,
+    this.medianHrBpmExact,
+    this.samsungAverageHrBpm,
+    this.samsungAverageSource,
+    this.measurementPeriodStartUtc,
+    this.measurementPeriodEndUtc,
+    this.validMeasurementCount = 0,
+    this.rawSubmittedCount = 0,
+    this.excludedInvalidCount = 0,
+    this.excludedDuplicateCount = 0,
+    this.temporalCoverageHours = 0.0,
+    this.coveredHourBuckets = 0,
+    this.totalHourBuckets = 24,
+    this.coverageRatio = 0.0,
+    this.completenessStatus = 'not_found',
+    this.completenessNote = '',
+    this.computedAtUtc,
+  });
+
+  bool get isReady => status == 'ready' && medianHrBpm != null;
+
+  bool get isWatch24hOrigin => origin == 'watch_24h_history';
+
+  factory ClinicalBaselineResponseDto.fromJson(Map<String, dynamic> json) {
+    DateTime? parseDt(dynamic raw) =>
+        raw != null ? DateTime.tryParse(raw.toString()) : null;
+
+    return ClinicalBaselineResponseDto(
+      schemaVersion: (json['schema_version'] as num?)?.toInt() ?? 1,
+      patientId: json['patient_id']?.toString() ?? '',
+      cycleId: json['cycle_id']?.toString() ?? '',
+      version: (json['version'] as num?)?.toInt() ?? 0,
+      status: json['status']?.toString() ?? 'not_found',
+      origin: json['origin']?.toString(),
+      medianHrBpm: (json['median_hr_bpm'] as num?)?.toInt(),
+      medianHrBpmExact: (json['median_hr_bpm_exact'] as num?)?.toDouble(),
+      samsungAverageHrBpm:
+          (json['samsung_average_hr_bpm'] as num?)?.toDouble(),
+      samsungAverageSource: json['samsung_average_source']?.toString(),
+      measurementPeriodStartUtc: parseDt(json['measurement_period_start_utc']),
+      measurementPeriodEndUtc: parseDt(json['measurement_period_end_utc']),
+      validMeasurementCount:
+          (json['valid_measurement_count'] as num?)?.toInt() ?? 0,
+      rawSubmittedCount: (json['raw_submitted_count'] as num?)?.toInt() ?? 0,
+      excludedInvalidCount:
+          (json['excluded_invalid_count'] as num?)?.toInt() ?? 0,
+      excludedDuplicateCount:
+          (json['excluded_duplicate_count'] as num?)?.toInt() ?? 0,
+      temporalCoverageHours:
+          (json['temporal_coverage_hours'] as num?)?.toDouble() ?? 0.0,
+      coveredHourBuckets:
+          (json['covered_hour_buckets'] as num?)?.toInt() ?? 0,
+      totalHourBuckets: (json['total_hour_buckets'] as num?)?.toInt() ?? 24,
+      coverageRatio: (json['coverage_ratio'] as num?)?.toDouble() ?? 0.0,
+      completenessStatus:
+          json['completeness_status']?.toString() ?? 'not_found',
+      completenessNote: json['completeness_note']?.toString() ?? '',
+      computedAtUtc: parseDt(json['computed_at_utc']),
     );
   }
 }

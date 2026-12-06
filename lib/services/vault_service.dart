@@ -8523,6 +8523,62 @@ class VaultService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// HR-02A: Atomically appends a batch of heart-rate samples (and optionally updates
+  /// top-level latest pulse/SpO2) with ONE single vault persistence write and notification
+  /// instead of rewriting storage on every 1-Hz measurement.
+  void addHeartRateSamplesBatch(
+    List<Map<String, dynamic>> sampleEntries, {
+    int? latestPulse,
+    int? latestSpo2,
+    int maxRetainedSamples = 3600,
+  }) {
+    if (sampleEntries.isEmpty && latestPulse == null && latestSpo2 == null) return;
+    _ensureSmartWatchStructure();
+    final healthSystems = Map<String, dynamic>.from(_data['health_systems'] ?? <String, dynamic>{});
+    final cvs = Map<String, dynamic>.from(healthSystems['cvs'] ?? <String, dynamic>{});
+    final markers = Map<String, dynamic>.from(cvs['markers'] ?? <String, dynamic>{});
+    final smartWatch = Map<String, dynamic>.from(markers['smart_watch'] ?? <String, dynamic>{});
+    final List<dynamic> samples = (smartWatch['heart_rate_samples'] as List<dynamic>? ?? []).toList();
+
+    for (final entry in sampleEntries) {
+      samples.add(entry);
+    }
+    if (samples.length > maxRetainedSamples) {
+      samples.removeRange(0, samples.length - maxRetainedSamples);
+    }
+    smartWatch['heart_rate_samples'] = samples;
+
+    final String currentDate = DateTime.now().toIso8601String().split('T')[0];
+    final String? activeCycle = activeOnboardingCycleId;
+    if (latestPulse != null) {
+      smartWatch['pulse'] = <String, dynamic>{
+        'value': latestPulse,
+        'date': currentDate,
+        'unit': 'bpm',
+        if (activeCycle != null && activeCycle.isNotEmpty) 'cycle_id': activeCycle,
+      };
+    }
+    if (latestSpo2 != null) {
+      smartWatch['spo2'] = <String, dynamic>{
+        'value': latestSpo2,
+        'date': currentDate,
+        'unit': '%',
+        if (activeCycle != null && activeCycle.isNotEmpty) 'cycle_id': activeCycle,
+      };
+    }
+
+    markers['smart_watch'] = smartWatch;
+    cvs['markers'] = markers;
+    healthSystems['cvs'] = cvs;
+    _data['health_systems'] = healthSystems;
+
+    if (latestPulse != null || latestSpo2 != null) {
+      _mirrorToNotesExport('vitals_smart_watch', smartWatch);
+    }
+    _persist();
+    notifyListeners();
+  }
+
   void recordMissedSamples({
     required String sessionId,
     required DateTime from,
@@ -8566,9 +8622,12 @@ class VaultService extends ChangeNotifier {
     notifyListeners();
   }
 
+
   void completeWorkoutSession({
     required String sessionId,
     required DateTime workoutCompletedAt,
+    String completionReason = 'manual',
+    bool isActivityEndTimeVerified = true,
   }) {
     _ensureSmartWatchStructure();
     final healthSystems = Map<String, dynamic>.from(_data['health_systems'] ?? <String, dynamic>{});
@@ -8582,6 +8641,8 @@ class VaultService extends ChangeNotifier {
       if (s['session_id'] == sessionId) {
         s['workout_completed_at'] = workoutCompletedAt.toIso8601String();
         s['status'] = 'recovering';
+        s['completion_reason'] = completionReason;
+        s['is_activity_end_time_verified'] = isActivityEndTimeVerified;
         sessions[i] = s;
         break;
       }
@@ -8596,6 +8657,7 @@ class VaultService extends ChangeNotifier {
     _persist();
     notifyListeners();
   }
+
 
   void recordPhysiologicalEnd({
     required String sessionId,
@@ -8626,6 +8688,7 @@ class VaultService extends ChangeNotifier {
     _persist();
     notifyListeners();
   }
+
 
   void finishDataCollection({
     required String sessionId,
@@ -8658,6 +8721,7 @@ class VaultService extends ChangeNotifier {
     _persist();
     notifyListeners();
   }
+
 
   void saveWorkoutReport({
     required String sessionId,
@@ -8709,6 +8773,7 @@ class VaultService extends ChangeNotifier {
     _persist();
     notifyListeners();
   }
+
 
 // LABORATORIES
   LabLedgerStateResponse? _cachedLabLedgerState;

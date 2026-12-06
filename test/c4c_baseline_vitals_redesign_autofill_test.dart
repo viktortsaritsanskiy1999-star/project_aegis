@@ -409,6 +409,7 @@ void main() {
     late InMemoryAuthTokenStorage tokenStorage;
     late InMemoryVaultStorage vaultStorage;
     late List<http.Request> capturedBatchRequests;
+    late List<http.Request> capturedClinicalBaselineRequests;
     late bool simulateNetworkError;
 
     setUp(() async {
@@ -417,6 +418,7 @@ void main() {
       AuthSessionManager.resetActiveInstancesForTesting();
       VaultService.resetWriteQueueForTesting();
       capturedBatchRequests = [];
+      capturedClinicalBaselineRequests = [];
       simulateNetworkError = false;
 
       vaultStorage = InMemoryVaultStorage();
@@ -488,6 +490,71 @@ void main() {
       final mockHttp = MockClient((request) async {
         if (simulateNetworkError) {
           throw const SocketException('Simulated offline network state');
+        }
+        if (request.url.path.endsWith('/api/v1/vitals/clinical-baseline')) {
+          if (request.method == 'GET') {
+            return http.Response(
+              json.encode({
+                'patient_id': 'patient_c4c_A',
+                'cycle_id': 'cycle_c4c_01',
+                'version': 0,
+                'status': 'not_found',
+                'completeness_status': 'not_found',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (request.method == 'POST') {
+            capturedClinicalBaselineRequests.add(request);
+            final body = json.decode(request.body) as Map<String, dynamic>;
+            final mode = body['mode']?.toString() ?? 'watch_24h_history';
+            if (mode == 'manual_input') {
+              final int pulse = (body['manual_pulse_bpm'] as num).toInt();
+              return http.Response(
+                json.encode({
+                  'schema_version': 1,
+                  'patient_id': 'patient_c4c_A',
+                  'cycle_id': body['cycle_id'] ?? 'cycle_c4c_01',
+                  'version': capturedClinicalBaselineRequests.length,
+                  'status': 'ready',
+                  'origin': 'manual_input',
+                  'median_hr_bpm': pulse,
+                  'median_hr_bpm_exact': pulse.toDouble(),
+                  'valid_measurement_count': 1,
+                  'completeness_status': 'manual_single_reading',
+                }),
+                201,
+                headers: {'content-type': 'application/json'},
+              );
+            }
+            final samples =
+                (body['samples'] as List? ?? const []).cast<Map<String, dynamic>>();
+            final values = samples.map((s) => (s['bpm'] as num).toInt()).toList()
+              ..sort();
+            final double exact = values.isEmpty
+                ? 0.0
+                : (values.length.isOdd
+                    ? values[values.length ~/ 2].toDouble()
+                    : (values[values.length ~/ 2 - 1] + values[values.length ~/ 2]) /
+                        2.0);
+            return http.Response(
+              json.encode({
+                'schema_version': 1,
+                'patient_id': 'patient_c4c_A',
+                'cycle_id': body['cycle_id'] ?? 'cycle_c4c_01',
+                'version': capturedClinicalBaselineRequests.length,
+                'status': values.isEmpty ? 'insufficient_data' : 'ready',
+                'origin': 'watch_24h_history',
+                'median_hr_bpm': values.isEmpty ? null : exact.round(),
+                'median_hr_bpm_exact': values.isEmpty ? null : exact,
+                'valid_measurement_count': values.length,
+                'completeness_status': values.isEmpty ? 'empty' : 'minimal',
+              }),
+              201,
+              headers: {'content-type': 'application/json'},
+            );
+          }
         }
         if (request.url.path.endsWith('/api/v1/vitals/batch') &&
             request.method == 'POST') {
@@ -931,15 +998,30 @@ void main() {
         expect(vitalsService.currentState, equals(AlertState.idle));
         expect(vitalsService.currentEvent, isNull);
 
-        // Verify VitalsSyncQueue payload sent to backend:
-        // 6 raw simulated pulse samples + 3 raw simulated SpO2 samples + 1 manual_input BP item = 10 items
-        // Aggregated medians (30 and 98) are NOT duplicated as an extra measurement event!
+        // Verify authoritative HR-01 baseline POST received the 6 raw pulse samples [30, 30, 30, 30, 30, 150]
+        // and VitalsSyncQueue received the 3 raw simulated SpO2 samples + 1 manual_input BP item = 4 items
+        // without duplicating the watch Pulse or aggregated medians!
+        expect(capturedClinicalBaselineRequests, isNotEmpty);
+        final baselinePostBody = json.decode(
+          capturedClinicalBaselineRequests.last.body,
+        ) as Map<String, dynamic>;
+        expect(baselinePostBody['mode'], equals('watch_24h_history'));
+        final sentPulseSamples =
+            (baselinePostBody['samples'] as List).cast<Map<String, dynamic>>();
+        expect(
+          sentPulseSamples.map((s) => s['bpm'] as int).toList(),
+          equals([30, 30, 30, 30, 30, 150]),
+        );
+        for (final s in sentPulseSamples) {
+          expect(s['is_simulated'], isTrue);
+        }
+
         expect(capturedBatchRequests.length, equals(1));
         final batchBody =
             json.decode(capturedBatchRequests.first.body) as Map<String, dynamic>;
         final items =
             (batchBody['measurements'] as List).cast<Map<String, dynamic>>();
-        expect(items.length, equals(10));
+        expect(items.length, equals(4));
 
         final simulatedItems =
             items.where((m) => m['source'] == 'simulated').toList();
@@ -950,19 +1032,12 @@ void main() {
 
         // Mock data is NEVER tagged as watch_sensor
         expect(watchSensorItems, isEmpty);
-        expect(simulatedItems.length, equals(9));
+        expect(simulatedItems.length, equals(3));
         for (final sim in simulatedItems) {
           expect(sim['is_simulated'], isTrue);
           expect(sim['is_historical'], isTrue);
           expect(sim['phase'], equals('historical'));
         }
-
-        // Verify the 6 raw pulse values [30, 30, 30, 30, 30, 150] and their timestamps
-        final simPulses = simulatedItems
-            .where((m) => m['pulse'] != null)
-            .map((m) => m['pulse'] as int)
-            .toList();
-        expect(simPulses, equals([30, 30, 30, 30, 30, 150]));
 
         // Verify the 3 raw SpO2 values [97, 98, 99]
         final simSpo2s = simulatedItems

@@ -29,6 +29,8 @@ class PulseRecord {
   final bool isSimulated;
   final String source; // 'watch_sensor', 'manual', 'test_chip', 'time_simulation'
   final String? sessionId;
+  final String? externalRecordId;
+  final String? cycleId;
 
   const PulseRecord({
     required this.timestamp,
@@ -38,6 +40,8 @@ class PulseRecord {
     this.isSimulated = false,
     this.source = 'watch_sensor',
     this.sessionId,
+    this.externalRecordId,
+    this.cycleId,
   });
 
   Map<String, dynamic> toJson() => {
@@ -48,6 +52,8 @@ class PulseRecord {
     'is_simulated': isSimulated,
     'source': source,
     if (sessionId != null) 'session_id': sessionId,
+    if (externalRecordId != null) 'external_record_id': externalRecordId,
+    if (cycleId != null) 'cycle_id': cycleId,
   };
 
   factory PulseRecord.fromJson(Map<String, dynamic> json) => PulseRecord(
@@ -58,6 +64,8 @@ class PulseRecord {
     isSimulated: json['is_simulated'] == true,
     source: json['source']?.toString() ?? 'watch_sensor',
     sessionId: json['session_id']?.toString(),
+    externalRecordId: json['external_record_id']?.toString(),
+    cycleId: json['cycle_id']?.toString(),
   );
 }
 
@@ -98,6 +106,23 @@ class Mode2ActivityResponseResult {
   });
 }
 
+/// Immutable descriptor of a server-authoritative critical Mode 2 escalation
+/// detected while a WorkoutSession was active.
+@immutable
+class WorkoutEmergencyEscalation {
+  final String episodeId;
+  final String? emergencyChatId;
+  final bool emergencyTrigger;
+  final DateTime escalatedAtUtc;
+
+  const WorkoutEmergencyEscalation({
+    required this.episodeId,
+    this.emergencyChatId,
+    this.emergencyTrigger = true,
+    required this.escalatedAtUtc,
+  });
+}
+
 /// Per-patient isolated runtime snapshot for workout pulse log preservation across logout/re-login.
 class _PatientVitalsRuntimeSnapshot {
   final List<PulseRecord> workoutPulseLog;
@@ -129,15 +154,44 @@ class VitalsMonitorService extends ChangeNotifier {
 
   AlertState currentState = AlertState.idle;
 
-  final List<int> _pulseBuffer = []; // Pulse measurement history (last 10 points)
-  int _baselinePulse = 60;          // Baseline pulse level before spike
+  final List<int> _pulseBuffer = []; // Pulse measurement history (last 10 points, UI/diagnostics only)
+  int _baselinePulse = 60;          // Display baseline (strictly synchronized from Backend authoritative baseline when available)
+  int? _authoritativeBaselinePulse; // HR-02: Authoritative server baseline from HR-01 / monitoring directive
+  String _authoritativeBaselineSource = 'unavailable';
+  bool _authoritativeParametersAvailable = false;
   int _currentPulse = 70;           // Latest pulse reading
   String _lastPulseSource = 'unknown';
   bool _lastPulseIsSimulated = false;
 
   int get currentPulse => _currentPulse;
-  int get baselinePulse => _baselinePulse;
+  int get baselinePulse => _authoritativeBaselinePulse ?? _baselinePulse;
+  int? get authoritativeBaselinePulse => _authoritativeBaselinePulse;
+  String get authoritativeBaselineSource => _authoritativeBaselineSource;
+  bool get authoritativeParametersAvailable => _authoritativeParametersAvailable;
   List<int> get pulseBuffer => List.unmodifiable(_pulseBuffer);
+
+  /// HR-02: Synchronizes read-only authoritative monitoring baseline strictly from Backend
+  /// (`monitoring_directive.observation_thresholds` / HR-01 `authoritative_clinical_baseline`).
+  /// Never computes a local fallback baseline from incoming telemetry.
+  void syncAuthoritativeMonitoringParameters({
+    int? referenceBaselineBpm,
+    String referenceBaselineSource = 'unavailable',
+    bool authoritativeParametersAvailable = false,
+  }) {
+    final int? validBaseline =
+        (referenceBaselineBpm != null && referenceBaselineBpm >= 20 && referenceBaselineBpm <= 300)
+            ? referenceBaselineBpm
+            : null;
+    _authoritativeBaselinePulse = validBaseline;
+    _authoritativeBaselineSource =
+        validBaseline != null ? referenceBaselineSource : 'unavailable';
+    _authoritativeParametersAvailable =
+        authoritativeParametersAvailable && validBaseline != null;
+    if (validBaseline != null) {
+      _baselinePulse = validBaseline;
+    }
+    if (!_isDisposed) notifyListeners();
+  }
 
   VitalsAlertContext? currentEvent;
 
@@ -157,10 +211,28 @@ class VitalsMonitorService extends ChangeNotifier {
   bool _isWorkoutServerConfirmed = false;
   bool _isCurrentWorkoutSimulated = false;
   String? _confirmedServerEpisodeId;
+  String? _activeWorkoutConfirmationRequestId;
+  VitalsAlertContext? _reconfirmationAlertContext;
+  final Set<String> _resolvedWorkoutConfirmationRequestIds = <String>{};
+  final Set<String> _handledServerEscalationEpisodeIds = <String>{};
+  WorkoutEmergencyEscalation? _pendingWorkoutEmergencyEscalation;
   bool _pendingEmergencyTrigger = false;
   String? _lastMode2ErrorMessage;
   String? _lastMode2ErrorCode;
   int? _lastHandledSpikeEpochMs;
+
+  /// Optional S4-C hook notified whenever Flutter confirms YES/NO so Android & Wear OS
+  /// notifications for the same canonical `request_id` are immediately synchronized.
+  void Function(String requestId, bool isWorkout)? onWorkoutConfirmationSubmitted;
+
+  String? get activeWorkoutConfirmationRequestId => _activeWorkoutConfirmationRequestId;
+  bool get hasPendingWorkoutReconfirmation =>
+      currentState == AlertState.workoutActive &&
+      _reconfirmationAlertContext != null &&
+      _activeWorkoutConfirmationRequestId != null;
+  bool get isAwaitingWorkoutConfirmation =>
+      currentState == AlertState.waitingUserResponse || hasPendingWorkoutReconfirmation;
+  VitalsAlertContext? get activeConfirmationEvent => _reconfirmationAlertContext ?? currentEvent;
 
   DateTime? get workoutStartTime => _workoutStartTime;
   DateTime? get workoutEndTime => _workoutEndTime;
@@ -181,6 +253,22 @@ class VitalsMonitorService extends ChangeNotifier {
       !isCurrentWorkoutSimulated;
   String? get confirmedServerEpisodeId => _confirmedServerEpisodeId;
   bool get pendingEmergencyTrigger => _pendingEmergencyTrigger;
+  WorkoutEmergencyEscalation? get pendingWorkoutEmergencyEscalation =>
+      _pendingWorkoutEmergencyEscalation;
+
+  bool hasHandledServerEscalationEpisode(String? episodeId) {
+    final clean = episodeId?.trim() ?? '';
+    return clean.isNotEmpty && _handledServerEscalationEpisodeIds.contains(clean);
+  }
+
+  WorkoutEmergencyEscalation? consumePendingWorkoutEmergencyEscalation() {
+    final pending = _pendingWorkoutEmergencyEscalation;
+    _pendingWorkoutEmergencyEscalation = null;
+    if (pending != null) {
+      _pendingEmergencyTrigger = false;
+    }
+    return pending;
+  }
   String? get lastMode2ErrorMessage => _lastMode2ErrorMessage;
   String? get lastMode2ErrorCode => _lastMode2ErrorCode;
 
@@ -277,7 +365,16 @@ class VitalsMonitorService extends ChangeNotifier {
       }
     }
     if (_activePatientId == _normalizePatientId(_vaultService.activePatientId)) {
-      _activeCycleId = _vaultService.activeOnboardingCycleId;
+      final String? newCycleId = _vaultService.activeOnboardingCycleId;
+      if (newCycleId != _activeCycleId) {
+        _activeCycleId = newCycleId;
+        // HR-02: Clear authoritative baseline across cycle boundaries until Backend provides
+        // the new cycle's authoritative monitoring directive.
+        _authoritativeBaselinePulse = null;
+        _authoritativeBaselineSource = 'unavailable';
+        _authoritativeParametersAvailable = false;
+        _baselinePulse = 60;
+      }
       // If a pending Mode 2 response was hydrated from encrypted Vault after app restart,
       // notify listeners without blindly firing any network/AI request.
       if (!_isDisposed && _vaultService.pendingMode2ResponseOperation != null) {
@@ -342,6 +439,11 @@ class VitalsMonitorService extends ChangeNotifier {
     _isWorkoutServerConfirmed = false;
     _isCurrentWorkoutSimulated = false;
     _confirmedServerEpisodeId = null;
+    _activeWorkoutConfirmationRequestId = null;
+    _reconfirmationAlertContext = null;
+    _resolvedWorkoutConfirmationRequestIds.clear();
+    _handledServerEscalationEpisodeIds.clear();
+    _pendingWorkoutEmergencyEscalation = null;
     _pendingEmergencyTrigger = false;
     _lastMode2ErrorMessage = null;
     _lastMode2ErrorCode = null;
@@ -350,6 +452,9 @@ class VitalsMonitorService extends ChangeNotifier {
     _workoutPulseLog.clear();
     _currentPulse = 70;
     _baselinePulse = 60;
+    _authoritativeBaselinePulse = null;
+    _authoritativeBaselineSource = 'unavailable';
+    _authoritativeParametersAvailable = false;
     _lastPulseSource = 'unknown';
     _lastPulseIsSimulated = false;
 
@@ -382,7 +487,24 @@ class VitalsMonitorService extends ChangeNotifier {
     bool isSimulated = false,
     String source = 'watch_sensor',
     String? sessionId,
+    String? externalRecordId,
   ]) {
+    final resolvedSid = sessionId ?? _currentSessionId;
+    final cleanExt = externalRecordId?.trim();
+    final int tsMs = time.toUtc().millisecondsSinceEpoch;
+    final bool isDuplicate = _workoutPulseLog.any((existing) {
+      if (cleanExt != null &&
+          cleanExt.isNotEmpty &&
+          existing.externalRecordId == cleanExt) {
+        return true;
+      }
+      return existing.sessionId == resolvedSid &&
+          existing.phase == phase &&
+          existing.pulse == pulse &&
+          existing.timestamp.toUtc().millisecondsSinceEpoch == tsMs;
+    });
+    if (isDuplicate) return;
+
     _workoutPulseLog.add(PulseRecord(
       timestamp: time,
       pulse: pulse,
@@ -390,28 +512,81 @@ class VitalsMonitorService extends ChangeNotifier {
       note: note,
       isSimulated: isSimulated,
       source: source,
-      sessionId: sessionId ?? _currentSessionId,
+      sessionId: resolvedSid,
+      externalRecordId: (cleanExt != null && cleanExt.isNotEmpty) ? cleanExt : null,
+      cycleId: _activeCycleId,
     ));
     _lastRecordedTime = time;
     debugPrint("📝 [VitalsMonitor Log]: $pulse bpm ($phase${note.isNotEmpty ? ', $note' : ''}${isSimulated ? ', SIMULATED' : ''}) at $time");
   }
 
-  /// Returns required sampling interval in minutes depending on the current phase
+  /// Restores a delayed / buffered watch measurement captured during the active WorkoutSession
+  /// (e.g. after Bluetooth reconnect) strictly by original `measured_at` timestamp WITHOUT
+  /// invoking live Mode 2 spike detection or fabricating synthetic data.
+  bool recordBufferedWorkoutPulse({
+    required int pulse,
+    required DateTime timestamp,
+    String source = 'watch_sensor',
+    bool isSimulated = false,
+    String? externalRecordId,
+  }) {
+    if (currentState != AlertState.workoutActive || _currentSessionId == null) {
+      return false;
+    }
+    if (pulse < 20 || pulse > 300) return false;
+    final DateTime? startUtc = _workoutStartTime?.toUtc();
+    final DateTime sampleUtc = timestamp.toUtc();
+    if (startUtc != null && sampleUtc.isBefore(startUtc)) {
+      return false;
+    }
+
+    final int prevCount = _workoutPulseLog.length;
+    _recordLog(
+      timestamp,
+      pulse,
+      'workout',
+      '',
+      isSimulated,
+      source,
+      _currentSessionId,
+      externalRecordId,
+    );
+    if (_workoutPulseLog.length == prevCount) {
+      return false; // Deduplicated
+    }
+
+    _vaultService.addHeartRateSample(
+      sessionId: _currentSessionId,
+      timestamp: timestamp,
+      pulse: pulse,
+      phase: 'workout',
+      source: source,
+      isSimulated: isSimulated,
+    );
+    if (!_isDisposed) notifyListeners();
+    return true;
+  }
+
+  /// Returns required batch delivery interval in minutes depending on the current phase (HR-02):
+  /// - Workout: 1 min (60s)
+  /// - Recovery 0–10 min: 2 min (120s)
+  /// - Recovery 10–50 min: 5 min (300s)
+  /// - Normal / 50+ min: 5 min (300s)
   int getRequiredIntervalMinutes() {
     if (currentState == AlertState.workoutActive) {
-      return 1; // During workout: every 1 minute
+      return 1; // During workout: every 1 minute (60s)
     }
     if (currentState == AlertState.postWorkoutRecovery && _workoutEndTime != null) {
       final elapsed = _timeService.now.difference(_workoutEndTime!).inMinutes;
       if (elapsed < 10) {
-        return 2; // 0 to 10 min: every 2 minutes
+        return 2; // 0 to 10 min: every 2 minutes (120s)
       } else if (elapsed < 50) {
-        return 5; // 10 to 50 min: every 5 minutes
+        return 5; // 10 to 50 min: every 5 minutes (300s)
       } else {
-        return 10; // 50+ min: standard Samsung Health mode (every 10 minutes)
+        return 5; // 50+ min: normal monitoring (300s)
       }
     }
-    return 10; // Default standard mode: every 10 minutes
+    return 5; // Default normal monitoring: every 5 minutes (300s)
   }
 
   /// Main entry method: called when a new pulse value arrives from the watch/panel/tests
@@ -421,22 +596,38 @@ class VitalsMonitorService extends ChangeNotifier {
     String source = 'watch_sensor',
     bool isSimulated = false,
     int? spo2,
+    String? externalRecordId,
   }) {
     final DateTime effectiveTime = timestamp ?? _timeService.now;
+
+    // 1. Zero pulse check (sensor lost / detached anomaly) runs before technical 20..300 filter
+    if (newPulse == 0) {
+      _currentPulse = 0;
+      _lastPulseSource = source;
+      _lastPulseIsSimulated = isSimulated;
+      _checkZeroPulseAnomaly(0, effectiveTime);
+      notifyListeners();
+      return;
+    }
+
+    // HR-02: Enforce technical admissibility bounds (20..300 BPM) BEFORE buffer or clinical analysis
+    // so glitches such as bpm=15 can never pollute _pulseBuffer or trigger alerts.
+    if (newPulse < 20 || newPulse > 300) {
+      debugPrint("⚠️ [VitalsMonitor]: Technically invalid pulse ($newPulse bpm outside 20..300). Rejected.");
+      return;
+    }
+
     _currentPulse = newPulse;
     _lastPulseSource = source;
     _lastPulseIsSimulated = isSimulated;
 
-    if (newPulse > 0) {
-      _pulseBuffer.add(newPulse);
-      if (_pulseBuffer.length > 10) {
-        _pulseBuffer.removeAt(0); // Keep only last 10 points
-      }
+    _pulseBuffer.add(newPulse);
+    if (_pulseBuffer.length > 10) {
+      _pulseBuffer.removeAt(0); // Keep last 10 valid points for diagnostics only (never baseline!)
     }
 
-    debugPrint("📥 [VitalsMonitor]: New pulse: $newPulse bpm at $effectiveTime (Buffer: ${_pulseBuffer.length}, State: $currentState, Source: $source, Simulated: $isSimulated)");
+    debugPrint("📥 [VitalsMonitor]: New pulse: $newPulse bpm at $effectiveTime (Buffer: ${_pulseBuffer.length}, AuthBaseline: $_authoritativeBaselinePulse [$_authoritativeBaselineSource], State: $currentState, Source: $source, Simulated: $isSimulated)");
 
-    // 1. Zero pulse check (sensor lost / detached anomaly)
     _checkZeroPulseAnomaly(newPulse, effectiveTime);
     if (currentState == AlertState.criticalAnomaly) {
       notifyListeners();
@@ -459,9 +650,9 @@ class VitalsMonitorService extends ChangeNotifier {
           break;
         }
         if (newPulse >= 140) {
-          if (_pulseBuffer.length >= 2) {
-            final previousValues = _pulseBuffer.sublist(0, _pulseBuffer.length - 1);
-            _baselinePulse = previousValues.reduce((a, b) => a < b ? a : b);
+          // HR-02: Never compute a local min(previousValues) baseline; use authoritative server baseline if available.
+          if (_authoritativeBaselinePulse != null) {
+            _baselinePulse = _authoritativeBaselinePulse!;
           }
           _triggerSpikeAlert(
             newPulse,
@@ -483,7 +674,16 @@ class VitalsMonitorService extends ChangeNotifier {
         break;
 
       case AlertState.workoutActive:
-        _recordLog(effectiveTime, newPulse, 'workout', '', isSimulated, source, _currentSessionId);
+        _recordLog(
+          effectiveTime,
+          newPulse,
+          'workout',
+          '',
+          isSimulated,
+          source,
+          _currentSessionId,
+          externalRecordId,
+        );
         if (_currentSessionId != null) {
           _vaultService.addHeartRateSample(
             sessionId: _currentSessionId,
@@ -522,7 +722,7 @@ class VitalsMonitorService extends ChangeNotifier {
               : 0;
           final phase = elapsed < 10
               ? 'recovery_0_10 (каждые 2 мин)'
-              : (elapsed < 50 ? 'recovery_10_50 (каждые 5 мин)' : 'standard (каждые 10 мин)');
+              : (elapsed < 50 ? 'recovery_10_50 (каждые 5 мин)' : 'standard (каждые 5 мин)');
 
           _recordLog(effectiveTime, newPulse, phase, '', isSimulated, source, _currentSessionId);
           if (_currentSessionId != null) {
@@ -537,8 +737,10 @@ class VitalsMonitorService extends ChangeNotifier {
           }
         }
 
-        // Check physiological recovery end
-        if (newPulse <= (_baselinePulse * 1.15) && _currentSessionId != null) {
+        // Check physiological recovery end (HR-02: only when authoritative baseline is available)
+        if (_authoritativeBaselinePulse != null &&
+            newPulse <= (_authoritativeBaselinePulse! * 1.15) &&
+            _currentSessionId != null) {
           _vaultService.recordPhysiologicalEnd(
             sessionId: _currentSessionId!,
             physiologicalEndTime: effectiveTime,
@@ -577,7 +779,8 @@ class VitalsMonitorService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Sharp spike detection algorithm based on Chief Doctor thresholds
+  /// HR-02: Sharp spike detection algorithm strictly using Chief Doctor Argon thresholds
+  /// and Backend authoritative baseline (NO independent client min-buffer baseline calculator).
   void _analyzeForSpike(
     int currentPulse, {
     DateTime? timestamp,
@@ -585,6 +788,24 @@ class VitalsMonitorService extends ChangeNotifier {
     bool isSimulated = false,
     int? spo2,
   }) {
+    // Technical bounds check (20..300 BPM)
+    if (currentPulse < 20 || currentPulse > 300) {
+      return;
+    }
+
+    // Independent critical low guardrail (<= 40 bpm) works even when Argon thresholds/baseline unavailable
+    if (currentPulse <= 40) {
+      _triggerSpikeAlert(
+        currentPulse,
+        timestamp: timestamp,
+        reason: "Критическая брадикардия ($currentPulse bpm <= 40)",
+        source: source,
+        isSimulated: isSimulated,
+        spo2: spo2,
+      );
+      return;
+    }
+
     final VitalsThresholds? doctorThresholds = _vaultService.getVitalsThresholds();
 
     if (doctorThresholds == null) {
@@ -592,34 +813,30 @@ class VitalsMonitorService extends ChangeNotifier {
       return;
     }
 
-    // Ignore values below 30 bpm
-    if (currentPulse < 30) {
-      debugPrint("⚠️ [VitalsMonitor]: Pulse $currentPulse bpm is below artifact threshold (30). Skipping.");
-      return;
+    // HR-02: Use strictly authoritative Backend baseline when available.
+    // NEVER calculate local min(previousValues) fallback baseline!
+    final int? authBaseline = _authoritativeBaselinePulse;
+    final bool isSpike;
+    if (authBaseline != null) {
+      _baselinePulse = authBaseline;
+      isSpike = doctorThresholds.isSpikeDetected(
+        currentPulse: currentPulse,
+        baselinePulse: authBaseline,
+      );
+    } else {
+      // Authoritative baseline unavailable -> check only Argon absolute bounds (no fabricated delta baseline)
+      isSpike = currentPulse < doctorThresholds.minPessimumBpm ||
+          currentPulse > doctorThresholds.maxPessimumBpm;
     }
 
-    // Need at least 3 measurements in buffer
-    if (_pulseBuffer.length < 3) {
-      debugPrint("⏳ [VitalsMonitor]: Accumulated ${_pulseBuffer.length}/3 points. Analysis not required yet.");
-      return;
-    }
-
-    // Calculate baseline resting pulse
-    final previousValues = _pulseBuffer.sublist(0, _pulseBuffer.length - 1);
-    _baselinePulse = previousValues.reduce((a, b) => a < b ? a : b);
-
-    final bool isSpike = doctorThresholds.isSpikeDetected(
-      currentPulse: currentPulse,
-      baselinePulse: _baselinePulse,
-    );
-
-    debugPrint("📊 [VitalsMonitor]: Baseline: $_baselinePulse bpm, Peak: $currentPulse bpm | Thresholds: [Min: ${doctorThresholds.minPessimumBpm}, Max: ${doctorThresholds.maxPessimumBpm}, Delta: ${doctorThresholds.maxSpikeDeltaBpm}]");
+    debugPrint("📊 [VitalsMonitor]: AuthoritativeBaseline: $authBaseline [$_authoritativeBaselineSource], Pulse: $currentPulse bpm | Thresholds: [Min: ${doctorThresholds.minPessimumBpm}, Max: ${doctorThresholds.maxPessimumBpm}, Delta: ${doctorThresholds.maxSpikeDeltaBpm}]");
 
     if (isSpike) {
+      final String baseLabel = authBaseline != null ? '$authBaseline' : 'unavailable';
       _triggerSpikeAlert(
         currentPulse,
         timestamp: timestamp,
-        reason: "Превышение порогов Главврача (Пик: $currentPulse, База: $_baselinePulse)",
+        reason: "Превышение порогов Главврача (Пик: $currentPulse, База: $baseLabel)",
         source: source,
         isSimulated: isSimulated,
         spo2: spo2,
@@ -662,6 +879,7 @@ class VitalsMonitorService extends ChangeNotifier {
         source.trim().toLowerCase() == 'test_chip' ||
         source.trim().toLowerCase() == 'simulated';
     _confirmedServerEpisodeId = null;
+    _activeWorkoutConfirmationRequestId = null;
     _lastMode2ErrorMessage = null;
     _lastMode2ErrorCode = null;
     currentState = AlertState.waitingUserResponse;
@@ -801,9 +1019,26 @@ class VitalsMonitorService extends ChangeNotifier {
     AegisApiClient? apiClient,
     VitalsSyncQueue? syncQueue,
     String? cycleId,
+    String? explicitRequestId,
     String? userMessage,
     String? symptoms,
   }) {
+    final cleanExplicitReq = explicitRequestId?.trim();
+    if (cleanExplicitReq != null &&
+        cleanExplicitReq.isNotEmpty &&
+        _resolvedWorkoutConfirmationRequestIds.contains(cleanExplicitReq)) {
+      return Future.value(
+        Mode2ActivityResponseResult(
+          succeeded: false,
+          isWorkout: isActivity,
+          idempotencyKey: cleanExplicitReq,
+          isConflictBlocked: true,
+          errorCode: 'mode2_already_resolved',
+          errorMessage: 'This activity confirmation was already resolved.',
+        ),
+      );
+    }
+
     // Single-flight guard: 10 rapid taps coalesce into the exact same in-flight submission.
     if (_activeMode2SubmissionFuture != null) {
       return _activeMode2SubmissionFuture!;
@@ -814,6 +1049,7 @@ class VitalsMonitorService extends ChangeNotifier {
       apiClient: apiClient ?? _apiClient,
       syncQueue: syncQueue ?? _syncQueue,
       explicitCycleId: cycleId,
+      explicitRequestId: cleanExplicitReq,
       userMessage: userMessage,
       symptoms: symptoms,
     );
@@ -915,10 +1151,12 @@ class VitalsMonitorService extends ChangeNotifier {
     required AegisApiClient? apiClient,
     required VitalsSyncQueue? syncQueue,
     String? explicitCycleId,
+    String? explicitRequestId,
     String? userMessage,
     String? symptoms,
   }) async {
-    final event = currentEvent;
+    final bool isReconfirmation = hasPendingWorkoutReconfirmation;
+    final event = isReconfirmation ? _reconfirmationAlertContext : currentEvent;
     if (event == null) {
       return Mode2ActivityResponseResult(
         succeeded: false,
@@ -938,7 +1176,11 @@ class VitalsMonitorService extends ChangeNotifier {
     final String originalMeasuredAtIso = originalMeasuredAtUtc.toIso8601String();
     final VitalsAlertContext updatedEvent =
         event.copyWith(isPhysicalActivity: isActivity);
-    currentEvent = updatedEvent;
+    if (isReconfirmation) {
+      _reconfirmationAlertContext = updatedEvent;
+    } else {
+      currentEvent = updatedEvent;
+    }
 
     // Provenance safety guard (C3-C1.2): simulated/test_chip or contradictory measurements
     // must NEVER invoke clinical Mode 2 AI POST, create clinical episodes, or trigger EmergencyMedicalModal.
@@ -1059,11 +1301,19 @@ class VitalsMonitorService extends ChangeNotifier {
         clearLastError: true,
       );
     } else {
-      final String stableKey = _buildStableMode2IdempotencyKey(
-        cycleId: effectiveCycleId,
-        measuredAtUtc: originalMeasuredAtUtc,
-        isWorkout: isActivity,
-      );
+      final String? canonicalReqId =
+          (explicitRequestId != null && explicitRequestId.isNotEmpty)
+              ? explicitRequestId
+              : (_activeWorkoutConfirmationRequestId != null &&
+                      _activeWorkoutConfirmationRequestId!.trim().isNotEmpty)
+                  ? _activeWorkoutConfirmationRequestId!.trim()
+                  : null;
+      final String stableKey = canonicalReqId ??
+          _buildStableMode2IdempotencyKey(
+            cycleId: effectiveCycleId,
+            measuredAtUtc: originalMeasuredAtUtc,
+            isWorkout: isActivity,
+          );
       final String? resolvedSessionId = isActivity
           ? (_currentSessionId ??
               'ws_${(_workoutStartTime ?? event.timestamp).millisecondsSinceEpoch}')
@@ -1076,7 +1326,7 @@ class VitalsMonitorService extends ChangeNotifier {
         isWorkout: isActivity,
         sessionId: resolvedSessionId,
         triggerPulse: event.currentPulse,
-        baselinePulse: event.baselinePulse,
+        baselinePulse: _authoritativeBaselinePulse,
         spo2: event.spo2, // Strictly real value or null; never fabricated
         measuredAtUtc: originalMeasuredAtIso,
         source: event.source.trim().isNotEmpty ? event.source.trim().toLowerCase() : null,
@@ -1089,9 +1339,11 @@ class VitalsMonitorService extends ChangeNotifier {
       );
     }
 
-    // For Yes: preserve local workout flow immediately (offline-first, no local sample loss,
+    // For Yes (initial workout): preserve local workout flow immediately (offline-first,
     // no duplicate WorkoutSession creation, single shared session_id).
-    if (isActivity) {
+    // For repeated workout confirmation YES inside an already-active WorkoutSession:
+    // NEVER reset workoutStartTime, session_id, server confirmation flag, or chart history!
+    if (isActivity && !isReconfirmation) {
       if (_sessionEpoch != requestEpoch || _activePatientId != requestPatientId) {
         return Mode2ActivityResponseResult(
           succeeded: false,
@@ -1275,6 +1527,7 @@ class VitalsMonitorService extends ChangeNotifier {
       }
 
       if (inFlightOp.isWorkout) {
+        _reconfirmationAlertContext = null;
         _isWorkoutServerConfirmed = true;
         final confirmedSessionId = inFlightOp.sessionId ?? response.sessionId;
         if (confirmedSessionId != null && confirmedSessionId.isNotEmpty) {
@@ -1287,6 +1540,27 @@ class VitalsMonitorService extends ChangeNotifier {
           );
         }
       } else {
+        // If user answered NO on a repeated workout confirmation inside an active WorkoutSession,
+        // automatically finish the active local WorkoutSession preserving all collected data
+        // (NO duplicate workout-finish POST) and transition cleanly to ATHENA emergency chat.
+        if (currentState == AlertState.workoutActive && _currentSessionId != null) {
+          final nowEnd = _timeService.now;
+          _vaultService.completeWorkoutSession(
+            sessionId: _currentSessionId!,
+            workoutCompletedAt: nowEnd,
+            completionReason: 'emergency_escalation',
+            isActivityEndTimeVerified: false,
+          );
+          _vaultService.finishDataCollection(
+            sessionId: _currentSessionId!,
+            reason: 'emergency_escalation',
+          );
+          _workoutEndTime = nowEnd;
+        }
+        if (response.episodeId.trim().isNotEmpty) {
+          _handledServerEscalationEpisodeIds.add(response.episodeId.trim());
+        }
+        _reconfirmationAlertContext = null;
         currentState = AlertState.inChatWithAthena;
       }
 
@@ -1305,6 +1579,13 @@ class VitalsMonitorService extends ChangeNotifier {
           expectedSessionEpoch: requestVaultEpoch,
         );
       }
+
+      final resolvedReqId = _activeWorkoutConfirmationRequestId ?? inFlightOp.idempotencyKey;
+      if (resolvedReqId.trim().isNotEmpty) {
+        _resolvedWorkoutConfirmationRequestIds.add(resolvedReqId.trim());
+      }
+      _activeWorkoutConfirmationRequestId = null;
+      onWorkoutConfirmationSubmitted?.call(resolvedReqId, inFlightOp.isWorkout);
 
       if (!isFenceIntact()) {
         return Mode2ActivityResponseResult(
@@ -1768,12 +2049,403 @@ class VitalsMonitorService extends ChangeNotifier {
     }
   }
 
+  /// Synchronizes Flutter's existing `waitingUserResponse` state with an authoritative
+  /// Backend Mode 2 workout confirmation directive (`request_id = wc_{episode_id}`)
+  /// opened from a background Watch batch (S4-C).
+  void syncFromServerWorkoutConfirmationDirective({
+    required String requestId,
+    required String episodeId,
+    required int triggerPulse,
+    required int baselinePulse,
+    required DateTime measuredAtUtc,
+  }) {
+    final cleanReq = requestId.trim();
+    if (cleanReq.isEmpty) return;
+    if (_resolvedWorkoutConfirmationRequestIds.contains(cleanReq)) return;
+    // P1-1: Never clobber an in-flight Mode 2 submission with a directive refresh!
+    if (_isSubmittingMode2Response) return;
+    if (_activeWorkoutConfirmationRequestId == cleanReq &&
+        (currentState == AlertState.waitingUserResponse || hasPendingWorkoutReconfirmation)) {
+      return;
+    }
+    if (_confirmedServerEpisodeId == episodeId &&
+        (currentState == AlertState.workoutActive ||
+            currentState == AlertState.inChatWithAthena)) {
+      return;
+    }
+
+    _baselinePulse = baselinePulse > 0 ? baselinePulse : _baselinePulse;
+    _currentPulse = triggerPulse > 0 ? triggerPulse : _currentPulse;
+
+    // Part 2: Repeated non-critical HR deviation during an ALREADY active WorkoutSession.
+    // Preserve AlertState.workoutActive, original session_id, workoutStartTime, and chart history;
+    // surface VitalsActivityCheckModal cleanly on top of WorkoutSessionModal.
+    if (currentState == AlertState.workoutActive) {
+      final thresholds = _vaultService.getVitalsThresholds() ??
+          const VitalsThresholds(
+            minPessimumBpm: 45,
+            maxPessimumBpm: 140,
+            maxSpikeDeltaBpm: 40,
+            clinicalRationale: 'Default safety thresholds',
+          );
+      _reconfirmationAlertContext = VitalsAlertContext(
+        timestamp: measuredAtUtc,
+        baselinePulse: _baselinePulse,
+        currentPulse: _currentPulse,
+        pulseHistoryLast5Min: List.from(_pulseBuffer),
+        thresholds: thresholds,
+        source: 'watch_sensor',
+        isSimulated: false,
+      );
+      _activeWorkoutConfirmationRequestId = cleanReq;
+      _confirmedServerEpisodeId = episodeId;
+      notifyListeners();
+      return;
+    }
+
+    _triggerSpikeAlert(
+      _currentPulse,
+      timestamp: measuredAtUtc,
+      reason: 'Server Mode 2 workout confirmation ($cleanReq)',
+      source: 'watch_sensor',
+      isSimulated: false,
+    );
+    _activeWorkoutConfirmationRequestId = cleanReq;
+    _confirmedServerEpisodeId = episodeId;
+    notifyListeners();
+  }
+
+  /// Applies a YES / NO resolution already confirmed on Backend via Android notification
+  /// or Wear OS notification so Flutter stays 100% synchronized without duplicate POSTs (S4-C).
+  void applyExternalWorkoutResolution({
+    required String requestId,
+    required bool isWorkout,
+    String? episodeId,
+    String? sessionId,
+    String? lastAthenaReply,
+    bool emergencyTrigger = false,
+    String? emergencyChatId,
+  }) {
+    final cleanReq = requestId.trim();
+    if (cleanReq.isNotEmpty) {
+      _resolvedWorkoutConfirmationRequestIds.add(cleanReq);
+    }
+    if (_activeWorkoutConfirmationRequestId != null &&
+        _activeWorkoutConfirmationRequestId!.trim().isNotEmpty) {
+      _resolvedWorkoutConfirmationRequestIds
+          .add(_activeWorkoutConfirmationRequestId!.trim());
+    }
+    if (episodeId != null && episodeId.trim().isNotEmpty) {
+      _confirmedServerEpisodeId = episodeId.trim();
+    }
+    final bool wasActiveWorkout = currentState == AlertState.workoutActive;
+    _activeWorkoutConfirmationRequestId = null;
+    _reconfirmationAlertContext = null;
+    _lastMode2ErrorCode = null;
+    _lastMode2ErrorMessage = null;
+
+    if (isWorkout) {
+      if (wasActiveWorkout) {
+        // Part 2 repeated YES from Watch/Android notification: keep original session_id,
+        // timer, and chart history completely intact without creating a new session!
+        _isWorkoutServerConfirmed = true;
+      } else {
+        final resolvedSessionId = (sessionId != null && sessionId.trim().isNotEmpty)
+            ? sessionId.trim()
+            : (_currentSessionId ?? 'ws_${_timeService.now.millisecondsSinceEpoch}');
+        final event = currentEvent ??
+            VitalsAlertContext(
+              timestamp: _timeService.now,
+              baselinePulse: _baselinePulse,
+              currentPulse: _currentPulse,
+              pulseHistoryLast5Min: List.from(_pulseBuffer),
+              thresholds: _vaultService.getVitalsThresholds() ??
+                  const VitalsThresholds(
+                    minPessimumBpm: 45,
+                    maxPessimumBpm: 140,
+                    maxSpikeDeltaBpm: 40,
+                    clinicalRationale: 'Default safety thresholds',
+                  ),
+              source: 'watch_sensor',
+              isSimulated: false,
+            );
+        _ensureLocalWorkoutStarted(
+          event: event.copyWith(isPhysicalActivity: true),
+          sessionId: resolvedSessionId,
+        );
+        _isWorkoutServerConfirmed = true;
+      }
+    } else {
+      // Part 2 repeated NO from Watch/Android notification during active workout:
+      // finish local WorkoutSession preserving collected data (NO duplicate workout-finish POST)
+      // and transition to Emergency ATHENA flow.
+      if (wasActiveWorkout && _currentSessionId != null) {
+        final nowEnd = _timeService.now;
+        _vaultService.completeWorkoutSession(
+          sessionId: _currentSessionId!,
+          workoutCompletedAt: nowEnd,
+          completionReason: 'emergency_escalation',
+          isActivityEndTimeVerified: false,
+        );
+        _vaultService.finishDataCollection(
+          sessionId: _currentSessionId!,
+          reason: 'emergency_escalation',
+        );
+        _workoutEndTime = nowEnd;
+      }
+      final cleanEp = episodeId?.trim() ?? '';
+      final cleanChat = emergencyChatId?.trim() ?? '';
+      if (wasActiveWorkout &&
+          cleanEp.isNotEmpty &&
+          !_handledServerEscalationEpisodeIds.contains(cleanEp)) {
+        _handledServerEscalationEpisodeIds.add(cleanEp);
+        _pendingWorkoutEmergencyEscalation = WorkoutEmergencyEscalation(
+          episodeId: cleanEp,
+          emergencyChatId: cleanChat.isNotEmpty ? cleanChat : null,
+          emergencyTrigger: emergencyTrigger,
+          escalatedAtUtc: _timeService.now.toUtc(),
+        );
+      }
+      currentState = AlertState.inChatWithAthena;
+    }
+
+    if (lastAthenaReply != null && lastAthenaReply.trim().isNotEmpty) {
+      _persistAthenaReplyIfNew(lastAthenaReply);
+    }
+    if (emergencyTrigger) {
+      _pendingEmergencyTrigger = true;
+    }
+    if (!_isDisposed) notifyListeners();
+  }
+
+  /// Dismisses an active `waitingUserResponse` or repeated workout confirmation prompt
+  /// if Backend marked the matching `requestId` expired or closed the underlying episode (S4-C).
+  void dismissWorkoutConfirmationIfMatches(String requestId) {
+    final cleanReq = requestId.trim();
+    if (!isAwaitingWorkoutConfirmation) return;
+    if (cleanReq.isNotEmpty &&
+        _activeWorkoutConfirmationRequestId != null &&
+        _activeWorkoutConfirmationRequestId != cleanReq) {
+      return;
+    }
+    if (cleanReq.isNotEmpty) {
+      _resolvedWorkoutConfirmationRequestIds.add(cleanReq);
+    }
+    if (_activeWorkoutConfirmationRequestId != null &&
+        _activeWorkoutConfirmationRequestId!.trim().isNotEmpty) {
+      _resolvedWorkoutConfirmationRequestIds
+          .add(_activeWorkoutConfirmationRequestId!.trim());
+    }
+    _activeWorkoutConfirmationRequestId = null;
+    if (hasPendingWorkoutReconfirmation || currentState == AlertState.workoutActive) {
+      _reconfirmationAlertContext = null;
+    } else {
+      currentState = AlertState.idle;
+      currentEvent = null;
+    }
+    if (!_isDisposed) notifyListeners();
+  }
+
+  /// Applies an authoritative Backend monitoring directive transition out of
+  /// `AlertState.workoutActive` into `recovery` or `normal` (e.g. after the 3-hour
+  /// server workout timeout or remote completion).
+  ///
+  /// Strictly does NOT emit `onWorkoutCompleted`, does NOT POST `workout-finish`,
+  /// does NOT create a new `WorkoutSession`, and preserves all collected workout data.
+  bool applyServerWorkoutAutoFinish({
+    required String targetMode,
+    String completionReason = 'timeout',
+    DateTime? completedAtUtc,
+    DateTime? directiveGeneratedAtUtc,
+    String? serverSessionId,
+    String? expectedCycleId,
+    String? expectedPatientId,
+  }) {
+    if (currentState != AlertState.workoutActive) return false;
+    if (isCurrentWorkoutSimulated) return false;
+    // Protect offline / not-yet-server-confirmed workouts from stale pre-confirmation 'normal' directives.
+    if (!_isWorkoutServerConfirmed) return false;
+    // Protect newly confirmed workouts from in-flight directives generated BEFORE confirmation.
+    if (directiveGeneratedAtUtc != null &&
+        _activityConfirmedTime != null &&
+        directiveGeneratedAtUtc.toUtc().isBefore(_activityConfirmedTime!.toUtc())) {
+      return false;
+    }
+
+    final cleanPatient = expectedPatientId?.trim();
+    if (cleanPatient != null &&
+        cleanPatient.isNotEmpty &&
+        _activePatientId != null &&
+        _activePatientId!.isNotEmpty &&
+        cleanPatient != _activePatientId) {
+      return false;
+    }
+    final cleanCycle = expectedCycleId?.trim();
+    if (cleanCycle != null &&
+        cleanCycle.isNotEmpty &&
+        _activeCycleId != null &&
+        _activeCycleId!.isNotEmpty &&
+        cleanCycle != _activeCycleId) {
+      return false;
+    }
+    final cleanServerSession = serverSessionId?.trim();
+    if (targetMode == 'recovery' &&
+        cleanServerSession != null &&
+        cleanServerSession.isNotEmpty &&
+        _currentSessionId != null &&
+        _currentSessionId!.isNotEmpty &&
+        cleanServerSession != _currentSessionId) {
+      // Do not close a newly started WorkoutSession using an older session's recovery directive.
+      return false;
+    }
+
+    final normalizedMode = targetMode.trim().toLowerCase();
+    if (normalizedMode != 'recovery' && normalizedMode != 'normal') {
+      return false;
+    }
+
+    final normalizedReason = completionReason.trim().isNotEmpty
+        ? completionReason.trim().toLowerCase()
+        : 'timeout';
+    final effectiveEnd = completedAtUtc?.toLocal() ?? _timeService.now;
+    final bool verifiedEndTime = normalizedReason == 'manual';
+
+    _workoutEndTime = effectiveEnd;
+    _lastRecordedTime = effectiveEnd;
+
+    if (_currentSessionId != null) {
+      _vaultService.completeWorkoutSession(
+        sessionId: _currentSessionId!,
+        workoutCompletedAt: effectiveEnd,
+        completionReason: normalizedReason,
+        isActivityEndTimeVerified: verifiedEndTime,
+      );
+      if (normalizedMode == 'normal') {
+        _vaultService.finishDataCollection(
+          sessionId: _currentSessionId!,
+          reason: normalizedReason,
+        );
+      }
+    }
+
+    final String logNote = normalizedReason == 'timeout'
+        ? 'Автозавершение тренировки (таймаут 3 ч)'
+        : 'Тренировка завершена ($normalizedReason)';
+    final String logPhase = normalizedMode == 'recovery'
+        ? 'recovery_0_10 (каждые 2 мин)'
+        : 'standard';
+
+    _recordLog(
+      effectiveEnd,
+      _currentPulse,
+      logPhase,
+      logNote,
+      false,
+      currentEvent?.source ?? 'watch_sensor',
+      _currentSessionId,
+    );
+
+    if (normalizedMode == 'recovery') {
+      currentState = AlertState.postWorkoutRecovery;
+    } else {
+      currentState = AlertState.idle;
+      currentEvent = null;
+      _activeWorkoutConfirmationRequestId = null;
+    }
+
+    _isCurrentWorkoutSimulated = false;
+    debugPrint(
+      "🏁 [VitalsMonitor]: Server-authoritative workout finish applied "
+      "(mode=$normalizedMode, reason=$normalizedReason, session=$_currentSessionId, no duplicate workout-finish POST).",
+    );
+    if (!_isDisposed) notifyListeners();
+    return true;
+  }
+
+  /// Applies a server-authoritative critical Mode 2 escalation received while
+  /// `AlertState.workoutActive` is active.
+  ///
+  /// Automatically finishes the active local WorkoutSession while preserving all
+  /// collected data (reason='emergency_escalation', NO duplicate workout-finish POST),
+  /// transitions to `AlertState.inChatWithAthena`, and surfaces [WorkoutEmergencyEscalation]
+  /// so UI displays EmergencyMedicalModal and opens the corresponding ATHENA emergency chat.
+  bool applyServerMode2EscalationDuringWorkout({
+    required String episodeId,
+    String? emergencyChatId,
+    bool emergencyTrigger = true,
+    DateTime? escalatedAtUtc,
+    String? expectedCycleId,
+    String? expectedPatientId,
+  }) {
+    final cleanEp = episodeId.trim();
+    if (cleanEp.isEmpty) return false;
+    if (_handledServerEscalationEpisodeIds.contains(cleanEp)) return false;
+    if (currentState != AlertState.workoutActive) return false;
+    if (isCurrentWorkoutSimulated) return false;
+
+    final cleanPatient = expectedPatientId?.trim();
+    if (cleanPatient != null &&
+        cleanPatient.isNotEmpty &&
+        _activePatientId != null &&
+        _activePatientId!.isNotEmpty &&
+        cleanPatient != _activePatientId) {
+      return false;
+    }
+    final cleanCycle = expectedCycleId?.trim();
+    if (cleanCycle != null &&
+        cleanCycle.isNotEmpty &&
+        _activeCycleId != null &&
+        _activeCycleId!.isNotEmpty &&
+        cleanCycle != _activeCycleId) {
+      return false;
+    }
+
+    _handledServerEscalationEpisodeIds.add(cleanEp);
+    final effectiveAt = (escalatedAtUtc ?? _timeService.now).toUtc();
+
+    if (_currentSessionId != null) {
+      _vaultService.completeWorkoutSession(
+        sessionId: _currentSessionId!,
+        workoutCompletedAt: effectiveAt.toLocal(),
+        completionReason: 'emergency_escalation',
+        isActivityEndTimeVerified: false,
+      );
+      _vaultService.finishDataCollection(
+        sessionId: _currentSessionId!,
+        reason: 'emergency_escalation',
+      );
+    }
+
+    _workoutEndTime = effectiveAt.toLocal();
+    _confirmedServerEpisodeId = cleanEp;
+    _activeWorkoutConfirmationRequestId = null;
+    _isCurrentWorkoutSimulated = false;
+    currentState = AlertState.inChatWithAthena;
+
+    final cleanChatId = emergencyChatId?.trim();
+    _pendingEmergencyTrigger = true;
+    _pendingWorkoutEmergencyEscalation = WorkoutEmergencyEscalation(
+      episodeId: cleanEp,
+      emergencyChatId: (cleanChatId != null && cleanChatId.isNotEmpty) ? cleanChatId : null,
+      emergencyTrigger: true,
+      escalatedAtUtc: effectiveAt,
+    );
+
+    debugPrint(
+      "🚨 [VitalsMonitor]: Server critical Mode 2 escalation during workout "
+      "(episode=$cleanEp, chat=$cleanChatId, session=$_currentSessionId).",
+    );
+    if (!_isDisposed) notifyListeners();
+    return true;
+  }
+
   /// Resets state back to standby mode from chat or anomaly screens
   void resetToIdle() {
     currentState = AlertState.idle;
     currentEvent = null;
     criticalAnomalyReason = null;
     _zeroPulseStartTime = null;
+    _activeWorkoutConfirmationRequestId = null;
     debugPrint("🔄 [VitalsMonitor]: State returned to AlertState.idle.");
     notifyListeners();
   }
@@ -1795,6 +2467,11 @@ class VitalsMonitorService extends ChangeNotifier {
     _isWorkoutServerConfirmed = false;
     _isCurrentWorkoutSimulated = false;
     _confirmedServerEpisodeId = null;
+    _activeWorkoutConfirmationRequestId = null;
+    _reconfirmationAlertContext = null;
+    _resolvedWorkoutConfirmationRequestIds.clear();
+    _handledServerEscalationEpisodeIds.clear();
+    _pendingWorkoutEmergencyEscalation = null;
     _pendingEmergencyTrigger = false;
     _lastMode2ErrorMessage = null;
     _lastMode2ErrorCode = null;

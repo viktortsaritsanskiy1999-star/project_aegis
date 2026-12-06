@@ -71,6 +71,8 @@ class WatchVitalsReadResult {
   final bool isSimulated;
   final String providerName;
   final String? message;
+  final double? samsungAverageHrBpm;
+  final String? samsungAverageSource;
 
   const WatchVitalsReadResult({
     required this.status,
@@ -80,6 +82,8 @@ class WatchVitalsReadResult {
     required this.isSimulated,
     required this.providerName,
     this.message,
+    this.samsungAverageHrBpm,
+    this.samsungAverageSource,
   });
 
   bool get isAvailable => status == WatchVitalsReadStatus.available;

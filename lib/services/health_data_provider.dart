@@ -347,6 +347,7 @@ class HealthDataProvider extends ChangeNotifier {
     String? externalEventId,
     String? phaseOverride,
     bool attachActiveWorkoutSession = true,
+    bool enqueueToSyncQueue = true,
   }) async {
     // If tagged as historical data, route directly to historical ingestion
     if (measurement.isHistorical) {
@@ -376,6 +377,7 @@ class HealthDataProvider extends ChangeNotifier {
           source: measurement.source.rawValue,
           isSimulated: measurement.isSimulated,
           spo2: measurement.spo2,
+          externalRecordId: externalEventId,
         );
       }
 
@@ -411,9 +413,9 @@ class HealthDataProvider extends ChangeNotifier {
       );
     }
 
-    // 4. Enqueue into persistent outbound sync queue if bound
+    // 4. Enqueue into persistent outbound sync queue if bound and not already uploaded natively
     bool enqueueSuccess = true;
-    if (syncQueue != null) {
+    if (enqueueToSyncQueue && syncQueue != null) {
       try {
         final bool bindActiveSession = attachActiveWorkoutSession && !isSyncBackfill;
         final currentSessionId = bindActiveSession ? _vitalsMonitorService.currentSessionId : null;
@@ -439,6 +441,121 @@ class HealthDataProvider extends ChangeNotifier {
         _lastEnqueueError = e;
         _lastEnqueueErrorAt = DateTime.now();
         debugPrint('⚠️ [HealthDataProvider]: Outbound vitals enqueue failed: $e');
+      }
+    }
+
+    if (!_isDisposed) {
+      notifyListeners();
+    }
+    return enqueueSuccess;
+  }
+
+  /// HR-02A: Batch-ingests smartwatch SDK records with ONE Vault persistence write and
+  /// (only when [enqueueToSyncQueue] is true) ONE atomic [VitalsSyncQueue.enqueueBatch] write.
+  ///
+  /// When [enqueueToSyncQueue] is `false` (records already confirmed on Backend by native
+  /// `WearBackgroundUploadWorker`), ZERO items are added to [VitalsSyncQueue] and ZERO
+  /// SharedPreferences sync rewrites occur, while preserving latest UI display, Vault samples,
+  /// and active workout/monitoring continuity.
+  Future<bool> ingestWatchBatch(
+    List<HealthMeasurement> measurements, {
+    required bool enqueueToSyncQueue,
+    required bool triggerLiveMonitoring,
+    required bool attachActiveWorkoutSession,
+    String? phaseOverride,
+  }) async {
+    if (measurements.isEmpty) return true;
+
+    final vaultSamples = <Map<String, dynamic>>[];
+    final queueEntries = <VitalsBatchEnqueueEntry>[];
+    int? latestPulse;
+    int? latestSpo2;
+
+    for (final m in measurements) {
+      final bool isSyncBackfill =
+          m.metadata['ingestion_mode']?.toString().trim() == 'sync_backfill';
+      final String? extId = m.metadata['external_record_id']?.toString().trim();
+
+      _latestMeasurement = m;
+      if (!_vitalsStreamController.isClosed) {
+        _vitalsStreamController.add(m);
+      }
+
+      if (m.pulse != null) {
+        latestPulse = m.pulse;
+        if (triggerLiveMonitoring && !isSyncBackfill) {
+          _vitalsMonitorService.onNewPulseRead(
+            m.pulse!,
+            timestamp: m.timestamp,
+            source: m.source.rawValue,
+            isSimulated: m.isSimulated,
+            spo2: m.spo2,
+            externalRecordId: extId,
+          );
+        }
+        if (!triggerLiveMonitoring ||
+            isSyncBackfill ||
+            _vitalsMonitorService.currentState == AlertState.idle ||
+            _vitalsMonitorService.currentState == AlertState.trackingInBackground) {
+          vaultSamples.add(<String, dynamic>{
+            'timestamp': m.timestamp.toIso8601String(),
+            'ingested_at': m.ingestedAt.toIso8601String(),
+            'pulse': m.pulse!,
+            'phase': phaseOverride ?? 'standby',
+            'source': m.source.rawValue,
+            'is_simulated': m.isSimulated,
+            'note': m.note,
+          });
+        }
+      }
+      if (m.spo2 != null) {
+        latestSpo2 = m.spo2;
+      }
+
+      if (enqueueToSyncQueue && syncQueue != null) {
+        final bool bindActiveSession = attachActiveWorkoutSession && !isSyncBackfill;
+        final currentSessionId = bindActiveSession ? _vitalsMonitorService.currentSessionId : null;
+        final phase = phaseOverride ??
+            (bindActiveSession
+                ? (_vitalsMonitorService.currentState == AlertState.workoutActive
+                    ? 'workout'
+                    : (_vitalsMonitorService.currentState == AlertState.postWorkoutRecovery
+                        ? 'recovery'
+                        : 'standby'))
+                : 'standby');
+        queueEntries.add(
+          VitalsBatchEnqueueEntry(
+            measurement: m,
+            sessionId: currentSessionId,
+            phase: phase,
+            externalEventId: extId,
+          ),
+        );
+      }
+    }
+
+    // ONE Vault persistence write for the entire batch
+    if (vaultSamples.isNotEmpty || latestPulse != null || latestSpo2 != null) {
+      _vaultService.addHeartRateSamplesBatch(
+        vaultSamples,
+        latestPulse: latestPulse,
+        latestSpo2: latestSpo2,
+      );
+    }
+
+    // ONE atomic VitalsSyncQueue write ONLY for records NOT already confirmed by Native worker
+    bool enqueueSuccess = true;
+    if (enqueueToSyncQueue && syncQueue != null && queueEntries.isNotEmpty) {
+      try {
+        await syncQueue!.enqueueBatch(queueEntries);
+        _lastEnqueueError = null;
+        _lastEnqueueErrorAt = null;
+        syncQueue!.scheduleFlush();
+      } catch (e) {
+        enqueueSuccess = false;
+        _lastEnqueueError = e;
+        _lastEnqueueErrorAt = DateTime.now();
+        debugPrint('⚠️ [HealthDataProvider]: Batch outbound vitals enqueue failed: $e');
       }
     }
 
@@ -497,6 +614,7 @@ class HealthDataProvider extends ChangeNotifier {
     }
     return enqueueSuccess;
   }
+
 
   /// Ingest a batch of measurements asynchronously.
   /// By default, batches are treated as historical data (asHistorical: true) so they are

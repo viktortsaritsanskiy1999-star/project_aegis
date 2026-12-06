@@ -827,6 +827,88 @@ class AegisApiClient {
     }
   }
 
+  /// HR-01: Submit raw 24-hour watch HR history or explicit manual resting pulse
+  /// so Backend computes and persists the single authoritative Clinical HR Baseline.
+  Future<ClinicalBaselineResponseDto> submitClinicalBaseline(
+    ClinicalBaselineCreateRequestDto request, {
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/vitals/clinical-baseline');
+    final payloadJson = json.encode(request.toJson());
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log(
+            'POST $uri (mode=${request.mode}, samples=${request.samples.length}, cycle=${request.cycleId})',
+          );
+          return await _client
+              .post(uri, headers: headers, body: payloadJson)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return ClinicalBaselineResponseDto.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Clinical baseline request timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// HR-01: Fetch the stored authoritative Clinical HR Baseline for a medical cycle.
+  Future<ClinicalBaselineResponseDto> getClinicalBaseline({
+    required String cycleId,
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/vitals/clinical-baseline').replace(
+      queryParameters: {'cycle_id': cycleId},
+    );
+    final requestTimeout = crudTimeout;
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client
+              .get(uri, headers: headers)
+              .timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return ClinicalBaselineResponseDto.fromJson(data);
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException(
+        'Clinical baseline fetch timed out after ${_formatTimeoutLabel(requestTimeout)}',
+      );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
   /// Ingest single measurement
   Future<HealthMeasurementResponse> postSingleMeasurement(
     HealthMeasurementCreate measurement, {
@@ -914,6 +996,51 @@ class AegisApiClient {
       throw AegisTimeoutException(
         'Mode 2 workout response timed out after ${_formatTimeoutLabel(requestTimeout)}',
       );
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      throw AegisNetworkException('Network connection failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      throw AegisNetworkException('HTTP client error: ${e.message}');
+    }
+  }
+
+  /// Queries the authoritative smartwatch monitoring directive (`GET /api/v1/vitals/monitoring/directive`)
+  /// derived strictly from existing Mode 2 episode, WorkoutSession, and Pro thresholds (S4-C).
+  Future<Map<String, dynamic>?> getWatchMonitoringDirective({
+    String? cycleId,
+    String? accessToken,
+  }) async {
+    final cleanCycle = cycleId?.trim();
+    final uri = (cleanCycle != null && cleanCycle.isNotEmpty)
+        ? Uri.parse('$baseUrl/api/v1/vitals/monitoring/directive')
+            .replace(queryParameters: {'cycle_id': cleanCycle})
+        : Uri.parse('$baseUrl/api/v1/vitals/monitoring/directive');
+
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(timeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final decoded = json.decode(response.body);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+        return null;
+      }
+      if (response.statusCode == 404) {
+        return null;
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      throw AegisTimeoutException('Watch monitoring directive timed out');
     } on SocketException catch (e) {
       _log('Socket error on $uri: $e');
       throw AegisNetworkException('Network connection failed: ${e.message}');
