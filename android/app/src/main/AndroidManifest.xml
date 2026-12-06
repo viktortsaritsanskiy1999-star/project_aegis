@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
     <!-- Health Connect read permissions (S2 Baseline Vitals + S3 Background Wellness Sync) -->
@@ -48,6 +51,16 @@
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE"/>
             </intent-filter>
+            <!-- S4-C Deep link into existing ATHENA Chat (Android notification NO & Wear RemoteActivityHelper) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="aegis"
+                    android:host="athena"
+                    android:pathPrefix="/chat"/>
+            </intent-filter>
         </activity>
         <!-- Health Connect permissions rationale alias (Android 14+) -->
         <activity-alias
@@ -65,6 +78,16 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+
+        <!-- S4-C Android interactive workout confirmation notification receiver (YES / NO) -->
+        <receiver
+            android:name=".wear.PhoneWorkoutNotificationReceiver"
+            android:exported="false" />
+
+        <!-- HR-02B Hypothesis C: Single-owner Phone-driven FLUSH_HR scheduler via Wear OS Data Layer -->
+        <receiver
+            android:name=".wear.PhoneWatchFlushAlarmReceiver"
+            android:exported="false" />
 
         <!-- S4-B Wear OS Data Layer listener (wakes natively even when screen is off / app backgrounded) -->
         <service

@@ -1,15 +1,18 @@
 package com.hai.aegis
 
 import android.content.ContentValues
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import com.hai.aegis.health.HealthConnectBridge
 import com.hai.aegis.wear.WearDataLayerBridge
+import com.hai.aegis.wear.WearRelayStorage
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -32,6 +35,52 @@ class MainActivity : FlutterFragmentActivity() {
         // and invoke configureFlutterEngine() inside super.onCreate() on Activity recreation.
         healthConnectBridge.registerActivityResultLauncher()
         super.onCreate(savedInstanceState)
+        handleIncomingDeepLinkIntent(intent, fromOnCreate = true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        WearDataLayerBridge.setForegroundResumed(true)
+    }
+
+    override fun onPause() {
+        WearDataLayerBridge.setForegroundResumed(false)
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingDeepLinkIntent(intent, fromOnCreate = false)
+    }
+
+    private fun handleIncomingDeepLinkIntent(intent: Intent?, fromOnCreate: Boolean) {
+        val data = intent?.data ?: return
+        // P1-7: Strictly validate scheme, host, AND exact path `/chat`; never trust external
+        // `emergency_trigger` query param (authentic emergency state is always derived server-side).
+        if (data.scheme != "aegis" || data.host != "athena" || data.path != "/chat") return
+        val rawChatId = data.getQueryParameter("chat_id")?.trim().orEmpty()
+        val rawEpisodeId = data.getQueryParameter("episode_id")?.trim().orEmpty()
+        val rawRequestId = data.getQueryParameter("request_id")?.trim().orEmpty()
+        val safeChatId = if (Regex("^[A-Za-z0-9_\\-]{3,128}$").matches(rawChatId)) rawChatId else ""
+        val payload = JSONObject().apply {
+            put("chat_id", safeChatId)
+            put("episode_id", rawEpisodeId.take(64))
+            put("request_id", rawRequestId.take(64))
+            put("emergency_trigger", false)
+            put("source", data.getQueryParameter("source").orEmpty().ifBlank { "deep_link" }.take(32))
+        }.toString()
+        // P1-7 / cold-start hardening: onCreate runs before Dart attaches its MethodCallHandler,
+        // so always persist pending deep link on cold start; on warm start (onNewIntent), deliver
+        // directly when Flutter bridge is attached to avoid duplicate CuratorChatScreen pushes.
+        val deliveredDirectly = if (fromOnCreate) {
+            false
+        } else {
+            WearDataLayerBridge.notifyOpenAthenaChatDeepLink(payload)
+        }
+        if (!deliveredDirectly) {
+            WearRelayStorage.savePendingAthenaDeepLink(applicationContext, payload)
+        }
     }
 
     override fun onDestroy() {

@@ -9,8 +9,10 @@ import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.OxygenSaturationRecord
+import androidx.health.connect.client.records.metadata.DataOrigin
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
+import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -462,6 +464,8 @@ class HealthConnectBridge(
                     val timeFilter = TimeRangeFilter.between(startInstant, endInstant)
 
                     val pulseSamples = mutableListOf<Map<String, Any?>>()
+                    var samsungAverageHrBpm: Double? = null
+                    var samsungAverageSource: String? = null
                     if (hasHr) {
                         var hrPageToken: String? = null
                         do {
@@ -497,6 +501,27 @@ class HealthConnectBridge(
                             }
                             hrPageToken = hrResponse.pageToken
                         } while (hrPageToken != null)
+
+                        // HR-01: Additionally query ready Samsung Health average HR via existing
+                        // Health Connect integration if available; never blocks or creates extra SDKs.
+                        try {
+                            val agg = client.aggregate(
+                                AggregateRequest(
+                                    metrics = setOf(HeartRateRecord.BPM_AVG),
+                                    timeRangeFilter = timeFilter,
+                                    dataOriginFilter = setOf(DataOrigin(SAMSUNG_HEALTH_PACKAGE)),
+                                ),
+                            )
+                            val avgBpm = agg[HeartRateRecord.BPM_AVG]
+                            if (avgBpm != null && avgBpm in 20L..300L) {
+                                samsungAverageHrBpm = avgBpm.toDouble()
+                                samsungAverageSource = "health_connect_aggregate_bpm_avg:$SAMSUNG_HEALTH_PACKAGE"
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Optional Samsung Health aggregate unavailable; non-blocking.
+                        }
                     }
 
                     val spo2Samples = mutableListOf<Map<String, Any?>>()
@@ -540,6 +565,8 @@ class HealthConnectBridge(
                         "hasSpo2Permission" to hasSpo2,
                         "pulseSamples" to pulseSamples,
                         "spo2Samples" to spo2Samples,
+                        "samsungAverageHrBpm" to samsungAverageHrBpm,
+                        "samsungAverageSource" to samsungAverageSource,
                     )
                 }
                 result.success(payload)

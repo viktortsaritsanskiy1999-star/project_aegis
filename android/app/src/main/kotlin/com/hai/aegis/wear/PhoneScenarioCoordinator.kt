@@ -1,0 +1,695 @@
+package com.hai.aegis.wear
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import com.hai.aegis.MainActivity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * S4-C Phone-side authoritative Backend directive executor & interactive workout confirmation coordinator.
+ *
+ * Works seamlessly both when Flutter AEGIS is in foreground AND when BOTH screens are off /
+ * Flutter is closed (invoked directly from [WearBackgroundUploadWorker], [AegisWearableListenerService],
+ * and [PhoneWorkoutNotificationReceiver]).
+ *
+ * NEVER creates a parallel medical state machine — executes strictly what Backend's
+ * `monitoring_directive` and existing `POST /api/v1/vitals/mode2/workout-response` return.
+ */
+object PhoneScenarioCoordinator {
+    private const val TAG = "AegisPhoneScenario"
+    private val coordinatorMutex = Mutex()
+
+    suspend fun applyBackendDirective(
+        context: Context,
+        directive: JSONObject,
+    ) = coordinatorMutex.withLock {
+        applyBackendDirectiveLocked(context.applicationContext, directive)
+    }
+
+    private suspend fun applyBackendDirectiveLocked(
+        appContext: Context,
+        directive: JSONObject,
+    ) {
+        val mode = directive.optString("mode", "normal").trim().lowercase().ifBlank { "normal" }
+        val cadenceSec = directive.optInt("hr_upload_cadence_seconds", 300).coerceIn(15, 600)
+        val hrObservationEnabled = directive.optBoolean("hr_observation_enabled", true)
+        val thresholds = directive.optJSONObject("observation_thresholds")
+        val requestSpo2 = directive.optBoolean("request_spo2", false)
+        val spo2RequestId = directive.optNonNullString("spo2_request_id").orEmpty()
+        val activeEpisodeId = directive.optNonNullString("active_episode_id").orEmpty()
+        val activeSessionId = directive.optNonNullString("active_session_id").orEmpty()
+        val activeEmergencyChatId = directive.optNonNullString("active_emergency_chat_id").orEmpty()
+        val emergencyTrigger = directive.optBoolean("emergency_trigger", false)
+        val wcObj = directive.optJSONObject("workout_confirmation")
+
+        // 1. Sync Watch monitoring mode, planned upload cadence, observation gate, active session,
+        //    and read-only authoritative Backend thresholds + reference baseline.
+        //    HR-02B Hypothesis C: declare single-owner flush scheduling (`phone_datalayer`) so Watch
+        //    cancels competing periodic alarms and keeps only a >=15m disconnect safety watchdog.
+        val flushOwner = "phone_datalayer"
+        val sig = "$mode|$cadenceSec|$hrObservationEnabled|$flushOwner|$activeSessionId|${thresholds?.toString() ?: ""}"
+        val prevSig = WearRelayStorage.getLastAppliedDirectiveSignature(appContext)
+        if (sig != prevSig) {
+            val cmdRes = if (!hrObservationEnabled) {
+                // Step 4: Stop watch HR sensor cleanly when Backend disables HR observation
+                WearDataLayerClient.sendCommand(
+                    context = appContext,
+                    commandType = "STOP_HR_MONITORING",
+                    ttlSeconds = 600,
+                )
+            } else {
+                val extra = JSONObject().apply {
+                    put("monitoring_mode", mode)
+                    put("flush_scheduler_owner", flushOwner)
+                    if (activeSessionId.isNotEmpty()) {
+                        put("active_session_id", activeSessionId)
+                    }
+                    if (thresholds != null) {
+                        put("observation_thresholds", thresholds)
+                    }
+                }
+                WearDataLayerClient.sendCommand(
+                    context = appContext,
+                    commandType = "SET_MONITORING_MODE",
+                    cadenceSeconds = cadenceSec,
+                    ttlSeconds = 600,
+                    extraPayload = extra,
+                )
+            }
+            // P1-5: Only cache applied directive signature when delivered directly to a reachable Watch!
+            if (cmdRes["sentViaMessage"] == true) {
+                WearRelayStorage.setLastAppliedDirectiveSignature(appContext, sig)
+            }
+            Log.i(TAG, "Synced Watch monitoring directive: mode=$mode cadence=${cadenceSec}s owner=$flushOwner hrObs=$hrObservationEnabled msg=${cmdRes["sentViaMessage"]} data=${cmdRes["sentViaDataClient"]}")
+        }
+
+        // HR-02B Hypothesis C: Keep single authoritative Phone-side periodic FLUSH_HR alarm synchronized
+        // with Backend directive (cancels immediately when hrObservationEnabled == false).
+        PhoneWatchFlushScheduler.syncSchedule(
+            context = appContext,
+            hrObservationEnabled = hrObservationEnabled,
+            cadenceSeconds = cadenceSec,
+            mode = mode,
+        )
+
+        // 2. Automatic SpO2 spot measurement if Backend requests it for active Mode 2 (idempotent per episode)
+        if (hrObservationEnabled &&
+            requestSpo2 &&
+            spo2RequestId.isNotEmpty() &&
+            !WearRelayStorage.isSpo2RequestDispatched(appContext, spo2RequestId)
+        ) {
+            val spo2Res = WearDataLayerClient.sendCommand(
+                context = appContext,
+                commandType = "MEASURE_SPO2",
+                ttlSeconds = 120,
+            )
+            // P1-5: Only mark SpO2 dispatched when delivered to reachable Watch node!
+            if (spo2Res["sentViaMessage"] == true) {
+                WearRelayStorage.markSpo2RequestDispatched(appContext, spo2RequestId)
+                Log.i(TAG, "Automatically dispatched MEASURE_SPO2 for $spo2RequestId (never blocks Mode 2)")
+            }
+        }
+
+        // 3. Synchronize Interactive Workout Confirmation ("Are you exercising?") across Android, Wear OS, & Flutter
+        val activeReqId = WearRelayStorage.getActiveWorkoutRequestId(appContext)
+        if (wcObj != null) {
+            val requestId = wcObj.optString("request_id", "").trim()
+            val episodeId = wcObj.optString("episode_id", "").trim()
+            val cycleId = wcObj.optString("cycle_id", "").trim()
+            val wcStatus = wcObj.optString("status", "").trim().lowercase()
+            val triggerPulse = wcObj.optInt("trigger_pulse", 0)
+            val baselinePulse = wcObj.optInt("baseline_pulse", 70)
+            val measuredAtIso = wcObj.optString("measured_at_utc", "").trim()
+            val expiresAtIso = wcObj.optString("expires_at_utc", "").trim()
+            val emergencyChatId = wcObj.optNonNullString("emergency_chat_id")
+            val expiresAtMs = parseIsoUtcMs(expiresAtIso) ?: (System.currentTimeMillis() + 600_000L)
+            val measuredAtMs = parseIsoUtcMs(measuredAtIso) ?: System.currentTimeMillis()
+
+            if (requestId.isNotEmpty() && episodeId.isNotEmpty()) {
+                val existing = WearRelayStorage.getWorkoutConfirmationRecord(appContext, requestId)
+                val existingLocalStatus = existing?.optString("local_status", "") ?: ""
+
+                when (wcStatus) {
+                    "pending" -> {
+                        // P2-1: Include "retry_pending" so WorkManager retry is never clobbered by a duplicate prompt
+                        val alreadyAnsweredLocally = existingLocalStatus in setOf(
+                            "confirmed_yes",
+                            "confirmed_no",
+                            "submitting",
+                            "retry_pending",
+                        )
+                        val alreadyShown = existingLocalStatus == "pending"
+                        if (!alreadyAnsweredLocally && System.currentTimeMillis() < expiresAtMs) {
+                            val wcSessionId = wcObj.optNonNullString("session_id")
+                            val record = JSONObject().apply {
+                                put("request_id", requestId)
+                                put("episode_id", episodeId)
+                                put("cycle_id", cycleId)
+                                put("trigger_pulse", triggerPulse)
+                                put("baseline_pulse", baselinePulse)
+                                put("measured_at_utc", measuredAtIso)
+                                put("measured_at_utc_ms", measuredAtMs)
+                                put("expires_at_utc", expiresAtIso)
+                                put("expires_at_utc_ms", expiresAtMs)
+                                if (emergencyChatId != null) put("emergency_chat_id", emergencyChatId)
+                                if (wcSessionId != null) put("session_id", wcSessionId)
+                                put("local_status", "pending")
+                            }
+                            WearRelayStorage.saveWorkoutConfirmationRecord(
+                                appContext,
+                                requestId = requestId,
+                                record = record,
+                                setActive = true,
+                            )
+                            if (!alreadyShown) {
+                                // Surface 1: Android Notification (YES / NO)
+                                PhoneNotificationManager.showWorkoutConfirmation(
+                                    context = appContext,
+                                    requestId = requestId,
+                                    episodeId = episodeId,
+                                    triggerPulse = triggerPulse,
+                                    baselinePulse = baselinePulse,
+                                    expiresAtUtcMs = expiresAtMs,
+                                    emergencyChatId = emergencyChatId,
+                                )
+                                // Surface 2: Wear OS Notification (YES / NO)
+                                val wearExtra = JSONObject().apply {
+                                    put("request_id", requestId)
+                                    put("episode_id", episodeId)
+                                    put("trigger_pulse", triggerPulse)
+                                    put("baseline_pulse", baselinePulse)
+                                    put("measured_at_utc_ms", measuredAtMs)
+                                    put("expires_at_utc_ms", expiresAtMs)
+                                    if (emergencyChatId != null) put("emergency_chat_id", emergencyChatId)
+                                }
+                                WearDataLayerClient.sendCommand(
+                                    context = appContext,
+                                    commandType = "SHOW_WORKOUT_CONFIRMATION",
+                                    ttlSeconds = ((expiresAtMs - System.currentTimeMillis()) / 1000L).toInt().coerceIn(30, 600),
+                                    extraPayload = wearExtra,
+                                )
+                            }
+                            // Surface 3: Flutter app (if mounted)
+                            WearDataLayerBridge.notifyWorkoutConfirmationDirective(record.toString())
+                        }
+                    }
+                    "answered", "expired" -> {
+                        val resolution = if (wcStatus == "expired") {
+                            "expired"
+                        } else if (wcObj.optBoolean("answered_is_workout", false)) {
+                            "answered_yes"
+                        } else {
+                            "answered_no"
+                        }
+                        dismissWorkoutConfirmationAcrossSurfacesLocked(
+                            context = appContext,
+                            requestId = requestId,
+                            resolution = resolution,
+                        )
+                    }
+                }
+            }
+        } else if (!activeReqId.isNullOrBlank()) {
+            // Active Mode 2 episode closed on Backend -> dismiss any lingering confirmation prompt
+            dismissWorkoutConfirmationAcrossSurfacesLocked(
+                context = appContext,
+                requestId = activeReqId,
+                resolution = "episode_closed",
+            )
+        }
+
+        // 4. Critical server Mode 2 escalation (e.g. during active workout with screen off / app in background):
+        //    post BAL-exempt Open ATHENA Chat notification once per episode_id when Flutter is not foreground.
+        val wcStatusNormalized = wcObj?.optString("status", "")?.trim()?.lowercase().orEmpty()
+        if (mode == "mode2" &&
+            activeEpisodeId.isNotEmpty() &&
+            activeEmergencyChatId.isNotEmpty() &&
+            wcStatusNormalized != "pending" &&
+            !WearRelayStorage.isEmergencyEpisodeNotified(appContext, activeEpisodeId)
+        ) {
+            WearRelayStorage.markEmergencyEpisodeNotified(appContext, activeEpisodeId)
+            val flutterVisible = PhoneNotificationManager.isDeviceUnlockedAndInteractive(appContext) &&
+                WearDataLayerBridge.isForegroundActive()
+            if (!flutterVisible) {
+                val deepLinkPayload = JSONObject().apply {
+                    put("chat_id", activeEmergencyChatId)
+                    put("episode_id", activeEpisodeId)
+                    put("request_id", "emg_$activeEpisodeId")
+                    put("emergency_trigger", emergencyTrigger)
+                    put("source", "mode2_server_escalation")
+                }.toString()
+                WearRelayStorage.savePendingAthenaDeepLink(appContext, deepLinkPayload)
+                PhoneNotificationManager.showOpenAthenaChatNotification(
+                    context = appContext,
+                    emergencyChatId = activeEmergencyChatId,
+                    episodeId = activeEpisodeId,
+                    requestId = "emg_$activeEpisodeId",
+                    emergencyTrigger = emergencyTrigger,
+                    replyPreview = "Critical heart rate change detected. Tap to open ATHENA emergency chat.",
+                )
+            }
+        }
+    }
+
+    /**
+     * Handles YES / NO responses originating from Android notification OR Wear OS notification.
+     * Submits directly to existing `POST /api/v1/vitals/mode2/workout-response` with canonical
+     * `Idempotency-Key = requestId`, dismisses all surfaces, updates Watch cadence, and triggers
+     * ATHENA chat navigation / deep link on NO.
+     */
+    suspend fun handleWorkoutConfirmationReply(
+        context: Context,
+        requestId: String,
+        episodeId: String,
+        isWorkout: Boolean,
+        surface: String,
+        sourceNodeId: String? = null,
+        explicitExpiresAtMs: Long = 0L,
+        explicitEmergencyChatId: String? = null,
+    ): Boolean = coordinatorMutex.withLock {
+        val appContext = context.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val stored = WearRelayStorage.getWorkoutConfirmationRecord(appContext, requestId)
+        val expiresAtMs = stored?.optLong("expires_at_utc_ms", 0L)?.takeIf { it > 0L } ?: explicitExpiresAtMs
+        val existingStatus = stored?.optString("local_status", "") ?: ""
+
+        // 1. Stale / expired guard
+        if (expiresAtMs > 0L && nowMs > expiresAtMs && existingStatus !in setOf("confirmed_yes", "confirmed_no")) {
+            Log.w(TAG, "Rejecting expired workout confirmation reply ($requestId, surface=$surface)")
+            dismissWorkoutConfirmationAcrossSurfacesLocked(appContext, requestId, "expired")
+            if (surface == "wear_notification") {
+                WearDataLayerClient.sendWorkoutReplyAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    requestId = requestId,
+                    status = "expired",
+                    detail = "Request expired before answer was received.",
+                )
+            }
+            return@withLock true
+        }
+
+        // 2. Single-decision idempotency guard (never double-submit or flip YES <-> NO!)
+        if (existingStatus == "confirmed_yes" || existingStatus == "confirmed_no") {
+            val prevIsWorkout = existingStatus == "confirmed_yes"
+            val isConflict = prevIsWorkout != isWorkout
+            val storedEp = stored?.optString("episode_id", "")?.ifBlank { episodeId } ?: episodeId
+            val storedChat = stored?.optString("emergency_chat_id", "")?.ifBlank { null }
+            Log.i(TAG, "Idempotent duplicate workout reply for $requestId (prev=$prevIsWorkout, incoming=$isWorkout, conflict=$isConflict, surface=$surface)")
+            PhoneNotificationManager.dismissWorkoutConfirmation(appContext, onlyIfRequestId = requestId)
+            if (isConflict) {
+                WearDataLayerClient.sendCommand(
+                    context = appContext,
+                    commandType = "DISMISS_WORKOUT_CONFIRMATION",
+                    ttlSeconds = 120,
+                    extraPayload = JSONObject().apply {
+                        put("request_id", requestId)
+                        put("resolution", "conflict_dismissed")
+                    },
+                )
+                WearDataLayerBridge.notifyWorkoutConfirmationDismissed(requestId, "conflict_dismissed")
+            }
+            if (surface == "wear_notification") {
+                WearDataLayerClient.sendWorkoutReplyAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    requestId = requestId,
+                    status = if (isConflict) "conflict_dismissed" else existingStatus,
+                    detail = if (isConflict) {
+                        "Already answered on another device."
+                    } else if (prevIsWorkout) {
+                        "Workout already confirmed."
+                    } else {
+                        "Already handed over to ATHENA chat."
+                    },
+                    episodeId = if (isConflict) null else storedEp,
+                    emergencyChatId = if (isConflict) null else storedChat,
+                )
+            }
+            return@withLock true
+        }
+
+        val session = WearRelayStorage.readSessionBinding(appContext)
+        if (session == null || session.apiBaseUrl.isBlank() || session.accessToken.isBlank() || session.cycleId.isBlank()) {
+            Log.w(TAG, "Relay session incomplete during workout reply $requestId; scheduling retry worker")
+            PhoneWorkoutReplyWorker.enqueue(
+                context = appContext,
+                requestId = requestId,
+                episodeId = episodeId,
+                isWorkout = isWorkout,
+                surface = surface,
+                expiresAtUtcMs = expiresAtMs,
+            )
+            return@withLock false
+        }
+
+        val cycleId = stored?.optString("cycle_id", "")?.takeIf { it.isNotBlank() } ?: session.cycleId
+        val triggerPulse = stored?.optInt("trigger_pulse", 0)?.takeIf { it > 0 }
+        val baselinePulse = stored?.optInt("baseline_pulse", 0)?.takeIf { it > 0 }
+        val measuredAtIso = stored?.optString("measured_at_utc", "")?.takeIf { it.isNotBlank() }
+        val storedEmergencyChatId = stored?.optString("emergency_chat_id", "")?.takeIf { it.isNotBlank() }
+            ?: explicitEmergencyChatId
+
+        // Mark submitting before HTTP POST
+        val submittingRecord = (stored ?: JSONObject().apply {
+            put("request_id", requestId)
+            put("episode_id", episodeId)
+            put("cycle_id", cycleId)
+        }).apply {
+            put("local_status", "submitting")
+            put("pending_is_workout", isWorkout)
+            put("reply_surface", surface)
+        }
+        WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+
+        val body = JSONObject().apply {
+            put("cycle_id", cycleId)
+            put("is_workout", isWorkout)
+            put("user_message", if (isWorkout) "Да, тренируюсь" else "Нет, не тренируюсь")
+            put("idempotency_key", requestId)
+            if (isWorkout) {
+                val preservedSessionId = stored?.optString("session_id", "")?.takeIf { it.isNotBlank() }
+                put("session_id", preservedSessionId ?: "ws_${episodeId.takeLast(12)}")
+            }
+            if (triggerPulse != null) put("trigger_pulse", triggerPulse)
+            if (baselinePulse != null) put("baseline_pulse", baselinePulse)
+            if (measuredAtIso != null) put("measured_at", measuredAtIso)
+            put("source", "watch_sensor")
+            put("is_simulated", false)
+        }
+
+        val httpRes = postJson(
+            endpoint = "${session.apiBaseUrl}/api/v1/vitals/mode2/workout-response",
+            accessToken = session.accessToken,
+            idempotencyKey = requestId,
+            bodyJson = body.toString(),
+        )
+
+        if (httpRes.code in 200..299) {
+            val respJson = try {
+                JSONObject(httpRes.body.orEmpty())
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+            val resolvedChatId = respJson.optNonNullString("emergency_chat_id") ?: storedEmergencyChatId
+            val resolvedEpisodeId = respJson.optNonNullString("episode_id") ?: episodeId
+            val resolvedSessionId = respJson.optNonNullString("session_id")
+            val emergencyTrigger = respJson.optBoolean("emergency_trigger", false)
+            val athenaReply = respJson.optNonNullString("last_athena_reply")
+
+            val finalStatus = if (isWorkout) "confirmed_yes" else "confirmed_no"
+            submittingRecord.apply {
+                put("local_status", finalStatus)
+                put("answered_is_workout", isWorkout)
+                if (resolvedChatId != null) put("emergency_chat_id", resolvedChatId)
+                if (resolvedSessionId != null) put("session_id", resolvedSessionId)
+                put("emergency_trigger", emergencyTrigger)
+                if (athenaReply != null) put("last_athena_reply", athenaReply)
+            }
+            WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = false)
+
+            // Synchronize dismissal across Android + Watch + Flutter (scoped to matching requestId)
+            PhoneNotificationManager.dismissWorkoutConfirmation(appContext, onlyIfRequestId = requestId)
+            WearDataLayerClient.sendCommand(
+                context = appContext,
+                commandType = "DISMISS_WORKOUT_CONFIRMATION",
+                ttlSeconds = 120,
+                extraPayload = JSONObject().apply {
+                    put("request_id", requestId)
+                    put("resolution", if (isWorkout) "answered_yes" else "answered_no")
+                },
+            )
+
+            // P1-4: Never locally invent Watch monitoring cadence; apply Backend's authoritative
+            // `monitoring_directive` returned directly by `POST /api/v1/vitals/mode2/workout-response`!
+            val serverDirective = respJson.optJSONObject("monitoring_directive")
+            if (serverDirective != null) {
+                applyBackendDirectiveLocked(appContext, serverDirective)
+            }
+
+            // Send honest delivery confirmation back to Watch if reply originated from Wear OS
+            if (surface == "wear_notification") {
+                WearDataLayerClient.sendWorkoutReplyAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    requestId = requestId,
+                    status = finalStatus,
+                    detail = if (isWorkout) {
+                        "Workout confirmed with AEGIS."
+                    } else {
+                        "Delivered. Open ATHENA chat on your phone."
+                    },
+                    episodeId = resolvedEpisodeId,
+                    emergencyChatId = resolvedChatId,
+                )
+            }
+
+            // Notify Flutter bridge if Flutter is alive
+            val resolvedEvent = JSONObject().apply {
+                put("request_id", requestId)
+                put("episode_id", resolvedEpisodeId)
+                put("is_workout", isWorkout)
+                put("surface", surface)
+                if (resolvedChatId != null) put("emergency_chat_id", resolvedChatId)
+                if (resolvedSessionId != null) put("session_id", resolvedSessionId)
+                put("emergency_trigger", emergencyTrigger)
+                if (athenaReply != null) put("last_athena_reply", athenaReply)
+            }
+            WearDataLayerBridge.notifyWorkoutConfirmationResolved(resolvedEvent.toString())
+
+            // P1-6 & P1-7: On NO, NEVER rely on background BroadcastReceiver startActivity()
+            // (silently blocked by Android 14-16 BAL!). Always post the BAL-exempt
+            // PendingIntent.getActivity notification when not already delivered in-foreground,
+            // strictly respecting Android lockscreen.
+            if (!isWorkout) {
+                if (resolvedEpisodeId.isNotBlank()) {
+                    WearRelayStorage.markEmergencyEpisodeNotified(appContext, resolvedEpisodeId)
+                }
+                val deepLinkPayload = JSONObject().apply {
+                    put("chat_id", resolvedChatId ?: "")
+                    put("episode_id", resolvedEpisodeId)
+                    put("request_id", requestId)
+                    put("emergency_trigger", emergencyTrigger)
+                    put("source", surface)
+                }.toString()
+                val deliveredLiveToForeground =
+                    PhoneNotificationManager.isDeviceUnlockedAndInteractive(appContext) &&
+                        WearDataLayerBridge.isForegroundActive() &&
+                        WearDataLayerBridge.notifyOpenAthenaChatDeepLink(deepLinkPayload)
+                if (!deliveredLiveToForeground) {
+                    WearRelayStorage.savePendingAthenaDeepLink(appContext, deepLinkPayload)
+                    PhoneNotificationManager.showOpenAthenaChatNotification(
+                        context = appContext,
+                        emergencyChatId = resolvedChatId,
+                        episodeId = resolvedEpisodeId,
+                        requestId = requestId,
+                        emergencyTrigger = emergencyTrigger,
+                        replyPreview = athenaReply,
+                    )
+                }
+            }
+            Log.i(TAG, "Workout confirmation reply delivered to Backend ($requestId, isWorkout=$isWorkout, surface=$surface, chat=$resolvedChatId)")
+            return@withLock true
+        }
+
+        // Non-retryable 4xx (e.g. 404/409/422): dismiss ONLY matching stale requestId across
+        // all 3 surfaces and immediately reconcile against Backend's authoritative directive
+        // so a newer active confirmation request is NEVER mistakenly dismissed.
+        if (httpRes.code in 400..499 && httpRes.code != 408 && httpRes.code != 429) {
+            Log.w(TAG, "Backend rejected workout reply $requestId with HTTP ${httpRes.code}: ${httpRes.body}")
+            submittingRecord.put("local_status", "rejected_${httpRes.code}")
+            WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = false)
+            PhoneNotificationManager.dismissWorkoutConfirmation(appContext, onlyIfRequestId = requestId)
+            WearDataLayerClient.sendCommand(
+                context = appContext,
+                commandType = "DISMISS_WORKOUT_CONFIRMATION",
+                ttlSeconds = 120,
+                extraPayload = JSONObject().apply {
+                    put("request_id", requestId)
+                    put("resolution", "rejected_${httpRes.code}")
+                },
+            )
+            WearDataLayerBridge.notifyWorkoutConfirmationDismissed(requestId, "rejected_${httpRes.code}")
+            if (surface == "wear_notification") {
+                WearDataLayerClient.sendWorkoutReplyAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    requestId = requestId,
+                    status = "rejected",
+                    detail = "Server status ${httpRes.code}; synced with AEGIS.",
+                )
+            }
+            val dirUrl = "${session.apiBaseUrl}/api/v1/vitals/monitoring/directive?cycle_id=${URLEncoder.encode(cycleId, "UTF-8")}"
+            val dirRes = getJson(endpoint = dirUrl, accessToken = session.accessToken)
+            if (dirRes.code in 200..299 && !dirRes.body.isNullOrBlank()) {
+                try {
+                    val authoritativeDirective = JSONObject(dirRes.body)
+                    applyBackendDirectiveLocked(appContext, authoritativeDirective)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to parse reconciled directive after HTTP ${httpRes.code}: ${t.message}")
+                }
+            }
+            return@withLock true
+        }
+
+        // Retryable network/5xx error -> schedule WorkManager retry with exact same canonical Idempotency-Key
+        Log.w(TAG, "Transient failure delivering workout reply $requestId (HTTP ${httpRes.code}); enqueueing retry")
+        submittingRecord.put("local_status", "retry_pending")
+        WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+        PhoneWorkoutReplyWorker.enqueue(
+            context = appContext,
+            requestId = requestId,
+            episodeId = episodeId,
+            isWorkout = isWorkout,
+            surface = surface,
+            expiresAtUtcMs = expiresAtMs,
+        )
+        false
+    }
+
+    /**
+     * Called when Flutter's [VitalsActivityCheckModal] already submitted YES / NO to Backend
+     * so Android & Wear OS notifications are immediately synchronized and dismissed.
+     */
+    suspend fun notifyResolvedFromFlutter(
+        context: Context,
+        requestId: String,
+        isWorkout: Boolean,
+    ) = coordinatorMutex.withLock {
+        val appContext = context.applicationContext
+        val resolution = if (isWorkout) "answered_yes" else "answered_no"
+        val existing = WearRelayStorage.getWorkoutConfirmationRecord(appContext, requestId) ?: JSONObject().apply {
+            put("request_id", requestId)
+        }
+        existing.put("local_status", if (isWorkout) "confirmed_yes" else "confirmed_no")
+        existing.put("answered_is_workout", isWorkout)
+        WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, existing, setActive = false)
+        dismissWorkoutConfirmationAcrossSurfacesLocked(appContext, requestId, resolution)
+    }
+
+    private suspend fun dismissWorkoutConfirmationAcrossSurfacesLocked(
+        context: Context,
+        requestId: String,
+        resolution: String,
+    ) {
+        val existing = WearRelayStorage.getWorkoutConfirmationRecord(context, requestId)
+        if (existing != null && existing.optString("local_status") == "pending") {
+            existing.put("local_status", resolution)
+            WearRelayStorage.saveWorkoutConfirmationRecord(context, requestId, existing, setActive = false)
+        } else if (WearRelayStorage.getActiveWorkoutRequestId(context) == requestId) {
+            WearRelayStorage.clearActiveWorkoutRequestId(context)
+        }
+        PhoneNotificationManager.dismissWorkoutConfirmation(context, onlyIfRequestId = requestId)
+        WearDataLayerClient.sendCommand(
+            context = context,
+            commandType = "DISMISS_WORKOUT_CONFIRMATION",
+            ttlSeconds = 120,
+            extraPayload = JSONObject().apply {
+                put("request_id", requestId)
+                put("resolution", resolution)
+            },
+        )
+        WearDataLayerBridge.notifyWorkoutConfirmationDismissed(requestId, resolution)
+    }
+
+    private data class HttpResponse(val code: Int, val body: String?)
+
+    private fun getJson(
+        endpoint: String,
+        accessToken: String,
+    ): HttpResponse {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.let { s ->
+                BufferedReader(InputStreamReader(s, StandardCharsets.UTF_8)).use { it.readText() }
+            }
+            HttpResponse(code, text)
+        } catch (t: Throwable) {
+            Log.w(TAG, "HTTP GET failed for $endpoint: ${t.message}")
+            HttpResponse(-1, t.message)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun postJson(
+        endpoint: String,
+        accessToken: String,
+        idempotencyKey: String,
+        bodyJson: String,
+    ): HttpResponse {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 20_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Idempotency-Key", idempotencyKey)
+            }
+            OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { writer ->
+                writer.write(bodyJson)
+                writer.flush()
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.let { s ->
+                BufferedReader(InputStreamReader(s, StandardCharsets.UTF_8)).use { it.readText() }
+            }
+            HttpResponse(code, text)
+        } catch (t: Throwable) {
+            Log.w(TAG, "HTTP POST failed for $endpoint: ${t.message}")
+            HttpResponse(-1, t.message)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseIsoUtcMs(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val normalized = raw.trim()
+            .replace("Z", "+00:00")
+            .replace(Regex("\\.(\\d{3})\\d+"), ".$1")
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd'T'HH:mm:ss",
+        )
+        for (p in patterns) {
+            try {
+                val fmt = SimpleDateFormat(p, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                val dt = fmt.parse(normalized)
+                if (dt != null) return dt.time
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+}

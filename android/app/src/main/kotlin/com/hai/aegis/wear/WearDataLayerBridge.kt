@@ -71,7 +71,7 @@ class WearDataLayerBridge(context: Context) {
                         )
                     }
                     // If encrypted background records were already waiting before cycle/token became ready, upload now
-                    if (WearRelayStorage.getPendingBackgroundUploadRecords(appContext).isNotEmpty()) {
+                    if (WearRelayStorage.getPendingBackgroundUploadCount(appContext) > 0) {
                         WearBackgroundUploadWorker.enqueue(appContext)
                     }
                     mainHandler.post {
@@ -88,6 +88,8 @@ class WearDataLayerBridge(context: Context) {
             "clearPatientRelay" -> {
                 scope.launch {
                     val prevHash = WearRelayStorage.getBoundPatientHash(appContext)
+                    PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                    PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
                     WearRelayStorage.clearPatientRelay(appContext)
                     if (!prevHash.isNullOrBlank()) {
                         WearDataLayerClient.sendCommand(
@@ -108,6 +110,19 @@ class WearDataLayerBridge(context: Context) {
                     return
                 }
                 scope.launch {
+                    when (commandType) {
+                        "STOP_HR_MONITORING", "RESET_PATIENT_BINDING" -> {
+                            PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                        }
+                        "START_HR_MONITORING" -> {
+                            PhoneWatchFlushScheduler.syncSchedule(
+                                context = appContext,
+                                hrObservationEnabled = true,
+                                cadenceSeconds = cadenceSeconds,
+                                mode = "normal",
+                            )
+                        }
+                    }
                     val resp = WearDataLayerClient.sendCommand(
                         context = appContext,
                         commandType = commandType,
@@ -130,6 +145,7 @@ class WearDataLayerBridge(context: Context) {
                         result.success(
                             mapOf(
                                 "snapshotSeq" to snap.snapshotSeq,
+                                "rowIds" to snap.rowIds,
                                 "records" to mapped,
                             )
                         )
@@ -139,10 +155,59 @@ class WearDataLayerBridge(context: Context) {
             "acknowledgeReceivedBuffer" -> {
                 val patientId = call.argument<String>("patientId")?.trim().orEmpty()
                 val snapshotSeq = call.argument<Int>("snapshotSeq") ?: 0
+                val rawRowIds = call.argument<List<*>>("rowIds")
+                val rowIds = rawRowIds?.mapNotNull { (it as? Number)?.toLong() }
                 scope.launch {
-                    val ok = WearRelayStorage.acknowledgeRecordsForPatient(appContext, patientId, snapshotSeq)
+                    val ok = WearRelayStorage.acknowledgeRecordsForPatient(
+                        context = appContext,
+                        patientId = patientId,
+                        snapshotSeq = snapshotSeq,
+                        explicitRowIds = rowIds,
+                    )
                     mainHandler.post { result.success(ok) }
                 }
+            }
+            "applyBackendDirective" -> {
+                val rawDirectiveJson = call.argument<String>("directiveJson")?.trim().orEmpty()
+                if (rawDirectiveJson.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                scope.launch {
+                    val ok = runCatching {
+                        PhoneScenarioCoordinator.applyBackendDirective(
+                            context = appContext,
+                            directive = JSONObject(rawDirectiveJson),
+                        )
+                        true
+                    }.getOrDefault(false)
+                    mainHandler.post { result.success(ok) }
+                }
+            }
+            "notifyWorkoutConfirmationResolved" -> {
+                val requestId = call.argument<String>("requestId")?.trim().orEmpty()
+                val isWorkout = call.argument<Boolean>("isWorkout") ?: false
+                if (requestId.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                scope.launch {
+                    PhoneScenarioCoordinator.notifyResolvedFromFlutter(
+                        context = appContext,
+                        requestId = requestId,
+                        isWorkout = isWorkout,
+                    )
+                    mainHandler.post { result.success(true) }
+                }
+            }
+            "consumePendingAthenaDeepLink" -> {
+                scope.launch {
+                    val payload = WearRelayStorage.consumePendingAthenaDeepLink(appContext)
+                    mainHandler.post { result.success(payload) }
+                }
+            }
+            "hasNotificationPermission" -> {
+                result.success(PhoneNotificationManager.hasNotificationPermission(appContext))
             }
             else -> result.notImplemented()
         }
@@ -182,8 +247,25 @@ class WearDataLayerBridge(context: Context) {
         @Volatile
         private var activeBridge: WearDataLayerBridge? = null
 
+        @Volatile
+        private var foregroundResumed: Boolean = false
+
+        fun setForegroundResumed(resumed: Boolean) {
+            foregroundResumed = resumed
+        }
+
+        fun isForegroundActive(): Boolean = activeBridge != null && foregroundResumed
+
         fun notifyTelemetryAvailable(addedCount: Int) {
             activeBridge?.pushToFlutter("onWatchTelemetryAvailable", mapOf("addedCount" to addedCount))
+        }
+
+        fun notifyMonitoringDirective(directiveJson: String) {
+            activeBridge?.pushToFlutter("onBackendMonitoringDirective", mapOf("directiveJson" to directiveJson))
+        }
+
+        fun notifyRelayAuthRefreshNeeded() {
+            activeBridge?.pushToFlutter("onRelayAuthRefreshNeeded", emptyMap<String, Any?>())
         }
 
         fun notifyCommandAck(rawAckJson: String) {
@@ -192,6 +274,27 @@ class WearDataLayerBridge(context: Context) {
 
         fun notifyWatchConnectionChanged(connected: Boolean) {
             activeBridge?.pushToFlutter("onWatchConnectionChanged", mapOf("connected" to connected))
+        }
+
+        fun notifyWorkoutConfirmationDirective(directiveJson: String) {
+            activeBridge?.pushToFlutter("onWorkoutConfirmationDirective", mapOf("directiveJson" to directiveJson))
+        }
+
+        fun notifyWorkoutConfirmationResolved(resolvedJson: String) {
+            activeBridge?.pushToFlutter("onWorkoutConfirmationResolved", mapOf("resolvedJson" to resolvedJson))
+        }
+
+        fun notifyWorkoutConfirmationDismissed(requestId: String, resolution: String) {
+            activeBridge?.pushToFlutter(
+                "onWorkoutConfirmationDismissed",
+                mapOf("requestId" to requestId, "resolution" to resolution),
+            )
+        }
+
+        fun notifyOpenAthenaChatDeepLink(deepLinkJson: String): Boolean {
+            val bridge = activeBridge ?: return false
+            bridge.pushToFlutter("onOpenAthenaChatDeepLink", mapOf("deepLinkJson" to deepLinkJson))
+            return true
         }
     }
 }

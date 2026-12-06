@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+    <!-- Debug-only cleartext HTTP permission for local Wi-Fi LAN test harness (NEVER included in release APKs) -->
+    <application android:usesCleartextTraffic="true">
         <!-- Debug-only S4-B physical test command trigger (NEVER included in release APKs) -->
         <receiver
             android:name=".wear.WearDebugCommandReceiver"

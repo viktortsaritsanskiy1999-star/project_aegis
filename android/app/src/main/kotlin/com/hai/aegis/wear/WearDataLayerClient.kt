@@ -25,10 +25,13 @@ object WearDataLayerClient {
     const val PATH_COMMAND_MESSAGE = "/aegis/s4b/command"
     const val PATH_COMMAND_STATE = "/aegis/s4b/command_state"
     const val PATH_TELEMETRY_ACK = "/aegis/s4b/telemetry_ack"
+    const val PATH_WORKOUT_REPLY_ACK = "/aegis/s4b/workout_reply_ack"
     const val PATH_ACK_MESSAGE = "/aegis/s4b/ack"
     const val PATH_ACK_DATA_PREFIX = "/aegis/s4b/ack_state/"
     const val PATH_TELEMETRY_BATCH = "/aegis/s4b/telemetry_batch"
     const val PATH_TELEMETRY_PENDING_PREFIX = "/aegis/s4b/telemetry_pending/"
+    const val PATH_WORKOUT_REPLY_MESSAGE = "/aegis/s4b/workout_reply"
+    const val PATH_WORKOUT_REPLY_DATA = "/aegis/s4b/workout_reply_state/latest"
     const val DATA_KEY_PAYLOAD_JSON = "payload_json"
     const val DATA_KEY_UPDATED_AT_MS = "updated_at_ms"
 
@@ -69,6 +72,8 @@ object WearDataLayerClient {
 
         val recentAcks = WearRelayStorage.getRecentAcks(appContext).map { it.toString() }
         val lastTelemetryMs = WearRelayStorage.getLastTelemetryReceivedMs(appContext)
+        val diagJson = WearRelayStorage.getPipelineDiagnosticsJson(appContext)
+        val degJson = WearRelayStorage.getDegradationStateJson(appContext)
 
         return mapOf(
             "available" to gmsAvailable,
@@ -79,6 +84,12 @@ object WearDataLayerClient {
             "watchLiveConnected" to capableNodes.isNotEmpty(),
             "boundPatientHash" to WearRelayStorage.getBoundPatientHash(appContext),
             "bufferedRecordCount" to WearRelayStorage.getBufferedRecordCount(appContext),
+            "pendingBackgroundUploadCount" to WearRelayStorage.getPendingBackgroundUploadCount(appContext),
+            "monitoringDegraded" to (degJson.optBoolean("monitoring_degraded", false) || diagJson.optBoolean("scheduler_degraded", false)),
+            "schedulerDegraded" to diagJson.optBoolean("scheduler_degraded", false),
+            "schedulerDegradationReason" to diagJson.optNonNullString("scheduler_degradation_reason"),
+            "queueDegradationJson" to if (degJson.length() > 0) degJson.toString() else null,
+            "pipelineDiagnosticsJson" to if (diagJson.length() > 0) diagJson.toString() else null,
             "lastTelemetryReceivedUtcMs" to if (lastTelemetryMs > 0L) lastTelemetryMs else null,
             "lastWatchModel" to WearRelayStorage.getLastWatchModel(appContext),
             "recentAcksJson" to recentAcks,
@@ -92,6 +103,7 @@ object WearDataLayerClient {
         cadenceSeconds: Int = 60,
         ttlSeconds: Int = 300,
         explicitPatientHash: String? = null,
+        extraPayload: JSONObject? = null,
     ): Map<String, Any?> {
         val appContext = context.applicationContext
         val nowMs = System.currentTimeMillis()
@@ -107,6 +119,9 @@ object WearDataLayerClient {
             put("issued_at_utc_ms", nowMs)
             put("expires_at_utc_ms", nowMs + (ttlSeconds.coerceIn(30, 3600) * 1000L))
             put("cadence_seconds", cadenceSeconds.coerceIn(15, 600))
+            if (extraPayload != null) {
+                put("extra_payload", extraPayload)
+            }
         }.toString()
         val bytes = payload.toByteArray(StandardCharsets.UTF_8)
 
@@ -136,15 +151,28 @@ object WearDataLayerClient {
             Log.w(TAG, "MessageClient sendCommand($commandType) failed: $errorMsg")
         }
 
-        // Persist stateful commands via DataClient so Watch recovers after Bluetooth disconnect.
+        // P1-5 / HR-02B: Persist stateful commands under distinct per-category DataClient URIs so
+        // workout confirmation / SpO2 / monitoring mode commands NEVER overwrite each other offline.
+        // Ephemeral commands (`FLUSH_HR`, `PING_STATUS`) MUST NOT fall back to DataClient so an
+        // offline FLUSH_HR tick can never clobber a pending SET_MONITORING_MODE / STOP_HR_MONITORING.
         val isStateful = commandType in setOf(
             "START_HR_MONITORING",
             "STOP_HR_MONITORING",
             "RESET_PATIENT_BINDING",
+            "SET_MONITORING_MODE",
         )
-        if (isStateful || !sentViaMessage) {
+        val isEphemeral = commandType in setOf(
+            "FLUSH_HR",
+            "PING_STATUS",
+        )
+        val dataStatePath = when (commandType) {
+            "SHOW_WORKOUT_CONFIRMATION", "DISMISS_WORKOUT_CONFIRMATION" -> "$PATH_COMMAND_STATE/workout_confirm"
+            "MEASURE_SPO2", "CANCEL_SPO2" -> "$PATH_COMMAND_STATE/spo2"
+            else -> "$PATH_COMMAND_STATE/mode"
+        }
+        if (isStateful || (!sentViaMessage && !isEphemeral)) {
             try {
-                val req = PutDataMapRequest.create(PATH_COMMAND_STATE).apply {
+                val req = PutDataMapRequest.create(dataStatePath).apply {
                     dataMap.putString(DATA_KEY_PAYLOAD_JSON, payload)
                     dataMap.putLong(DATA_KEY_UPDATED_AT_MS, nowMs)
                 }.asPutDataRequest().setUrgent()
@@ -152,7 +180,7 @@ object WearDataLayerClient {
                 sentViaDataClient = true
             } catch (t: Throwable) {
                 if (errorMsg == null) errorMsg = t.message ?: t.javaClass.simpleName
-                Log.w(TAG, "DataClient mirror for $commandType failed: ${t.message}")
+                Log.w(TAG, "DataClient mirror for $commandType ($dataStatePath) failed: ${t.message}")
             }
         }
 
@@ -190,6 +218,43 @@ object WearDataLayerClient {
                 .await()
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to send telemetry ACK for batch $batchId: ${t.message}")
+        }
+    }
+
+    suspend fun sendWorkoutReplyAck(
+        context: Context,
+        targetNodeId: String?,
+        requestId: String,
+        status: String,
+        detail: String,
+        episodeId: String? = null,
+        emergencyChatId: String? = null,
+    ) {
+        val appContext = context.applicationContext
+        val payload = JSONObject().apply {
+            put("request_id", requestId)
+            put("status", status)
+            put("detail", detail)
+            if (!episodeId.isNullOrBlank()) put("episode_id", episodeId)
+            if (!emergencyChatId.isNullOrBlank()) put("emergency_chat_id", emergencyChatId)
+            put("acked_at_utc_ms", System.currentTimeMillis())
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        try {
+            val resolvedNodeId = targetNodeId
+                ?: Wearable.getCapabilityClient(appContext)
+                    .getCapability(CAPABILITY_WATCH_SENSOR_NODE, CapabilityClient.FILTER_REACHABLE)
+                    .await()
+                    .nodes
+                    .firstOrNull()?.id
+                ?: Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
+                ?: return
+            Wearable.getMessageClient(appContext)
+                .sendMessage(resolvedNodeId, PATH_WORKOUT_REPLY_ACK, payload)
+                .await()
+            Log.i(TAG, "Sent workout reply ACK ($requestId, status=$status) to watch node $resolvedNodeId")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to send workout reply ACK for $requestId: ${t.message}")
         }
     }
 

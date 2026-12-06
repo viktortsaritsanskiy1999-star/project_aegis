@@ -34,6 +34,9 @@ class AegisWearableListenerService : WearableListenerService() {
             WearDataLayerClient.PATH_ACK_MESSAGE -> {
                 handleCommandAckPayload(raw)
             }
+            WearDataLayerClient.PATH_WORKOUT_REPLY_MESSAGE -> {
+                handleWorkoutReplyPayload(raw, sourceNodeId = messageEvent.sourceNodeId)
+            }
             else -> super.onMessageReceived(messageEvent)
         }
     }
@@ -51,6 +54,9 @@ class AegisWearableListenerService : WearableListenerService() {
                 }
                 path.startsWith(WearDataLayerClient.PATH_ACK_DATA_PREFIX) -> {
                     handleCommandAckPayload(payload)
+                }
+                path == WearDataLayerClient.PATH_WORKOUT_REPLY_DATA -> {
+                    handleWorkoutReplyPayload(payload, sourceNodeId = null)
                 }
             }
         }
@@ -77,11 +83,53 @@ class AegisWearableListenerService : WearableListenerService() {
             Log.w(TAG, "Ignoring malformed watch telemetry batch: ${t.message}")
             return
         }
-        val batchId = obj.optString("batch_id", "").trim()
-        val patientHash = obj.optString("patient_hash", "").trim()
-        val watchModel = obj.optString("watch_model", "").trim()
-        val sdkVersion = obj.optString("sdk_version", "1.4.01.00").trim()
+        val batchId = obj.optNonNullString("batch_id").orEmpty()
+        val patientHash = obj.optNonNullString("patient_hash").orEmpty()
+        val watchModel = obj.optNonNullString("watch_model").orEmpty()
+        val sdkVersion = obj.optNonNullString("sdk_version") ?: "1.4.01.00"
         val sentAtMs = obj.optLong("sent_at_utc_ms", receivedAtMs)
+        val batchDeliveryMode = obj.optNonNullString("delivery_mode")
+        val monitoringMode = obj.optNonNullString("monitoring_mode")
+        val plannedCadenceSec = if (obj.has("planned_cadence_seconds") && !obj.isNull("planned_cadence_seconds")) {
+            obj.optInt("planned_cadence_seconds")
+        } else {
+            null
+        }
+        val activeSessionId = obj.optNonNullString("active_session_id")
+        val scheduledFlushAtMs = if (obj.has("scheduled_flush_at_utc_ms") && !obj.isNull("scheduled_flush_at_utc_ms")) {
+            obj.optLong("scheduled_flush_at_utc_ms")
+        } else {
+            null
+        }
+        val actualFlushAtMs = if (obj.has("actual_flush_at_utc_ms") && !obj.isNull("actual_flush_at_utc_ms")) {
+            obj.optLong("actual_flush_at_utc_ms")
+        } else {
+            null
+        }
+        val schedulerDelayMs = if (obj.has("scheduler_delay_ms") && !obj.isNull("scheduler_delay_ms")) {
+            obj.optLong("scheduler_delay_ms")
+        } else {
+            null
+        }
+        val sdkCallbackDelayMs = if (obj.has("sdk_callback_delay_ms") && !obj.isNull("sdk_callback_delay_ms")) {
+            obj.optLong("sdk_callback_delay_ms")
+        } else {
+            null
+        }
+        val sdkFlushCompletedDelayMs = if (obj.has("sdk_flush_completed_delay_ms") && !obj.isNull("sdk_flush_completed_delay_ms")) {
+            obj.optLong("sdk_flush_completed_delay_ms")
+        } else {
+            null
+        }
+        val flushCycleId = obj.optNonNullString("flush_cycle_id")
+        val sdkCallbackCount = if (obj.has("sdk_callback_count") && !obj.isNull("sdk_callback_count")) {
+            obj.optInt("sdk_callback_count")
+        } else {
+            null
+        }
+        val watchDegradation = obj.optJSONObject("queue_degradation")
+        val watchCounters = obj.optJSONObject("pipeline_counters")
+        val watchSchedulerDiagnostics = obj.optJSONObject("scheduler_diagnostics")
         val recArr = obj.optJSONArray("records") ?: return
         val records = mutableListOf<JSONObject>()
         for (i in 0 until recArr.length()) {
@@ -91,12 +139,27 @@ class AegisWearableListenerService : WearableListenerService() {
 
         val addedCount = WearRelayStorage.appendIncomingBatch(
             context = applicationContext,
+            batchId = batchId,
             batchPatientHash = patientHash,
             watchModel = watchModel,
             sdkVersion = sdkVersion,
             sentAtUtcMs = sentAtMs,
             receivedAtUtcMs = receivedAtMs,
             records = records,
+            batchDeliveryMode = batchDeliveryMode,
+            monitoringMode = monitoringMode,
+            plannedCadenceSeconds = plannedCadenceSec,
+            activeSessionId = activeSessionId,
+            scheduledFlushAtUtcMs = scheduledFlushAtMs,
+            actualFlushAtUtcMs = actualFlushAtMs,
+            schedulerDelayMs = schedulerDelayMs,
+            sdkCallbackDelayMs = sdkCallbackDelayMs,
+            sdkFlushCompletedDelayMs = sdkFlushCompletedDelayMs,
+            flushCycleId = flushCycleId,
+            sdkCallbackCount = sdkCallbackCount,
+            watchQueueDegradation = watchDegradation,
+            watchPipelineCounters = watchCounters,
+            watchSchedulerDiagnostics = watchSchedulerDiagnostics,
         )
 
         val ackStatus = if (addedCount < 0) "rejected_patient_mismatch" else "received"
@@ -112,11 +175,14 @@ class AegisWearableListenerService : WearableListenerService() {
         }
 
         if (addedCount > 0) {
-            Log.i(TAG, "Stored $addedCount watch telemetry records from batch $batchId (watch=$watchModel)")
-            // Schedule background upload to Backend (works even when screen is off & Flutter closed!)
+            Log.i(
+                TAG,
+                "Stored $addedCount watch telemetry records from batch $batchId (cycle=$flushCycleId watch=$watchModel)",
+            )
+            // HR-02A Single Owner: Native WearBackgroundUploadWorker is the sole HTTP uploader for
+            // Wear telemetry. Flutter is notified ONLY after Backend confirms persistence (HTTP 2xx),
+            // completely eliminating Native/Flutter upload races and SharedPreferences rewrite storms.
             WearBackgroundUploadWorker.enqueue(applicationContext)
-            // Also notify attached Flutter bridge immediately if app is alive
-            WearDataLayerBridge.notifyTelemetryAvailable(addedCount)
         } else if (addedCount < 0) {
             Log.w(TAG, "Rejected watch batch $batchId due to patient binding mismatch or unbound relay")
         }
@@ -136,6 +202,50 @@ class AegisWearableListenerService : WearableListenerService() {
                 "screen=${obj.optBoolean("screen_interactive")} detail=${obj.optString("detail")}"
         )
         WearDataLayerBridge.notifyCommandAck(rawJson)
+    }
+
+    private fun handleWorkoutReplyPayload(rawJson: String, sourceNodeId: String?) {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ignoring malformed watch workout reply: ${t.message}")
+            return
+        }
+        val requestId = obj.optString("request_id", "").trim()
+        val episodeId = obj.optString("episode_id", "").trim()
+        val isWorkout = obj.optBoolean("is_workout", false)
+        val replyHash = obj.optString("patient_hash", "").trim()
+        val expiresAtMs = obj.optLong("expires_at_utc_ms", 0L)
+        if (requestId.isEmpty() || episodeId.isEmpty()) return
+
+        // P0-3: Fail-closed patient isolation — reject blank OR mismatched patient_hash!
+        val boundHash = WearRelayStorage.getBoundPatientHash(applicationContext)
+        if (boundHash.isNullOrBlank() || replyHash.isBlank() || replyHash != boundHash) {
+            Log.w(TAG, "Rejecting unbound/cross-patient watch workout reply $requestId")
+            serviceScope.launch {
+                WearDataLayerClient.sendWorkoutReplyAck(
+                    context = applicationContext,
+                    targetNodeId = sourceNodeId,
+                    requestId = requestId,
+                    status = "error",
+                    detail = "Patient session mismatch on phone.",
+                )
+            }
+            return
+        }
+
+        Log.i(TAG, "Received Wear OS workout reply ($requestId, isWorkout=$isWorkout)")
+        serviceScope.launch {
+            PhoneScenarioCoordinator.handleWorkoutConfirmationReply(
+                context = applicationContext,
+                requestId = requestId,
+                episodeId = episodeId,
+                isWorkout = isWorkout,
+                surface = "wear_notification",
+                sourceNodeId = sourceNodeId,
+                explicitExpiresAtMs = expiresAtMs,
+            )
+        }
     }
 
     companion object {

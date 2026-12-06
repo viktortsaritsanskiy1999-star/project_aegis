@@ -1,22 +1,48 @@
 package com.hai.aegis.wear
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteFullException
+import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed Android Keystore AES-256-GCM cipher dedicated to S4-B Wear OS
+ * Safely reads an optional string from Android `org.json.JSONObject`, treating both
+ * `JSONObject.NULL` and literal `"null"` / blank strings as `null`.
+ */
+fun JSONObject.optNonNullString(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    val raw = optString(key, "").trim()
+    if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return null
+    return raw
+}
+
+fun sanitizeRelayNullableString(raw: String?): String? {
+    val clean = raw?.trim() ?: return null
+    if (clean.isEmpty() || clean.equals("null", ignoreCase = true)) return null
+    return clean
+}
+
+/**
+ * Hardware-backed Android Keystore AES-256-GCM cipher dedicated to S4-B/HR-02A Wear OS
  * phone-side relay buffer & session credentials (`aegis_wear_relay_v1`).
  */
 internal object WearRelayKeystoreCipher {
@@ -26,6 +52,7 @@ internal object WearRelayKeystoreCipher {
     private const val GCM_TAG_BITS = 128
     private const val IV_LENGTH_BYTES = 12
     private const val ENVELOPE_PREFIX = "v1:"
+    private const val GZIP_ENVELOPE_PREFIX = "v2gz:"
     private val keyLock = Any()
 
     fun sha256Hex16(value: String): String {
@@ -70,10 +97,35 @@ internal object WearRelayKeystoreCipher {
         return ENVELOPE_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
+    fun encryptCompressed(plaintext: String, aad: String): String {
+        val bos = ByteArrayOutputStream()
+        GZIPOutputStream(bos).use { gz ->
+            gz.write(plaintext.toByteArray(StandardCharsets.UTF_8))
+        }
+        val compressed = bos.toByteArray()
+        val key = getOrCreateSecretKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
+        val iv = cipher.iv
+        require(iv != null && iv.size == IV_LENGTH_BYTES) { "Invalid GCM IV length" }
+        val ct = cipher.doFinal(compressed)
+        val combined = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ct, 0, combined, iv.size, ct.size)
+        return GZIP_ENVELOPE_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
     fun decrypt(encoded: String?, aad: String): String? {
-        if (encoded.isNullOrBlank() || !encoded.startsWith(ENVELOPE_PREFIX)) return null
+        if (encoded.isNullOrBlank()) return null
+        val isGzip = encoded.startsWith(GZIP_ENVELOPE_PREFIX)
+        val prefix = when {
+            isGzip -> GZIP_ENVELOPE_PREFIX
+            encoded.startsWith(ENVELOPE_PREFIX) -> ENVELOPE_PREFIX
+            else -> return null
+        }
         return try {
-            val combined = Base64.decode(encoded.substring(ENVELOPE_PREFIX.length), Base64.NO_WRAP)
+            val combined = Base64.decode(encoded.substring(prefix.length), Base64.NO_WRAP)
             if (combined.size <= IV_LENGTH_BYTES + 16) return null
             val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
             val ct = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
@@ -81,7 +133,14 @@ internal object WearRelayKeystoreCipher {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
-            String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+            val plainBytes = cipher.doFinal(ct)
+            if (isGzip) {
+                GZIPInputStream(ByteArrayInputStream(plainBytes)).use { gz ->
+                    String(gz.readBytes(), StandardCharsets.UTF_8)
+                }
+            } else {
+                String(plainBytes, StandardCharsets.UTF_8)
+            }
         } catch (_: Exception) {
             null
         }
@@ -99,33 +158,144 @@ data class WearRelaySessionBinding(
 data class WearRelayBufferSnapshot(
     val snapshotSeq: Int,
     val records: List<JSONObject>,
+    val rowIds: List<Long> = emptyList(),
 )
 
+data class RelayPendingBatch(
+    val rowId: Long,
+    val batchId: String,
+    val records: List<JSONObject>,
+)
+
+private class WearRelayDbHelper(context: Context) :
+    SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.enableWriteAheadLogging() }
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS wear_relay_batches (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                patient_hash TEXT NOT NULL,
+                min_measured_at_utc_ms INTEGER NOT NULL,
+                max_measured_at_utc_ms INTEGER NOT NULL,
+                record_count INTEGER NOT NULL,
+                payload_enc TEXT NOT NULL,
+                upload_state TEXT NOT NULL,
+                flutter_consumed INTEGER NOT NULL DEFAULT 0,
+                created_at_utc_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_relay_upload_state ON wear_relay_batches(patient_hash, upload_state, min_measured_at_utc_ms, row_id)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_relay_flutter ON wear_relay_batches(patient_hash, upload_state, flutter_consumed, row_id)"
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS wear_relay_seen_ids (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL UNIQUE,
+                patient_hash TEXT NOT NULL,
+                seen_at_utc_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreate(db)
+    }
+
+    companion object {
+        const val DB_NAME = "aegis_wear_relay_v2.db"
+        const val DB_VERSION = 1
+    }
+}
+
 /**
- * Encrypted, patient-isolated phone-side storage for incoming Wear OS sensor telemetry,
- * command ACKs, monotonic command sequence, and background upload relay session.
+ * Compact, encrypted, patient-isolated SQLite + Keystore phone-side storage (HR-02A) for:
+ * - Incoming Wear OS sensor telemetry batches (GZIP + AndroidKeyStore AES-256-GCM per batch row)
+ * - Atomic Native (`WearBackgroundUploadWorker`) vs Flutter (`WearSensorSyncService`) coordination
+ *   eliminating double upload and SharedPreferences rewrites
+ * - Explicit non-silent overflow gap tracking (capacity: 172,800 unacknowledged records = 48h @ 1 Hz)
+ * - Aggregated pipeline counters (`sdk_raw`, `sdk_invalid`, `sdk_valid`, `queued`, `sent`,
+ *   `acknowledged`, `persisted`, `overflow`)
  */
 object WearRelayStorage {
+    private const val TAG = "AegisWearRelayStore"
     private const val PREFS_NAME = "aegis_wear_relay_s4b_v1"
     private const val KEY_PATIENT_HASH = "bound_patient_hash"
     private const val KEY_SESSION_ENC = "session_binding_enc"
-    private const val KEY_RECORDS_ENC = "pending_records_enc"
-    private const val KEY_BG_UPLOADED_IDS = "bg_uploaded_record_ids"
-    private const val KEY_SEEN_RECORD_IDS = "seen_record_ids"
+    private const val KEY_RECORDS_ENC = "pending_records_enc" // legacy migration only
+    private const val KEY_BG_UPLOADED_IDS = "bg_uploaded_record_ids" // legacy migration only
+    private const val KEY_SEEN_RECORD_IDS = "seen_record_ids" // legacy migration only
     private const val KEY_ACKS_ENC = "recent_acks_enc"
     private const val KEY_CMD_SEQ = "next_command_seq"
     private const val KEY_SNAPSHOT_SEQ = "snapshot_seq"
     private const val KEY_LAST_TELEMETRY_MS = "last_telemetry_received_ms"
     private const val KEY_LAST_WATCH_MODEL = "last_watch_model"
+    private const val KEY_LAST_DIRECTIVE_SIG = "s4c_last_directive_sig"
+    private const val KEY_DISPATCHED_SPO2_IDS = "s4c_dispatched_spo2_ids"
+    private const val KEY_NOTIFIED_EMERGENCY_EP_IDS = "s4c_notified_emergency_ep_ids"
+    private const val KEY_WORKOUT_CONFIRM_MAP_ENC = "s4c_workout_confirm_map_enc"
+    private const val KEY_ACTIVE_WORKOUT_REQ_ID = "s4c_active_workout_req_id"
+    private const val KEY_PENDING_ATHENA_DEEPLINK = "s4c_pending_athena_deeplink"
+    private const val KEY_DEGRADATION_JSON = "hr02a_relay_degradation_json"
+    private const val KEY_DIAGNOSTICS_JSON = "hr02a_relay_diagnostics_json"
 
-    private const val MAX_BUFFERED_RECORDS = 1000
-    private const val MAX_SEEN_RECORD_IDS = 2000
+    private const val STATE_PENDING_UPLOAD = "pending_upload"
+    private const val STATE_UPLOADED = "uploaded"
+    private const val STATE_FAILED_PERMANENT = "failed_permanent"
+
+    /**
+     * Compact encrypted SQLite capacity for UNACKNOWLEDGED (`pending_upload`) records on Phone:
+     * 172,800 records = 48 full hours of continuous 1-Hz HR (~9-10 MB GZIP+AES-GCM in SQLite).
+     * Never silently evicts unacknowledged records under normal operation.
+     */
+    const val MAX_PENDING_UPLOAD_RECORDS = 172_800
+    private const val MIN_FREE_DISK_BYTES = 64L * 1024L * 1024L
+
+    /**
+     * Bounded UI display catch-up cache for ALREADY-PERSISTED (`uploaded`) records when Flutter is closed.
+     * Pruning already-confirmed Backend rows NEVER loses medical data and NEVER affects `pending_upload`.
+     */
+    private const val MAX_UI_CATCHUP_UPLOADED_RECORDS = 3_000
+    private const val MAX_SEEN_RECORD_IDS = 120_000
     private const val MAX_ACKS = 20
 
     private val lock = Any()
+    private var nextPeekTokenSeq: Int = 0
+    private val peekedRowIdsByToken = LinkedHashMap<Int, List<Long>>()
+    @Volatile
+    private var dbHelper: WearRelayDbHelper? = null
+    private var legacyMigrated = false
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun writableDbLocked(context: Context): SQLiteDatabase {
+        val helper = dbHelper ?: WearRelayDbHelper(context.applicationContext).also { dbHelper = it }
+        val db = helper.writableDatabase
+        if (!legacyMigrated) {
+            legacyMigrated = true
+            migrateLegacyPrefsRecordsLocked(context.applicationContext, db)
+        }
+        return db
+    }
+
+    private fun readableDbLocked(context: Context): SQLiteDatabase {
+        if (!legacyMigrated) return writableDbLocked(context)
+        val helper = dbHelper ?: WearRelayDbHelper(context.applicationContext).also { dbHelper = it }
+        return helper.readableDatabase
+    }
 
     fun getBoundPatientHash(context: Context): String? = synchronized(lock) {
         prefs(context).getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
@@ -149,7 +319,7 @@ object WearRelayStorage {
         val prevHash = p.getString(KEY_PATIENT_HASH, null)?.trim()
         val patientChanged = prevHash != null && prevHash != newHash
         if (patientChanged) {
-            clearAllLocked(p)
+            clearAllLocked(context, p)
         }
         val sessionJson = JSONObject().apply {
             put("patient_id", cleanPatient)
@@ -188,11 +358,23 @@ object WearRelayStorage {
     }
 
     fun clearPatientRelay(context: Context) = synchronized(lock) {
-        clearAllLocked(prefs(context))
+        clearAllLocked(context, prefs(context))
     }
 
-    private fun clearAllLocked(p: SharedPreferences) {
+    private fun clearAllLocked(context: Context, p: SharedPreferences) {
+        peekedRowIdsByToken.clear()
         p.edit().clear().apply()
+        runCatching {
+            val db = writableDbLocked(context)
+            db.beginTransaction()
+            try {
+                db.delete("wear_relay_batches", null, null)
+                db.delete("wear_relay_seen_ids", null, null)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
     }
 
     fun nextCommandSeq(context: Context): Long = synchronized(lock) {
@@ -203,7 +385,8 @@ object WearRelayStorage {
     }
 
     /**
-     * Appends deduplicated telemetry records from a verified Watch batch.
+     * Appends deduplicated telemetry records from a verified Watch batch into the compact
+     * encrypted SQLite store as `pending_upload`.
      * Returns the count of newly accepted records (or -1 if patient hash mismatched).
      */
     fun appendIncomingBatch(
@@ -214,28 +397,83 @@ object WearRelayStorage {
         sentAtUtcMs: Long,
         receivedAtUtcMs: Long,
         records: List<JSONObject>,
+        batchId: String = "",
+        batchDeliveryMode: String? = null,
+        monitoringMode: String? = null,
+        plannedCadenceSeconds: Int? = null,
+        activeSessionId: String? = null,
+        scheduledFlushAtUtcMs: Long? = null,
+        actualFlushAtUtcMs: Long? = null,
+        schedulerDelayMs: Long? = null,
+        sdkCallbackDelayMs: Long? = null,
+        sdkFlushCompletedDelayMs: Long? = null,
+        flushCycleId: String? = null,
+        sdkCallbackCount: Int? = null,
+        watchQueueDegradation: JSONObject? = null,
+        watchPipelineCounters: JSONObject? = null,
+        watchSchedulerDiagnostics: JSONObject? = null,
     ): Int = synchronized(lock) {
         val p = prefs(context)
-        val boundHash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
-        if (boundHash == null) {
-            // Fail closed: never accept watch telemetry when no authenticated patient is bound.
-            return -1
-        }
+        val boundHash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return -1
         if (batchPatientHash.isBlank() || batchPatientHash != boundHash) {
-            // Fail closed: once bound to a patient, reject blank or mismatched patient_hash.
             return -1
         }
 
-        val seenIds = loadStringListLocked(p, KEY_SEEN_RECORD_IDS)
-        val existing = loadRecordsLocked(p, boundHash)
-        var added = 0
+        val db = writableDbLocked(context)
+        val watchToPhoneDelayMs = (receivedAtUtcMs - sentAtUtcMs).coerceAtLeast(0L)
+        val cleanActiveSession = sanitizeRelayNullableString(activeSessionId)
+        val cleanFlushCycleId = sanitizeRelayNullableString(flushCycleId)
+        val accepted = mutableListOf<JSONObject>()
 
         for (rec in records) {
-            val recId = rec.optString("record_id", "").trim()
-            if (recId.isEmpty() || recId in seenIds) continue
+            val recId = rec.optNonNullString("record_id") ?: continue
+            if (isRecordSeenLocked(db, boundHash, recId)) continue
+            val recActiveSession = rec.optNonNullString("active_session_id") ?: cleanActiveSession
+            val recFlushCycleId = rec.optNonNullString("flush_cycle_id") ?: cleanFlushCycleId
             val enriched = JSONObject(rec.toString()).apply {
+                remove("active_session_id")
+                if (recActiveSession != null) put("active_session_id", recActiveSession)
+                if (recFlushCycleId != null) put("flush_cycle_id", recFlushCycleId)
+                if (batchId.isNotBlank() && optNonNullString("batch_id") == null) put("batch_id", batchId)
+                sanitizeRelayNullableString(batchDeliveryMode)?.let { put("batch_delivery_mode", it) }
+                sanitizeRelayNullableString(monitoringMode)?.let {
+                    if (optNonNullString("monitoring_mode") == null) put("monitoring_mode", it)
+                }
+                if (plannedCadenceSeconds != null && !has("planned_cadence_seconds")) {
+                    put("planned_cadence_seconds", plannedCadenceSeconds)
+                }
+                if (scheduledFlushAtUtcMs != null) put("scheduled_flush_at_utc_ms", scheduledFlushAtUtcMs)
+                if (actualFlushAtUtcMs != null) put("actual_flush_at_utc_ms", actualFlushAtUtcMs)
+                if (schedulerDelayMs != null) put("scheduler_delay_ms", schedulerDelayMs)
+                if (sdkCallbackDelayMs != null) put("sdk_callback_delay_ms", sdkCallbackDelayMs)
+                if (sdkFlushCompletedDelayMs != null) put("sdk_flush_completed_delay_ms", sdkFlushCompletedDelayMs)
+                if (sdkCallbackCount != null && sdkCallbackCount > 0) put("sdk_callback_count", sdkCallbackCount)
+                if (watchSchedulerDiagnostics != null) {
+                    watchSchedulerDiagnostics.optNonNullString("trigger_source")?.let {
+                        put("scheduler_trigger_source", it)
+                    }
+                    if (watchSchedulerDiagnostics.has("screen_interactive_at_trigger") &&
+                        !watchSchedulerDiagnostics.isNull("screen_interactive_at_trigger")
+                    ) {
+                        put(
+                            "screen_interactive_at_flush_trigger",
+                            watchSchedulerDiagnostics.optBoolean("screen_interactive_at_trigger"),
+                        )
+                    }
+                    if (watchSchedulerDiagnostics.has("watch_battery_pct") &&
+                        !watchSchedulerDiagnostics.isNull("watch_battery_pct")
+                    ) {
+                        put("watch_battery_pct", watchSchedulerDiagnostics.optInt("watch_battery_pct"))
+                    }
+                    if (watchSchedulerDiagnostics.has("last_wakelock_held_ms") &&
+                        !watchSchedulerDiagnostics.isNull("last_wakelock_held_ms")
+                    ) {
+                        put("flush_wakelock_held_ms", watchSchedulerDiagnostics.optLong("last_wakelock_held_ms"))
+                    }
+                }
                 put("received_at_utc_ms", receivedAtUtcMs)
                 put("sent_at_utc_ms", sentAtUtcMs)
+                put("watch_to_phone_delay_ms", watchToPhoneDelayMs)
                 put("watch_model", watchModel.ifBlank { optString("watch_model", "") })
                 put("sdk_version", sdkVersion)
                 val measMs = optLong("measured_at_utc_ms", 0L)
@@ -244,104 +482,409 @@ object WearRelayStorage {
                 }
                 put("uploaded_in_bg", false)
             }
-            existing.add(enriched)
-            seenIds.add(recId)
-            added++
+            accepted.add(enriched)
         }
 
-        if (added > 0) {
-            while (existing.size > MAX_BUFFERED_RECORDS) {
-                val hrIdx = existing.indexOfFirst { it.optString("metric_type") == "heart_rate" }
-                if (hrIdx >= 0) existing.removeAt(hrIdx) else existing.removeAt(0)
-            }
-            while (seenIds.size > MAX_SEEN_RECORD_IDS) {
-                seenIds.removeAt(0)
-            }
-            val nextSeq = p.getInt(KEY_SNAPSHOT_SEQ, 0) + 1
-            saveRecordsLocked(p, boundHash, existing)
-            p.edit()
-                .putString(KEY_SEEN_RECORD_IDS, JSONArray(seenIds).toString())
-                .putInt(KEY_SNAPSHOT_SEQ, nextSeq)
-                .putLong(KEY_LAST_TELEMETRY_MS, receivedAtUtcMs)
-                .putString(KEY_LAST_WATCH_MODEL, watchModel)
-                .apply()
+        // Always merge Watch-reported degradation & counters even if batch was deduplicated
+        if (watchQueueDegradation != null) {
+            mergeIncomingDegradationLocked(p, watchQueueDegradation)
         }
-        added
+        if (watchPipelineCounters != null) {
+            mergeWatchPipelineCountersLocked(p, watchPipelineCounters)
+        }
+        if (watchSchedulerDiagnostics != null) {
+            updatePhoneDiagnosticsLocked(p) { diag ->
+                diag.put("scheduler_diagnostics", watchSchedulerDiagnostics)
+                diag.put("scheduler_degraded", watchSchedulerDiagnostics.optBoolean("scheduler_degraded", false))
+                watchSchedulerDiagnostics.optNonNullString("scheduler_degradation_reason")?.let {
+                    diag.put("scheduler_degradation_reason", it)
+                } ?: diag.remove("scheduler_degradation_reason")
+            }
+        }
+
+        if (accepted.isEmpty()) {
+            return 0
+        }
+
+        val minTs = accepted.minOf { it.optLong("measured_at_utc_ms", receivedAtUtcMs) }
+        val maxTs = accepted.maxOf { it.optLong("measured_at_utc_ms", receivedAtUtcMs) }
+        val effectiveBatchId = batchId.ifBlank { "relay_${receivedAtUtcMs}_${accepted.size}" }
+        val arr = JSONArray()
+        accepted.forEach { arr.put(it) }
+        val payloadEnc = WearRelayKeystoreCipher.encryptCompressed(
+            plaintext = arr.toString(),
+            aad = "batch:$boundHash:$effectiveBatchId",
+        )
+
+        var committedEviction: PhoneEvictionSummary? = null
+        try {
+            val usableBytes = runCatching { context.applicationContext.filesDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+            val lowDisk = usableBytes < MIN_FREE_DISK_BYTES
+
+            db.beginTransaction()
+            try {
+                val pendingBeforeInsert = getPendingUploadCountLocked(db, boundHash)
+                val batchCv = ContentValues().apply {
+                    put("batch_id", effectiveBatchId)
+                    put("patient_hash", boundHash)
+                    put("min_measured_at_utc_ms", minTs)
+                    put("max_measured_at_utc_ms", maxTs)
+                    put("record_count", accepted.size)
+                    put("payload_enc", payloadEnc)
+                    put("upload_state", STATE_PENDING_UPLOAD)
+                    put("flutter_consumed", 0)
+                    put("created_at_utc_ms", receivedAtUtcMs)
+                }
+                db.insertOrThrow("wear_relay_batches", null, batchCv)
+
+                for (rec in accepted) {
+                    val recId = rec.optString("record_id")
+                    val seenCv = ContentValues().apply {
+                        put("record_id", recId)
+                        put("patient_hash", boundHash)
+                        put("seen_at_utc_ms", receivedAtUtcMs)
+                    }
+                    db.insertWithOnConflict("wear_relay_seen_ids", null, seenCv, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+
+                val effectiveCap = if (lowDisk) {
+                    minOf(MAX_PENDING_UPLOAD_RECORDS, pendingBeforeInsert)
+                } else {
+                    MAX_PENDING_UPLOAD_RECORDS
+                }
+                val capReason = if (lowDisk) "phone_low_disk_space" else "phone_queue_capacity_exhausted"
+                committedEviction = enforcePhoneCapacityInTxLocked(
+                    db = db,
+                    patientHash = boundHash,
+                    maxCap = effectiveCap,
+                    reason = capReason,
+                )
+                pruneSeenIdsLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (full: SQLiteFullException) {
+            // Transaction rolled back cleanly -> zero double-loss; explicitly record incoming loss.
+            committedEviction = null
+            Log.e(TAG, "Phone SQLite storage full while persisting ${accepted.size} records", full)
+            recordExplicitPhoneOverflowLocked(
+                p = p,
+                lostCount = accepted.size.toLong(),
+                gapFromUtcMs = minTs,
+                gapToUtcMs = maxTs,
+                reason = "phone_disk_full",
+                source = "phone_relay_queue",
+            )
+            return 0
+        }
+
+        // Persist SharedPreferences degradation & counters strictly AFTER SQLite commit!
+        committedEviction?.let { ev ->
+            recordExplicitPhoneOverflowLocked(
+                p = p,
+                lostCount = ev.lostCount,
+                gapFromUtcMs = ev.gapFromUtcMs,
+                gapToUtcMs = ev.gapToUtcMs,
+                reason = ev.reason,
+                source = "phone_relay_queue",
+            )
+            Log.w(
+                TAG,
+                "EXPLICIT PHONE RELAY OVERFLOW (${ev.reason}): evicted=${ev.lostCount} gap=[${ev.gapFromUtcMs}..${ev.gapToUtcMs}]",
+            )
+        }
+
+        updatePhoneDiagnosticsLocked(p) { diag ->
+            diag.put("phone_queued", diag.optLong("phone_queued", 0L) + accepted.size)
+        }
+        p.edit()
+            .putLong(KEY_LAST_TELEMETRY_MS, receivedAtUtcMs)
+            .putString(KEY_LAST_WATCH_MODEL, watchModel)
+            .apply()
+        accepted.size
     }
 
     /**
-     * Returns records that have NOT yet been uploaded to Backend by `WearBackgroundUploadWorker`.
+     * Returns ordered batches waiting to be uploaded to Backend by `WearBackgroundUploadWorker`.
+     * Any permanently undecryptable/corrupted row is quarantined out of `pending_upload` with
+     * explicit degradation gap metadata so it never leaks capacity indefinitely.
      */
-    fun getPendingBackgroundUploadRecords(context: Context): List<JSONObject> = synchronized(lock) {
+    fun getPendingBackgroundUploadBatches(context: Context): List<RelayPendingBatch> = synchronized(lock) {
         val p = prefs(context)
         val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-        val uploaded = loadStringListLocked(p, KEY_BG_UPLOADED_IDS).toSet()
-        loadRecordsLocked(p, hash).filter { rec ->
-            val id = rec.optString("record_id", "")
-            id.isNotEmpty() && id !in uploaded && !rec.optBoolean("uploaded_in_bg", false)
-        }
-    }
-
-    fun markRecordsUploadedInBackground(context: Context, recordIds: Collection<String>) = synchronized(lock) {
-        if (recordIds.isEmpty()) return
-        val p = prefs(context)
-        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return
-        val idSet = recordIds.toSet()
-        val uploaded = loadStringListLocked(p, KEY_BG_UPLOADED_IDS)
-        for (id in idSet) {
-            if (id !in uploaded) uploaded.add(id)
-        }
-        while (uploaded.size > MAX_SEEN_RECORD_IDS) {
-            uploaded.removeAt(0)
-        }
-        val records = loadRecordsLocked(p, hash)
-        var modified = false
-        for (rec in records) {
-            if (rec.optString("record_id") in idSet) {
-                rec.put("uploaded_in_bg", true)
-                modified = true
+        val db = writableDbLocked(context)
+        val out = mutableListOf<RelayPendingBatch>()
+        val corruptRows = mutableListOf<Triple<Long, Int, Pair<Long, Long>>>()
+        db.rawQuery(
+            """
+            SELECT row_id, batch_id, payload_enc, record_count, min_measured_at_utc_ms, max_measured_at_utc_ms
+            FROM wear_relay_batches
+            WHERE patient_hash = ? AND upload_state = ?
+            ORDER BY min_measured_at_utc_ms ASC, row_id ASC
+            """.trimIndent(),
+            arrayOf(hash, STATE_PENDING_UPLOAD),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rowId = c.getLong(0)
+                val batchId = c.getString(1)
+                val enc = c.getString(2)
+                val recCount = c.getInt(3)
+                val minMs = c.getLong(4)
+                val maxMs = c.getLong(5)
+                val recs = decryptBatchRecords(enc, hash, batchId)
+                if (recs.isNotEmpty()) {
+                    out.add(RelayPendingBatch(rowId = rowId, batchId = batchId, records = recs))
+                } else {
+                    corruptRows.add(Triple(rowId, recCount.coerceAtLeast(1), minMs to maxMs))
+                }
             }
         }
-        if (modified) {
-            saveRecordsLocked(p, hash, records)
+        if (corruptRows.isNotEmpty()) {
+            var lostCount = 0L
+            var gapFrom: Long? = null
+            var gapTo: Long? = null
+            db.beginTransaction()
+            try {
+                for ((rowId, cnt, span) in corruptRows) {
+                    db.delete("wear_relay_batches", "row_id = ?", arrayOf(rowId.toString()))
+                    lostCount += cnt
+                    gapFrom = if (gapFrom == null) span.first else minOf(gapFrom!!, span.first)
+                    gapTo = if (gapTo == null) span.second else maxOf(gapTo!!, span.second)
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            recordExplicitPhoneOverflowLocked(
+                p = p,
+                lostCount = lostCount,
+                gapFromUtcMs = gapFrom,
+                gapToUtcMs = gapTo,
+                reason = "phone_relay_decrypt_failed",
+                source = "phone_relay_queue",
+            )
+            Log.e(
+                TAG,
+                "Quarantined ${corruptRows.size} undecryptable Phone relay batch rows (lost=$lostCount, gap=[$gapFrom..$gapTo])",
+            )
         }
-        p.edit().putString(KEY_BG_UPLOADED_IDS, JSONArray(uploaded).toString()).apply()
+        out
     }
 
     /**
-     * Two-phase non-destructive peek for Flutter `WearSensorSyncService`.
+     * Backward-compatible flat record accessor for checking pending background uploads.
+     */
+    fun getPendingBackgroundUploadRecords(context: Context): List<JSONObject> =
+        getPendingBackgroundUploadBatches(context).flatMap { it.records }
+
+    /**
+     * Atomically marks uploaded batch rows after Backend HTTP 2xx confirmation (or non-retryable 4xx),
+     * records `sent` / `acknowledged` / `persisted` counters, and prunes only excess already-uploaded
+     * UI-cache rows (NEVER touching `pending_upload` rows).
+     */
+    fun markBatchRowsUploaded(
+        context: Context,
+        rowIds: Collection<Long>,
+        sentRecordCount: Int,
+        backendRecordedCount: Int,
+        backendDeduplicatedCount: Int,
+        permanentFailure: Boolean = false,
+        reportedOverflowCount: Long = 0L,
+    ) = synchronized(lock) {
+        if (rowIds.isEmpty()) return
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return
+        val db = writableDbLocked(context)
+        val targetState = if (permanentFailure) STATE_FAILED_PERMANENT else STATE_UPLOADED
+
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("upload_state", targetState)
+                if (permanentFailure) put("flutter_consumed", 1)
+            }
+            for (chunk in rowIds.chunked(200)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = arrayOf(hash) + chunk.map { it.toString() }.toTypedArray()
+                db.update(
+                    "wear_relay_batches",
+                    cv,
+                    "patient_hash = ? AND row_id IN ($placeholders)",
+                    args,
+                )
+            }
+            // Delete permanently failed rows and already-consumed uploaded rows
+            db.delete(
+                "wear_relay_batches",
+                "patient_hash = ? AND ((upload_state = ? AND flutter_consumed = 1) OR upload_state = ?)",
+                arrayOf(hash, STATE_UPLOADED, STATE_FAILED_PERMANENT),
+            )
+            pruneExcessUploadedUiCacheLocked(db, hash)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        if (!permanentFailure) {
+            val persisted = (backendRecordedCount + backendDeduplicatedCount).coerceAtLeast(0)
+            updatePhoneDiagnosticsLocked(p) { diag ->
+                diag.put("phone_sent", diag.optLong("phone_sent", 0L) + sentRecordCount.coerceAtLeast(0))
+                diag.put("phone_acknowledged", diag.optLong("phone_acknowledged", 0L) + sentRecordCount.coerceAtLeast(0))
+                diag.put("persisted", diag.optLong("persisted", 0L) + persisted)
+                diag.put("backend_recorded", diag.optLong("backend_recorded", 0L) + backendRecordedCount.coerceAtLeast(0))
+                diag.put("backend_deduplicated", diag.optLong("backend_deduplicated", 0L) + backendDeduplicatedCount.coerceAtLeast(0))
+            }
+            if (reportedOverflowCount > 0L) {
+                subtractReportedOverflowLocked(p, reportedOverflowCount)
+            }
+        }
+    }
+
+    /**
+     * Two-phase non-destructive peek for Flutter `WearSensorSyncService` (HR-02A Single Owner):
+     * Returns ONLY records ALREADY confirmed by Backend (`upload_state = 'uploaded'`,
+     * `flutter_consumed = 0`) annotated with `uploaded_in_bg = true` & `persisted_on_backend = true`,
+     * together with the EXACT list of peeked `rowIds` bound to a monotonic `snapshotSeq` token
+     * so acknowledging can NEVER delete an un-peeked row that uploaded concurrently out-of-order.
      */
     fun peekRecordsForPatient(context: Context, patientId: String): WearRelayBufferSnapshot = synchronized(lock) {
         val p = prefs(context)
         val boundHash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
         val reqHash = WearRelayKeystoreCipher.sha256Hex16(patientId.trim())
         if (boundHash == null || boundHash != reqHash) {
-            return WearRelayBufferSnapshot(0, emptyList())
+            return WearRelayBufferSnapshot(0, emptyList(), emptyList())
         }
-        val seq = p.getInt(KEY_SNAPSHOT_SEQ, 0)
-        WearRelayBufferSnapshot(seq, loadRecordsLocked(p, boundHash))
+        val db = readableDbLocked(context)
+        val records = mutableListOf<JSONObject>()
+        val peekedRowIds = mutableListOf<Long>()
+        db.rawQuery(
+            """
+            SELECT row_id, batch_id, payload_enc
+            FROM wear_relay_batches
+            WHERE patient_hash = ? AND upload_state = ? AND flutter_consumed = 0
+            ORDER BY min_measured_at_utc_ms ASC, row_id ASC
+            """.trimIndent(),
+            arrayOf(boundHash, STATE_UPLOADED),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rowId = c.getLong(0)
+                val batchId = c.getString(1)
+                val enc = c.getString(2)
+                val decrypted = decryptBatchRecords(enc, boundHash, batchId)
+                if (decrypted.isNotEmpty()) {
+                    peekedRowIds.add(rowId)
+                    for (rec in decrypted) {
+                        rec.put("uploaded_in_bg", true)
+                        rec.put("persisted_on_backend", true)
+                        records.add(rec)
+                    }
+                }
+            }
+        }
+        if (peekedRowIds.isEmpty()) {
+            return WearRelayBufferSnapshot(0, emptyList(), emptyList())
+        }
+        nextPeekTokenSeq = if (nextPeekTokenSeq >= Int.MAX_VALUE - 1) 1 else nextPeekTokenSeq + 1
+        val token = nextPeekTokenSeq
+        peekedRowIdsByToken[token] = peekedRowIds.toList()
+        while (peekedRowIdsByToken.size > 16) {
+            val oldestKey = peekedRowIdsByToken.keys.firstOrNull() ?: break
+            peekedRowIdsByToken.remove(oldestKey)
+        }
+        WearRelayBufferSnapshot(token, records, peekedRowIds.toList())
     }
 
+    /**
+     * Atomically acknowledges ONLY the exact `row_id`s returned by [peekRecordsForPatient]
+     * (`WHERE row_id IN (...)`), deleting them cleanly without EVER touching `pending_upload`
+     * batches or concurrently uploaded lower-`row_id` batches that Flutter has not peeked yet.
+     */
     fun acknowledgeRecordsForPatient(
         context: Context,
         patientId: String,
         snapshotSeq: Int,
+        explicitRowIds: Collection<Long>? = null,
     ): Boolean = synchronized(lock) {
         val p = prefs(context)
         val boundHash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return false
         val reqHash = WearRelayKeystoreCipher.sha256Hex16(patientId.trim())
         if (boundHash != reqHash) return false
-        val currentSeq = p.getInt(KEY_SNAPSHOT_SEQ, 0)
-        if (currentSeq != snapshotSeq) return false
-        saveRecordsLocked(p, boundHash, emptyList())
+
+        val tokenRowIds = peekedRowIdsByToken.remove(snapshotSeq)
+        val targetRowIds = when {
+            !explicitRowIds.isNullOrEmpty() -> explicitRowIds.toList()
+            !tokenRowIds.isNullOrEmpty() -> tokenRowIds
+            else -> return false
+        }
+
+        val db = writableDbLocked(context)
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply { put("flutter_consumed", 1) }
+            for (chunk in targetRowIds.chunked(200)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = arrayOf(boundHash, STATE_UPLOADED) + chunk.map { it.toString() }.toTypedArray()
+                db.update(
+                    "wear_relay_batches",
+                    cv,
+                    "patient_hash = ? AND upload_state = ? AND row_id IN ($placeholders)",
+                    args,
+                )
+            }
+            db.delete(
+                "wear_relay_batches",
+                "patient_hash = ? AND upload_state = ? AND flutter_consumed = 1",
+                arrayOf(boundHash, STATE_UPLOADED),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         true
+    }
+
+    fun getPipelineDiagnosticsJson(context: Context): JSONObject = synchronized(lock) {
+        val p = prefs(context)
+        val diag = loadJsonObjectLocked(p, KEY_DIAGNOSTICS_JSON)
+        val deg = loadJsonObjectLocked(p, KEY_DEGRADATION_JSON)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
+        val pendingUpload = if (hash != null) getPendingUploadCountLocked(readableDbLocked(context), hash) else 0
+        val schedDegraded = diag.optBoolean("scheduler_degraded", false)
+        JSONObject(diag.toString()).apply {
+            put("pending_background_upload_count", pendingUpload)
+            put("monitoring_degraded", deg.optBoolean("monitoring_degraded", false) || schedDegraded)
+            put("overflow", diag.optLong("watch_overflow", 0L) + deg.optLong("phone_total_overflow_count", 0L))
+            if (deg.optBoolean("monitoring_degraded", false)) {
+                put("queue_degradation", deg)
+            }
+        }
+    }
+
+    fun getDegradationStateJson(context: Context): JSONObject = synchronized(lock) {
+        loadJsonObjectLocked(prefs(context), KEY_DEGRADATION_JSON)
+    }
+
+    fun getUnreportedOverflowSnapshot(context: Context): Long = synchronized(lock) {
+        val deg = loadJsonObjectLocked(prefs(context), KEY_DEGRADATION_JSON)
+        deg.optLong("unreported_overflow_count", 0L).coerceAtLeast(0L)
+    }
+
+    fun hasUnreportedDegradation(context: Context): Boolean = getUnreportedOverflowSnapshot(context) > 0L
+
+    fun getPendingBackgroundUploadCount(context: Context): Int = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return 0
+        getPendingUploadCountLocked(readableDbLocked(context), hash)
     }
 
     fun recordIncomingAck(context: Context, ackJson: JSONObject) = synchronized(lock) {
         val p = prefs(context)
         val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return
-        val ackPatHash = ackJson.optString("patient_hash", "")
-        if (ackPatHash.isNotBlank() && ackPatHash != hash) return
+        val ackPatHash = ackJson.optString("patient_hash", "").trim()
+        val cmdType = ackJson.optString("command_type", "").trim()
+        val allowBlankHash = cmdType == "PING_STATUS" || cmdType == "RESET_PATIENT_BINDING"
+        if ((!allowBlankHash && ackPatHash.isBlank()) || (ackPatHash.isNotBlank() && ackPatHash != hash)) return
         val existing = loadAcksLocked(p, hash)
         existing.add(ackJson)
         while (existing.size > MAX_ACKS) {
@@ -370,12 +913,240 @@ object WearRelayStorage {
     fun getBufferedRecordCount(context: Context): Int = synchronized(lock) {
         val p = prefs(context)
         val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return 0
-        loadRecordsLocked(p, hash).size
+        val db = readableDbLocked(context)
+        db.rawQuery(
+            "SELECT COALESCE(SUM(record_count), 0) FROM wear_relay_batches WHERE patient_hash = ?",
+            arrayOf(hash),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
     }
 
-    private fun loadRecordsLocked(p: SharedPreferences, hash: String): MutableList<JSONObject> {
-        val plain = WearRelayKeystoreCipher.decrypt(p.getString(KEY_RECORDS_ENC, null), aad = "records:$hash")
-            ?: return mutableListOf()
+    // --- S4-C Patient-scoped scenario & interactive workout confirmation state ---
+
+    fun getLastAppliedDirectiveSignature(context: Context): String? = synchronized(lock) {
+        prefs(context).getString(KEY_LAST_DIRECTIVE_SIG, null)
+    }
+
+    fun setLastAppliedDirectiveSignature(context: Context, sig: String) = synchronized(lock) {
+        prefs(context).edit().putString(KEY_LAST_DIRECTIVE_SIG, sig).apply()
+    }
+
+    fun isSpo2RequestDispatched(context: Context, spo2RequestId: String): Boolean = synchronized(lock) {
+        val clean = spo2RequestId.trim()
+        clean.isNotEmpty() && clean in loadStringListLocked(prefs(context), KEY_DISPATCHED_SPO2_IDS)
+    }
+
+    fun markSpo2RequestDispatched(context: Context, spo2RequestId: String) = synchronized(lock) {
+        val clean = spo2RequestId.trim()
+        if (clean.isEmpty()) return@synchronized
+        val p = prefs(context)
+        val list = loadStringListLocked(p, KEY_DISPATCHED_SPO2_IDS)
+        if (clean !in list) {
+            list.add(clean)
+            while (list.size > 50) list.removeAt(0)
+            p.edit().putString(KEY_DISPATCHED_SPO2_IDS, JSONArray(list).toString()).apply()
+        }
+    }
+
+    fun isEmergencyEpisodeNotified(context: Context, episodeId: String): Boolean = synchronized(lock) {
+        val clean = episodeId.trim()
+        clean.isNotEmpty() && clean in loadStringListLocked(prefs(context), KEY_NOTIFIED_EMERGENCY_EP_IDS)
+    }
+
+    fun markEmergencyEpisodeNotified(context: Context, episodeId: String) = synchronized(lock) {
+        val clean = episodeId.trim()
+        if (clean.isEmpty()) return@synchronized
+        val p = prefs(context)
+        val list = loadStringListLocked(p, KEY_NOTIFIED_EMERGENCY_EP_IDS)
+        if (clean !in list) {
+            list.add(clean)
+            while (list.size > 50) list.removeAt(0)
+            p.edit().putString(KEY_NOTIFIED_EMERGENCY_EP_IDS, JSONArray(list).toString()).apply()
+        }
+    }
+
+    fun getWorkoutConfirmationRecord(context: Context, requestId: String): JSONObject? = synchronized(lock) {
+        val clean = requestId.trim()
+        if (clean.isEmpty()) return@synchronized null
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val map = loadWorkoutConfirmMapLocked(p, hash)
+        map.optJSONObject(clean)?.let { JSONObject(it.toString()) }
+    }
+
+    fun saveWorkoutConfirmationRecord(
+        context: Context,
+        requestId: String,
+        record: JSONObject,
+        setActive: Boolean? = null,
+    ) = synchronized(lock) {
+        val clean = requestId.trim()
+        if (clean.isEmpty()) return@synchronized
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized
+        val map = loadWorkoutConfirmMapLocked(p, hash)
+        map.put(clean, record)
+        val keys = mutableListOf<String>()
+        val it = map.keys()
+        while (it.hasNext()) keys.add(it.next())
+        while (keys.size > 20) {
+            val oldest = keys.removeAt(0)
+            if (oldest != clean) map.remove(oldest)
+        }
+        val enc = WearRelayKeystoreCipher.encrypt(map.toString(), aad = "wc:$hash")
+        val editor = p.edit().putString(KEY_WORKOUT_CONFIRM_MAP_ENC, enc)
+        if (setActive == true) {
+            editor.putString(KEY_ACTIVE_WORKOUT_REQ_ID, clean)
+        } else if (setActive == false && p.getString(KEY_ACTIVE_WORKOUT_REQ_ID, null) == clean) {
+            editor.remove(KEY_ACTIVE_WORKOUT_REQ_ID)
+        }
+        editor.apply()
+    }
+
+    fun getActiveWorkoutRequestId(context: Context): String? = synchronized(lock) {
+        prefs(context).getString(KEY_ACTIVE_WORKOUT_REQ_ID, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun clearActiveWorkoutRequestId(context: Context) = synchronized(lock) {
+        prefs(context).edit().remove(KEY_ACTIVE_WORKOUT_REQ_ID).apply()
+    }
+
+    fun savePendingAthenaDeepLink(context: Context, payloadJson: String) = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized
+        val enc = WearRelayKeystoreCipher.encrypt(payloadJson, aad = "deeplink:$hash")
+        p.edit().putString(KEY_PENDING_ATHENA_DEEPLINK, enc).apply()
+    }
+
+    fun consumePendingAthenaDeepLink(context: Context): String? = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val enc = p.getString(KEY_PENDING_ATHENA_DEEPLINK, null)?.takeIf { it.isNotBlank() }
+        if (enc != null) {
+            p.edit().remove(KEY_PENDING_ATHENA_DEEPLINK).apply()
+            WearRelayKeystoreCipher.decrypt(enc, aad = "deeplink:$hash")
+        } else {
+            null
+        }
+    }
+
+    // --- Internal SQLite & Overflow Helpers ---
+
+    private fun isRecordSeenLocked(db: SQLiteDatabase, patientHash: String, recordId: String): Boolean {
+        db.rawQuery(
+            "SELECT 1 FROM wear_relay_seen_ids WHERE record_id = ? AND patient_hash = ? LIMIT 1",
+            arrayOf(recordId, patientHash),
+        ).use { c -> return c.moveToFirst() }
+    }
+
+    private fun getPendingUploadCountLocked(db: SQLiteDatabase, patientHash: String): Int {
+        db.rawQuery(
+            "SELECT COALESCE(SUM(record_count), 0) FROM wear_relay_batches WHERE patient_hash = ? AND upload_state = ?",
+            arrayOf(patientHash, STATE_PENDING_UPLOAD),
+        ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
+    private data class PhoneEvictionSummary(
+        val lostCount: Long,
+        val gapFromUtcMs: Long?,
+        val gapToUtcMs: Long?,
+        val reason: String,
+    )
+
+    private fun enforcePhoneCapacityInTxLocked(
+        db: SQLiteDatabase,
+        patientHash: String,
+        maxCap: Int,
+        reason: String,
+    ): PhoneEvictionSummary? {
+        var totalPending = getPendingUploadCountLocked(db, patientHash)
+        if (totalPending <= maxCap) return null
+        val evictedRowIds = mutableListOf<Long>()
+        var lostCount = 0L
+        var gapFrom: Long? = null
+        var gapTo: Long? = null
+
+        db.rawQuery(
+            """
+            SELECT row_id, record_count, min_measured_at_utc_ms, max_measured_at_utc_ms
+            FROM wear_relay_batches
+            WHERE patient_hash = ? AND upload_state = ?
+            ORDER BY min_measured_at_utc_ms ASC, row_id ASC
+            """.trimIndent(),
+            arrayOf(patientHash, STATE_PENDING_UPLOAD),
+        ).use { c ->
+            while (c.moveToNext() && totalPending > maxCap) {
+                val rowId = c.getLong(0)
+                val cnt = c.getInt(1)
+                val minMs = c.getLong(2)
+                val maxMs = c.getLong(3)
+                evictedRowIds.add(rowId)
+                lostCount += cnt
+                totalPending -= cnt
+                gapFrom = if (gapFrom == null) minMs else minOf(gapFrom!!, minMs)
+                gapTo = if (gapTo == null) maxMs else maxOf(gapTo!!, maxMs)
+            }
+        }
+        if (evictedRowIds.isEmpty()) return null
+        for (chunk in evictedRowIds.chunked(200)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.delete(
+                "wear_relay_batches",
+                "row_id IN ($placeholders)",
+                chunk.map { it.toString() }.toTypedArray(),
+            )
+        }
+        return PhoneEvictionSummary(
+            lostCount = lostCount,
+            gapFromUtcMs = gapFrom,
+            gapToUtcMs = gapTo,
+            reason = reason,
+        )
+    }
+
+    private fun pruneExcessUploadedUiCacheLocked(db: SQLiteDatabase, patientHash: String) {
+        var uploadedTotal = db.rawQuery(
+            "SELECT COALESCE(SUM(record_count), 0) FROM wear_relay_batches WHERE patient_hash = ? AND upload_state = ?",
+            arrayOf(patientHash, STATE_UPLOADED),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        if (uploadedTotal <= MAX_UI_CATCHUP_UPLOADED_RECORDS) return
+        val toDelete = mutableListOf<Long>()
+        db.rawQuery(
+            """
+            SELECT row_id, record_count FROM wear_relay_batches
+            WHERE patient_hash = ? AND upload_state = ?
+            ORDER BY row_id ASC
+            """.trimIndent(),
+            arrayOf(patientHash, STATE_UPLOADED),
+        ).use { c ->
+            while (c.moveToNext() && uploadedTotal > MAX_UI_CATCHUP_UPLOADED_RECORDS) {
+                toDelete.add(c.getLong(0))
+                uploadedTotal -= c.getInt(1)
+            }
+        }
+        if (toDelete.isNotEmpty()) {
+            for (chunk in toDelete.chunked(200)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.delete("wear_relay_batches", "row_id IN ($placeholders)", chunk.map { it.toString() }.toTypedArray())
+            }
+        }
+    }
+
+    private fun pruneSeenIdsLocked(db: SQLiteDatabase) {
+        val count = db.rawQuery("SELECT COUNT(*) FROM wear_relay_seen_ids", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val excess = count - MAX_SEEN_RECORD_IDS
+        if (excess > 0) {
+            db.execSQL(
+                "DELETE FROM wear_relay_seen_ids WHERE row_id IN " +
+                    "(SELECT row_id FROM wear_relay_seen_ids ORDER BY row_id ASC LIMIT ?)",
+                arrayOf(excess),
+            )
+        }
+    }
+
+    private fun decryptBatchRecords(enc: String, hash: String, batchId: String): List<JSONObject> {
+        val plain = WearRelayKeystoreCipher.decrypt(enc, aad = "batch:$hash:$batchId") ?: return emptyList()
         return try {
             val arr = JSONArray(plain)
             val out = mutableListOf<JSONObject>()
@@ -384,15 +1155,188 @@ object WearRelayStorage {
             }
             out
         } catch (_: Throwable) {
-            mutableListOf()
+            emptyList()
         }
     }
 
-    private fun saveRecordsLocked(p: SharedPreferences, hash: String, records: List<JSONObject>) {
-        val arr = JSONArray()
-        records.forEach { arr.put(it) }
-        val enc = WearRelayKeystoreCipher.encrypt(arr.toString(), aad = "records:$hash")
-        p.edit().putString(KEY_RECORDS_ENC, enc).apply()
+    private fun migrateLegacyPrefsRecordsLocked(context: Context, db: SQLiteDatabase) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return
+        val legacyEnc = p.getString(KEY_RECORDS_ENC, null)
+        val legacySeen = loadStringListLocked(p, KEY_SEEN_RECORD_IDS)
+        val legacyBgUploaded = loadStringListLocked(p, KEY_BG_UPLOADED_IDS).toSet()
+        if (legacyEnc.isNullOrBlank() && legacySeen.isEmpty()) return
+
+        val nowMs = System.currentTimeMillis()
+        val legacyRecords = mutableListOf<JSONObject>()
+        if (!legacyEnc.isNullOrBlank()) {
+            val plain = WearRelayKeystoreCipher.decrypt(legacyEnc, aad = "records:$hash")
+            if (!plain.isNullOrBlank()) {
+                runCatching {
+                    val arr = JSONArray(plain)
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let(legacyRecords::add)
+                    }
+                }
+            }
+        }
+
+        val pendingRecs = legacyRecords.filter { rec ->
+            val id = rec.optString("record_id", "")
+            id.isNotEmpty() && id !in legacyBgUploaded && !rec.optBoolean("uploaded_in_bg", false)
+        }
+        val uploadedRecs = legacyRecords.filter { rec ->
+            val id = rec.optString("record_id", "")
+            id.isNotEmpty() && (id in legacyBgUploaded || rec.optBoolean("uploaded_in_bg", false))
+        }
+
+        db.beginTransaction()
+        try {
+            for (id in legacySeen) {
+                val cv = ContentValues().apply {
+                    put("record_id", id)
+                    put("patient_hash", hash)
+                    put("seen_at_utc_ms", nowMs)
+                }
+                db.insertWithOnConflict("wear_relay_seen_ids", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            fun insertMigratedChunks(recs: List<JSONObject>, state: String) {
+                for ((idx, chunk) in recs.chunked(200).withIndex()) {
+                    val bid = "mig_${state}_${nowMs}_$idx"
+                    val arr = JSONArray()
+                    chunk.forEach { arr.put(it) }
+                    val minTs = chunk.minOf { it.optLong("measured_at_utc_ms", nowMs) }
+                    val maxTs = chunk.maxOf { it.optLong("measured_at_utc_ms", nowMs) }
+                    val enc = WearRelayKeystoreCipher.encryptCompressed(arr.toString(), aad = "batch:$hash:$bid")
+                    val cv = ContentValues().apply {
+                        put("batch_id", bid)
+                        put("patient_hash", hash)
+                        put("min_measured_at_utc_ms", minTs)
+                        put("max_measured_at_utc_ms", maxTs)
+                        put("record_count", chunk.size)
+                        put("payload_enc", enc)
+                        put("upload_state", state)
+                        put("flutter_consumed", 0)
+                        put("created_at_utc_ms", nowMs)
+                    }
+                    db.insert("wear_relay_batches", null, cv)
+                }
+            }
+            if (pendingRecs.isNotEmpty()) insertMigratedChunks(pendingRecs, STATE_PENDING_UPLOAD)
+            if (uploadedRecs.isNotEmpty()) insertMigratedChunks(uploadedRecs, STATE_UPLOADED)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        p.edit()
+            .remove(KEY_RECORDS_ENC)
+            .remove(KEY_SEEN_RECORD_IDS)
+            .remove(KEY_BG_UPLOADED_IDS)
+            .remove(KEY_SNAPSHOT_SEQ)
+            .apply()
+        if (legacyRecords.isNotEmpty()) {
+            Log.i(TAG, "Migrated ${legacyRecords.size} legacy Phone relay records into compact encrypted SQLite store")
+        }
+    }
+
+    private fun mergeIncomingDegradationLocked(p: SharedPreferences, incoming: JSONObject) {
+        val incDegraded = incoming.optBoolean("monitoring_degraded", false)
+        val incOverflow = incoming.optLong("overflow_count", 0L).coerceAtLeast(0L)
+        val incTotal = incoming.optLong("total_overflow_count", incOverflow).coerceAtLeast(incOverflow)
+        if (!incDegraded && incOverflow <= 0L && incTotal <= 0L) return
+
+        val cur = loadJsonObjectLocked(p, KEY_DEGRADATION_JSON)
+        val curFrom = cur.optLong("gap_from_utc_ms", 0L).takeIf { it > 0L }
+        val curTo = cur.optLong("gap_to_utc_ms", 0L).takeIf { it > 0L }
+        val incFrom = incoming.optLong("gap_from_utc_ms", 0L).takeIf { it > 0L }
+        val incTo = incoming.optLong("gap_to_utc_ms", 0L).takeIf { it > 0L }
+        val mergedFrom = listOfNotNull(curFrom, incFrom).minOrNull()
+        val mergedTo = listOfNotNull(curTo, incTo).maxOrNull()
+
+        cur.put("monitoring_degraded", true)
+        cur.put("unreported_overflow_count", cur.optLong("unreported_overflow_count", 0L) + incOverflow)
+        cur.put("watch_total_overflow_count", maxOf(cur.optLong("watch_total_overflow_count", 0L), incTotal))
+        cur.put(
+            "total_overflow_count",
+            cur.optLong("phone_total_overflow_count", 0L) + cur.optLong("watch_total_overflow_count", 0L),
+        )
+        if (mergedFrom != null) cur.put("gap_from_utc_ms", mergedFrom)
+        if (mergedTo != null) cur.put("gap_to_utc_ms", mergedTo)
+        incoming.optNonNullString("reason")?.let { cur.put("reason", it) }
+        incoming.optNonNullString("source")?.let { cur.put("source", it) }
+        p.edit().putString(KEY_DEGRADATION_JSON, cur.toString()).apply()
+    }
+
+    private fun recordExplicitPhoneOverflowLocked(
+        p: SharedPreferences,
+        lostCount: Long,
+        gapFromUtcMs: Long?,
+        gapToUtcMs: Long?,
+        reason: String,
+        source: String,
+    ) {
+        if (lostCount <= 0L) return
+        val cur = loadJsonObjectLocked(p, KEY_DEGRADATION_JSON)
+        val curFrom = cur.optLong("gap_from_utc_ms", 0L).takeIf { it > 0L }
+        val curTo = cur.optLong("gap_to_utc_ms", 0L).takeIf { it > 0L }
+        val mergedFrom = listOfNotNull(curFrom, gapFromUtcMs?.takeIf { it > 0L }).minOrNull()
+        val mergedTo = listOfNotNull(curTo, gapToUtcMs?.takeIf { it > 0L }).maxOrNull()
+
+        val nextPhoneTotal = cur.optLong("phone_total_overflow_count", 0L) + lostCount
+        cur.put("monitoring_degraded", true)
+        cur.put("unreported_overflow_count", cur.optLong("unreported_overflow_count", 0L) + lostCount)
+        cur.put("phone_total_overflow_count", nextPhoneTotal)
+        cur.put("total_overflow_count", nextPhoneTotal + cur.optLong("watch_total_overflow_count", 0L))
+        if (mergedFrom != null) cur.put("gap_from_utc_ms", mergedFrom)
+        if (mergedTo != null) cur.put("gap_to_utc_ms", mergedTo)
+        cur.put("reason", reason)
+        cur.put("source", source)
+        p.edit().putString(KEY_DEGRADATION_JSON, cur.toString()).apply()
+    }
+
+    private fun subtractReportedOverflowLocked(p: SharedPreferences, reportedCount: Long) {
+        if (reportedCount <= 0L) return
+        val cur = loadJsonObjectLocked(p, KEY_DEGRADATION_JSON)
+        val existing = cur.optLong("unreported_overflow_count", 0L)
+        if (existing > 0L) {
+            cur.put("unreported_overflow_count", (existing - reportedCount).coerceAtLeast(0L))
+            p.edit().putString(KEY_DEGRADATION_JSON, cur.toString()).apply()
+        }
+    }
+
+    private fun mergeWatchPipelineCountersLocked(p: SharedPreferences, watchCounters: JSONObject) {
+        updatePhoneDiagnosticsLocked(p) { diag ->
+            diag.put("sdk_raw_count", maxOf(diag.optLong("sdk_raw_count", 0L), watchCounters.optLong("sdk_raw_count", 0L)))
+            diag.put("sdk_invalid_count", maxOf(diag.optLong("sdk_invalid_count", 0L), watchCounters.optLong("sdk_invalid_count", 0L)))
+            diag.put("sdk_valid_count", maxOf(diag.optLong("sdk_valid_count", 0L), watchCounters.optLong("sdk_valid_count", 0L)))
+            diag.put("watch_queued", maxOf(diag.optLong("watch_queued", 0L), watchCounters.optLong("queued", 0L)))
+            diag.put("watch_sent", maxOf(diag.optLong("watch_sent", 0L), watchCounters.optLong("sent", 0L)))
+            diag.put("watch_acknowledged", maxOf(diag.optLong("watch_acknowledged", 0L), watchCounters.optLong("acknowledged", 0L)))
+            diag.put("watch_overflow", maxOf(diag.optLong("watch_overflow", 0L), watchCounters.optLong("overflow", 0L)))
+        }
+    }
+
+    private fun updatePhoneDiagnosticsLocked(p: SharedPreferences, mutator: (JSONObject) -> Unit) {
+        val diag = loadJsonObjectLocked(p, KEY_DIAGNOSTICS_JSON)
+        mutator(diag)
+        p.edit().putString(KEY_DIAGNOSTICS_JSON, diag.toString()).apply()
+    }
+
+    private fun loadJsonObjectLocked(p: SharedPreferences, key: String): JSONObject {
+        val raw = p.getString(key, null) ?: return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    private fun loadWorkoutConfirmMapLocked(p: SharedPreferences, hash: String): JSONObject {
+        val plain = WearRelayKeystoreCipher.decrypt(
+            p.getString(KEY_WORKOUT_CONFIRM_MAP_ENC, null),
+            aad = "wc:$hash",
+        ) ?: return JSONObject()
+        return try {
+            JSONObject(plain)
+        } catch (_: Throwable) {
+            JSONObject()
+        }
     }
 
     private fun loadAcksLocked(p: SharedPreferences, hash: String): MutableList<JSONObject> {

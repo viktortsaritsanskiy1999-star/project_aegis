@@ -11,6 +11,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -44,8 +46,8 @@ class WearBackgroundUploadWorker(
             return Result.success()
         }
 
-        val pending = WearRelayStorage.getPendingBackgroundUploadRecords(applicationContext)
-        if (pending.isEmpty()) {
+        val pendingBatches = WearRelayStorage.getPendingBackgroundUploadBatches(applicationContext)
+        if (pendingBatches.isEmpty()) {
             return Result.success()
         }
 
@@ -53,35 +55,85 @@ class WearBackgroundUploadWorker(
             timeZone = TimeZone.getTimeZone("UTC")
         }
 
+        // HR-02A: Group consecutive SQLite batch rows into HTTP chunks of <= 350 records so
+        // Backend evaluates routine 5-minute packets atomically and row_id acknowledgments remain exact.
+        val httpGroups = mutableListOf<List<RelayPendingBatch>>()
+        var curGroup = mutableListOf<RelayPendingBatch>()
+        var curCount = 0
+        for (b in pendingBatches) {
+            if (curGroup.isNotEmpty() && curCount + b.records.size > MAX_HTTP_BATCH_RECORDS) {
+                httpGroups.add(curGroup)
+                curGroup = mutableListOf()
+                curCount = 0
+            }
+            curGroup.add(b)
+            curCount += b.records.size
+        }
+        if (curGroup.isNotEmpty()) {
+            httpGroups.add(curGroup)
+        }
+
         val nowUploadMs = System.currentTimeMillis()
-        val uploadedIds = mutableListOf<String>()
-        val skippedInvalidIds = mutableListOf<String>()
-        for (chunk in pending.chunked(25)) {
+        for (group in httpGroups) {
+            val groupRowIds = group.map { it.rowId }
+            val chunk = group.flatMap { it.records }
             val measurementsArr = JSONArray()
             val chunkIds = mutableListOf<String>()
+
+            // HR-02 §6 (MED-2): Evaluate routine scheduled_batch packet-level freshness strictly over
+            // scheduled_batch records in the chunk so co-mingled older delayed_batch reconnect items
+            // can NEVER inflate the span and demote a fresh routine 300s packet to sync_backfill.
+            val scheduledTimestamps = chunk.mapNotNull { rec ->
+                val rawDm = rec.optString("delivery_mode", "delayed_batch")
+                val batchDm = rec.optString("batch_delivery_mode", rawDm)
+                if (rawDm == "scheduled_batch" || batchDm == "scheduled_batch") {
+                    rec.optLong("measured_at_utc_ms", 0L).takeIf { it > 0L }
+                } else {
+                    null
+                }
+            }
+            val newestMeasMs = scheduledTimestamps.maxOrNull() ?: 0L
+            val oldestMeasMs = scheduledTimestamps.minOrNull() ?: 0L
+            val tailAgeMs = if (newestMeasMs > 0L) nowUploadMs - newestMeasMs else Long.MAX_VALUE
+            val spanMs = if (newestMeasMs > 0L && oldestMeasMs > 0L) newestMeasMs - oldestMeasMs else Long.MAX_VALUE
+            val isFreshScheduledBatchChunk =
+                scheduledTimestamps.isNotEmpty() &&
+                    tailAgeMs in -60_000L..SCHEDULED_BATCH_MAX_TAIL_AGE_MS &&
+                    spanMs in 0L..SCHEDULED_BATCH_MAX_SPAN_MS
+
             for (rec in chunk) {
-                val recId = rec.optString("record_id", "").trim()
+                val recId = rec.optNonNullString("record_id").orEmpty()
                 val measMs = rec.optLong("measured_at_utc_ms", 0L)
                 if (recId.isEmpty() || measMs <= 0L) continue
 
-                // P1-3: Re-evaluate 180s freshness at HTTP upload time so delayed offline batches
-                // are NEVER mislabeled as live ingestion_mode when uploaded later.
                 val rawDeliveryMode = rec.optString("delivery_mode", "delayed_batch")
+                val batchDeliveryMode = rec.optString("batch_delivery_mode", rawDeliveryMode)
                 val ageMs = nowUploadMs - measMs
-                val isFreshLive = rawDeliveryMode == "live" && ageMs in -60_000L..LIVE_FRESHNESS_MAX_AGE_MS
-                val effectiveDeliveryMode = if (isFreshLive) "live" else "delayed_batch"
-                val ingestionMode = if (isFreshLive) "live" else "sync_backfill"
+                val isFreshScheduled =
+                    (rawDeliveryMode == "scheduled_batch" || batchDeliveryMode == "scheduled_batch") &&
+                        isFreshScheduledBatchChunk
+                val isFreshLive =
+                    !isFreshScheduled &&
+                        rawDeliveryMode == "live" &&
+                        ageMs in -60_000L..LIVE_FRESHNESS_MAX_AGE_MS
+                val effectiveDeliveryMode = when {
+                    isFreshScheduled -> "scheduled_batch"
+                    isFreshLive -> "live"
+                    else -> "delayed_batch"
+                }
+                val ingestionMode = when {
+                    isFreshScheduled -> "scheduled_batch"
+                    isFreshLive -> "live"
+                    else -> "sync_backfill"
+                }
 
                 val metricType = rec.optString("metric_type", "heart_rate")
                 val rawPulse = if (rec.has("pulse_bpm") && !rec.isNull("pulse_bpm")) rec.optInt("pulse_bpm") else null
                 val rawSpo2 = if (rec.has("spo2_percent") && !rec.isNull("spo2_percent")) rec.optInt("spo2_percent") else null
-                // Keep SpO2 spot checks as pure spo2 records (matching Health Connect OxygenSaturationRecord)
-                // and enforce backend technical bounds (pulse 20..300, spo2 50..100) to avoid 422 retry loops.
                 val pulse = if (metricType == "spo2") null else rawPulse?.takeIf { it in 20..300 }
                 val spo2 = rawSpo2?.takeIf { it in 50..100 }
 
                 if (pulse == null && spo2 == null) {
-                    skippedInvalidIds.add(recId)
                     continue
                 }
 
@@ -101,10 +153,53 @@ class WearBackgroundUploadWorker(
                     put("watch_model", rec.optString("watch_model", ""))
                     put("sdk_version", rec.optString("sdk_version", "1.4.01.00"))
                     put("screen_interactive_at_capture", rec.optBoolean("screen_interactive_at_capture", false))
-                    if (rec.has("delivery_latency_ms")) {
+                    rec.optNonNullString("batch_id")?.let { put("batch_id", it) }
+                    rec.optNonNullString("flush_cycle_id")?.let { put("flush_cycle_id", it) }
+                    rec.optNonNullString("monitoring_mode")?.let { put("monitoring_mode", it) }
+                    if (rec.has("planned_cadence_seconds") && !rec.isNull("planned_cadence_seconds")) {
+                        put("planned_cadence_seconds", rec.optInt("planned_cadence_seconds"))
+                    }
+                    rec.optNonNullString("active_session_id")?.let { put("active_session_id", it) }
+                    if (rec.has("scheduled_flush_at_utc_ms") && !rec.isNull("scheduled_flush_at_utc_ms")) {
+                        put("scheduled_flush_at_utc_ms", rec.optLong("scheduled_flush_at_utc_ms"))
+                    }
+                    if (rec.has("actual_flush_at_utc_ms") && !rec.isNull("actual_flush_at_utc_ms")) {
+                        put("actual_flush_at_utc_ms", rec.optLong("actual_flush_at_utc_ms"))
+                    }
+                    if (rec.has("scheduler_delay_ms") && !rec.isNull("scheduler_delay_ms")) {
+                        put("scheduler_delay_ms", rec.optLong("scheduler_delay_ms"))
+                    }
+                    if (rec.has("sdk_callback_at_utc_ms") && !rec.isNull("sdk_callback_at_utc_ms")) {
+                        put("sdk_callback_at_utc_ms", rec.optLong("sdk_callback_at_utc_ms"))
+                    }
+                    if (rec.has("sdk_callback_delay_ms") && !rec.isNull("sdk_callback_delay_ms")) {
+                        put("sdk_callback_delay_ms", rec.optLong("sdk_callback_delay_ms"))
+                    }
+                    if (rec.has("sdk_flush_completed_delay_ms") && !rec.isNull("sdk_flush_completed_delay_ms")) {
+                        put("sdk_flush_completed_delay_ms", rec.optLong("sdk_flush_completed_delay_ms"))
+                    }
+                    if (rec.has("sdk_callback_count") && !rec.isNull("sdk_callback_count")) {
+                        put("sdk_callback_count", rec.optInt("sdk_callback_count"))
+                    }
+                    rec.optNonNullString("scheduler_trigger_source")?.let {
+                        put("scheduler_trigger_source", it)
+                    }
+                    if (rec.has("screen_interactive_at_flush_trigger") && !rec.isNull("screen_interactive_at_flush_trigger")) {
+                        put("screen_interactive_at_flush_trigger", rec.optBoolean("screen_interactive_at_flush_trigger"))
+                    }
+                    if (rec.has("watch_battery_pct") && !rec.isNull("watch_battery_pct")) {
+                        put("watch_battery_pct", rec.optInt("watch_battery_pct"))
+                    }
+                    if (rec.has("flush_wakelock_held_ms") && !rec.isNull("flush_wakelock_held_ms")) {
+                        put("flush_wakelock_held_ms", rec.optLong("flush_wakelock_held_ms"))
+                    }
+                    if (rec.has("watch_to_phone_delay_ms") && !rec.isNull("watch_to_phone_delay_ms")) {
+                        put("watch_to_phone_delay_ms", rec.optLong("watch_to_phone_delay_ms"))
+                    }
+                    if (rec.has("delivery_latency_ms") && !rec.isNull("delivery_latency_ms")) {
                         put("delivery_latency_ms", rec.optLong("delivery_latency_ms", 0L))
                     }
-                    if (rec.has("received_at_utc_ms")) {
+                    if (rec.has("received_at_utc_ms") && !rec.isNull("received_at_utc_ms")) {
                         put("phone_received_at_utc", utcFormat.format(Date(rec.optLong("received_at_utc_ms"))))
                     }
                     val ibiArr = rec.optJSONArray("ibi_ms_list")
@@ -113,7 +208,6 @@ class WearBackgroundUploadWorker(
                         put("ibi_valid_count", rec.optInt("ibi_valid_count", ibiArr.length()))
                     }
                     if (rec.has("diagnostic_rmssd_ms") && !rec.isNull("diagnostic_rmssd_ms")) {
-                        // Explicitly diagnostic / non-clinically-validated in S4-B (never mapped to clinical hrv_rmssd_ms)
                         put("diagnostic_rmssd_ms", rec.optDouble("diagnostic_rmssd_ms"))
                         put("diagnostic_rmssd_unit", "ms")
                         put("diagnostic_rmssd_clinical_validated", false)
@@ -124,10 +218,7 @@ class WearBackgroundUploadWorker(
                     if (metricType == "spo2" && rawPulse != null) {
                         put("heart_rate_during_spo2_bpm", rawPulse)
                     }
-                    val cmdId = rec.optString("command_id", "")
-                    if (cmdId.isNotBlank()) {
-                        put("command_id", cmdId)
-                    }
+                    rec.optNonNullString("command_id")?.let { put("command_id", it) }
                 }
 
                 val item = JSONObject().apply {
@@ -147,66 +238,100 @@ class WearBackgroundUploadWorker(
                 chunkIds.add(recId)
             }
 
-            if (measurementsArr.length() == 0) continue
+            if (measurementsArr.length() == 0) {
+                WearRelayStorage.markBatchRowsUploaded(
+                    context = applicationContext,
+                    rowIds = groupRowIds,
+                    sentRecordCount = 0,
+                    backendRecordedCount = 0,
+                    backendDeduplicatedCount = 0,
+                    permanentFailure = true,
+                )
+                continue
+            }
 
+            val reportedOverflowSnapshot = WearRelayStorage.getUnreportedOverflowSnapshot(applicationContext)
+            val diagSummary = WearRelayStorage.getPipelineDiagnosticsJson(applicationContext)
             val batchBody = JSONObject().apply {
                 put("cycle_id", session.cycleId)
                 put("measurements", measurementsArr)
+                put("telemetry_diagnostics", diagSummary)
             }.toString()
 
-            val httpCode = postBatch(
+            val postRes = postBatch(
                 endpoint = "${session.apiBaseUrl}/api/v1/vitals/batch",
                 accessToken = session.accessToken,
                 bodyJson = batchBody,
             )
+            val httpCode = postRes.code
 
             when {
                 httpCode in 200..299 -> {
-                    uploadedIds.addAll(chunkIds)
-                    Log.i(TAG, "Background uploaded ${chunkIds.size} Wear SDK records (HTTP $httpCode)")
+                    val respObj = postRes.body?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
+                    val recorded = respObj?.optInt("recorded_count", chunkIds.size) ?: chunkIds.size
+                    val deduped = respObj?.optInt("deduplicated_count", 0) ?: 0
+                    WearRelayStorage.markBatchRowsUploaded(
+                        context = applicationContext,
+                        rowIds = groupRowIds,
+                        sentRecordCount = chunkIds.size,
+                        backendRecordedCount = recorded,
+                        backendDeduplicatedCount = deduped,
+                        permanentFailure = false,
+                        reportedOverflowCount = reportedOverflowSnapshot,
+                    )
+                    Log.i(
+                        TAG,
+                        "Background uploaded ${chunkIds.size} Wear SDK records (HTTP $httpCode, recorded=$recorded, dedup=$deduped)",
+                    )
+                    // S4-C / HR-02A: Execute authoritative Backend monitoring_directive immediately
+                    // and mirror it to Flutter if alive.
+                    val directive = respObj?.optJSONObject("monitoring_directive")
+                    if (directive != null) {
+                        runCatching {
+                            PhoneScenarioCoordinator.applyBackendDirective(applicationContext, directive)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed applying Backend monitoring_directive: ${err.message}")
+                        }
+                        WearDataLayerBridge.notifyMonitoringDirective(directive.toString())
+                    }
+                    // Notify Flutter ONLY AFTER Backend confirmed persistence (display-only catch-up;
+                    // Flutter will NOT re-enqueue uploaded_in_bg=true records into VitalsSyncQueue).
+                    WearDataLayerBridge.notifyTelemetryAvailable(chunkIds.size)
                 }
                 httpCode == 401 || httpCode == 403 -> {
-                    Log.w(TAG, "Background upload auth rejected (HTTP $httpCode); waiting for Flutter token refresh")
-                    if (uploadedIds.isNotEmpty() || skippedInvalidIds.isNotEmpty()) {
-                        WearRelayStorage.markRecordsUploadedInBackground(
-                            applicationContext,
-                            uploadedIds + skippedInvalidIds,
-                        )
-                    }
+                    Log.w(TAG, "Background upload auth rejected (HTTP $httpCode); preserving pending records until token refresh")
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
                     return Result.success()
                 }
                 httpCode in 400..499 && httpCode != 429 -> {
-                    // Non-retryable client validation/conflict error (e.g., 400/409/422): avoid infinite retry loop.
                     Log.w(TAG, "Background upload non-retryable HTTP $httpCode for ${chunkIds.size} records; marking handled")
-                    skippedInvalidIds.addAll(chunkIds)
+                    WearRelayStorage.markBatchRowsUploaded(
+                        context = applicationContext,
+                        rowIds = groupRowIds,
+                        sentRecordCount = chunkIds.size,
+                        backendRecordedCount = 0,
+                        backendDeduplicatedCount = 0,
+                        permanentFailure = true,
+                    )
                 }
                 else -> {
-                    Log.w(TAG, "Background upload retryable failure (HTTP $httpCode); scheduling retry")
-                    if (uploadedIds.isNotEmpty() || skippedInvalidIds.isNotEmpty()) {
-                        WearRelayStorage.markRecordsUploadedInBackground(
-                            applicationContext,
-                            uploadedIds + skippedInvalidIds,
-                        )
-                    }
+                    Log.w(TAG, "Background upload retryable failure (HTTP $httpCode); scheduling WorkManager retry")
                     return Result.retry()
                 }
             }
         }
-
-        val doneIds = uploadedIds + skippedInvalidIds
-        if (doneIds.isNotEmpty()) {
-            WearRelayStorage.markRecordsUploadedInBackground(applicationContext, doneIds)
-        }
         return Result.success()
     }
 
-    private fun postBatch(endpoint: String, accessToken: String, bodyJson: String): Int {
+    private data class PostBatchResult(val code: Int, val body: String?)
+
+    private fun postBatch(endpoint: String, accessToken: String, bodyJson: String): PostBatchResult {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10_000
-                readTimeout = 15_000
+                readTimeout = 20_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Authorization", "Bearer $accessToken")
@@ -215,10 +340,15 @@ class WearBackgroundUploadWorker(
                 writer.write(bodyJson)
                 writer.flush()
             }
-            conn.responseCode
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { s ->
+                BufferedReader(InputStreamReader(s, StandardCharsets.UTF_8)).use { it.readText() }
+            }
+            PostBatchResult(code, body)
         } catch (t: Throwable) {
             Log.w(TAG, "Network error during background Wear upload: ${t.message}")
-            -1
+            PostBatchResult(-1, null)
         } finally {
             conn?.disconnect()
         }
@@ -228,6 +358,9 @@ class WearBackgroundUploadWorker(
         private const val TAG = "AegisWearBgUpload"
         private const val UNIQUE_WORK_NAME = "aegis_wear_bg_upload_v1"
         private const val LIVE_FRESHNESS_MAX_AGE_MS = 180_000L
+        private const val SCHEDULED_BATCH_MAX_TAIL_AGE_MS = 600_000L
+        private const val SCHEDULED_BATCH_MAX_SPAN_MS = 900_000L
+        private const val MAX_HTTP_BATCH_RECORDS = 350
 
         fun enqueue(context: Context) {
             val constraints = Constraints.Builder()
