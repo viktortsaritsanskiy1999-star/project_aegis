@@ -162,10 +162,10 @@ async def test_01_hr_spike_creates_episode_and_triggers_athena(isolated_db: Sess
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # Ingest a pulse spike (135 bpm > 115 bpm max pessimum)
+    # Ingest a critical pulse spike (145 bpm >= 140 critical threshold) -> immediate ACTIVE + Athena
     ep = await service.process_measurement(
         cycle_id=cycle.cycle_id,
-        pulse=135,
+        pulse=145,
         spo2=97,
         source="watch_sensor",
         measured_at=clock.now(),
@@ -173,8 +173,8 @@ async def test_01_hr_spike_creates_episode_and_triggers_athena(isolated_db: Sess
 
     assert ep is not None
     assert ep.status == Mode2EpisodeStatus.ACTIVE
-    assert ep.trigger_pulse == 135
-    assert ep.max_pulse == 135
+    assert ep.trigger_pulse == 145
+    assert ep.max_pulse == 145
     assert ep.workout_context == Mode2WorkoutContext.UNKNOWN
     assert ep.episode_id.startswith(f"ep_mode2_{cycle.cycle_id}_")
     assert len(ep.athena_events) == 1
@@ -307,19 +307,19 @@ async def test_04_two_minute_telemetry_summary_sent(isolated_db: Session):
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 0 min: Spike detected
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=128, spo2=98, measured_at=clock.now())
+    # 0 min: Critical spike detected -> immediate ACTIVE Mode 2
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, spo2=98, measured_at=clock.now())
     assert len(ai_events) == 1
 
     # 1 min (60 sec): Intermediate measurement, < 2 min -> recorded silently
     clock.advance(seconds=60)
-    ep_1 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=130, spo2=97, measured_at=clock.now())
+    ep_1 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=144, spo2=97, measured_at=clock.now())
     assert len(ai_events) == 1  # No new AI call at 1 min!
     assert len(ep_1.telemetry_samples) == 2
 
     # 2 min (120 sec): 2-minute mark reached -> triggers 2-minute summary!
     clock.advance(seconds=60)
-    ep_2 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=132, spo2=97, measured_at=clock.now())
+    ep_2 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=146, spo2=97, measured_at=clock.now())
     assert len(ai_events) == 2  # 2-minute summary delivered to Athena!
     assert ep_2.initial_two_minute_update_sent is True
     assert ep_2.athena_events[-1].event_type == "two_minute_summary"
@@ -344,28 +344,28 @@ async def test_05_minor_fluctuations_recorded_without_gemini_calls(isolated_db: 
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 0 min: Initial alert (Call 1)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=125, spo2=98, measured_at=clock.now())
+    # 0 min: Initial alert (Call 1, critical >= 140)
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=140, spo2=98, measured_at=clock.now())
     assert ai_call_count == 1
 
-    # 2 min: Two-minute summary (Call 2, last_notified_pulse = 126)
+    # 2 min: Two-minute summary (Call 2, last_notified_pulse = 141)
     clock.advance(seconds=120)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=126, spo2=98, measured_at=clock.now())
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=141, spo2=98, measured_at=clock.now())
     assert ai_call_count == 2
 
-    # 3 min: Pulse 128 bpm (delta = |128 - 126| = 2 < 15 bpm) -> ZERO AI calls!
+    # 3 min: Pulse 143 bpm (delta = |143 - 141| = 2 < 15 bpm) -> ZERO AI calls!
     clock.advance(seconds=60)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=128, spo2=98, measured_at=clock.now())
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=143, spo2=98, measured_at=clock.now())
     assert ai_call_count == 2
 
-    # 4 min: Pulse 131 bpm (delta = |131 - 126| = 5 < 15 bpm) -> ZERO AI calls!
+    # 4 min: Pulse 146 bpm (delta = |146 - 141| = 5 < 15 bpm) -> ZERO AI calls!
     clock.advance(seconds=60)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=131, spo2=98, measured_at=clock.now())
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=146, spo2=98, measured_at=clock.now())
     assert ai_call_count == 2
 
-    # 5 min: Pulse 135 bpm (delta = |135 - 126| = 9 < 15 bpm) -> ZERO AI calls!
+    # 5 min: Pulse 149 bpm (delta = |149 - 141| = 8 < 15 bpm) -> ZERO AI calls!
     clock.advance(seconds=60)
-    ep = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=135, spo2=98, measured_at=clock.now())
+    ep = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=149, spo2=98, measured_at=clock.now())
     assert ai_call_count == 2
     assert len(ep.telemetry_samples) == 5  # All 5 points recorded in history!
 
@@ -389,20 +389,20 @@ async def test_06_significant_deterioration_notifies_athena(isolated_db: Session
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 0 min: Initial alert (Call 1)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=120, spo2=98, measured_at=clock.now())
+    # 0 min: Initial alert (Call 1, critical >= 140)
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=140, spo2=98, measured_at=clock.now())
     # 2 min: Two-minute summary (Call 2)
     clock.advance(seconds=120)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=122, spo2=98, measured_at=clock.now())
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, spo2=98, measured_at=clock.now())
     assert ai_call_count == 2
 
-    # 4 min: Significant spike to 142 bpm (delta = |142 - 122| = 20 >= 15 bpm)
+    # 4 min: Significant spike to 162 bpm (delta = |162 - 142| = 20 >= 15 bpm)
     clock.advance(seconds=120)
-    ep = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, spo2=98, measured_at=clock.now())
+    ep = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=162, spo2=98, measured_at=clock.now())
 
     assert ai_call_count == 3  # Athena notified!
     assert ep.athena_events[-1].event_type == "significant_change"
-    assert ep.last_notified_pulse == 142
+    assert ep.last_notified_pulse == 162
 
 
 # ==============================================================================
@@ -426,13 +426,13 @@ async def test_07_normalization_closes_and_second_spike_creates_new_episode(isol
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. First Episode: Spike 130 bpm
-    ep1 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=130, measured_at=clock.now())
+    # 1. First Episode: Critical spike 142 bpm -> immediate ACTIVE Mode 2
+    ep1 = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, measured_at=clock.now())
     ep1_id = ep1.episode_id
 
     # 2 min: summary
     clock.advance(seconds=120)
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=125, measured_at=clock.now())
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=135, measured_at=clock.now())
 
     # 4 min: pulse drops into normal range (85 bpm, check 1)
     clock.advance(seconds=120)
@@ -517,9 +517,9 @@ async def test_09_two_patients_different_thresholds_isolation(isolated_db: Sessi
     ep_a = await service.process_measurement(cycle_id=cycle_a.cycle_id, pulse=110, measured_at=clock.now())
     ep_b = await service.process_measurement(cycle_id=cycle_b.cycle_id, pulse=110, measured_at=clock.now())
 
-    # Patient A has threshold 100 -> 110 bpm triggers Mode 2 episode!
+    # Patient A has threshold 100 -> non-critical 110 bpm opens PENDING_CONFIRMATION (0 AI calls until NO)!
     assert ep_a is not None
-    assert ep_a.status == Mode2EpisodeStatus.ACTIVE
+    assert ep_a.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
 
     # Patient B has threshold 130 -> 110 bpm is completely normal -> NO episode!
     assert ep_b is None
@@ -548,10 +548,10 @@ async def test_10_duplicate_measurement_deduplicated_no_extra_episodes(isolated_
     from app.schemas.health import HealthMeasurementCreate
     meas_repo = HealthMeasurementRepository(isolated_db)
 
-    # First measurement ingestion
+    # First measurement ingestion (critical 142 bpm -> immediate ACTIVE Mode 2 + 1 AI call)
     m1 = HealthMeasurementCreate(
         cycle_id=cycle.cycle_id,
-        pulse=135,
+        pulse=142,
         spo2=98,
         source="watch_sensor",
         measured_at=clock.now(),
@@ -585,8 +585,8 @@ async def test_11_server_restart_restores_episode_state(isolated_db: Session):
     gw = _make_gemini_gateway(_standard_chat_response_handler)
     service_instance_1 = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # Start episode in service instance 1
-    ep = await service_instance_1.process_measurement(cycle_id=cycle.cycle_id, pulse=136, measured_at=clock.now())
+    # Start active episode in service instance 1 (critical 142 bpm)
+    ep = await service_instance_1.process_measurement(cycle_id=cycle.cycle_id, pulse=142, measured_at=clock.now())
     assert ep is not None
     ep_id = ep.episode_id
 
@@ -597,12 +597,12 @@ async def test_11_server_restart_restores_episode_state(isolated_db: Session):
     assert restored_ep is not None
     assert restored_ep.episode_id == ep_id
     assert restored_ep.status == Mode2EpisodeStatus.ACTIVE
-    assert restored_ep.trigger_pulse == 136
+    assert restored_ep.trigger_pulse == 142
 
     # Continue processing on restarted server
     clock.advance(seconds=120)
     updated_ep = await service_instance_2.process_measurement(
-        cycle_id=cycle.cycle_id, pulse=138, measured_at=clock.now()
+        cycle_id=cycle.cycle_id, pulse=144, measured_at=clock.now()
     )
     assert updated_ep.episode_id == ep_id
     assert updated_ep.initial_two_minute_update_sent is True
@@ -697,8 +697,8 @@ async def test_15_medical_safety_prompt_instructions(isolated_db: Session):
     gw = _make_gemini_gateway(mock_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. Initial alert
-    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=130, measured_at=clock.now())
+    # 1. Initial alert (critical 142 bpm -> immediate ACTIVE Mode 2)
+    await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, measured_at=clock.now())
     # Initial prompt forbids false recovery and phantom ambulance
     assert any("ЗАПРЕЩЕНО заявлять о прибытии помощи без подтверждения" in p for p in captured_prompts)
 

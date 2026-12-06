@@ -130,8 +130,8 @@ class AthenaVitalsAlertContext(BaseModel):
     """Vitals spike context for Athena curator Mode 2 intervention."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    current_pulse: int = Field(..., ge=30, le=250, description="Current measured peak pulse in bpm")
-    baseline_pulse: int = Field(..., ge=30, le=200, description="Patient resting baseline pulse in bpm")
+    current_pulse: int = Field(..., ge=20, le=300, description="Current measured peak pulse in bpm")
+    baseline_pulse: int = Field(..., ge=20, le=300, description="Patient resting baseline pulse in bpm")
     measured_at: Optional[str] = Field(default=None, max_length=64)
     notes: Optional[str] = Field(default=None, max_length=500)
 

@@ -7,7 +7,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import uuid
 import weakref
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -627,6 +627,84 @@ class Mode2VitalsMonitoringService:
     # WORKOUT SESSION & CONTEXT LIFECYCLE MANAGEMENT
     # ==========================================================================
 
+    WORKOUT_LIFECYCLE_META_REPORT_TYPE = "workout_session_lifecycle_meta"
+
+    def _record_workout_completion_meta(
+        self,
+        *,
+        cycle_id: str,
+        session_id: str,
+        reason: str,
+        completed_at: datetime,
+        is_activity_end_time_verified: bool,
+    ) -> None:
+        """
+        Records workout completion metadata ('manual' | 'timeout' | 'emergency_escalation')
+        in existing server-only `model_reports` without altering SQLite table schemas and
+        without misrepresenting automated closure times as verified exercise end times.
+        """
+        clean_sid = (session_id or "").strip()
+        if not clean_sid:
+            return
+        clean_dt = (
+            completed_at.astimezone(timezone.utc)
+            if completed_at.tzinfo is not None
+            else completed_at.replace(tzinfo=timezone.utc)
+        )
+        report_id = f"ws_meta_{clean_sid}"[:64]
+        payload = {
+            "session_id": clean_sid,
+            "cycle_id": cycle_id,
+            "completion_reason": reason,
+            "completed_at_utc": clean_dt.isoformat(),
+            "is_activity_end_time_verified": bool(is_activity_end_time_verified),
+        }
+        existing = self.db.execute(
+            select(ModelReport).where(ModelReport.report_id == report_id)
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.content = payload
+            existing.session_id = clean_sid
+            self.db.commit()
+            return
+        prior_versions = (
+            self.db.execute(
+                select(ModelReport.version).where(
+                    ModelReport.cycle_id == cycle_id,
+                    ModelReport.report_type == self.WORKOUT_LIFECYCLE_META_REPORT_TYPE,
+                    ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        next_version = (max(prior_versions) + 1) if prior_versions else 1
+        meta_report = ModelReport(
+            report_id=report_id,
+            cycle_id=cycle_id,
+            session_id=clean_sid,
+            model="aegis_workout_lifecycle",
+            report_type=self.WORKOUT_LIFECYCLE_META_REPORT_TYPE,
+            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+            version=next_version,
+            content=payload,
+            created_at=clean_dt,
+        )
+        self.db.add(meta_report)
+        self.db.commit()
+
+    def _get_workout_completion_meta(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        clean_sid = (session_id or "").strip()
+        if not clean_sid:
+            return None
+        report_id = f"ws_meta_{clean_sid}"[:64]
+        existing = self.db.execute(
+            select(ModelReport).where(ModelReport.report_id == report_id)
+        ).scalar_one_or_none()
+        if existing is None or not isinstance(existing.content, dict):
+            return None
+        return dict(existing.content)
+
     def get_active_workout_session(
         self,
         cycle_id: str,
@@ -635,17 +713,40 @@ class Mode2VitalsMonitoringService:
         """
         Retrieves the currently active workout session for the medical cycle.
         A session is active if its status is 'active' and it has not timed out (> 3 hours).
-        Timed out sessions are automatically finished to prevent state leak.
+        Timed out sessions perform the functional equivalent of Finish Workout:
+        transitioning to 'recovering' (without fabricating physiological_end_time),
+        recording completion_reason='timeout', and auto-completing if recovery (50+ min)
+        has also already elapsed.
         """
         now_dt = as_of or self._now_utc()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
         sessions = self.workout_repo.list_by_cycle(cycle_id)
         for s in sessions:
             if s.status == "active":
                 ref_time = s.activity_confirmed_at or s.anomaly_detected_at or s.created_at
                 if ref_time.tzinfo is None:
                     ref_time = ref_time.replace(tzinfo=timezone.utc)
+                else:
+                    ref_time = ref_time.astimezone(timezone.utc)
                 if (now_dt - ref_time) > timedelta(hours=3):
-                    self.workout_repo.finish_data_collection(s.session_id)
+                    timeout_at = ref_time + timedelta(hours=3)
+                    self.workout_repo.complete_workout(
+                        session_id=s.session_id,
+                        workout_completed_at=timeout_at,
+                        physiological_end_time=None,
+                    )
+                    self._record_workout_completion_meta(
+                        cycle_id=cycle_id,
+                        session_id=s.session_id,
+                        reason="timeout",
+                        completed_at=timeout_at,
+                        is_activity_end_time_verified=False,
+                    )
+                    if (now_dt - timeout_at) >= timedelta(minutes=50):
+                        self.workout_repo.finish_data_collection(s.session_id)
                     continue
                 return s
         return None
@@ -693,6 +794,7 @@ class Mode2VitalsMonitoringService:
         session_id: Optional[str] = None,
         completed_at: Optional[datetime] = None,
         physiological_end_time: Optional[datetime] = None,
+        completion_reason: str = "manual",
     ) -> Optional[WorkoutSession]:
         """
         Transitions active workout session to 'recovering'.
@@ -709,20 +811,38 @@ class Mode2VitalsMonitoringService:
                     cycle_id=cycle_id,
                     idempotency_key=clean_sid,
                 )
+            was_active = existing_by_id is not None and existing_by_id.status == "active"
             ws = self.workout_repo.complete_workout(
                 session_id=clean_sid,
                 workout_completed_at=now_dt,
                 physiological_end_time=physiological_end_time,
             )
             if ws:
+                if was_active or self._get_workout_completion_meta(ws.session_id) is None:
+                    self._record_workout_completion_meta(
+                        cycle_id=cycle_id,
+                        session_id=ws.session_id,
+                        reason=completion_reason,
+                        completed_at=ws.workout_completed_at or now_dt,
+                        is_activity_end_time_verified=(completion_reason == "manual"),
+                    )
                 return ws
         act = self.get_active_workout_session(cycle_id, as_of=now_dt)
         if act:
-            return self.workout_repo.complete_workout(
+            ws = self.workout_repo.complete_workout(
                 session_id=act.session_id,
                 workout_completed_at=now_dt,
                 physiological_end_time=physiological_end_time,
             )
+            if ws:
+                self._record_workout_completion_meta(
+                    cycle_id=cycle_id,
+                    session_id=ws.session_id,
+                    reason=completion_reason,
+                    completed_at=ws.workout_completed_at or now_dt,
+                    is_activity_end_time_verified=(completion_reason == "manual"),
+                )
+            return ws
         # Idempotent fallback: find most recent recovering/completed session for cycle
         recent_sessions = self.workout_repo.list_by_cycle(cycle_id)
         for s in recent_sessions:
@@ -758,6 +878,119 @@ class Mode2VitalsMonitoringService:
             if s.status == "recovering":
                 return self.workout_repo.finish_data_collection(s.session_id)
         return None
+
+    def _finish_workout_for_emergency_escalation(
+        self,
+        *,
+        cycle_id: str,
+        active_workout: WorkoutSession,
+        completed_at: datetime,
+    ) -> None:
+        """
+        Completes an active WorkoutSession due to confirmed emergency escalation
+        (direct critical trigger, repeated spike NO, or pending timeout/critical),
+        strictly preserving all collected measurements and marking physiological_end_time
+        as unverified/None.
+        """
+        self.workout_repo.complete_workout(
+            session_id=active_workout.session_id,
+            workout_completed_at=completed_at,
+            physiological_end_time=None,
+        )
+        self.workout_repo.finish_data_collection(active_workout.session_id)
+        self._record_workout_completion_meta(
+            cycle_id=cycle_id,
+            session_id=active_workout.session_id,
+            reason="emergency_escalation",
+            completed_at=completed_at,
+            is_activity_end_time_verified=False,
+        )
+
+    def _has_workout_normalized_since_last_confirmation(
+        self,
+        *,
+        cycle_id: str,
+        active_workout: WorkoutSession,
+        thresholds: Dict[str, Any],
+        now_dt: datetime,
+    ) -> Tuple[bool, Optional[int]]:
+        """
+        Part 2 — Production rule for detecting a new independent non-critical HR deviation
+        during an active WorkoutSession:
+        Reuses the existing personalized Mode 2 normalization rule
+        (`min_pessimum_bpm <= pulse <= max_pessimum_bpm` and safe SpO2 for >= 2 consecutive
+        valid non-simulated measurements) strictly AFTER the latest workout confirmation
+        timestamp (`max(active_workout.activity_confirmed_at, latest confirmed_workout_transition closed_at)`).
+
+        Returns `(True, normalized_median_bpm)` if sustained normalization occurred after the
+        last confirmation; otherwise `(False, None)` so ongoing routine workout stays silent.
+        """
+        last_confirmed_dt = active_workout.activity_confirmed_at or active_workout.anomaly_detected_at
+        if last_confirmed_dt is None:
+            return False, None
+        if last_confirmed_dt.tzinfo is None:
+            last_confirmed_dt = last_confirmed_dt.replace(tzinfo=timezone.utc)
+        else:
+            last_confirmed_dt = last_confirmed_dt.astimezone(timezone.utc)
+
+        for ep in self.get_episode_history(cycle_id):
+            if (
+                ep.session_id == active_workout.session_id
+                and ep.status == Mode2EpisodeStatus.CLOSED
+                and ep.closure_reason == "confirmed_workout_transition"
+                and ep.closed_at_utc
+            ):
+                ep_closed_dt = self._parse_iso_utc(ep.closed_at_utc)
+                if ep_closed_dt is not None and ep_closed_dt > last_confirmed_dt:
+                    last_confirmed_dt = ep_closed_dt
+
+        if now_dt <= last_confirmed_dt:
+            return False, None
+
+        prior_records = self.meas_repo.list_by_cycle(
+            cycle_id=cycle_id,
+            is_historical=False,
+            is_simulated=False,
+            limit=500,
+            measured_at_gte=last_confirmed_dt + timedelta(microseconds=1),
+            measured_at_lt=now_dt,
+        )
+        if not prior_records:
+            return False, None
+
+        auth_baseline_info = self.resolve_authoritative_baseline(cycle_id)
+        auth_baseline_bpm: Optional[int] = auth_baseline_info["baseline_bpm"]
+
+        consecutive_normal: List[int] = []
+        last_normalized_run: Optional[List[int]] = None
+
+        for rec in prior_records:
+            if not getattr(rec, "is_medically_admissible", True):
+                continue
+            p = rec.pulse
+            if p is None or p < 20 or p > 300:
+                continue
+            s = rec.spo2
+            if self.is_normal_reading(
+                pulse=int(p),
+                spo2=s,
+                baseline_pulse=auth_baseline_bpm,
+                thresholds=thresholds,
+            ):
+                consecutive_normal.append(int(p))
+                if len(consecutive_normal) >= 2:
+                    last_normalized_run = list(consecutive_normal)
+            else:
+                consecutive_normal = []
+
+        if not last_normalized_run:
+            return False, None
+
+        # HR-02: Strictly use authoritative clinical baseline when available;
+        # NEVER introduce a hidden local median fallback baseline calculator.
+        if auth_baseline_bpm is not None:
+            return True, auth_baseline_bpm
+        return True, None
 
     def resolve_thresholds(self, cycle_id: str) -> Dict[str, Any]:
         """
@@ -830,17 +1063,251 @@ class Mode2VitalsMonitoringService:
             "warning_spo2": WARNING_SPO2,
         }
 
+    def build_watch_monitoring_directive(
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Derives the authoritative smartwatch monitoring directive strictly from existing
+        Backend clinical state (Mode 2 episode, WorkoutSession, Argon thresholds, and
+        HR-01 authoritative_clinical_baseline).
+        Does NOT create a parallel state machine and does NOT mutate clinical thresholds.
+
+        HR-02 target batch delivery schedule:
+        - Normal monitoring: 300s (5 min)
+        - Workout active: 60s (1 min)
+        - Post-workout recovery: 0-10m -> 120s (2 min), 10-50m -> 300s (5 min), 50m+ -> 300s (normal)
+        - Mode 2 active: 30s elevated telemetry frequency + idempotent spot SpO2 request if missing
+        """
+        now_dt = as_of or self._now_utc()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+
+        thresholds = self.resolve_thresholds(cycle_id)
+        auth_baseline_info = self.resolve_authoritative_baseline(cycle_id)
+        active_ep = self.get_active_episode(cycle_id)
+        active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
+
+        # Inspect latest WorkoutSession for active post-workout recovery cadence
+        recovering_session = None
+        recovery_cadence_sec: Optional[int] = None
+        latest_ended_session = None
+        if active_workout is None:
+            for ws in self.workout_repo.list_by_cycle(cycle_id):
+                if ws.status == "recovering" and ws.workout_completed_at is not None:
+                    comp_dt = ws.workout_completed_at
+                    if comp_dt.tzinfo is None:
+                        comp_dt = comp_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        comp_dt = comp_dt.astimezone(timezone.utc)
+                    elapsed_min = max(0.0, (now_dt - comp_dt).total_seconds() / 60.0)
+                    if elapsed_min < 10.0:
+                        recovering_session = ws
+                        recovery_cadence_sec = 120
+                        latest_ended_session = ws
+                    elif elapsed_min < 50.0:
+                        recovering_session = ws
+                        recovery_cadence_sec = 300
+                        latest_ended_session = ws
+                    else:
+                        # Recovery period (50+ min) elapsed -> finalize cleanly back to normal monitoring
+                        self.workout_repo.finish_data_collection(ws.session_id)
+                        latest_ended_session = ws
+                    break
+                elif ws.status == "completed" and latest_ended_session is None:
+                    latest_ended_session = ws
+
+        mode = "normal"
+        cadence_sec = 300
+        request_spo2 = False
+        spo2_request_id: Optional[str] = None
+        active_session_id: Optional[str] = (
+            active_workout.session_id
+            if active_workout is not None
+            else (recovering_session.session_id if recovering_session is not None else None)
+        )
+
+        if active_ep is not None:
+            is_pending_confirmation = (
+                active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+            )
+            is_critical = (
+                active_ep.latest_pulse <= thresholds["critical_bradycardia_bpm"]
+                or active_ep.latest_pulse >= thresholds["critical_tachycardia_bpm"]
+                or (
+                    active_ep.latest_spo2 is not None
+                    and active_ep.latest_spo2 <= thresholds["critical_spo2"]
+                )
+            )
+            is_confirmed_workout_ep = (
+                active_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+            )
+            ep_session_meta = (
+                self._get_workout_completion_meta(active_ep.session_id)
+                if active_ep.session_id
+                else None
+            )
+            was_escalated_during_workout = (
+                ep_session_meta is not None
+                and ep_session_meta.get("completion_reason") == "emergency_escalation"
+            )
+            if is_confirmed_workout_ep and not is_critical:
+                if active_workout is not None:
+                    mode = "workout"
+                    cadence_sec = 60
+                    active_session_id = active_workout.session_id
+                elif recovering_session is not None and recovery_cadence_sec is not None:
+                    mode = "recovery"
+                    cadence_sec = recovery_cadence_sec
+                    active_session_id = recovering_session.session_id
+                elif (
+                    was_escalated_during_workout
+                    and active_ep.status == Mode2EpisodeStatus.ACTIVE
+                    and active_ep.emergency_chat_id
+                ):
+                    # Workout was automatically closed by emergency_escalation; Mode 2 retains
+                    # priority (30s) until the emergency episode itself closes cleanly.
+                    mode = "mode2"
+                    cadence_sec = 30
+                else:
+                    # HR-02: Once workout-finish recovery passes 50+ min (or no active workout exists),
+                    # return cleanly to normal monitoring (300s) instead of reverting to 60s workout!
+                    mode = "normal"
+                    cadence_sec = 300
+            else:
+                mode = "mode2"
+                cadence_sec = 30
+                if (
+                    not is_pending_confirmation
+                    and active_ep.trigger_kind == "biometric_mode2"
+                    and active_ep.latest_spo2 is None
+                ):
+                    request_spo2 = True
+                    spo2_request_id = f"spo2_{active_ep.episode_id}"
+        elif active_workout is not None:
+            mode = "workout"
+            cadence_sec = 60
+        elif recovering_session is not None and recovery_cadence_sec is not None:
+            mode = "recovery"
+            cadence_sec = recovery_cadence_sec
+
+        workout_confirmation: Optional[Dict[str, Any]] = None
+        if active_ep is not None and active_ep.trigger_kind == "biometric_mode2":
+            started_dt = self._parse_iso_utc(active_ep.started_at_utc) or now_dt
+            expires_dt = started_dt + timedelta(minutes=10)
+            req_id = f"wc_{active_ep.episode_id}"
+            if active_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT:
+                wc_status = "answered"
+                answered_is_workout: Optional[bool] = True
+            elif active_ep.workout_context == Mode2WorkoutContext.NOT_WORKING_OUT:
+                wc_status = "answered"
+                answered_is_workout = False
+            elif now_dt >= expires_dt:
+                wc_status = "expired"
+                answered_is_workout = None
+            else:
+                wc_status = "pending"
+                answered_is_workout = None
+
+            workout_confirmation = {
+                "request_id": req_id,
+                "episode_id": active_ep.episode_id,
+                "cycle_id": active_ep.cycle_id,
+                "status": wc_status,
+                "trigger_pulse": int(active_ep.trigger_pulse),
+                "baseline_pulse": int(active_ep.baseline_pulse),
+                "measured_at_utc": active_ep.started_at_utc,
+                "expires_at_utc": expires_dt.isoformat(),
+                "emergency_chat_id": active_ep.emergency_chat_id,
+                "answered_is_workout": answered_is_workout,
+                "session_id": active_ep.session_id,
+            }
+
+        active_emergency_chat_id: Optional[str] = None
+        emergency_trigger_flag = False
+        if active_ep is not None and active_ep.status == Mode2EpisodeStatus.ACTIVE and mode == "mode2":
+            active_emergency_chat_id = active_ep.emergency_chat_id
+            emergency_trigger_flag = any(
+                bool(ev.emergency_trigger) for ev in (active_ep.athena_events or [])
+            )
+
+        workout_completion_reason: Optional[str] = None
+        workout_completed_at_utc: Optional[str] = None
+        meta_session = (
+            recovering_session
+            or latest_ended_session
+            or (
+                self.workout_repo.get(active_ep.session_id)
+                if (active_ep is not None and active_ep.session_id)
+                else None
+            )
+        )
+        if active_workout is None and meta_session is not None:
+            meta = self._get_workout_completion_meta(meta_session.session_id)
+            if meta is not None:
+                workout_completion_reason = meta.get("completion_reason")
+                workout_completed_at_utc = meta.get("completed_at_utc")
+            elif meta_session.workout_completed_at is not None:
+                comp_dt = meta_session.workout_completed_at
+                if comp_dt.tzinfo is None:
+                    comp_dt = comp_dt.replace(tzinfo=timezone.utc)
+                else:
+                    comp_dt = comp_dt.astimezone(timezone.utc)
+                workout_completed_at_utc = comp_dt.isoformat()
+
+        authoritative_params_available = bool(
+            thresholds.get("source") == "pro" and auth_baseline_info["available"]
+        )
+
+        return {
+            "cycle_id": cycle_id,
+            "mode": mode,
+            "hr_upload_cadence_seconds": cadence_sec,
+            "hr_observation_enabled": True,
+            "observation_thresholds": {
+                "min_bpm": int(thresholds["min_pessimum_bpm"]),
+                "max_bpm": int(thresholds["max_pessimum_bpm"]),
+                "spike_delta_bpm": int(thresholds["max_spike_delta_bpm"]),
+                "critical_low_bpm": int(thresholds["critical_bradycardia_bpm"]),
+                "critical_high_bpm": int(thresholds["critical_tachycardia_bpm"]),
+                "source": str(thresholds.get("source") or "fallback"),
+                "reference_baseline_bpm": auth_baseline_info["baseline_bpm"],
+                "reference_baseline_source": auth_baseline_info["source"],
+                "reference_baseline_origin": auth_baseline_info["origin"],
+                "authoritative_parameters_available": authoritative_params_available,
+            },
+            "authoritative_baseline_bpm": auth_baseline_info["baseline_bpm"],
+            "authoritative_baseline_source": auth_baseline_info["source"],
+            "authoritative_parameters_available": authoritative_params_available,
+            "request_spo2": request_spo2,
+            "spo2_request_id": spo2_request_id,
+            "active_episode_id": active_ep.episode_id if active_ep is not None else None,
+            "active_session_id": active_session_id,
+            "active_emergency_chat_id": active_emergency_chat_id,
+            "emergency_trigger": emergency_trigger_flag,
+            "workout_completion_reason": workout_completion_reason,
+            "workout_completed_at_utc": workout_completed_at_utc,
+            "workout_confirmation": workout_confirmation,
+            "generated_at_utc": now_dt.isoformat(),
+        }
+
     def get_active_episode(self, cycle_id: str) -> Optional[Mode2EpisodeRecord]:
         """
-        Retrieves the current active Mode 2 episode for the cycle, or None if no active episode.
+        Retrieves the current open Mode 2 episode (ACTIVE or PENDING_CONFIRMATION) for the cycle,
+        or None if no open episode exists.
+        If an independent ACTIVE Emergency Episode coexists with a PENDING_CONFIRMATION record,
+        strictly prioritizes the ACTIVE Emergency Episode.
         Survives server restart by querying SQLite model_reports directly.
-        Inspects the latest version of each unique episode_id.
         """
         reports = self.report_repo.list_server_only(
             cycle_id=cycle_id,
             report_type=ATHENA_MODE2_EPISODE_REPORT_TYPE,
         )
         seen_episodes = set()
+        pending_candidate: Optional[Mode2EpisodeRecord] = None
         for r in reports:
             if not r.content or "episode_id" not in r.content:
                 continue
@@ -848,13 +1315,18 @@ class Mode2VitalsMonitoringService:
             if ep_id in seen_episodes:
                 continue
             seen_episodes.add(ep_id)
-            # Since reports is ordered by version.desc(), this is the latest version of ep_id
-            if r.content.get("status") == Mode2EpisodeStatus.ACTIVE.value:
+            ep_status = r.content.get("status")
+            if ep_status == Mode2EpisodeStatus.ACTIVE.value:
                 try:
                     return Mode2EpisodeRecord.model_validate(r.content)
                 except Exception:
                     continue
-        return None
+            elif ep_status == Mode2EpisodeStatus.PENDING_CONFIRMATION.value and pending_candidate is None:
+                try:
+                    pending_candidate = Mode2EpisodeRecord.model_validate(r.content)
+                except Exception:
+                    continue
+        return pending_candidate
 
     def get_episode_history(self, cycle_id: str) -> List[Mode2EpisodeRecord]:
         """
@@ -897,7 +1369,21 @@ class Mode2VitalsMonitoringService:
         if lease_owner_id is not None:
             self._verify_cross_process_lease_owned(episode.cycle_id, lease_owner_id)
 
-        if not episode.emergency_chat_id:
+        # S4-C Step 1: Never assign an Emergency Chat ID or register an Emergency Chat thread for
+        # non-critical PENDING_CONFIRMATION records, confirmed-workout-only transitions, or silent
+        # workout_continuation episodes. Only ACTIVE escalated/emergency episodes (or episodes that
+        # already own an emergency_chat_id) touch the Emergency Chat thread lifecycle.
+        is_silent_workout_only = (
+            episode.trigger_kind == "biometric_mode2"
+            and episode.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+            and episode.emergency_chat_id is None
+            and all(ev.event_type == "workout_continuation" for ev in episode.athena_events)
+        )
+        should_have_emergency_chat = (
+            episode.emergency_chat_id is not None
+            or (episode.status == Mode2EpisodeStatus.ACTIVE and not is_silent_workout_only)
+        )
+        if should_have_emergency_chat and not episode.emergency_chat_id:
             episode.emergency_chat_id = f"chat_{episode.cycle_id}_emg_{episode.episode_id}"[:128]
 
         start_dt = self._parse_iso_utc(episode.started_at_utc) or self._now_utc()
@@ -940,20 +1426,21 @@ class Mode2VitalsMonitoringService:
         if episode.session_id and self.workout_repo.get(episode.session_id) is not None:
             valid_session_id = episode.session_id
 
-        # Register / sync server-side Emergency Chat thread contract
-        try:
-            weekly_svc.ensure_emergency_chat_thread(
-                cycle_id=episode.cycle_id,
-                episode_id=episode.episode_id,
-                patient_id=episode.patient_id,
-                week_number=eff_start_week,
-                created_at_utc=episode.started_at_utc,
-                archive=(episode.status == Mode2EpisodeStatus.CLOSED),
-                archived_at_utc=episode.closed_at_utc,
-                commit=False,
-            )
-        except Exception:
-            pass
+        # Register / sync server-side Emergency Chat thread contract ONLY when this episode owns one
+        if should_have_emergency_chat and episode.emergency_chat_id:
+            try:
+                weekly_svc.ensure_emergency_chat_thread(
+                    cycle_id=episode.cycle_id,
+                    episode_id=episode.episode_id,
+                    patient_id=episode.patient_id,
+                    week_number=eff_start_week,
+                    created_at_utc=episode.started_at_utc,
+                    archive=(episode.status == Mode2EpisodeStatus.CLOSED),
+                    archived_at_utc=episode.closed_at_utc,
+                    commit=False,
+                )
+            except Exception:
+                pass
 
         report = self.report_repo.create_next_version(
             cycle_id=episode.cycle_id,
@@ -985,25 +1472,46 @@ class Mode2VitalsMonitoringService:
             except Exception:
                 pass
 
-    def determine_baseline_pulse(self, cycle_id: str, default_pulse: int = 70) -> int:
+    def resolve_authoritative_baseline(self, cycle_id: str) -> Dict[str, Any]:
         """
-        Determines the resting baseline pulse by inspecting recent non-historical,
-        non-simulated measurements.
-        Falls back safely to normal resting (default 70 bpm).
+        HR-02 Single Authoritative Baseline Resolver:
+        Reads strictly from HR-01 `authoritative_clinical_baseline` for `cycle_id`.
+        NEVER computes dynamic Baseline-15 from live operational measurements and
+        NEVER introduces a hidden fallback baseline calculator.
         """
-        recent = self.meas_repo.list_by_cycle(
-            cycle_id=cycle_id,
-            is_historical=False,
-            is_simulated=False,
-            limit=15,
-        )
-        valid_pulses = [
-            m.pulse for m in recent
-            if m.pulse is not None and 45 <= m.pulse <= 100 and m.is_medically_admissible
-        ]
-        if valid_pulses:
-            return sorted(valid_pulses)[len(valid_pulses) // 2]
-        return min(default_pulse, 70) if default_pulse > 0 else 70
+        from app.services.clinical_baseline_service import ClinicalBaselineService
+
+        cb_svc = ClinicalBaselineService(self.db, now_provider=self._now_utc)
+        baseline = cb_svc.get_latest_baseline(cycle_id=cycle_id)
+        if (
+            baseline is not None
+            and baseline.status == "ready"
+            and baseline.median_hr_bpm is not None
+            and 20 <= int(baseline.median_hr_bpm) <= 300
+        ):
+            return {
+                "available": True,
+                "baseline_bpm": int(baseline.median_hr_bpm),
+                "baseline_exact_bpm": baseline.median_hr_bpm_exact,
+                "source": "authoritative_clinical_baseline",
+                "origin": baseline.origin,
+            }
+        return {
+            "available": False,
+            "baseline_bpm": None,
+            "baseline_exact_bpm": None,
+            "source": "unavailable",
+            "origin": None,
+        }
+
+    def determine_baseline_pulse(self, cycle_id: str, default_pulse: int = 70) -> Optional[int]:
+        """
+        HR-02: Returns the cycle's authoritative HR-01 clinical baseline pulse, or `None`
+        when unavailable. Dynamic Baseline-15 from live telemetry is permanently eliminated
+        so incoming or elevated readings can never self-contaminate the monitoring norm.
+        """
+        info = self.resolve_authoritative_baseline(cycle_id)
+        return info["baseline_bpm"]
 
     def _resolve_authoritative_baseline_pulse(
         self,
@@ -1011,29 +1519,25 @@ class Mode2VitalsMonitoringService:
         cycle_id: str,
         trigger_pulse: int,
         client_baseline_pulse: Optional[int] = None,
-    ) -> int:
+    ) -> Tuple[int, str, Optional[int]]:
         """
         Resolves the authoritative resting baseline pulse for a Mode 2 episode:
-        1. Prioritizes recent non-historical, non-simulated resting measurements (45..100 bpm) from server DB.
-        2. If server DB has no resting measurements yet (e.g., before VitalsSyncQueue flushes),
-           accepts client_baseline_pulse only if within valid resting bounds (45..100 bpm).
-        3. Otherwise falls back to min(trigger_pulse, 70).
+        Returns `(display_baseline_bpm, baseline_source, evaluation_baseline_bpm)`.
+        1. Strictly prefers HR-01 `authoritative_clinical_baseline` for `cycle_id`.
+        2. Never computes dynamic Baseline-15 from recent operational telemetry.
+        3. If unavailable, `evaluation_baseline_bpm` is `None` (only absolute/critical
+           guardrails evaluate unless an explicit valid `client_baseline_pulse` was supplied
+           by an explicit Mode 2 workout-response call), while `display_baseline_bpm`
+           provides a schema-safe integer for `Mode2EpisodeRecord.baseline_pulse`.
         """
-        recent = self.meas_repo.list_by_cycle(
-            cycle_id=cycle_id,
-            is_historical=False,
-            is_simulated=False,
-            limit=15,
-        )
-        valid_pulses = [
-            m.pulse for m in recent
-            if m.pulse is not None and 45 <= m.pulse <= 100 and m.is_medically_admissible
-        ]
-        if valid_pulses:
-            return sorted(valid_pulses)[len(valid_pulses) // 2]
+        info = self.resolve_authoritative_baseline(cycle_id)
+        if info["available"] and info["baseline_bpm"] is not None:
+            bpm = int(info["baseline_bpm"])
+            return bpm, str(info["source"]), bpm
         if client_baseline_pulse is not None and 45 <= int(client_baseline_pulse) <= 100:
-            return int(client_baseline_pulse)
-        return min(trigger_pulse, 70) if trigger_pulse > 0 else 70
+            cb = int(client_baseline_pulse)
+            return cb, "explicit_client_request", cb
+        return 70, "unavailable", None
 
     def _find_unprocessed_deviating_measurement(
         self,
@@ -1228,13 +1732,24 @@ class Mode2VitalsMonitoringService:
         self,
         pulse: int,
         spo2: Optional[int],
-        baseline_pulse: int,
+        baseline_pulse: Optional[int],
         thresholds: Dict[str, Any],
     ) -> Tuple[bool, str]:
         """
-        Evaluates whether a pulse/vitals measurement represents an abnormal deviation.
+        Evaluates whether a technically valid pulse/vitals measurement represents an abnormal deviation.
         Returns (is_deviation: bool, reason: str).
+
+        HR-02 invariants:
+        - Technically invalid BPM (< 20 or > 300) is rejected before clinical evaluation.
+        - Hard independent critical safety bounds (<= 40, >= 140, SpO2 <= 90) and Argon
+          personal bounds (`min_pessimum_bpm`, `max_pessimum_bpm`) ALWAYS evaluate even when
+          authoritative baseline is unavailable.
+        - Relative spike delta (`max_spike_delta_bpm`) evaluates strictly against the
+          authoritative baseline when available (never against a hidden rolling calculator).
         """
+        if pulse < 20 or pulse > 300:
+            return False, ""
+
         # 1. Hard independent safety limits
         if pulse <= thresholds["critical_bradycardia_bpm"]:
             return True, f"Критическая брадикардия: пульс {pulse} уд/мин (ниже абсолютного порога безопасности {thresholds['critical_bradycardia_bpm']} уд/мин)."
@@ -1249,11 +1764,747 @@ class Mode2VitalsMonitoringService:
         if pulse > thresholds["max_pessimum_bpm"]:
             return True, f"Пульс {pulse} уд/мин превышает верхнюю границу ({thresholds['max_pessimum_bpm']} уд/мин, источник: {thresholds['source']})."
 
-        delta = pulse - baseline_pulse
-        if delta >= thresholds["max_spike_delta_bpm"]:
-            return True, f"Скачок пульса на +{delta} уд/мин от исходного уровня {baseline_pulse} уд/мин (порог дельты: +{thresholds['max_spike_delta_bpm']} уд/мин)."
+        if baseline_pulse is not None and 20 <= int(baseline_pulse) <= 300:
+            delta = pulse - int(baseline_pulse)
+            if delta >= thresholds["max_spike_delta_bpm"]:
+                return True, f"Скачок пульса на +{delta} уд/мин от исходного уровня {int(baseline_pulse)} уд/мин (порог дельты: +{thresholds['max_spike_delta_bpm']} уд/мин)."
 
         return False, ""
+
+    def is_normal_reading(
+        self,
+        pulse: int,
+        spo2: Optional[int],
+        baseline_pulse: Optional[int],
+        thresholds: Dict[str, Any],
+    ) -> bool:
+        """
+        HR-02 unified server-side normalization check.
+        Consistent with `is_deviation_detected`: a reading is normal iff it is technically
+        valid (20..300 BPM), satisfies SpO2 warning floor, lies within Argon min/max bounds,
+        AND does NOT exceed `max_spike_delta_bpm` relative to the authoritative baseline.
+        """
+        if pulse < 20 or pulse > 300:
+            return False
+        if spo2 is not None and spo2 < thresholds["warning_spo2"]:
+            return False
+        is_dev, _ = self.is_deviation_detected(
+            pulse=pulse,
+            spo2=spo2,
+            baseline_pulse=baseline_pulse,
+            thresholds=thresholds,
+        )
+        return not is_dev
+
+    def _effective_episode_baseline(
+        self,
+        cycle_id: str,
+        episode: Mode2EpisodeRecord,
+    ) -> Optional[int]:
+        auth_info = self.resolve_authoritative_baseline(cycle_id)
+        if auth_info["available"] and auth_info["baseline_bpm"] is not None:
+            return int(auth_info["baseline_bpm"])
+        ep_source = str((episode.thresholds_applied or {}).get("baseline_source") or "")
+        if ep_source == "unavailable":
+            return None
+        return episode.baseline_pulse
+
+    async def process_scheduled_batch(
+        self,
+        *,
+        cycle_id: str,
+        measurements: List[Any],
+        server_now: Optional[datetime] = None,
+    ) -> Optional[Mode2EpisodeRecord]:
+        """
+        HR-02 Routine Active Monitoring Packet Evaluator (`scheduled_batch` / multi-point live packet):
+
+        Evaluates ALL technically valid (20..300 BPM / 50..100 SpO2) medically admissible readings
+        in a routine active monitoring packet strictly in chronological `measured_at ASC` order,
+        regardless of individual point age inside the packet (never dropping early minutes of a
+        300s routine packet to `sync_backfill`).
+
+        Preserves every detected episode, full telemetry trajectory, extremes (min/max), and
+        confirmed normalization (`>= 2` consecutive `is_normal_reading` checks):
+        - Non-critical deviation that normalizes before the end of the packet: stored cleanly as
+          CLOSED (`biometric_sustained_normalization`, 0 Athena calls).
+        - Critical deviation (`<= 40`, `>= 140`, `SpO2 <= 90`) that ALREADY normalized before the
+          end of the same packet: receives ONE medical evaluation via existing AthenaChatService
+          with explicit completed-episode context (extremes + confirmed subsequent normalization,
+          NEVER misrepresenting it as still-ongoing high/low HR) and closes cleanly (`CLOSED`).
+        - Still-deviating episode at the end of the packet: remains `PENDING_CONFIRMATION` (non-critical,
+          0 AI calls) or `ACTIVE` (critical, 1 Emergency Athena turn).
+        """
+        if not measurements:
+            return self.get_active_episode(cycle_id)
+
+        def _norm_dt(raw_dt: Any) -> datetime:
+            if isinstance(raw_dt, datetime):
+                return raw_dt.replace(tzinfo=timezone.utc) if raw_dt.tzinfo is None else raw_dt.astimezone(timezone.utc)
+            return server_now or self._now_utc()
+
+        # Pre-filter & sort chronologically: pulse readings before SpO2-only on equal timestamp
+        valid_items: List[Tuple[datetime, Any]] = []
+        for rec in measurements:
+            if bool(getattr(rec, "is_simulated", False)) or bool(getattr(rec, "is_historical", False)):
+                continue
+            src = str(getattr(rec, "source", "unknown") or "unknown").strip().lower()
+            if src in SIMULATED_MEASUREMENT_SOURCES:
+                continue
+            meta = getattr(rec, "raw_metadata", None)
+            ing_mode = (
+                str(meta.get("ingestion_mode") or "").strip().lower()
+                if isinstance(meta, dict)
+                else ""
+            )
+            if ing_mode in ("sync_backfill", "historical"):
+                continue
+            p = getattr(rec, "pulse", None)
+            s = getattr(rec, "spo2", None)
+            has_p = p is not None and 20 <= int(p) <= 300
+            has_s = s is not None and 50 <= int(s) <= 100
+            if not has_p and not has_s:
+                continue
+            valid_items.append((_norm_dt(getattr(rec, "measured_at", None)), rec))
+
+        if not valid_items:
+            return self.get_active_episode(cycle_id)
+
+        valid_items.sort(
+            key=lambda item: (
+                item[0],
+                0 if (getattr(item[1], "pulse", None) is not None and 20 <= int(getattr(item[1], "pulse")) <= 300) else 1,
+            )
+        )
+
+        # Single-item batch delegates directly to process_measurement (100% existing single-point semantics)
+        if len(valid_items) == 1:
+            dt0, rec0 = valid_items[0]
+            meta0 = getattr(rec0, "raw_metadata", None)
+            ing0 = str(meta0.get("ingestion_mode") or "").strip().lower() if isinstance(meta0, dict) else None
+            return await self.process_measurement(
+                cycle_id=cycle_id,
+                pulse=getattr(rec0, "pulse", None),
+                spo2=getattr(rec0, "spo2", None),
+                systolic=getattr(rec0, "systolic", None),
+                diastolic=getattr(rec0, "diastolic", None),
+                source=str(getattr(rec0, "source", "watch_sensor") or "watch_sensor"),
+                is_simulated=False,
+                measured_at=dt0,
+                note=getattr(rec0, "note", None),
+                phase=getattr(rec0, "phase", None),
+                session_id=getattr(rec0, "session_id", None),
+                ingestion_mode=ing0,
+                enforce_live_freshness=False,
+            )
+
+        async def _op(lease_owner_id: str) -> Optional[Mode2EpisodeRecord]:
+            thresholds = self.resolve_thresholds(cycle_id)
+            cycle = self.cycle_repo.get(cycle_id)
+            if cycle is None or cycle.status != "active":
+                return None
+            patient_id = cycle.patient_id or "unknown_patient"
+            auth_info = self.resolve_authoritative_baseline(cycle_id)
+            eval_baseline: Optional[int] = auth_info["baseline_bpm"]
+            baseline_source: str = str(auth_info["source"])
+
+            active_ep: Optional[Mode2EpisodeRecord] = self.get_active_episode(cycle_id)
+            active_ep_existed_before_batch = active_ep is not None
+            ep_had_critical = False
+            ep_peak_at_iso: Optional[str] = None
+            ep_nadir_at_iso: Optional[str] = None
+            ep_needs_initial_athena = False
+            ep_is_confirmed_workout = False
+            ep_active_workout: Optional[WorkoutSession] = None
+            batch_hr_min_for_ep: Optional[int] = None
+            batch_hr_max_for_ep: Optional[int] = None
+            batch_spo2_min_for_ep: Optional[int] = None
+            last_ep_pt_dt: Optional[datetime] = None
+            last_ep_pt_iso: Optional[str] = None
+
+            if active_ep is not None:
+                ep_had_critical = (
+                    active_ep.status == Mode2EpisodeStatus.ACTIVE
+                    or active_ep.max_pulse >= thresholds["critical_tachycardia_bpm"]
+                    or active_ep.min_pulse <= thresholds["critical_bradycardia_bpm"]
+                    or (active_ep.latest_spo2 is not None and active_ep.latest_spo2 <= thresholds["critical_spo2"])
+                )
+                ep_peak_at_iso = active_ep.started_at_utc
+                ep_nadir_at_iso = active_ep.started_at_utc
+
+            last_touched_ep: Optional[Mode2EpisodeRecord] = active_ep
+
+            async def _notify_athena_for_batch_episode(
+                ep: Mode2EpisodeRecord,
+                *,
+                already_normalized: bool,
+                normalized_at_iso: Optional[str],
+                peak_iso: Optional[str],
+                nadir_iso: Optional[str],
+                during_workout: bool,
+            ) -> None:
+                if not ep.emergency_chat_id:
+                    ep.emergency_chat_id = f"chat_{ep.cycle_id}_emg_{ep.episode_id}"[:128]
+                self.save_episode(ep, commit=True, lease_owner_id=lease_owner_id)
+
+                ep_base_label = (
+                    f"база {ep.baseline_pulse}"
+                    if (ep.thresholds_applied or {}).get("baseline_source") != "unavailable"
+                    else "база недоступна"
+                )
+                if already_normalized:
+                    notes_text = (
+                        f"ЗАВЕРШИВШИЙСЯ КРИТИЧЕСКИЙ ЭПИЗОД (УЖЕ НОРМАЛИЗОВАЛСЯ): "
+                        f"старт {ep.started_at_utc}, триггер {ep.trigger_pulse} ({ep_base_label}); "
+                        f"пик {ep.max_pulse} ({peak_iso or ep.started_at_utc}), "
+                        f"мин {ep.min_pulse} ({nadir_iso or ep.started_at_utc}); "
+                        f"нормализация до {ep.latest_pulse} уд/мин к {normalized_at_iso or ep.closed_at_utc}. "
+                        f"Пульс уже в норме — НЕ описывайте как продолжающийся; оцените перенесённый эпизод."
+                    )[:500]
+                    ev_type = "completed_critical_episode_assessment"
+                    idem_key = f"mode2_batch_done_{ep.episode_id}"[:128]
+                else:
+                    base_reason = (
+                        f"CRITICAL DURING CONFIRMED WORKOUT: {ep.trigger_reason}"
+                        if during_workout
+                        else ep.trigger_reason
+                    )
+                    notes_text = (
+                        f"{base_reason} ({ep_base_label}; за пакет: мин {ep.min_pulse}, макс {ep.max_pulse}, "
+                        f"текущий {ep.latest_pulse} уд/мин"
+                        f"{f', SpO2: {ep.latest_spo2}%' if ep.latest_spo2 is not None else ''})"
+                    )[:500]
+                    ev_type = "initial_alert"
+                    idem_key = f"mode2_init_{ep.episode_id}"[:128]
+
+                athena_req = AthenaChatRequest(
+                    event_type="vitals_alert",
+                    idempotency_key=idem_key,
+                    chat_id=ep.emergency_chat_id,
+                    episode_id=ep.episode_id,
+                    vitals_alert=AthenaVitalsAlertContext(
+                        current_pulse=ep.latest_pulse,
+                        baseline_pulse=ep.baseline_pulse,
+                        measured_at=normalized_at_iso or ep.telemetry_samples[-1].timestamp_utc,
+                        notes=notes_text,
+                    ),
+                    message=None,
+                )
+                athena_resp = await self._execute_with_lease_renewal(
+                    cycle_id,
+                    lease_owner_id,
+                    lambda: self.athena_chat_service.handle_turn(
+                        patient_id=ep.patient_id,
+                        request=athena_req,
+                        cycle_id=cycle_id,
+                        user_display_text=None,
+                    ),
+                )
+                ep.athena_events.append(
+                    Mode2AthenaEvent(
+                        event_type=ev_type,
+                        timestamp_utc=normalized_at_iso or ep.telemetry_samples[-1].timestamp_utc,
+                        prompt_summary=notes_text,
+                        athena_reply=athena_resp.reply,
+                        emergency_trigger=athena_resp.emergency_trigger,
+                    )
+                )
+                ep.last_notified_at_utc = normalized_at_iso or ep.telemetry_samples[-1].timestamp_utc
+                ep.last_notified_pulse = ep.latest_pulse
+                ep.last_notified_spo2 = ep.latest_spo2
+
+            for pt_dt, rec in valid_items:
+                pt_iso = pt_dt.isoformat()
+                pulse = getattr(rec, "pulse", None)
+                spo2 = getattr(rec, "spo2", None)
+                systolic = getattr(rec, "systolic", None)
+                diastolic = getattr(rec, "diastolic", None)
+                src = str(getattr(rec, "source", "watch_sensor") or "watch_sensor").strip().lower()
+                note = getattr(rec, "note", None)
+                phase = getattr(rec, "phase", None)
+                session_id = getattr(rec, "session_id", None)
+
+                # SpO2-only point inside batch: attach to active episode if present
+                if pulse is None or not (20 <= int(pulse) <= 300):
+                    if active_ep is not None and spo2 is not None and 50 <= int(spo2) <= 100:
+                        s_only = int(spo2)
+                        active_ep.latest_spo2 = s_only
+                        batch_spo2_min_for_ep = (
+                            s_only if batch_spo2_min_for_ep is None else min(batch_spo2_min_for_ep, s_only)
+                        )
+                        last_ep_pt_dt = pt_dt
+                        last_ep_pt_iso = pt_iso
+                        if s_only <= thresholds["critical_spo2"]:
+                            ep_had_critical = True
+                            if active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION:
+                                active_ep.status = Mode2EpisodeStatus.ACTIVE
+                                ep_needs_initial_athena = True
+                            active_ep.consecutive_normal_readings = 0
+                    continue
+
+                p_int = int(pulse)
+                s_int = int(spo2) if (spo2 is not None and 50 <= int(spo2) <= 100) else None
+
+                if phase and any(r in str(phase).lower() for r in ("recovery", "recovering")):
+                    act_w = self.get_active_workout_session(cycle_id, as_of=pt_dt)
+                    if act_w is not None:
+                        self.complete_workout_session(cycle_id, session_id=act_w.session_id, completed_at=pt_dt)
+
+                is_crit_pt = (
+                    p_int <= thresholds["critical_bradycardia_bpm"]
+                    or p_int >= thresholds["critical_tachycardia_bpm"]
+                    or (s_int is not None and s_int <= thresholds["critical_spo2"])
+                )
+
+                if active_ep is None:
+                    is_dev, reason = self.is_deviation_detected(
+                        pulse=p_int,
+                        spo2=s_int,
+                        baseline_pulse=eval_baseline,
+                        thresholds=thresholds,
+                    )
+                    if not is_dev:
+                        continue
+
+                    act_w = self.get_active_workout_session(cycle_id, as_of=pt_dt)
+                    is_conf_w = act_w is not None
+                    is_reconfirm = False
+                    ep_disp_baseline = eval_baseline if eval_baseline is not None else 70
+                    if is_conf_w and not is_crit_pt:
+                        norm_ok, _ = self._has_workout_normalized_since_last_confirmation(
+                            cycle_id=cycle_id,
+                            active_workout=act_w,
+                            thresholds=thresholds,
+                            now_dt=pt_dt,
+                        )
+                        if not norm_ok:
+                            continue
+                        is_dev_rc, reason_rc = self.is_deviation_detected(
+                            pulse=p_int,
+                            spo2=s_int,
+                            baseline_pulse=eval_baseline,
+                            thresholds=thresholds,
+                        )
+                        if not is_dev_rc:
+                            continue
+                        reason = f"Повторное отклонение ЧСС во время тренировки после нормализации: {reason_rc}"
+                        is_reconfirm = True
+
+                    thresholds_meta = dict(thresholds)
+                    thresholds_meta["baseline_source"] = baseline_source
+                    thresholds_meta["authoritative_baseline_bpm"] = eval_baseline
+
+                    ep_id = f"ep_mode2_{cycle_id}_{uuid.uuid4().hex[:12]}"
+                    resolved_ctx = (
+                        Mode2WorkoutContext.CONFIRMED_WORKOUT
+                        if (is_conf_w and not is_reconfirm)
+                        else Mode2WorkoutContext.UNKNOWN
+                    )
+                    init_status = (
+                        Mode2EpisodeStatus.ACTIVE
+                        if is_crit_pt
+                        else Mode2EpisodeStatus.PENDING_CONFIRMATION
+                    )
+                    active_ep = Mode2EpisodeRecord(
+                        episode_id=ep_id,
+                        cycle_id=cycle_id,
+                        patient_id=patient_id,
+                        session_id=act_w.session_id if act_w else session_id,
+                        status=init_status,
+                        started_at_utc=pt_iso,
+                        baseline_pulse=ep_disp_baseline,
+                        trigger_pulse=p_int,
+                        trigger_spo2=s_int,
+                        trigger_source=src,
+                        trigger_reason=reason,
+                        min_pulse=p_int,
+                        max_pulse=p_int,
+                        latest_pulse=p_int,
+                        latest_spo2=s_int,
+                        thresholds_applied=thresholds_meta,
+                        workout_context=resolved_ctx,
+                        telemetry_samples=[
+                            Mode2TelemetryPoint(
+                                timestamp_utc=pt_iso,
+                                pulse=p_int,
+                                spo2=s_int,
+                                systolic=systolic,
+                                diastolic=diastolic,
+                                source=src,
+                                phase=phase,
+                                is_simulated=False,
+                                note=note,
+                            )
+                        ],
+                        athena_events=[],
+                        last_notified_at_utc=pt_iso,
+                        last_notified_pulse=p_int,
+                        last_notified_spo2=s_int,
+                        initial_two_minute_update_sent=False,
+                        consecutive_normal_readings=0,
+                    )
+                    active_ep_existed_before_batch = False
+                    ep_had_critical = is_crit_pt
+                    ep_peak_at_iso = pt_iso
+                    ep_nadir_at_iso = pt_iso
+                    ep_needs_initial_athena = is_crit_pt
+                    ep_is_confirmed_workout = is_conf_w
+                    ep_active_workout = act_w
+                    batch_hr_min_for_ep = p_int
+                    batch_hr_max_for_ep = p_int
+                    batch_spo2_min_for_ep = s_int
+                    last_ep_pt_dt = pt_dt
+                    last_ep_pt_iso = pt_iso
+                    last_touched_ep = active_ep
+                    continue
+
+                # Active episode exists (either pre-existing or opened earlier in this batch)
+                # Deduplicate identical timestamp+pulse
+                if (
+                    active_ep.telemetry_samples
+                    and active_ep.telemetry_samples[-1].timestamp_utc == pt_iso
+                    and active_ep.telemetry_samples[-1].pulse == p_int
+                ):
+                    continue
+
+                started_dt = self._parse_iso_utc(active_ep.started_at_utc) or pt_dt
+                if (pt_dt - started_dt).total_seconds() < 0:
+                    continue
+
+                active_ep.telemetry_samples.append(
+                    Mode2TelemetryPoint(
+                        timestamp_utc=pt_iso,
+                        pulse=p_int,
+                        spo2=s_int,
+                        systolic=systolic,
+                        diastolic=diastolic,
+                        source=src,
+                        phase=phase,
+                        is_simulated=False,
+                        note=note,
+                    )
+                )
+                if p_int > active_ep.max_pulse:
+                    active_ep.max_pulse = p_int
+                    ep_peak_at_iso = pt_iso
+                if p_int < active_ep.min_pulse:
+                    active_ep.min_pulse = p_int
+                    ep_nadir_at_iso = pt_iso
+                active_ep.latest_pulse = p_int
+                if s_int is not None:
+                    active_ep.latest_spo2 = s_int
+                    batch_spo2_min_for_ep = (
+                        s_int if batch_spo2_min_for_ep is None else min(batch_spo2_min_for_ep, s_int)
+                    )
+                batch_hr_min_for_ep = (
+                    p_int if batch_hr_min_for_ep is None else min(batch_hr_min_for_ep, p_int)
+                )
+                batch_hr_max_for_ep = (
+                    p_int if batch_hr_max_for_ep is None else max(batch_hr_max_for_ep, p_int)
+                )
+                last_ep_pt_dt = pt_dt
+                last_ep_pt_iso = pt_iso
+
+                if is_crit_pt:
+                    ep_had_critical = True
+                    active_ep.consecutive_normal_readings = 0
+                    if active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION:
+                        active_ep.status = Mode2EpisodeStatus.ACTIVE
+                        ep_needs_initial_athena = True
+                    continue
+
+                ep_base_for_norm = self._effective_episode_baseline(cycle_id, active_ep)
+                if self.is_normal_reading(
+                    pulse=p_int,
+                    spo2=s_int,
+                    baseline_pulse=ep_base_for_norm,
+                    thresholds=thresholds,
+                ):
+                    active_ep.consecutive_normal_readings += 1
+                    if (
+                        active_ep.consecutive_normal_readings >= 2
+                        and active_ep.trigger_kind == "biometric_mode2"
+                    ):
+                        # Confirmed normalization inside this scheduled batch!
+                        active_ep.closed_at_utc = pt_iso
+                        active_ep.closure_initiator = "system_biometric"
+                        active_ep.closure_reason = "biometric_sustained_normalization"
+                        active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+
+                        if ep_had_critical and (ep_needs_initial_athena or len(active_ep.athena_events) == 0):
+                            # Give the completed critical episode its required medical assessment
+                            # with accurate normalized state (never misrepresenting as ongoing!)
+                            active_ep.status = Mode2EpisodeStatus.ACTIVE
+                            await _notify_athena_for_batch_episode(
+                                active_ep,
+                                already_normalized=True,
+                                normalized_at_iso=pt_iso,
+                                peak_iso=ep_peak_at_iso,
+                                nadir_iso=ep_nadir_at_iso,
+                                during_workout=ep_is_confirmed_workout,
+                            )
+                            workout_to_finish = ep_active_workout or self.get_active_workout_session(
+                                cycle_id, as_of=pt_dt
+                            )
+                            if workout_to_finish is not None:
+                                self._finish_workout_for_emergency_escalation(
+                                    cycle_id=cycle_id,
+                                    active_workout=workout_to_finish,
+                                    completed_at=pt_dt,
+                                )
+                        elif ep_had_critical and active_ep_existed_before_batch and len(active_ep.athena_events) > 0:
+                            # Pre-existing ACTIVE episode normalized inside this batch -> standard closure update
+                            norm_msg = (
+                                f"Стойкая нормализация показателей:\n"
+                                f"- Пульс стабилизировался на уровне {p_int} уд/мин "
+                                f"(за эпизод: мин {active_ep.min_pulse}, макс {active_ep.max_pulse} уд/мин).\n"
+                                f"- SpO2: {f'{s_int}%' if s_int is not None else 'в норме'}.\n"
+                                f"- Завершение эпизода Mode 2 ({active_ep.episode_id}).\n"
+                                f"Напомните пользователю продолжать прислушиваться к своему состоянию. "
+                                f"ЗАПРЕЩЕНО заявлять о полном выздоровлении или восстановлении сердечно-сосудистой системы."
+                            )
+                            athena_norm_req = AthenaChatRequest(
+                                event_type="mode2_update",
+                                idempotency_key=f"mode2_norm_{active_ep.episode_id}"[:128],
+                                chat_id=active_ep.emergency_chat_id,
+                                episode_id=active_ep.episode_id,
+                                message=norm_msg,
+                            )
+                            athena_resp = await self._execute_with_lease_renewal(
+                                cycle_id,
+                                lease_owner_id,
+                                lambda: self.athena_chat_service.handle_turn(
+                                    patient_id=active_ep.patient_id,
+                                    request=athena_norm_req,
+                                    cycle_id=cycle_id,
+                                    user_display_text=None,
+                                ),
+                            )
+                            active_ep.athena_events.append(
+                                Mode2AthenaEvent(
+                                    event_type="sustained_normalization",
+                                    timestamp_utc=pt_iso,
+                                    prompt_summary=f"Normalization to {p_int} bpm (min {active_ep.min_pulse}, max {active_ep.max_pulse})",
+                                    athena_reply=athena_resp.reply,
+                                    emergency_trigger=athena_resp.emergency_trigger,
+                                )
+                            )
+
+                        active_ep.status = Mode2EpisodeStatus.CLOSED
+                        self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                        last_touched_ep = active_ep
+                        active_ep = None
+                        active_ep_existed_before_batch = False
+                        ep_had_critical = False
+                        ep_needs_initial_athena = False
+                        ep_peak_at_iso = None
+                        ep_nadir_at_iso = None
+                        ep_is_confirmed_workout = False
+                        ep_active_workout = None
+                        batch_hr_min_for_ep = None
+                        batch_hr_max_for_ep = None
+                        batch_spo2_min_for_ep = None
+                        last_ep_pt_dt = None
+                        last_ep_pt_iso = None
+                else:
+                    active_ep.consecutive_normal_readings = 0
+                    # Check 10-min unanswered timeout for pre-existing PENDING_CONFIRMATION
+                    if (
+                        active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+                        and active_ep.workout_context == Mode2WorkoutContext.UNKNOWN
+                        and (pt_dt - started_dt).total_seconds() >= 600.0
+                    ):
+                        active_ep.status = Mode2EpisodeStatus.ACTIVE
+                        ep_had_critical = True
+                        ep_needs_initial_athena = True
+
+            # End of batch: persist any still-open episode and honor Mode 2 Invariant #6
+            # (initial alert, 2-minute summary, and significant deterioration / SpO2 alerts)
+            if active_ep is not None:
+                end_dt = last_ep_pt_dt or valid_items[-1][0]
+                end_iso = last_ep_pt_iso or end_dt.isoformat()
+                ep_started_dt = datetime.fromisoformat(active_ep.started_at_utc)
+                if ep_started_dt.tzinfo is None:
+                    ep_started_dt = ep_started_dt.replace(tzinfo=timezone.utc)
+                ep_elapsed_sec = (end_dt - ep_started_dt).total_seconds()
+
+                if (
+                    active_ep.status == Mode2EpisodeStatus.ACTIVE
+                    and (ep_needs_initial_athena or len(active_ep.athena_events) == 0)
+                ):
+                    await _notify_athena_for_batch_episode(
+                        active_ep,
+                        already_normalized=False,
+                        normalized_at_iso=None,
+                        peak_iso=ep_peak_at_iso,
+                        nadir_iso=ep_nadir_at_iso,
+                        during_workout=ep_is_confirmed_workout,
+                    )
+                    if ep_active_workout is not None and ep_had_critical:
+                        self._finish_workout_for_emergency_escalation(
+                            cycle_id=cycle_id,
+                            active_workout=ep_active_workout,
+                            completed_at=end_dt,
+                        )
+                elif active_ep.status == Mode2EpisodeStatus.ACTIVE and len(active_ep.athena_events) > 0:
+                    # CRIT-1 fix: Already-ACTIVE Mode 2 episode receiving 30s/scheduled_batch packets
+                    # MUST still receive 2-minute summaries AND significant HR/SpO2 deterioration alerts!
+                    prev_notified_hr = active_ep.last_notified_pulse or active_ep.trigger_pulse
+                    prev_notified_spo2 = active_ep.last_notified_spo2
+                    eval_hr_candidates = [
+                        v
+                        for v in (batch_hr_min_for_ep, batch_hr_max_for_ep, active_ep.latest_pulse)
+                        if v is not None
+                    ]
+                    worst_hr = (
+                        max(eval_hr_candidates, key=lambda v: abs(v - prev_notified_hr))
+                        if eval_hr_candidates
+                        else active_ep.latest_pulse
+                    )
+                    delta_hr = abs(worst_hr - prev_notified_hr) if worst_hr is not None else 0
+
+                    eval_spo2 = (
+                        batch_spo2_min_for_ep
+                        if batch_spo2_min_for_ep is not None
+                        else active_ep.latest_spo2
+                    )
+                    spo2_dropped = False
+                    if batch_spo2_min_for_ep is not None:
+                        if batch_spo2_min_for_ep <= thresholds["critical_spo2"]:
+                            spo2_dropped = True
+                        elif prev_notified_spo2 is None and batch_spo2_min_for_ep <= thresholds["warning_spo2"]:
+                            spo2_dropped = True
+                        elif prev_notified_spo2 is not None and (prev_notified_spo2 - batch_spo2_min_for_ep) >= 3:
+                            spo2_dropped = True
+
+                    is_extreme_now = any(
+                        (v >= EXTREME_TACHYCARDIA_BPM or v <= CRITICAL_BRADYCARDIA_BPM)
+                        for v in eval_hr_candidates
+                    )
+                    was_extreme = (
+                        prev_notified_hr >= EXTREME_TACHYCARDIA_BPM
+                        or prev_notified_hr <= CRITICAL_BRADYCARDIA_BPM
+                    )
+                    newly_extreme = is_extreme_now and not was_extreme
+
+                    sent_2min = False
+                    if not active_ep.initial_two_minute_update_sent and ep_elapsed_sec >= 110:
+                        active_ep.initial_two_minute_update_sent = True
+                        ep_base_for_2m = self._effective_episode_baseline(cycle_id, active_ep)
+                        is_norm_2m = self.is_normal_reading(
+                            pulse=active_ep.latest_pulse,
+                            spo2=active_ep.latest_spo2,
+                            baseline_pulse=ep_base_for_2m,
+                            thresholds=thresholds,
+                        )
+                        active_ep.consecutive_normal_readings = 1 if is_norm_2m else 0
+                        summary_msg = (
+                            f"Сводка телеметрии через {int(ep_elapsed_sec // 60)} мин наблюдения:\n"
+                            f"- Текущий пульс: {active_ep.latest_pulse} уд/мин (за эпизод: мин {active_ep.min_pulse}, макс {active_ep.max_pulse})\n"
+                            f"- Исходный пульс до скачка: {active_ep.baseline_pulse} уд/мин\n"
+                            f"- Сатурация SpO2: {f'{eval_spo2}%' if eval_spo2 is not None else 'не зафиксирована'}\n"
+                            f"- Статус физической активности: {active_ep.workout_context.value}\n"
+                        )
+                        if active_ep.user_statements:
+                            summary_msg += f"- Ответ пользователя: «{active_ep.user_statements[-1].text}»\n"
+                        athena_2m_req = AthenaChatRequest(
+                            event_type="mode2_update",
+                            idempotency_key=f"mode2_2min_{active_ep.episode_id}"[:128],
+                            chat_id=active_ep.emergency_chat_id,
+                            episode_id=active_ep.episode_id,
+                            message=summary_msg,
+                        )
+                        athena_2m_resp = await self._execute_with_lease_renewal(
+                            cycle_id,
+                            lease_owner_id,
+                            lambda: self.athena_chat_service.handle_turn(
+                                patient_id=active_ep.patient_id,
+                                request=athena_2m_req,
+                                cycle_id=cycle_id,
+                                user_display_text=None,
+                            ),
+                        )
+                        active_ep.athena_events.append(
+                            Mode2AthenaEvent(
+                                event_type="two_minute_summary",
+                                timestamp_utc=end_iso,
+                                prompt_summary=summary_msg,
+                                athena_reply=athena_2m_resp.reply,
+                                emergency_trigger=athena_2m_resp.emergency_trigger,
+                            )
+                        )
+                        active_ep.last_notified_at_utc = end_iso
+                        active_ep.last_notified_pulse = active_ep.latest_pulse
+                        active_ep.last_notified_spo2 = eval_spo2
+                        sent_2min = True
+
+                    if (
+                        not sent_2min
+                        and (
+                            delta_hr >= 15
+                            or spo2_dropped
+                            or newly_extreme
+                            or (is_extreme_now and ep_elapsed_sec >= 110)
+                        )
+                    ):
+                        det_reasons: List[str] = []
+                        if delta_hr >= 15 and worst_hr is not None:
+                            det_reasons.append(
+                                f"изменение ЧСС на {delta_hr} уд/мин ({prev_notified_hr} -> {worst_hr} уд/мин)"
+                            )
+                        if spo2_dropped and eval_spo2 is not None:
+                            det_reasons.append(f"падение SpO2 до {eval_spo2}%")
+                        if is_extreme_now and worst_hr is not None:
+                            det_reasons.append(f"экстремальный пульс {worst_hr} уд/мин")
+                        update_msg = (
+                            f"Значимое изменение телеметрии во время Mode 2:\n"
+                            f"- Причина уведомления: {', '.join(det_reasons)}\n"
+                            f"- Текущий пульс: {active_ep.latest_pulse} уд/мин "
+                            f"(за эпизод: мин {active_ep.min_pulse}, макс {active_ep.max_pulse}), "
+                            f"SpO2: {f'{eval_spo2}%' if eval_spo2 is not None else 'нет данных'}\n"
+                            f"- Контекст тренировки: {active_ep.workout_context.value}\n"
+                        )
+                        sig_seq = sum(
+                            1 for ev in active_ep.athena_events if ev.event_type == "significant_change"
+                        ) + 1
+                        athena_sig_req = AthenaChatRequest(
+                            event_type="mode2_update",
+                            idempotency_key=(
+                                f"mode2_sig_{active_ep.episode_id}_{sig_seq}_{worst_hr or 0}_{eval_spo2 or 0}"
+                            )[:128],
+                            chat_id=active_ep.emergency_chat_id,
+                            episode_id=active_ep.episode_id,
+                            message=update_msg,
+                        )
+                        athena_sig_resp = await self._execute_with_lease_renewal(
+                            cycle_id,
+                            lease_owner_id,
+                            lambda: self.athena_chat_service.handle_turn(
+                                patient_id=active_ep.patient_id,
+                                request=athena_sig_req,
+                                cycle_id=cycle_id,
+                                user_display_text=None,
+                            ),
+                        )
+                        active_ep.athena_events.append(
+                            Mode2AthenaEvent(
+                                event_type="significant_change",
+                                timestamp_utc=end_iso,
+                                prompt_summary=update_msg,
+                                athena_reply=athena_sig_resp.reply,
+                                emergency_trigger=athena_sig_resp.emergency_trigger,
+                            )
+                        )
+                        active_ep.last_notified_at_utc = end_iso
+                        active_ep.last_notified_pulse = worst_hr or active_ep.latest_pulse
+                        active_ep.last_notified_spo2 = eval_spo2
+
+                self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                last_touched_ep = active_ep
+
+            return last_touched_ep
+
+        return await self._run_shielded_for_cycle(cycle_id, _op)
 
     async def process_measurement(
         self,
@@ -1285,7 +2536,9 @@ class Mode2VitalsMonitoringService:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
         now_iso = now_dt.isoformat()
 
-        if pulse is None or pulse <= 0:
+        has_valid_pulse = pulse is not None and 20 <= pulse <= 300
+        has_valid_spo2 = spo2 is not None and 50 <= spo2 <= 100
+        if not has_valid_pulse and not has_valid_spo2:
             return self.get_active_episode(cycle_id)
 
         norm_source = (
@@ -1339,7 +2592,7 @@ class Mode2VitalsMonitoringService:
         *,
         lease_owner_id: str,
         cycle_id: str,
-        pulse: int,
+        pulse: Optional[int],
         spo2: Optional[int],
         systolic: Optional[int],
         diastolic: Optional[int],
@@ -1355,6 +2608,80 @@ class Mode2VitalsMonitoringService:
         thresholds = self.resolve_thresholds(cycle_id)
         active_ep = self.get_active_episode(cycle_id)
 
+        # P0-1: Handle live SpO2-only Watch SDK spot measurements strictly inside the cycle lock
+        # WITHOUT fabricating an HR telemetry point or incrementing consecutive_normal_readings,
+        # and ALWAYS alerting on first critical hypoxia (<= critical_spo2) or drop even when
+        # last_notified_spo2 was previously None.
+        if pulse is None or not (20 <= pulse <= 300):
+            if spo2 is None or active_ep is None:
+                return active_ep
+            started_dt = datetime.fromisoformat(active_ep.started_at_utc)
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+            if (now_dt - started_dt).total_seconds() < 0:
+                return active_ep
+
+            prev_notified_spo2 = active_ep.last_notified_spo2
+            active_ep.latest_spo2 = spo2
+            is_critical_spo2 = spo2 <= thresholds["critical_spo2"]
+            is_warning_first_spo2 = (
+                prev_notified_spo2 is None and spo2 <= thresholds["warning_spo2"]
+            )
+            is_drop_spo2 = (
+                prev_notified_spo2 is not None and (prev_notified_spo2 - spo2) >= 3
+            )
+            if is_critical_spo2 or is_warning_first_spo2 or is_drop_spo2:
+                if active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION:
+                    active_ep.status = Mode2EpisodeStatus.ACTIVE
+                    self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                active_ep.consecutive_normal_readings = 0
+                update_msg = (
+                    f"Значимое изменение телеметрии во время Mode 2:\n"
+                    f"- Причина уведомления: падение SpO2 до {spo2}%\n"
+                    f"- Текущий пульс: {active_ep.latest_pulse} уд/мин, SpO2: {spo2}%\n"
+                    f"- Контекст тренировки: {active_ep.workout_context.value}\n"
+                )
+                sig_seq = (
+                    sum(1 for ev in active_ep.athena_events if ev.event_type == "significant_change") + 1
+                )
+                athena_det_request = AthenaChatRequest(
+                    event_type="mode2_update",
+                    idempotency_key=f"mode2_spo2_{active_ep.episode_id}_{sig_seq}_{spo2}"[:128],
+                    chat_id=active_ep.emergency_chat_id,
+                    episode_id=active_ep.episode_id,
+                    message=update_msg,
+                )
+                athena_resp = await self._execute_with_lease_renewal(
+                    cycle_id,
+                    lease_owner_id,
+                    lambda: self.athena_chat_service.handle_turn(
+                        patient_id=active_ep.patient_id,
+                        request=athena_det_request,
+                        cycle_id=cycle_id,
+                        user_display_text=None,
+                    ),
+                )
+                active_ep.athena_events.append(
+                    Mode2AthenaEvent(
+                        event_type="significant_change",
+                        timestamp_utc=now_iso,
+                        prompt_summary=update_msg,
+                        athena_reply=athena_resp.reply,
+                        emergency_trigger=athena_resp.emergency_trigger,
+                    )
+                )
+                active_ep.last_notified_at_utc = now_iso
+                active_ep.last_notified_spo2 = spo2
+                active_workout_spo2 = self.get_active_workout_session(cycle_id, as_of=now_dt)
+                if active_workout_spo2 is not None:
+                    self._finish_workout_for_emergency_escalation(
+                        cycle_id=cycle_id,
+                        active_workout=active_workout_spo2,
+                        completed_at=now_dt,
+                    )
+            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+            return active_ep
+
         # Check if incoming telemetry indicates transition to post-workout recovery
         if phase and any(r in phase.lower() for r in ("recovery", "recovering")):
             act_w = self.get_active_workout_session(cycle_id, as_of=now_dt)
@@ -1363,8 +2690,13 @@ class Mode2VitalsMonitoringService:
 
         # ----------------------------------------------------------------------
         # CRASH RECOVERY: Active episode exists in SQLite but initial_alert never completed
+        # (Strictly skip PENDING_CONFIRMATION, which intentionally has 0 Athena events!)
         # ----------------------------------------------------------------------
-        if active_ep is not None and len(active_ep.athena_events) == 0:
+        if (
+            active_ep is not None
+            and active_ep.status == Mode2EpisodeStatus.ACTIVE
+            and len(active_ep.athena_events) == 0
+        ):
             baseline = active_ep.baseline_pulse
             reason = active_ep.trigger_reason
             active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
@@ -1419,6 +2751,20 @@ class Mode2VitalsMonitoringService:
                         emergency_trigger=athena_resp.emergency_trigger,
                     )
                 )
+                if active_workout is not None and is_critical:
+                    self.workout_repo.complete_workout(
+                        session_id=active_workout.session_id,
+                        workout_completed_at=now_dt,
+                        physiological_end_time=None,
+                    )
+                    self.workout_repo.finish_data_collection(active_workout.session_id)
+                    self._record_workout_completion_meta(
+                        cycle_id=cycle_id,
+                        session_id=active_workout.session_id,
+                        reason="emergency_escalation",
+                        completed_at=now_dt,
+                        is_activity_end_time_verified=False,
+                    )
             else:
                 active_ep.athena_events.append(
                     Mode2AthenaEvent(
@@ -1436,11 +2782,16 @@ class Mode2VitalsMonitoringService:
         # SCENARIO A: NO ACTIVE EPISODE
         # ----------------------------------------------------------------------
         if active_ep is None:
-            baseline = self.determine_baseline_pulse(cycle_id, default_pulse=pulse)
+            display_baseline, baseline_source, eval_baseline = (
+                self._resolve_authoritative_baseline_pulse(
+                    cycle_id=cycle_id,
+                    trigger_pulse=pulse,
+                )
+            )
             is_dev, reason = self.is_deviation_detected(
                 pulse=pulse,
                 spo2=spo2,
-                baseline_pulse=baseline,
+                baseline_pulse=eval_baseline,
                 thresholds=thresholds,
             )
             if not is_dev:
@@ -1462,6 +2813,46 @@ class Mode2VitalsMonitoringService:
 
             active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
             is_confirmed_workout = (active_workout is not None)
+            is_critical = (
+                pulse <= thresholds["critical_bradycardia_bpm"]
+                or pulse >= thresholds["critical_tachycardia_bpm"]
+                or (spo2 is not None and spo2 <= thresholds["critical_spo2"])
+            )
+
+            # S4-C Step 1 & Part 2: During an active confirmed WorkoutSession, routine ongoing
+            # non-critical elevated HR readings stay silent (60s workout cadence, 0 AI calls).
+            # HOWEVER, if heart rate previously normalized (>= 2 consecutive valid readings within
+            # personalized resting bounds after the last confirmation) and a NEW independent
+            # non-critical deviation occurs while the WorkoutSession is still active, open a
+            # fresh PENDING_CONFIRMATION prompt (0 AI calls, NO Emergency Chat) so the user can
+            # confirm YES (continue same WorkoutSession) or NO (finish WorkoutSession + Mode 2).
+            is_workout_reconfirmation = False
+            if is_confirmed_workout and not is_critical:
+                normalized_since_confirm, _ = (
+                    self._has_workout_normalized_since_last_confirmation(
+                        cycle_id=cycle_id,
+                        active_workout=active_workout,
+                        thresholds=thresholds,
+                        now_dt=now_dt,
+                    )
+                )
+                if not normalized_since_confirm:
+                    return None
+                is_dev_reconfirm, reason_reconfirm = self.is_deviation_detected(
+                    pulse=pulse,
+                    spo2=spo2,
+                    baseline_pulse=eval_baseline,
+                    thresholds=thresholds,
+                )
+                if not is_dev_reconfirm:
+                    return None
+                reason = f"Повторное отклонение ЧСС во время тренировки после нормализации: {reason_reconfirm}"
+                is_workout_reconfirmation = True
+
+            baseline = display_baseline
+            thresholds_meta = dict(thresholds)
+            thresholds_meta["baseline_source"] = baseline_source
+            thresholds_meta["authoritative_baseline_bpm"] = eval_baseline
 
             # Open a brand NEW Mode 2 Episode
             cycle = self.cycle_repo.get(cycle_id)
@@ -1470,7 +2861,7 @@ class Mode2VitalsMonitoringService:
 
             resolved_context = (
                 Mode2WorkoutContext.CONFIRMED_WORKOUT
-                if is_confirmed_workout
+                if (is_confirmed_workout and not is_workout_reconfirmation)
                 else Mode2WorkoutContext.UNKNOWN
             )
 
@@ -1490,7 +2881,7 @@ class Mode2VitalsMonitoringService:
                 max_pulse=pulse,
                 latest_pulse=pulse,
                 latest_spo2=spo2,
-                thresholds_applied=thresholds,
+                thresholds_applied=thresholds_meta,
                 workout_context=resolved_context,
                 telemetry_samples=[
                     Mode2TelemetryPoint(
@@ -1513,76 +2904,88 @@ class Mode2VitalsMonitoringService:
                 consecutive_normal_readings=0,
             )
 
-            is_critical = (
-                pulse <= thresholds["critical_bradycardia_bpm"]
-                or pulse >= thresholds["critical_tachycardia_bpm"]
-                or (spo2 is not None and spo2 <= thresholds["critical_spo2"])
+            # S4-C Step 1 & Part 2: Non-critical HR deviation (either at rest with no active
+            # workout OR a repeated independent spike after normalization during an active
+            # WorkoutSession) enters PENDING_CONFIRMATION (0 AI calls, NO Emergency Chat
+            # created before YES/NO). Independent critical safety bounds ALWAYS escalate
+            # immediately to ACTIVE Mode 2!
+            if (not is_confirmed_workout or is_workout_reconfirmation) and not is_critical:
+                new_ep.status = Mode2EpisodeStatus.PENDING_CONFIRMATION
+                new_ep.emergency_chat_id = None
+                self.save_episode(new_ep, commit=True, lease_owner_id=lease_owner_id)
+                return new_ep
+
+            # Critical vitals (at rest OR during confirmed workout): persist ACTIVE episode &
+            # emergency thread BEFORE first Athena turn so all Mode 2 messages stay in one thread.
+            pre_saved_report = self.save_episode(new_ep, commit=True, lease_owner_id=lease_owner_id)
+
+            # Direct delivery to Athena (AthenaChatService)
+            athena_alert_request = AthenaChatRequest(
+                event_type="vitals_alert",
+                idempotency_key=f"mode2_init_{new_ep.episode_id}"[:128],
+                chat_id=new_ep.emergency_chat_id,
+                episode_id=new_ep.episode_id,
+                vitals_alert=AthenaVitalsAlertContext(
+                    current_pulse=pulse,
+                    baseline_pulse=baseline,
+                    measured_at=now_iso,
+                    notes=(
+                        f"CRITICAL DURING CONFIRMED WORKOUT: {reason}"
+                        if is_confirmed_workout
+                        else (f"{reason} (SpO2: {spo2}%" if spo2 else reason)
+                    ),
+                ),
+                message=None,
             )
 
-            if not is_confirmed_workout or is_critical:
-                # Persist episode & emergency thread BEFORE first Athena turn so all Mode 2 messages stay in one thread
-                pre_saved_report = self.save_episode(new_ep, commit=True, lease_owner_id=lease_owner_id)
-
-                # Direct delivery to Athena (AthenaChatService)
-                athena_alert_request = AthenaChatRequest(
-                    event_type="vitals_alert",
-                    idempotency_key=f"mode2_init_{new_ep.episode_id}"[:128],
-                    chat_id=new_ep.emergency_chat_id,
-                    episode_id=new_ep.episode_id,
-                    vitals_alert=AthenaVitalsAlertContext(
-                        current_pulse=pulse,
-                        baseline_pulse=baseline,
-                        measured_at=now_iso,
-                        notes=(
-                            f"CRITICAL DURING CONFIRMED WORKOUT: {reason}"
-                            if is_confirmed_workout
-                            else (f"{reason} (SpO2: {spo2}%" if spo2 else reason)
-                        ),
+            try:
+                athena_resp = await self._execute_with_lease_renewal(
+                    cycle_id,
+                    lease_owner_id,
+                    lambda: self.athena_chat_service.handle_turn(
+                        patient_id=patient_id,
+                        request=athena_alert_request,
+                        cycle_id=cycle_id,
+                        user_display_text=None,
                     ),
-                    message=None,
                 )
-
+            except Exception:
+                # Clean rollback of brand-new unnotified episode if initial Athena call fails (e.g. Gemini 503)
                 try:
-                    athena_resp = await self._execute_with_lease_renewal(
-                        cycle_id,
-                        lease_owner_id,
-                        lambda: self.athena_chat_service.handle_turn(
-                            patient_id=patient_id,
-                            request=athena_alert_request,
-                            cycle_id=cycle_id,
-                            user_display_text=None,
-                        ),
+                    self.db.execute(
+                        delete(ModelReport).where(ModelReport.report_id == pre_saved_report.report_id)
                     )
+                    self.db.commit()
                 except Exception:
-                    # Clean rollback of brand-new unnotified episode if initial Athena call fails (e.g. Gemini 503)
-                    try:
-                        self.db.execute(
-                            delete(ModelReport).where(ModelReport.report_id == pre_saved_report.report_id)
-                        )
-                        self.db.commit()
-                    except Exception:
-                        self.db.rollback()
-                    raise
+                    self.db.rollback()
+                raise
 
-                new_ep.athena_events.append(
-                    Mode2AthenaEvent(
-                        event_type="initial_alert",
-                        timestamp_utc=now_iso,
-                        prompt_summary=f"HR spike: {pulse} bpm (baseline {baseline} bpm). {reason}",
-                        athena_reply=athena_resp.reply,
-                        emergency_trigger=athena_resp.emergency_trigger,
-                    )
+            new_ep.athena_events.append(
+                Mode2AthenaEvent(
+                    event_type="initial_alert",
+                    timestamp_utc=now_iso,
+                    prompt_summary=f"HR spike: {pulse} bpm (baseline {baseline} bpm). {reason}",
+                    athena_reply=athena_resp.reply,
+                    emergency_trigger=athena_resp.emergency_trigger,
                 )
-            else:
-                # Confirmed workout continuation: silent logging, NO duplicate question to user!
-                new_ep.athena_events.append(
-                    Mode2AthenaEvent(
-                        event_type="workout_continuation",
-                        timestamp_utc=now_iso,
-                        prompt_summary=f"Confirmed workout continued: pulse {pulse} bpm (baseline {baseline} bpm). {reason}",
-                        athena_reply="[Mode 2: Confirmed workout active, continuous observation without redundant prompt]",
-                        emergency_trigger=False,
-                    )
+            )
+
+            # Owner Workout Lifecycle rule: critical medical escalation during an active workout
+            # automatically ends the WorkoutSession while preserving all collected measurements,
+            # recording completion_reason='emergency_escalation' without fabricating exercise end time.
+            if active_workout is not None and is_critical:
+                self.workout_repo.complete_workout(
+                    session_id=active_workout.session_id,
+                    workout_completed_at=now_dt,
+                    physiological_end_time=None,
+                )
+                self.workout_repo.finish_data_collection(active_workout.session_id)
+                self._record_workout_completion_meta(
+                    cycle_id=cycle_id,
+                    session_id=active_workout.session_id,
+                    reason="emergency_escalation",
+                    completed_at=now_dt,
+                    is_activity_end_time_verified=False,
                 )
 
             self.save_episode(new_ep, commit=True, lease_owner_id=lease_owner_id)
@@ -1643,7 +3046,10 @@ class Mode2VitalsMonitoringService:
                 return active_ep
             return active_ep
 
-        if active_ep.workout_context == Mode2WorkoutContext.UNKNOWN:
+        if (
+            active_ep.status != Mode2EpisodeStatus.PENDING_CONFIRMATION
+            and active_ep.workout_context == Mode2WorkoutContext.UNKNOWN
+        ):
             act_w = self.get_active_workout_session(cycle_id, as_of=now_dt)
             if act_w is not None:
                 active_ep.workout_context = Mode2WorkoutContext.CONFIRMED_WORKOUT
@@ -1675,6 +3081,101 @@ class Mode2VitalsMonitoringService:
         if spo2 is not None:
             active_ep.latest_spo2 = spo2
 
+        # ----------------------------------------------------------------------
+        # SCENARIO B0: PENDING_CONFIRMATION (awaiting YES/NO on non-critical HR deviation)
+        # - 0 AI calls while waiting < 10 min and vitals remain non-critical
+        # - Sustained normalization (consistent with spike_delta_bpm!) closes silently
+        # - Critical vitals OR unanswered >= 10 min while still deviating escalates to ACTIVE Mode 2!
+        # ----------------------------------------------------------------------
+        ep_eval_baseline = self._effective_episode_baseline(cycle_id, active_ep)
+        if active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION:
+            is_normal_pending = self.is_normal_reading(
+                pulse=pulse,
+                spo2=spo2,
+                baseline_pulse=ep_eval_baseline,
+                thresholds=thresholds,
+            )
+            if is_normal_pending:
+                active_ep.consecutive_normal_readings += 1
+                if (
+                    active_ep.consecutive_normal_readings >= 2
+                    and active_ep.trigger_kind == "biometric_mode2"
+                ):
+                    active_ep.status = Mode2EpisodeStatus.CLOSED
+                    active_ep.closed_at_utc = now_iso
+                    active_ep.closure_initiator = "system_biometric"
+                    active_ep.closure_reason = "biometric_sustained_normalization"
+                    active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+                self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                return active_ep
+
+            active_ep.consecutive_normal_readings = 0
+            is_critical_now = (
+                pulse <= thresholds["critical_bradycardia_bpm"]
+                or pulse >= thresholds["critical_tachycardia_bpm"]
+                or (spo2 is not None and spo2 <= thresholds["critical_spo2"])
+            )
+            unanswered_timed_out = (
+                active_ep.workout_context == Mode2WorkoutContext.UNKNOWN
+                and elapsed_sec >= 600.0
+            )
+            if is_critical_now or unanswered_timed_out:
+                active_ep.status = Mode2EpisodeStatus.ACTIVE
+                self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                esc_reason = (
+                    f"CRITICAL VITALS DURING PENDING CONFIRMATION: {active_ep.trigger_reason}"
+                    if is_critical_now
+                    else f"UNANSWERED WORKOUT CONFIRMATION TIMEOUT (>10 min): {active_ep.trigger_reason}"
+                )
+                athena_esc_request = AthenaChatRequest(
+                    event_type="vitals_alert",
+                    idempotency_key=f"mode2_init_{active_ep.episode_id}"[:128],
+                    chat_id=active_ep.emergency_chat_id,
+                    episode_id=active_ep.episode_id,
+                    vitals_alert=AthenaVitalsAlertContext(
+                        current_pulse=pulse,
+                        baseline_pulse=active_ep.baseline_pulse,
+                        measured_at=now_iso,
+                        notes=f"{esc_reason} (SpO2: {spo2}%)" if spo2 else esc_reason,
+                    ),
+                    message=None,
+                )
+                athena_resp = await self._execute_with_lease_renewal(
+                    cycle_id,
+                    lease_owner_id,
+                    lambda: self.athena_chat_service.handle_turn(
+                        patient_id=active_ep.patient_id,
+                        request=athena_esc_request,
+                        cycle_id=cycle_id,
+                        user_display_text=None,
+                    ),
+                )
+                active_ep.athena_events.append(
+                    Mode2AthenaEvent(
+                        event_type="initial_alert",
+                        timestamp_utc=now_iso,
+                        prompt_summary=f"HR escalation: {pulse} bpm (baseline {active_ep.baseline_pulse} bpm). {esc_reason}",
+                        athena_reply=athena_resp.reply,
+                        emergency_trigger=athena_resp.emergency_trigger,
+                    )
+                )
+                active_ep.last_notified_at_utc = now_iso
+                active_ep.last_notified_pulse = pulse
+                active_ep.last_notified_spo2 = spo2
+                active_workout_b0 = self.get_active_workout_session(cycle_id, as_of=now_dt)
+                if active_workout_b0 is not None:
+                    self._finish_workout_for_emergency_escalation(
+                        cycle_id=cycle_id,
+                        active_workout=active_workout_b0,
+                        completed_at=now_dt,
+                    )
+                self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                return active_ep
+
+            # Still non-critical and within 10-min confirmation window: continue silent observation
+            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+            return active_ep
+
         # Check Subcase 1: Initial 2-minute summary delivery
         if not active_ep.initial_two_minute_update_sent and elapsed_sec >= 110:
             active_ep.initial_two_minute_update_sent = True
@@ -1682,9 +3183,11 @@ class Mode2VitalsMonitoringService:
             active_ep.last_notified_pulse = pulse
             active_ep.last_notified_spo2 = spo2
 
-            is_normal_now = (
-                thresholds["min_pessimum_bpm"] <= pulse <= thresholds["max_pessimum_bpm"]
-                and (spo2 is None or spo2 >= thresholds["warning_spo2"])
+            is_normal_now = self.is_normal_reading(
+                pulse=pulse,
+                spo2=spo2,
+                baseline_pulse=ep_eval_baseline,
+                thresholds=thresholds,
             )
             active_ep.consecutive_normal_readings = 1 if is_normal_now else 0
 
@@ -1731,9 +3234,11 @@ class Mode2VitalsMonitoringService:
             return active_ep
 
         # Check Subcase 2: After 2-minute summary -> Telemetry Filtering Rules
-        is_normal = (
-            thresholds["min_pessimum_bpm"] <= pulse <= thresholds["max_pessimum_bpm"]
-            and (spo2 is None or spo2 >= thresholds["warning_spo2"])
+        is_normal = self.is_normal_reading(
+            pulse=pulse,
+            spo2=spo2,
+            baseline_pulse=ep_eval_baseline,
+            thresholds=thresholds,
         )
 
         if is_normal:
@@ -1798,8 +3303,10 @@ class Mode2VitalsMonitoringService:
         delta_hr = abs(pulse - last_notified)
 
         spo2_dropped = False
-        if active_ep.last_notified_spo2 is not None and spo2 is not None:
-            if (active_ep.last_notified_spo2 - spo2) >= 3 or spo2 <= thresholds["critical_spo2"]:
+        if spo2 is not None:
+            if spo2 <= thresholds["critical_spo2"]:
+                spo2_dropped = True
+            elif active_ep.last_notified_spo2 is not None and (active_ep.last_notified_spo2 - spo2) >= 3:
                 spo2_dropped = True
 
         is_extreme = (pulse >= EXTREME_TACHYCARDIA_BPM or pulse <= CRITICAL_BRADYCARDIA_BPM)
@@ -2019,7 +3526,13 @@ class Mode2VitalsMonitoringService:
                             cycle_id=cycle_id,
                             idempotency_key=clean_idem,
                         )
-                    if any(ev.event_type == "user_statement_reply" for ev in cand_ep.athena_events):
+                    if (
+                        any(ev.event_type == "user_statement_reply" for ev in cand_ep.athena_events)
+                        or (
+                            existing_stmt.is_workout_confirmation is True
+                            and cand_ep.closure_reason == "confirmed_workout_transition"
+                        )
+                    ):
                         cand_ep._idempotent_replay = True
                         return cand_ep
 
@@ -2042,6 +3555,58 @@ class Mode2VitalsMonitoringService:
                     self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
                 active_ep._idempotent_replay = True
                 return active_ep
+        elif active_ep is None and not clean_idem and is_workout is True:
+            # Deduplicate concurrent keyless YES submissions after the first YES cleanly closed
+            # PENDING_CONFIRMATION into confirmed_workout_transition.
+            hist = self.get_episode_history(cycle_id)
+            if hist:
+                last_ep = hist[-1]
+                closed_dt = self._parse_iso_utc(last_ep.closed_at_utc) if last_ep.closed_at_utc else None
+                is_recent_transition = (
+                    closed_dt is not None
+                    and abs((now_dt - closed_dt).total_seconds()) <= 300.0
+                )
+                if (
+                    last_ep.closure_reason == "confirmed_workout_transition"
+                    and is_recent_transition
+                    and last_ep.user_statements
+                ):
+                    last_stmt = last_ep.user_statements[-1]
+                    last_norm_text = " ".join((last_stmt.text or "").strip().lower().split())
+                    last_norm_symptoms = " ".join((last_stmt.symptoms or "").strip().lower().split())
+                    if (
+                        last_stmt.is_workout_confirmation is True
+                        and last_norm_text == norm_text
+                        and last_norm_symptoms == norm_symptoms
+                    ):
+                        last_ep._idempotent_replay = True
+                        return last_ep
+
+        # 0a. P0-2: Enforce strict episode-binding & 10-minute expiry for canonical `wc_{episode_id}` requests
+        # so an expired/stale confirmation from an older episode can NEVER contaminate a newer episode.
+        if clean_idem and clean_idem.startswith("wc_"):
+            target_ep_id = clean_idem[3:].strip()
+            if not target_ep_id:
+                raise Mode2TriggerValidationError(
+                    "Invalid workout confirmation request_id.",
+                    cycle_id=cycle_id,
+                    code="mode2_invalid_workout_confirmation",
+                )
+            if active_ep is None or active_ep.episode_id != target_ep_id:
+                raise Mode2IdempotencyConflictError(
+                    f"Workout confirmation '{clean_idem}' targets episode '{target_ep_id}', "
+                    f"which is no longer the active episode for cycle '{cycle_id}'.",
+                    cycle_id=cycle_id,
+                    idempotency_key=clean_idem,
+                )
+            if active_ep.workout_context == Mode2WorkoutContext.UNKNOWN:
+                ep_started = self._parse_iso_utc(active_ep.started_at_utc)
+                if ep_started is not None and now_dt >= ep_started + timedelta(minutes=10):
+                    raise Mode2TriggerValidationError(
+                        f"Workout confirmation '{clean_idem}' expired at {(ep_started + timedelta(minutes=10)).isoformat()}.",
+                        cycle_id=cycle_id,
+                        code="mode2_workout_confirmation_expired",
+                    )
 
         # 0b. If no active episode exists yet, atomically initialize one if valid trigger context exists
         was_newly_created_ep = active_ep is None
@@ -2097,15 +3662,17 @@ class Mode2VitalsMonitoringService:
                 db_src = (unprocessed_m.source or "unknown").strip().lower() or "unknown"
                 trigger_source = explicit_source if explicit_source is not None else db_src
 
-            resolved_baseline = self._resolve_authoritative_baseline_pulse(
-                cycle_id=cycle_id,
-                trigger_pulse=candidate_pulse,
-                client_baseline_pulse=baseline_pulse,
+            resolved_baseline, resolved_baseline_source, eval_baseline = (
+                self._resolve_authoritative_baseline_pulse(
+                    cycle_id=cycle_id,
+                    trigger_pulse=candidate_pulse,
+                    client_baseline_pulse=baseline_pulse,
+                )
             )
             is_dev, reason = self.is_deviation_detected(
                 pulse=candidate_pulse,
                 spo2=candidate_spo2,
-                baseline_pulse=resolved_baseline,
+                baseline_pulse=eval_baseline,
                 thresholds=thresholds,
             )
             if not is_dev:
@@ -2118,6 +3685,40 @@ class Mode2VitalsMonitoringService:
                     )
                 return None
 
+            lazy_combined = f"{user_text} {symptoms or ''}".lower()
+            lazy_has_red_flags = any(rf in lazy_combined for rf in RED_FLAG_KEYWORDS)
+
+            # Step 2 Authoritative Source of Truth: if this exact pulse event (same trigger_pulse
+            # & measured_at within 15s) was ALREADY resolved on another surface (even if a stale
+            # surface submits a different/fallback idempotency_key after PENDING_CONFIRMATION closed),
+            # NEVER flip YES <-> NO, NEVER open a conflicting Emergency Episode/Chat, and keep
+            # WorkoutSession authoritative (unless patient explicitly reports a new red-flag symptom).
+            if not lazy_has_red_flags and candidate_pulse is not None:
+                for prev_ep in reversed(self.get_episode_history(cycle_id)):
+                    if prev_ep.workout_context not in (
+                        Mode2WorkoutContext.CONFIRMED_WORKOUT,
+                        Mode2WorkoutContext.NOT_WORKING_OUT,
+                    ):
+                        continue
+                    prev_started = self._parse_iso_utc(prev_ep.started_at_utc)
+                    if prev_started is None:
+                        continue
+                    if (
+                        abs((sample_dt - prev_started).total_seconds()) <= 15.0
+                        and int(prev_ep.trigger_pulse) == int(candidate_pulse)
+                    ):
+                        prev_is_workout = prev_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+                        if is_workout is not None and bool(is_workout) != prev_is_workout:
+                            raise Mode2IdempotencyConflictError(
+                                f"Workout confirmation for pulse event ({candidate_pulse} bpm at {sample_dt.isoformat()}) "
+                                f"was already resolved as {'YES (workout)' if prev_is_workout else 'NO (at rest)'} "
+                                f"in episode '{prev_ep.episode_id}'; conflicting answer rejected.",
+                                cycle_id=cycle_id,
+                                idempotency_key=clean_idem or f"wc_{prev_ep.episode_id}",
+                            )
+                        prev_ep._idempotent_replay = True
+                        return prev_ep
+
             patient_id = cycle.patient_id if cycle else "unknown_patient"
             episode_id = f"ep_mode2_{cycle_id}_{uuid.uuid4().hex[:12]}"
             sample_iso = sample_dt.isoformat()
@@ -2125,12 +3726,29 @@ class Mode2VitalsMonitoringService:
             initial_session_id = clean_session_id or (active_workout.session_id if active_workout else None)
             initial_phase = "workout" if is_workout is True else "standby"
 
+            initial_ep_status = Mode2EpisodeStatus.ACTIVE
+            lazy_is_critical = (
+                candidate_pulse <= thresholds["critical_bradycardia_bpm"]
+                or candidate_pulse >= thresholds["critical_tachycardia_bpm"]
+                or (candidate_spo2 is not None and candidate_spo2 <= thresholds["critical_spo2"])
+            )
+            if (
+                (is_workout is True or any(kw in user_text.lower() for kw in WORKOUT_AFFIRMATIVE_KEYWORDS))
+                and not lazy_is_critical
+                and not lazy_has_red_flags
+            ):
+                initial_ep_status = Mode2EpisodeStatus.PENDING_CONFIRMATION
+
+            lazy_thresholds_meta = dict(thresholds)
+            lazy_thresholds_meta["baseline_source"] = resolved_baseline_source
+            lazy_thresholds_meta["authoritative_baseline_bpm"] = eval_baseline
+
             active_ep = Mode2EpisodeRecord(
                 episode_id=episode_id,
                 cycle_id=cycle_id,
                 patient_id=patient_id,
                 session_id=initial_session_id,
-                status=Mode2EpisodeStatus.ACTIVE,
+                status=initial_ep_status,
                 started_at_utc=sample_iso,
                 baseline_pulse=resolved_baseline,
                 trigger_pulse=candidate_pulse,
@@ -2141,7 +3759,7 @@ class Mode2VitalsMonitoringService:
                 max_pulse=candidate_pulse,
                 latest_pulse=candidate_pulse,
                 latest_spo2=candidate_spo2,
-                thresholds_applied=thresholds,
+                thresholds_applied=lazy_thresholds_meta,
                 workout_context=(
                     Mode2WorkoutContext.CONFIRMED_WORKOUT
                     if is_workout is True
@@ -2204,12 +3822,18 @@ class Mode2VitalsMonitoringService:
         anomaly_dt = self._parse_iso_utc(active_ep.started_at_utc) or now_dt
         if is_workout is True:
             active_ep.workout_context = Mode2WorkoutContext.CONFIRMED_WORKOUT
-            act_w = self._ensure_active_workout_session(
-                cycle_id=cycle_id,
-                confirmed_at=now_dt,
-                session_id=clean_session_id or active_ep.session_id,
-                anomaly_detected_at=anomaly_dt,
-            )
+            existing_active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
+            if existing_active_workout is not None:
+                # Part 2 repeated YES: preserve original active WorkoutSession unconditionally
+                # (same session_id, same start/confirmed time, no duplicate session created).
+                act_w = existing_active_workout
+            else:
+                act_w = self._ensure_active_workout_session(
+                    cycle_id=cycle_id,
+                    confirmed_at=now_dt,
+                    session_id=clean_session_id or active_ep.session_id,
+                    anomaly_detected_at=anomaly_dt,
+                )
             active_ep.session_id = act_w.session_id
         elif is_workout is False:
             active_ep.workout_context = Mode2WorkoutContext.NOT_WORKING_OUT
@@ -2218,12 +3842,16 @@ class Mode2VitalsMonitoringService:
                 active_ep.workout_context = Mode2WorkoutContext.NOT_WORKING_OUT
             elif any(kw in lower_text for kw in WORKOUT_AFFIRMATIVE_KEYWORDS):
                 active_ep.workout_context = Mode2WorkoutContext.CONFIRMED_WORKOUT
-                act_w = self._ensure_active_workout_session(
-                    cycle_id=cycle_id,
-                    confirmed_at=now_dt,
-                    session_id=clean_session_id or active_ep.session_id,
-                    anomaly_detected_at=anomaly_dt,
-                )
+                existing_active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
+                if existing_active_workout is not None:
+                    act_w = existing_active_workout
+                else:
+                    act_w = self._ensure_active_workout_session(
+                        cycle_id=cycle_id,
+                        confirmed_at=now_dt,
+                        session_id=clean_session_id or active_ep.session_id,
+                        anomaly_detected_at=anomaly_dt,
+                    )
                 active_ep.session_id = act_w.session_id
 
         # Check if user statement signals workout completion
@@ -2234,14 +3862,53 @@ class Mode2VitalsMonitoringService:
                 completed_at=now_dt,
             )
 
-        # 3. Detect dangerous symptoms / red flags
+        # 3. Detect dangerous symptoms / red flags & existing critical vitals
         combined_text = f"{user_text} {symptoms or ''}".lower()
         has_red_flags = any(rf in combined_text for rf in RED_FLAG_KEYWORDS)
+        thresholds_for_reply = self.resolve_thresholds(cycle_id)
         is_extreme_vitals = (
             active_ep.latest_pulse >= EXTREME_TACHYCARDIA_BPM
             or active_ep.latest_pulse <= CRITICAL_BRADYCARDIA_BPM
             or (active_ep.latest_spo2 is not None and active_ep.latest_spo2 <= CRITICAL_SPO2)
         )
+        is_critical_vitals = (
+            active_ep.latest_pulse <= thresholds_for_reply["critical_bradycardia_bpm"]
+            or active_ep.latest_pulse >= thresholds_for_reply["critical_tachycardia_bpm"]
+            or (
+                active_ep.latest_spo2 is not None
+                and active_ep.latest_spo2 <= thresholds_for_reply["critical_spo2"]
+            )
+        )
+        has_active_independent_emergency = (
+            not was_newly_created_ep
+            and active_ep.status == Mode2EpisodeStatus.ACTIVE
+            and active_ep.emergency_chat_id is not None
+        )
+
+        # S4-C Step 1: Approved product logic for non-critical YES (confirmed workout):
+        # Activate WorkoutSession, close pending confirmation cleanly with 0 AI calls & NO Emergency Chat,
+        # while NEVER closing an already-active independent Emergency Episode and NEVER suppressing
+        # red-flag symptoms or critical/extreme vitals!
+        if (
+            active_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+            and not has_active_independent_emergency
+            and not has_red_flags
+            and not is_extreme_vitals
+            and not is_critical_vitals
+        ):
+            active_ep.status = Mode2EpisodeStatus.CLOSED
+            active_ep.closed_at_utc = now_iso
+            active_ep.closure_initiator = "patient"
+            active_ep.closure_reason = "confirmed_workout_transition"
+            active_ep.medical_resolution_status = "confirmed_workout_no_emergency"
+            active_ep.emergency_chat_id = None
+            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+            return active_ep
+
+        # Escalate PENDING_CONFIRMATION -> ACTIVE (NO, red flags, or critical vitals)
+        was_promoted_from_pending = active_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+        if was_promoted_from_pending:
+            active_ep.status = Mode2EpisodeStatus.ACTIVE
 
         # 4. Formulate Athena instruction
         prompt_lines = [
@@ -2282,12 +3949,11 @@ class Mode2VitalsMonitoringService:
             clean_idem or f"mode2_stmt_{active_ep.episode_id}_{stmt_seq}_{stmt_hash}"
         )[:128]
 
-        # Persist brand-new lazy episode & emergency thread BEFORE Athena turn (prevents thread-split on lazy init).
-        # For an already-persisted episode, its emergency thread already exists in DB, so avoid pre-committing
-        # user_statements prior to Gemini success (preserves clean retry rollback on Gemini 503).
+        # Persist brand-new lazy episode OR promoted PENDING_CONFIRMATION & emergency thread BEFORE Athena turn
+        # (prevents thread-split and guarantees chat_id exists in DB before handle_turn).
         pre_saved_stmt_report = (
             self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
-            if was_newly_created_ep
+            if (was_newly_created_ep or was_promoted_from_pending)
             else None
         )
 
@@ -2335,6 +4001,22 @@ class Mode2VitalsMonitoringService:
                 emergency_trigger=athena_resp.emergency_trigger,
             )
         )
+
+        # Part 2: On repeated NO (or explicit red-flag symptoms during an active WorkoutSession),
+        # cleanly complete the active WorkoutSession preserving all collected workout measurements
+        # (`reason="emergency_escalation"`, `physiological_end_time=None`, unverified end time)
+        # so Mode 2 immediately takes priority (30s + SpO2) and WorkoutSessionModal closes.
+        if (
+            active_ep.workout_context == Mode2WorkoutContext.NOT_WORKING_OUT
+            or has_red_flags
+        ):
+            active_workout_to_close = self.get_active_workout_session(cycle_id, as_of=now_dt)
+            if active_workout_to_close is not None:
+                self._finish_workout_for_emergency_escalation(
+                    cycle_id=cycle_id,
+                    active_workout=active_workout_to_close,
+                    completed_at=now_dt,
+                )
 
         self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
         return active_ep
@@ -2555,6 +4237,13 @@ class Mode2VitalsMonitoringService:
                     "Тестовый запуск Manual SOS закрыт без медицинской оценки "
                     "(not_medically_assessed_test; не является медицинским выздоровлением или нормализацией биометрии)"
                 )
+            elif episode.medical_resolution_status == "confirmed_workout_no_emergency":
+                changes.append(
+                    f"[closed] Подтверждённая тренировка без экстренного эпизода "
+                    f"(пульс {episode.latest_pulse} уд/мин)"
+                )
+                is_biometric_normalized = False
+                notes_str = "Подтверждённая физическая активность; переведено в штатный режим тренировки без открытия Emergency Chat"
             elif (
                 episode.trigger_kind in ("conversational_emergency", "manual_sos")
                 or episode.closure_initiator == "patient"

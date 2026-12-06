@@ -2279,14 +2279,30 @@ class PrimaryConsiliumService:
         strictly belonging to `cycle_id` from server storage.
         - Never inherits measurements from another patient or a previous medical cycle.
         - Excludes synthetic/simulated measurements (`is_simulated=False`).
-        - Prefers live (`is_historical=False`) measurements for `cycle_id`, and fills any
-          unset metric from `is_historical=True` measurements recorded for the same `cycle_id`
-          (such as smartwatch baseline auto-fill samples ingested during Baseline Vitals).
+        - HR-01: When an authoritative `authoritative_clinical_baseline` record exists
+          for `cycle_id` (status='ready'), uses its server-computed `median_hr_bpm`
+          directly as `pulse` without recalculating another median and without allowing
+          subsequent operational live HR telemetry to overwrite clinical baseline.
+        - Legacy fallback (when no authoritative clinical baseline record exists):
+          prefers live (`is_historical=False`) measurements for `cycle_id`, and fills any
+          unset metric from `is_historical=True` measurements recorded for the same `cycle_id`.
         """
+        from app.services.clinical_baseline_service import ClinicalBaselineService
+
         systolic: Optional[int] = None
         diastolic: Optional[int] = None
         pulse: Optional[int] = None
         spo2: Optional[int] = None
+
+        auth_baseline = ClinicalBaselineService(
+            self.db, now_provider=self.now_provider
+        ).get_latest_baseline(cycle_id=cycle_id)
+        if (
+            auth_baseline is not None
+            and auth_baseline.status == "ready"
+            and auth_baseline.median_hr_bpm is not None
+        ):
+            pulse = int(auth_baseline.median_hr_bpm)
 
         live_measurements = self.measurement_repo.list_by_cycle(
             cycle_id=cycle_id,
@@ -2644,6 +2660,8 @@ class PrimaryConsiliumService:
         ecg_summary: str,
         ecg_context: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        from app.services.clinical_baseline_service import ClinicalBaselineService
+
         resolved = self._resolve_cycle_baseline_vitals_metrics(cycle_id)
         systolic = resolved.get("systolic")
         diastolic = resolved.get("diastolic")
@@ -2656,6 +2674,44 @@ class PrimaryConsiliumService:
             "spo2": f"{spo2 if spo2 is not None else '--'}%",
             "ecg_summary": ecg_summary or "Not conducted",
         }
+        auth_baseline = ClinicalBaselineService(
+            self.db, now_provider=self.now_provider
+        ).get_latest_baseline(cycle_id=cycle_id)
+        if (
+            auth_baseline is not None
+            and auth_baseline.status == "ready"
+            and auth_baseline.median_hr_bpm is not None
+        ):
+            res["heart_rate"] = f"{auth_baseline.median_hr_bpm} bpm"
+            res["clinical_baseline_hr"] = {
+                "origin": auth_baseline.origin,
+                "median_hr_bpm": auth_baseline.median_hr_bpm,
+                "median_hr_bpm_exact": auth_baseline.median_hr_bpm_exact,
+                "samsung_average_hr_bpm": auth_baseline.samsung_average_hr_bpm,
+                "samsung_average_source": auth_baseline.samsung_average_source,
+                "measurement_period_start_utc": (
+                    auth_baseline.measurement_period_start_utc.isoformat()
+                    if auth_baseline.measurement_period_start_utc is not None
+                    else None
+                ),
+                "measurement_period_end_utc": (
+                    auth_baseline.measurement_period_end_utc.isoformat()
+                    if auth_baseline.measurement_period_end_utc is not None
+                    else None
+                ),
+                "valid_measurement_count": auth_baseline.valid_measurement_count,
+                "temporal_coverage_hours": auth_baseline.temporal_coverage_hours,
+                "covered_hour_buckets": auth_baseline.covered_hour_buckets,
+                "total_hour_buckets": auth_baseline.total_hour_buckets,
+                "coverage_ratio": auth_baseline.coverage_ratio,
+                "completeness_status": auth_baseline.completeness_status,
+                "completeness_note": auth_baseline.completeness_note,
+                "computed_at_utc": (
+                    auth_baseline.computed_at_utc.isoformat()
+                    if auth_baseline.computed_at_utc is not None
+                    else None
+                ),
+            }
         if ecg_context is not None:
             res["ecg_context"] = (
                 ecg_context.to_dict() if hasattr(ecg_context, "to_dict") else dict(ecg_context)
@@ -2673,7 +2729,8 @@ class PrimaryConsiliumService:
     ) -> str:
         """
         Mirrors VaultService.getAggregatedContextForMaster() from Flutter, extended with
-        full laboratory_history for complete multi-date trajectory audit and structured ecg_context.
+        full laboratory_history for complete multi-date trajectory audit, structured ecg_context,
+        and HR-01 authoritative clinical_baseline_hr factual metadata when available.
         """
         payload: Dict[str, Any] = {
             "user_view": anamnesis.user_view.model_dump(),
@@ -2686,6 +2743,9 @@ class PrimaryConsiliumService:
             payload["ecg_context"] = (
                 ecg_context.to_dict() if hasattr(ecg_context, "to_dict") else dict(ecg_context)
             )
+        clinical_baseline_hr = vitals_stream.get("clinical_baseline_hr")
+        if isinstance(clinical_baseline_hr, dict):
+            payload["clinical_baseline_hr"] = clinical_baseline_hr
 
         lines = [
             "=== ANAMNESIS AND INPUT DATA ===",
@@ -2697,11 +2757,47 @@ class PrimaryConsiliumService:
             "=== VITAL MARKERS (SMART WATCH / LIVE) ===",
             f"Blood pressure: {vitals_stream['blood_pressure']}",
             f"Heart rate (Pulse): {vitals_stream['heart_rate']}",
-            f"Oxygen saturation (SpO2): {vitals_stream['spo2']}",
-            f"ECG status: {vitals_stream['ecg_summary']}",
-            "",
-            "=== CONCLUSIONS OF 8 ORGAN SYSTEM AGENTS ===",
         ]
+        if isinstance(clinical_baseline_hr, dict):
+            origin = clinical_baseline_hr.get("origin") or "unknown"
+            med_bpm = clinical_baseline_hr.get("median_hr_bpm")
+            med_exact = clinical_baseline_hr.get("median_hr_bpm_exact")
+            s_avg = clinical_baseline_hr.get("samsung_average_hr_bpm")
+            s_src = clinical_baseline_hr.get("samsung_average_source")
+            p_start = clinical_baseline_hr.get("measurement_period_start_utc") or "N/A"
+            p_end = clinical_baseline_hr.get("measurement_period_end_utc") or "N/A"
+            valid_n = clinical_baseline_hr.get("valid_measurement_count", 0)
+            cov_h = clinical_baseline_hr.get("covered_hour_buckets", 0)
+            tot_h = clinical_baseline_hr.get("total_hour_buckets", 24)
+            span_h = clinical_baseline_hr.get("temporal_coverage_hours", 0.0)
+            comp_status = clinical_baseline_hr.get("completeness_status") or "unknown"
+            comp_note = clinical_baseline_hr.get("completeness_note") or ""
+            lines.append(
+                f"Authoritative HR baseline: {med_bpm} bpm "
+                f"(exact median: {med_exact} bpm, origin: {origin})"
+            )
+            if s_avg is not None:
+                lines.append(
+                    f"Samsung Health / Health Connect average HR: {s_avg} bpm "
+                    f"(source: {s_src or 'health_connect_aggregate'})"
+                )
+            else:
+                lines.append("Samsung Health / Health Connect average HR: unavailable")
+            lines.append(f"HR baseline measurement period (UTC): {p_start} to {p_end}")
+            lines.append(
+                f"HR baseline valid measurements: {valid_n} "
+                f"(coverage: {cov_h}/{tot_h}h buckets, {span_h}h span, completeness: {comp_status})"
+            )
+            if comp_note:
+                lines.append(f"HR baseline completeness note: {comp_note}")
+        lines.extend(
+            [
+                f"Oxygen saturation (SpO2): {vitals_stream['spo2']}",
+                f"ECG status: {vitals_stream['ecg_summary']}",
+                "",
+                "=== CONCLUSIONS OF 8 ORGAN SYSTEM AGENTS ===",
+            ]
+        )
         for key in SYSTEM_KEYS:
             sys_out = system_outputs[key]
             lines.append(f"--- BLOCK: {key.upper()} ---")

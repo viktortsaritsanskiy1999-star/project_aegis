@@ -1,7 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -29,10 +29,12 @@ class HealthDataSource(str, Enum):
 
 class IngestionMode(str, Enum):
     """
-    Explicit telemetry ingestion class separating real-time Mode 2 streams from
-    delayed background watch sync (Health Connect / watch batch) and historical imports.
+    Explicit telemetry ingestion class separating real-time Mode 2 streams and routine
+    scheduled active monitoring packets from delayed background watch sync (queue recovery /
+    Health Connect backfill) and historical imports.
     """
     LIVE = "live"
+    SCHEDULED_BATCH = "scheduled_batch"
     SYNC_BACKFILL = "sync_backfill"
     HISTORICAL = "historical"
 
@@ -257,8 +259,8 @@ class HealthMeasurementCreate(BaseModel):
                 raise ValueError("ingestion_mode='historical' conflicts with is_historical=False.")
             if self.is_historical is None:
                 self.is_historical = True
-        elif resolved_mode == IngestionMode.LIVE and self.is_historical is True:
-            raise ValueError("ingestion_mode='live' conflicts with is_historical=True.")
+        elif resolved_mode in (IngestionMode.LIVE, IngestionMode.SCHEDULED_BATCH) and self.is_historical is True:
+            raise ValueError(f"ingestion_mode='{resolved_mode.value}' conflicts with is_historical=True.")
         elif resolved_mode == IngestionMode.SYNC_BACKFILL and self.is_historical is True:
             raise ValueError("ingestion_mode='sync_backfill' conflicts with is_historical=True.")
 
@@ -290,12 +292,24 @@ class HealthMeasurementCreateBatch(BaseModel):
         max_length=5000,
         description="List of measurements to ingest atomically",
     )
+    telemetry_diagnostics: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Optional aggregated watch/phone pipeline counters (sdk_raw_count, sdk_invalid_count, "
+            "sdk_valid_count, queued, sent, acknowledged, persisted, overflow) and explicit "
+            "queue_degradation metadata when physical storage exhaustion occurred (HR-02A)."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_batch_ingestion_mode_consistency(self) -> "HealthMeasurementCreateBatch":
         if self.as_historical is True:
             for idx, m in enumerate(self.measurements):
-                if m.ingestion_mode in (IngestionMode.LIVE, IngestionMode.SYNC_BACKFILL):
+                if m.ingestion_mode in (
+                    IngestionMode.LIVE,
+                    IngestionMode.SCHEDULED_BATCH,
+                    IngestionMode.SYNC_BACKFILL,
+                ):
                     raise ValueError(
                         f"Batch item at index {idx} specifies ingestion_mode='{m.ingestion_mode.value}' "
                         "which conflicts with batch envelope as_historical=True."
@@ -332,13 +346,114 @@ class HealthMeasurementResponse(BaseModel):
     )
 
 
+class WatchObservationThresholds(BaseModel):
+    """
+    Read-only authoritative observation trigger bounds derived strictly from Backend
+    `resolve_thresholds` (Argon Chief Physician) and HR-01 `authoritative_clinical_baseline`.
+    Used by Watch to trigger priority critical/deviation flush immediately without waiting
+    for the next scheduled packet interval. Never overrides Backend medical authority and
+    never permits local rolling baseline calculation.
+    """
+    min_bpm: int
+    max_bpm: int
+    spike_delta_bpm: int
+    critical_low_bpm: int
+    critical_high_bpm: int
+    source: str = "fallback"
+    reference_baseline_bpm: Optional[int] = None
+    reference_baseline_source: str = "unavailable"
+    reference_baseline_origin: Optional[str] = None
+    authoritative_parameters_available: bool = False
+
+
+class WatchWorkoutConfirmationDirective(BaseModel):
+    """
+    Authoritative Backend state for the single canonical "Are you exercising?" request
+    synchronized across Flutter app, Android notification, and Wear OS notification (S4-C).
+    """
+    request_id: str
+    episode_id: str
+    cycle_id: str
+    status: str = Field(
+        description="pending | answered | expired",
+    )
+    trigger_pulse: int
+    baseline_pulse: int
+    measured_at_utc: str
+    expires_at_utc: str
+    emergency_chat_id: Optional[str] = None
+    answered_is_workout: Optional[bool] = None
+    session_id: Optional[str] = None
+
+
+class WatchMonitoringDirective(BaseModel):
+    """
+    Authoritative server-driven smartwatch monitoring directive derived strictly from
+    existing Mode 2 episodes, WorkoutSession status, personalized Pro thresholds, and
+    HR-01 authoritative_clinical_baseline (HR-02).
+    """
+    cycle_id: str
+    mode: str = Field(
+        default="normal",
+        description="Authoritative scenario mode: normal | workout | recovery | mode2",
+    )
+    hr_upload_cadence_seconds: int = Field(
+        default=300,
+        ge=15,
+        le=600,
+        description="Planned HR batch delivery cadence: normal=300s, workout=60s, recovery=120/300s, mode2=30s",
+    )
+    hr_observation_enabled: bool = Field(
+        default=True,
+        description="Continuous watch-side observation for immediate priority critical flush",
+    )
+    observation_thresholds: WatchObservationThresholds
+    authoritative_baseline_bpm: Optional[int] = None
+    authoritative_baseline_source: str = "unavailable"
+    authoritative_parameters_available: bool = False
+    request_spo2: bool = Field(
+        default=False,
+        description="True when an active Mode 2 episode has not yet received a spot SpO2 reading",
+    )
+    spo2_request_id: Optional[str] = None
+    active_episode_id: Optional[str] = None
+    active_session_id: Optional[str] = None
+    active_emergency_chat_id: Optional[str] = None
+    emergency_trigger: bool = False
+    workout_completion_reason: Optional[str] = None
+    workout_completed_at_utc: Optional[str] = None
+    workout_confirmation: Optional[WatchWorkoutConfirmationDirective] = None
+    monitoring_degraded: bool = Field(
+        default=False,
+        description="True when watch or phone telemetry queue reported explicit data loss/gap (HR-02A).",
+    )
+    data_gap_summary: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Explicit gap count, [gap_from_utc_ms, gap_to_utc_ms], and reason when monitoring_degraded=True.",
+    )
+    generated_at_utc: str
+
+
 class HealthMeasurementBatchResponse(BaseModel):
     """Client-facing response for batch ingestion."""
     cycle_id: str
     total_received: int
     recorded_count: int
     deduplicated_count: int
+    persisted_count: int = Field(
+        default=0,
+        description="Total records confirmed persisted in Backend DB (recorded_count + deduplicated_count).",
+    )
+    monitoring_degraded: bool = Field(
+        default=False,
+        description="True if this batch carried explicit queue overflow / data-gap metadata.",
+    )
+    data_gap_summary: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Normalized queue degradation summary persisted for audit visibility.",
+    )
     items: List[HealthMeasurementResponse]
+    monitoring_directive: Optional[WatchMonitoringDirective] = None
 
 
 class VitalsStreamResponse(BaseModel):
@@ -397,3 +512,183 @@ class HealthMeasurementReconcileResponse(BaseModel):
     cycle_id: str
     soft_deleted_count: int = 0
     replaced_count: int = 0
+
+
+# ==============================================================================
+# HR-01: AUTHORITATIVE CLINICAL BASELINE SCHEMAS
+# ==============================================================================
+
+class ClinicalBaselineHrSample(BaseModel):
+    """
+    Single raw timestamped Heart Rate sample sent from smartwatch / Health Connect
+    for authoritative server-side clinical baseline calculation (HR-01).
+    Raw samples are validated and filtered server-side without client-side averaging.
+    """
+    bpm: int = Field(..., description="Raw heart rate value in BPM")
+    measured_at: datetime = Field(..., description="Original sensor UTC timestamp")
+    sample_id: Optional[str] = Field(
+        default=None,
+        max_length=256,
+        description="Deterministic external sample identifier (e.g. hc:hr:<recordId>:<epochMs>)",
+    )
+    data_origin: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="Originating package/app (e.g. com.sec.android.app.shealth)",
+    )
+    recording_method: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Health Connect recording method (automatically_recorded, active_recorded, manual_entry, unknown)",
+    )
+    source_device: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="Source wearable model/manufacturer string if reported",
+    )
+    is_reliable_quality: bool = Field(
+        default=True,
+        description="False when sensor/origin marks sample unreliable or manually entered",
+    )
+    is_simulated: bool = Field(
+        default=False,
+        description="Simulated/synthetic samples are strictly excluded from authoritative clinical baseline",
+    )
+
+
+class ClinicalBaselineProvenance(BaseModel):
+    """Structured provenance for the authoritative clinical HR baseline."""
+    source: str = Field(
+        ...,
+        description="watch_sensor | manual_input",
+    )
+    data_origins: List[str] = Field(default_factory=list)
+    recording_methods: List[str] = Field(default_factory=list)
+    source_devices: List[str] = Field(default_factory=list)
+    is_simulated: bool = False
+    raw_samples_persisted_count: int = 0
+    raw_samples_deduplicated_count: int = 0
+
+
+class ClinicalBaselineCreateRequest(BaseModel):
+    """
+    HR-01 request to compute and persist the authoritative clinical HR baseline
+    strictly on Backend for a patient's MedicalCycle.
+    """
+    cycle_id: str = Field(
+        ...,
+        min_length=3,
+        max_length=64,
+        description="Target medical cycle identifier",
+    )
+    mode: Literal["watch_24h_history", "manual_input"] = Field(
+        ...,
+        description="watch_24h_history (raw 24h watch HR samples) or manual_input (explicit single manual entry)",
+    )
+    samples: List[ClinicalBaselineHrSample] = Field(
+        default_factory=list,
+        max_length=20000,
+        description="Raw 24-hour HR samples (used when mode == 'watch_24h_history')",
+    )
+    window_start_utc: Optional[datetime] = Field(
+        default=None,
+        description="Requested UTC start of the 24-hour baseline window",
+    )
+    window_end_utc: Optional[datetime] = Field(
+        default=None,
+        description="Requested UTC end of the 24-hour baseline window",
+    )
+    samsung_average_hr_bpm: Optional[float] = Field(
+        default=None,
+        ge=float(PULSE_MIN),
+        le=float(PULSE_MAX),
+        description="Optional ready Samsung Health / Health Connect 24h average HR if available via existing integration",
+    )
+    samsung_average_source: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Provenance string for samsung_average_hr_bpm (e.g. health_connect_aggregate_bpm_avg:com.sec.android.app.shealth)",
+    )
+    manual_pulse_bpm: Optional[int] = Field(
+        default=None,
+        ge=PULSE_MIN,
+        le=PULSE_MAX,
+        description="Single manually entered resting pulse (required when mode == 'manual_input')",
+    )
+    measured_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional UTC timestamp for manual_input entry",
+    )
+
+    @model_validator(mode="after")
+    def validate_mode_fields(self) -> "ClinicalBaselineCreateRequest":
+        if self.mode == "manual_input":
+            if self.manual_pulse_bpm is None:
+                raise ValueError("manual_pulse_bpm is required when mode='manual_input'.")
+        if self.window_start_utc is not None and self.window_end_utc is not None:
+            ws = self.window_start_utc
+            we = self.window_end_utc
+            if ws.tzinfo is None:
+                ws = ws.replace(tzinfo=timezone.utc)
+            if we.tzinfo is None:
+                we = we.replace(tzinfo=timezone.utc)
+            if we <= ws:
+                raise ValueError("window_end_utc must be strictly after window_start_utc.")
+            if (we - ws) > timedelta(hours=25):
+                raise ValueError(
+                    "Clinical baseline window cannot exceed 25 hours (24h + 1h DST tolerance)."
+                )
+        return self
+
+
+class ClinicalBaselineResponse(BaseModel):
+    """
+    Authoritative server-computed Clinical HR Baseline for a MedicalCycle (HR-01).
+    Shared verbatim between Backend storage, Frontend Baseline Vitals UI, and Primary/NEO Consilium.
+    """
+    schema_version: int = 1
+    patient_id: str
+    cycle_id: str
+    version: int = 0
+    status: Literal["ready", "insufficient_data", "not_found"] = "ready"
+    origin: Optional[Literal["watch_24h_history", "manual_input"]] = None
+    median_hr_bpm: Optional[int] = Field(
+        default=None,
+        description="Authoritative integer mathematical median HR (BPM), rounded half-up from exact median",
+    )
+    median_hr_bpm_exact: Optional[float] = Field(
+        default=None,
+        description="Exact mathematical median HR (e.g. 72.5 for even sample counts)",
+    )
+    samsung_average_hr_bpm: Optional[float] = Field(
+        default=None,
+        description="Optional Samsung Health / Health Connect ready average HR if available",
+    )
+    samsung_average_source: Optional[str] = Field(
+        default=None,
+        description="Source identifier for samsung_average_hr_bpm",
+    )
+    measurement_period_start_utc: Optional[datetime] = None
+    measurement_period_end_utc: Optional[datetime] = None
+    requested_window_start_utc: Optional[datetime] = None
+    requested_window_end_utc: Optional[datetime] = None
+    requested_window_hours: float = 24.0
+    valid_measurement_count: int = 0
+    raw_submitted_count: int = 0
+    excluded_invalid_count: int = 0
+    excluded_duplicate_count: int = 0
+    temporal_coverage_hours: float = 0.0
+    covered_hour_buckets: int = 0
+    total_hour_buckets: int = 24
+    coverage_ratio: float = 0.0
+    completeness_status: Literal[
+        "full",
+        "partial",
+        "minimal",
+        "empty",
+        "manual_single_reading",
+        "not_found",
+    ] = "not_found"
+    completeness_note: str = ""
+    computed_at_utc: Optional[datetime] = None
+    provenance: Optional[ClinicalBaselineProvenance] = None

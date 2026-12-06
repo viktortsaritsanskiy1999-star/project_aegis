@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
-from app.schemas.health import HealthDataSource
+from app.schemas.health import HealthDataSource, WatchMonitoringDirective
 
 
 class Mode2WorkoutContext(str, Enum):
@@ -15,6 +15,7 @@ class Mode2WorkoutContext(str, Enum):
 
 class Mode2EpisodeStatus(str, Enum):
     """Lifecycle status of a Mode 2 pulse episode."""
+    PENDING_CONFIRMATION = "pending_confirmation"
     ACTIVE = "active"
     CLOSED = "closed"
 
@@ -130,6 +131,7 @@ class Mode2EpisodeRecord(BaseModel):
         "unresolved_active",
         "patient_exited_unresolved",
         "biometric_normalized_not_cured",
+        "confirmed_workout_no_emergency",
         "symptom_stabilized_under_observation",
         "uncertain_requires_followup",
         "not_medically_assessed_test",
@@ -280,3 +282,4 @@ class Mode2EpisodeSummaryResponse(BaseModel):
     last_athena_reply: Optional[str] = None
     emergency_trigger: bool = False
     idempotent_replay: bool = False
+    monitoring_directive: Optional[WatchMonitoringDirective] = None

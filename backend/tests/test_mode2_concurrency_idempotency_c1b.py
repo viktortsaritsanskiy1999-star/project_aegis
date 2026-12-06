@@ -148,11 +148,11 @@ async def test_c1b_scenario_a_concurrent_spike_measurements_single_episode_and_s
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # Launch N concurrent elevated HR measurements (e.g. burst 135..135 + (i % 3) bpm)
+    # Launch N concurrent critical elevated HR measurements (145..147 bpm >= 140 critical)
     tasks = [
         service.process_measurement(
             cycle_id=cycle_id,
-            pulse=135 + (i % 3),
+            pulse=145 + (i % 3),
             spo2=98,
             source="watch_sensor",
             measured_at=clock.now() + timedelta(seconds=i),
@@ -210,12 +210,13 @@ async def test_c1b_scenario_b_concurrent_workout_responses_single_ai_call_and_si
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. Start active episode (1 AI call)
+    # 1. Start non-critical PENDING_CONFIRMATION (0 AI calls!)
     ep = await service.process_measurement(cycle_id=cycle_id, pulse=136, spo2=98, measured_at=clock.now())
     assert ep is not None
-    assert ai_calls == 1
+    assert ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+    assert ai_calls == 0
 
-    # 2. Send N identical concurrent workout-response calls (without idempotency_key)
+    # 2. Send N identical concurrent YES workout-response calls (without idempotency_key)
     clock.advance(seconds=20)
     stmt_tasks = [
         service.handle_user_statement(
@@ -230,16 +231,17 @@ async def test_c1b_scenario_b_concurrent_workout_responses_single_ai_call_and_si
     stmt_results = await asyncio.gather(*stmt_tasks)
 
     assert all(r is not None for r in stmt_results)
-    # Total AI calls: 1 (initial_alert) + 1 (user_statement_reply) = 2
-    assert ai_calls == 2, f"Expected 1 workout AI call (2 total), got {ai_calls - 1} ({ai_calls} total)"
+    # Step 1: Non-critical YES completes with 0 AI calls and exactly 1 user statement!
+    assert ai_calls == 0, f"Expected 0 AI calls for non-critical YES, got {ai_calls}"
 
-    active_ep = service.get_active_episode(cycle_id)
-    assert active_ep is not None
-    assert active_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
-    assert len(active_ep.user_statements) == 1
-    assert active_ep.user_statements[0].text == "Да, бегу интервальный кросс на дорожке"
-    reply_events = [ev for ev in active_ep.athena_events if ev.event_type == "user_statement_reply"]
-    assert len(reply_events) == 1
+    history = service.get_episode_history(cycle_id)
+    assert len(history) == 1
+    ep_done = history[0]
+    assert ep_done.status == Mode2EpisodeStatus.CLOSED
+    assert ep_done.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+    assert len(ep_done.user_statements) == 1
+    assert ep_done.user_statements[0].text == "Да, бегу интервальный кросс на дорожке"
+    assert len(ep_done.athena_events) == 0
 
 
 # ==============================================================================
@@ -403,16 +405,16 @@ async def test_c1b_scenarios_d_and_e_in_flight_retry_and_post_completion_retry(i
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # --- D.1: In-flight retry of process_measurement ---
+    # --- D.1: In-flight retry of process_measurement (critical 142 bpm enters Gemini immediately) ---
     t0 = clock.now()
     task_1 = asyncio.create_task(
-        service.process_measurement(cycle_id=cycle_id, pulse=138, spo2=97, measured_at=t0)
+        service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=97, measured_at=t0)
     )
     await entered_gemini.wait()
 
     # While task_1 is inside Gemini, launch retry task_2
     task_2 = asyncio.create_task(
-        service.process_measurement(cycle_id=cycle_id, pulse=138, spo2=97, measured_at=t0)
+        service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=97, measured_at=t0)
     )
     await asyncio.sleep(0.02)
     release_gemini.set()
@@ -425,7 +427,7 @@ async def test_c1b_scenarios_d_and_e_in_flight_retry_and_post_completion_retry(i
 
     # --- E.1: Post-completion retries of process_measurement ---
     for _ in range(3):
-        ep_retry = await service.process_measurement(cycle_id=cycle_id, pulse=138, spo2=97, measured_at=t0)
+        ep_retry = await service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=97, measured_at=t0)
         assert ep_retry is not None
         assert ep_retry.episode_id == ep1.episode_id
     assert ai_calls == 1
@@ -511,9 +513,9 @@ async def test_c1b_scenario_f_gemini_error_recovery_and_clean_retry(isolated_db:
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. First attempt fails (pulse=130 < 150 so pre_emergency fallback is False -> raises 502)
+    # 1. First attempt fails (pulse=142 >= 140 critical, < 150 extreme so pre_emergency fallback is False -> raises 502)
     with pytest.raises(HTTPException) as exc_info:
-        await service.process_measurement(cycle_id=cycle_id, pulse=130, spo2=98, measured_at=clock.now())
+        await service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=98, measured_at=clock.now())
     assert exc_info.value.status_code == 502
     assert ai_attempts == 1
 
@@ -523,7 +525,7 @@ async def test_c1b_scenario_f_gemini_error_recovery_and_clean_retry(isolated_db:
 
     # 2. Retry after Gemini recovers -> succeeds cleanly!
     should_fail = False
-    ep = await service.process_measurement(cycle_id=cycle_id, pulse=130, spo2=98, measured_at=clock.now())
+    ep = await service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=98, measured_at=clock.now())
     assert ep is not None
     assert ep.status == Mode2EpisodeStatus.ACTIVE
     assert len(ep.athena_events) == 1
@@ -595,16 +597,16 @@ async def test_c1b_scenario_g_client_timeout_with_continuing_server_execution_an
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. Client times out at 0.02s while server continues executing the 0.08s Gemini call
+    # 1. Client times out at 0.02s while server continues executing the 0.08s Gemini call (critical 142 bpm)
     t0 = clock.now()
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(
-            service.process_measurement(cycle_id=cycle_id, pulse=134, spo2=98, measured_at=t0),
+            service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=98, measured_at=t0),
             timeout=0.02,
         )
 
     # 2. Client immediately retries the same measurement -> waits for server completion, 0 extra AI calls!
-    ep = await service.process_measurement(cycle_id=cycle_id, pulse=134, spo2=98, measured_at=t0)
+    ep = await service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=98, measured_at=t0)
     assert ep is not None
     assert ep.status == Mode2EpisodeStatus.ACTIVE
     assert ai_calls == 1
@@ -700,7 +702,8 @@ async def test_c1b_scenario_h_multi_patient_and_multi_cycle_parallel_isolation(t
         )
         assert len(results) == 3
         assert len({r.episode_id for r in results}) == 3
-        assert ai_calls == 6  # 3 patients * (1 spike + 1 statement)
+        # Step 1: pat_h_1 (132, YES -> 0 AI), pat_h_2 (138, NO -> 1 AI), pat_h_3 (144 critical + YES -> 2 AI) = 3 AI calls
+        assert ai_calls == 3
         for res, (pat_id, cyc_id, hr, msg, is_w) in zip(results, patients):
             assert res.patient_id == pat_id
             assert res.cycle_id == cyc_id
@@ -751,8 +754,8 @@ async def test_c1b_scenarios_i_and_j_distinct_events_processed_and_full_db_state
     )
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # 1. Event 1: Initial spike (AI call #1)
-    ep1 = await service.process_measurement(cycle_id=cycle_id, pulse=132, spo2=98, measured_at=clock.now())
+    # 1. Event 1: Initial critical spike (AI call #1 -> ACTIVE Mode 2)
+    ep1 = await service.process_measurement(cycle_id=cycle_id, pulse=142, spo2=98, measured_at=clock.now())
     assert ep1 is not None
     assert ai_calls == 1
 

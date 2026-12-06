@@ -169,11 +169,13 @@ async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Se
     )
     svc = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # Pre-create active episodes for both cycles (2 AI calls: 1 per cycle)
+    # Pre-create PENDING_CONFIRMATION episodes for non-critical spikes (0 AI calls until YES/NO!)
     ep1 = await svc.process_measurement(cycle_id="cycle_c3b_1", pulse=136, spo2=98, measured_at=clock.now())
     ep2 = await svc.process_measurement(cycle_id="cycle_c3b_2", pulse=138, spo2=97, measured_at=clock.now())
     assert ep1 is not None and ep2 is not None
-    assert ai_calls == 2
+    assert ep1.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+    assert ep2.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+    assert ai_calls == 0
 
     app.dependency_overrides[get_db] = lambda: isolated_db
     app.dependency_overrides[get_gemini_gateway] = lambda: gw
@@ -185,7 +187,7 @@ async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Se
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
         ) as ac:
-            # 1. Answer YES on existing episode
+            # 1. Answer YES on non-critical PENDING_CONFIRMATION -> activates WorkoutSession with 0 AI calls & no Emergency Chat
             r_yes = await ac.post(
                 "/api/v1/vitals/mode2/workout-response",
                 json={
@@ -203,10 +205,12 @@ async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Se
             assert d_yes["workout_context"] == "confirmed_workout"
             assert d_yes["session_id"] == "ws_c3b_yes_1"
             assert d_yes["user_statements_count"] == 1
-            assert d_yes["events_count"] == 2
+            assert d_yes["events_count"] == 0
+            assert d_yes["emergency_chat_id"] is None
             assert d_yes["idempotent_replay"] is False
+            assert ai_calls == 0
 
-            # 2. Answer NO on existing episode
+            # 2. Answer NO on non-critical PENDING_CONFIRMATION -> promotes to ACTIVE Mode 2 + Emergency Chat + 1 Athena AI call
             r_no = await ac.post(
                 "/api/v1/vitals/mode2/workout-response",
                 json={
@@ -221,11 +225,13 @@ async def test_c3b_01_02_yes_and_no_with_existing_active_episode(isolated_db: Se
             d_no = r_no.json()
             assert d_no["episode_id"] == ep2.episode_id
             assert d_no["workout_context"] == "not_working_out"
+            assert d_no["status"] == "active"
+            assert d_no["emergency_chat_id"] is not None
             assert d_no["user_statements_count"] == 1
-            assert d_no["events_count"] == 2
+            assert d_no["events_count"] == 1
             assert d_no["idempotent_replay"] is False
 
-            assert ai_calls == 4  # 2 initial alerts + 2 user statement replies
+            assert ai_calls == 1  # 0 for YES, 1 for NO!
     finally:
         app.dependency_overrides.clear()
 
@@ -390,7 +396,7 @@ async def test_c3b_04_telemetry_batch_before_response_reuses_same_episode(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
         ) as ac:
-            # 1. Batch arrives first -> creates episode and triggers initial_alert (AI call #1)
+            # 1. Batch arrives first with non-critical 135 bpm -> enters PENDING_CONFIRMATION (0 AI calls!)
             b_resp = await ac.post(
                 "/api/v1/vitals/batch",
                 json={
@@ -407,9 +413,9 @@ async def test_c3b_04_telemetry_batch_before_response_reuses_same_episode(
                 headers={"Authorization": "Bearer jwt-pat"},
             )
             assert b_resp.status_code == 201
-            assert ai_calls == 1
+            assert ai_calls == 0
 
-            # 2. Explicit response arrives with trigger_pulse & session_id -> reuses same episode (AI call #2)
+            # 2. Explicit YES arrives with trigger_pulse & session_id -> reuses same episode, 0 AI calls, activates workout!
             clock.advance(seconds=10)
             w_resp = await ac.post(
                 "/api/v1/vitals/mode2/workout-response",
@@ -430,8 +436,9 @@ async def test_c3b_04_telemetry_batch_before_response_reuses_same_episode(
             w_data = w_resp.json()
             assert w_data["workout_context"] == "confirmed_workout"
             assert w_data["session_id"] == "ws_batch_first_01"
-            assert w_data["events_count"] == 2  # initial_alert + user_statement_reply
-            assert ai_calls == 2
+            assert w_data["events_count"] == 0
+            assert w_data["emergency_chat_id"] is None
+            assert ai_calls == 0
 
             svc = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
             assert len(svc.get_episode_history(cycle_id)) == 1
@@ -601,7 +608,8 @@ async def test_c3b_06_ten_retries_of_explicit_response_without_preexisting_episo
             responses = await asyncio.gather(*tasks)
 
         assert all(r.status_code == 200 for r in responses)
-        assert ai_calls == 1, f"Expected exactly 1 AI call across 10 concurrent requests, got {ai_calls}"
+        # Step 1: Non-critical HR + YES executes with 0 AI calls across all 10 concurrent requests!
+        assert ai_calls == 0, f"Expected 0 AI calls for non-critical YES across 10 concurrent requests, got {ai_calls}"
         ep_ids = {r.json()["episode_id"] for r in responses}
         assert len(ep_ids) == 1
         replay_count = sum(1 for r in responses if r.json()["idempotent_replay"] is True)
@@ -878,13 +886,21 @@ async def test_c3b_10_session_id_consistency_workout_response_and_workout_finish
             assert r_start.json()["session_id"] == client_session_id
             assert r_start.json()["workout_context"] == "confirmed_workout"
 
-            # Verify active endpoint returns the same session_id
+            # Step 1: Non-critical YES activates WorkoutSession without opening an emergency Mode 2 episode!
             r_active = await ac.get(
                 "/api/v1/vitals/mode2/active",
                 headers={"Authorization": "Bearer jwt-pat"},
             )
             assert r_active.status_code == 200
-            assert r_active.json()["session_id"] == client_session_id
+            assert r_active.json() is None
+
+            r_dir = await ac.get(
+                "/api/v1/vitals/monitoring/directive",
+                headers={"Authorization": "Bearer jwt-pat"},
+            )
+            assert r_dir.status_code == 200
+            assert r_dir.json()["mode"] == "workout"
+            assert r_dir.json()["active_session_id"] == client_session_id
 
             # Verify exactly 1 WorkoutSession row exists in DB with status='active'
             ws_rows = WorkoutSessionRepository(isolated_db).list_by_cycle(cycle_id)
