@@ -393,24 +393,15 @@ class AthenaWeeklyPlanService:
         Summarizes known real baseline measurements (strictly excluding simulated data:
         HealthMeasurement.is_simulated == False) alongside available laboratory and ECG findings.
         """
+        from app.repositories.measurement_repository import HealthMeasurementRepository
         from app.services.ecg_context_service import assemble_consilium_ecg_context
         from app.services.lab_context_service import assemble_consilium_laboratory_context
 
-        measurements = [
-            m
-            for m in (
-                self.db.query(HealthMeasurement)
-                .filter(
-                    HealthMeasurement.cycle_id == cycle_id,
-                    HealthMeasurement.is_simulated == False,  # noqa: E712
-                )
-                .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
-                .all()
-            )
-            if not m.is_simulated
-            and not bool(m.is_deleted)
-            and m.source not in ("test_chip", "simulated")
-        ]
+        measurements = HealthMeasurementRepository(self.db).list_by_cycle(
+            cycle_id=cycle_id,
+            is_simulated=False,
+            limit=0,
+        )
 
         parts: List[str] = []
         if measurements:
@@ -455,27 +446,20 @@ class AthenaWeeklyPlanService:
 
     def _gather_identified_gaps(self, cycle_id: str, measurements_summary: str) -> List[str]:
         """Collects explicit data gaps from missing vitals, M1 data_gap_analysis, labs, and ECG."""
+        from app.repositories.measurement_repository import HealthMeasurementRepository
         from app.services.ecg_context_service import assemble_consilium_ecg_context
         from app.services.lab_context_service import assemble_consilium_laboratory_context
 
         gaps: List[str] = []
         has_real_vitals = any(
-            not m.is_simulated
-            and not bool(m.is_deleted)
-            and m.source not in ("test_chip", "simulated")
-            and (
-                m.pulse is not None
-                or m.systolic is not None
-                or m.diastolic is not None
-                or m.spo2 is not None
-            )
-            for m in (
-                self.db.query(HealthMeasurement)
-                .filter(
-                    HealthMeasurement.cycle_id == cycle_id,
-                    HealthMeasurement.is_simulated == False,  # noqa: E712
-                )
-                .all()
+            m.pulse is not None
+            or m.systolic is not None
+            or m.diastolic is not None
+            or m.spo2 is not None
+            for m in HealthMeasurementRepository(self.db).list_by_cycle(
+                cycle_id=cycle_id,
+                is_simulated=False,
+                limit=0,
             )
         )
         if not has_real_vitals or not measurements_summary or "отсутствуют" in measurements_summary:

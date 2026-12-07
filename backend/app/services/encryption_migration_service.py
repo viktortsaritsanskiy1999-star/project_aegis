@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -26,7 +26,9 @@ from app.models.medical_cycle import MedicalCycle
 from app.models.model_report import ModelReport
 from app.models.patient import Patient
 from app.models.patient_google_identity import PatientGoogleIdentity
+from app.models.telemetry_hr_chunk import TelemetryHrChunk, TelemetryHrChunkKey
 from app.security.encryption import (
+    BINARY_AEAD_MAGIC_V1,
     ENVELOPE_MARKER_KEY,
     EncryptionConfigurationError,
     EncryptionContext,
@@ -42,7 +44,7 @@ from app.services.backup_service import create_sqlite_backup, restore_sqlite_bac
 
 logger = logging.getLogger("aegis.encryption_migration")
 
-TARGET_ALEMBIC_REVISION = "0009_measurement_dedup_and_deletion"
+TARGET_ALEMBIC_REVISION = "0010_telemetry_hr_chunks_and_indexes"
 ENCRYPTED_BACKUP_MAGIC = b"AEGIS_ENC_SQLITE_BK_V1\n"
 
 
@@ -489,6 +491,24 @@ def inspect_database_encryption_state(
                 "health_measurements", total, enc, plain, 0, rekey
             )
 
+        # 3b. telemetry_hr_chunks (HR-05 Phase 2 binary AEAD chunks)
+        if "telemetry_hr_chunks" in existing_tables:
+            total = enc = plain = rekey = 0
+            for is_enc, kid_val, blob_val in conn.execute(
+                "SELECT is_encrypted, encryption_kid, payload_blob FROM telemetry_hr_chunks"
+            ).fetchall():
+                total += 1
+                blob_bytes = bytes(blob_val) if isinstance(blob_val, (bytes, bytearray, memoryview)) else b""
+                if bool(is_enc) and blob_bytes.startswith(BINARY_AEAD_MAGIC_V1):
+                    enc += 1
+                    if resolved_kid and kid_val != resolved_kid:
+                        rekey += 1
+                else:
+                    plain += 1
+            counts["telemetry_hr_chunks"] = TableInventoryCounts(
+                "telemetry_hr_chunks", total, enc, plain, 0, rekey
+            )
+
         # 4. clinical_ai_audit_reviews
         if "clinical_ai_audit_reviews" in existing_tables:
             total = enc = plain = rekey = 0
@@ -643,8 +663,12 @@ def verify_database_fully_encrypted(
         prev_legacy_flag = settings.allow_plaintext_legacy_read
         settings.allow_plaintext_legacy_read = False
         ver_engine = create_engine(
-            f"sqlite:///{resolved.as_posix()}",
-            connect_args={"check_same_thread": False},
+            "sqlite://",
+            creator=lambda: sqlite3.connect(
+                f"file:{resolved.as_posix()}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+            ),
         )
         VerSession = sessionmaker(autocommit=False, autoflush=False, bind=ver_engine)
         try:
@@ -652,6 +676,10 @@ def verify_database_fully_encrypted(
                 s.scalars(select(AnamnesisDraft)).all()
                 s.scalars(select(ModelReport)).all()
                 s.scalars(select(HealthMeasurement)).all()
+                from app.services.telemetry_hr_codec import decode_telemetry_hr_chunk
+
+                for ch in s.scalars(select(TelemetryHrChunk)).all():
+                    decode_telemetry_hr_chunk(ch)
                 s.scalars(select(ClinicalAIAuditReview)).all()
                 s.scalars(select(PatientGoogleIdentity)).all()
                 s.scalars(select(BetaAccessWhitelist)).all()
@@ -689,6 +717,17 @@ def _snapshot_ownership_and_counts(db_path: Path) -> Dict[str, Any]:
                 "beta_access_whitelist",
             )
         }
+        has_chunks_tbl = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='telemetry_hr_chunks'"
+            ).fetchone()
+            is not None
+        )
+        counts["telemetry_hr_chunks"] = (
+            int(conn.execute("SELECT COUNT(*) FROM telemetry_hr_chunks").fetchone()[0])
+            if has_chunks_tbl
+            else 0
+        )
         return {
             "patients": patients,
             "cycles": cycles,
@@ -760,6 +799,22 @@ def _raw_table_status_maps(
         else:
             hm_map[mid] = "encrypted"
     maps["health_measurements"] = hm_map
+
+    thc_map: Dict[int, str] = {}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='telemetry_hr_chunks'"
+    ).fetchone() is not None:
+        for cid, is_enc, kid_val, blob_val in conn.execute(
+            "SELECT id, is_encrypted, encryption_kid, payload_blob FROM telemetry_hr_chunks"
+        ).fetchall():
+            blob_bytes = bytes(blob_val) if isinstance(blob_val, (bytes, bytearray, memoryview)) else b""
+            if not bool(is_enc) or not blob_bytes.startswith(BINARY_AEAD_MAGIC_V1):
+                thc_map[cid] = "plaintext"
+            elif kid_val != active_kid:
+                thc_map[cid] = "rekey"
+            else:
+                thc_map[cid] = "encrypted"
+    maps["telemetry_hr_chunks"] = thc_map
 
     rev_map: Dict[str, str] = {}
     for rid, notes in conn.execute(
@@ -968,6 +1023,83 @@ def run_encryption_migration(
                     )
                     if failure_injection_hook:
                         failure_injection_hook("after_health_measurements")
+
+                    # 3b. telemetry_hr_chunks + telemetry_hr_chunk_keys (AES + HMAC blind-index rotation)
+                    newly = rekeyed = already = 0
+                    chunks = s.scalars(select(TelemetryHrChunk)).all()
+                    if chunks:
+                        from app.services.telemetry_hr_codec import (
+                            PLAINTEXT_BLOB_MAGIC_V1,
+                            build_telemetry_chunk_aad_context,
+                            compute_chunk_idem_digest,
+                            decode_telemetry_hr_chunk,
+                        )
+
+                        for ch in chunks:
+                            st = status_maps.get("telemetry_hr_chunks", {}).get(ch.id, "plaintext")
+                            need_blob_update = st == "plaintext" or (st == "rekey" and rekey)
+                            need_key_refresh = st == "plaintext" or rekey
+                            if need_blob_update:
+                                aad_ctx = build_telemetry_chunk_aad_context(
+                                    chunk_uuid=ch.chunk_uuid,
+                                    cycle_id=ch.cycle_id,
+                                    patient_id=ch.patient_id,
+                                )
+                                raw_blob = bytes(ch.payload_blob)
+                                if raw_blob.startswith(BINARY_AEAD_MAGIC_V1):
+                                    gz_bytes, _old_kid = svc.decrypt_binary_blob(raw_blob, context=aad_ctx)
+                                elif raw_blob.startswith(PLAINTEXT_BLOB_MAGIC_V1):
+                                    gz_bytes = raw_blob[len(PLAINTEXT_BLOB_MAGIC_V1) :]
+                                else:
+                                    raise EncryptionFormatError("Unrecognized TelemetryHrChunk blob header during migration.")
+                                new_blob, new_kid = svc.encrypt_binary_blob(gz_bytes, context=aad_ctx)
+                                ch.payload_blob = new_blob
+                                ch.is_encrypted = True
+                                ch.encryption_kid = new_kid
+
+                            if need_key_refresh:
+                                # Recompute O(log N) blind-index keys under active_blind_index_kid
+                                # so post-rotation replay & 409 conflict detection remain intact
+                                # even after retiring old HMAC keys or during HMAC-only rotation.
+                                decoded_samples = decode_telemetry_hr_chunk(ch, encryption_service=svc)
+                                s.execute(
+                                    delete(TelemetryHrChunkKey).where(
+                                        TelemetryHrChunkKey.chunk_id == ch.id
+                                    )
+                                )
+                                seen_digests: set[bytes] = set()
+                                new_key_rows: List[TelemetryHrChunkKey] = []
+                                for rec in decoded_samples:
+                                    meta = rec.raw_metadata if isinstance(rec.raw_metadata, dict) else None
+                                    if not meta:
+                                        continue
+                                    ik = meta.get("idempotency_key")
+                                    if isinstance(ik, str) and ik.strip():
+                                        digest = compute_chunk_idem_digest(
+                                            cycle_id=ch.cycle_id,
+                                            idempotency_key=ik.strip(),
+                                            svc=svc,
+                                        )
+                                        if digest is not None and digest not in seen_digests:
+                                            seen_digests.add(digest)
+                                            new_key_rows.append(
+                                                TelemetryHrChunkKey(
+                                                    idem_digest=digest,
+                                                    chunk_id=ch.id,
+                                                )
+                                            )
+                                if new_key_rows:
+                                    s.add_all(new_key_rows)
+
+                            if st == "plaintext":
+                                newly += 1
+                            elif need_blob_update or need_key_refresh:
+                                rekeyed += 1
+                            else:
+                                already += 1
+                    table_stats["telemetry_hr_chunks"] = TableMigrationStats(
+                        "telemetry_hr_chunks", len(chunks), newly, rekeyed, already
+                    )
 
                     # 4. clinical_ai_audit_reviews
                     newly = rekeyed = already = 0

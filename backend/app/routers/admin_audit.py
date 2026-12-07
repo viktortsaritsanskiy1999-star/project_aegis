@@ -1170,13 +1170,15 @@ def get_patient_timeline(
         events: List[UnifiedTimelineEvent] = []
         anomaly_counts = {"delayed": 0, "duplicate": 0, "error": 0}
 
-        # 2. Ingest Health Measurements (Telemetry)
+        # 2. Ingest Health Measurements (Telemetry: legacy rows + HR-05 compact chunks)
         if cycle_ids:
-            measurements = eff_db.scalars(
-                select(HealthMeasurement)
-                .where(HealthMeasurement.cycle_id.in_(cycle_ids))
-                .order_by(HealthMeasurement.measured_at.asc())
-            ).all()
+            from app.repositories.measurement_repository import HealthMeasurementRepository
+
+            meas_repo = HealthMeasurementRepository(eff_db)
+            measurements: List[HealthMeasurement] = []
+            for cid in cycle_ids:
+                measurements.extend(meas_repo.list_by_cycle(cycle_id=cid, limit=0))
+            measurements.sort(key=lambda m: (meas_repo._normalize_dt(m.measured_at), m.id or 0))
             for m in measurements:
                 is_warning = bool(m.pulse and (m.pulse > 105 or m.pulse < 50))
                 events.append(

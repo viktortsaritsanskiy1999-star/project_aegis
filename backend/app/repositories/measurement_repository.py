@@ -2,9 +2,18 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import List, Optional, Dict, Any, Tuple, Union
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, inspect as sa_inspect, or_, select
 from app.models.health_measurement import HealthMeasurement
+from app.models.medical_cycle import MedicalCycle
+from app.models.telemetry_hr_chunk import TelemetryHrChunk, TelemetryHrChunkKey
 from app.schemas.health import HealthMeasurementCreate
+from app.services.telemetry_hr_codec import (
+    HrChunkSampleInput,
+    compute_chunk_idem_digest,
+    compute_chunk_idem_digest_candidates,
+    decode_telemetry_hr_chunk,
+    encode_telemetry_hr_chunk,
+)
 
 
 _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
@@ -80,6 +89,33 @@ class HealthMeasurementRepository:
     # exact Python UTC datetime filtering enforces [measured_at_gte, measured_at_lt).
     _SQLITE_COARSE_MARGIN = timedelta(seconds=1)
     _SQLITE_TIE_MARGIN = timedelta(milliseconds=5)
+    _SQLITE_IN_CLAUSE_BATCH = 400
+    _CHUNK_EXCLUDED_META_KEYS = frozenset(
+        {
+            "canonical_metric",
+            "hc_record_id",
+            "steps",
+            "daily_steps",
+            "step_record_id",
+            "sleep_hours",
+            "sleep_session_id",
+            "sleep_score",
+            "energy_score",
+            "floors_climbed",
+            "activity_minutes",
+            "active_time_seconds",
+            "distance_meters",
+            "body_composition",
+            "nutrition",
+            "water_intake_ml",
+            "skin_temperature_c",
+            "body_temperature_c",
+            "blood_glucose_mmol_l",
+            "blood_glucose_mg_dl",
+            "workout_duration_minutes",
+            "vo2_max",
+        }
+    )
 
     def __init__(self, db: Session):
         self.db = db
@@ -87,6 +123,410 @@ class HealthMeasurementRepository:
     def _is_sqlite(self) -> bool:
         bind = self.db.get_bind()
         return bind is not None and bind.dialect.name == "sqlite"
+
+    def _has_chunk_tables(self) -> bool:
+        bind = self.db.get_bind()
+        if bind is None:
+            return False
+        insp = sa_inspect(bind)
+        return insp.has_table("telemetry_hr_chunks") and insp.has_table("telemetry_hr_chunk_keys")
+
+    def _resolve_cycle_patient_id(self, cycle_id: str) -> Optional[str]:
+        row = self.db.execute(
+            select(MedicalCycle.patient_id).where(MedicalCycle.cycle_id == cycle_id)
+        ).first()
+        if row is None or not row[0]:
+            return None
+        return str(row[0]).strip() or None
+
+    @classmethod
+    def _is_chunk_eligible_hr(
+        cls,
+        *,
+        source: str,
+        pulse: Optional[int],
+        systolic: Optional[int],
+        diastolic: Optional[int],
+        spo2: Optional[int],
+        is_historical: bool,
+        is_simulated: bool,
+        raw_metadata: Optional[Dict[str, Any]],
+    ) -> bool:
+        """
+        HR-05 Phase 2 storage routing predicate:
+        Routes live, genuine, operational watch HR measurements (`source="watch_sensor"`,
+        pulse-only) into compact `telemetry_hr_chunks` while keeping HR-04 13 virtual
+        shelves (Samsung Health Data SDK / Health Connect), manual inputs, SpO2, BP,
+        historical 24h baselines, and simulated records in `health_measurements`.
+        """
+        if source != "watch_sensor":
+            return False
+        if is_historical or is_simulated:
+            return False
+        if pulse is None or systolic is not None or diastolic is not None or spo2 is not None:
+            return False
+        origin = cls._classify_watch_transport_origin(raw_metadata)
+        if origin in ("samsung_health_data_sdk", "health_connect"):
+            return False
+        if isinstance(raw_metadata, dict):
+            for k in cls._CHUNK_EXCLUDED_META_KEYS:
+                if raw_metadata.get(k) is not None:
+                    return False
+        return True
+
+    def _find_duplicate_in_chunks(
+        self,
+        *,
+        cycle_id: str,
+        norm_dt: datetime,
+        source: str,
+        pulse: Optional[int],
+        systolic: Optional[int],
+        diastolic: Optional[int],
+        spo2: Optional[int],
+        is_historical: bool,
+        is_simulated: bool,
+        idempotency_key: Optional[str],
+        raw_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[HealthMeasurement]:
+        """
+        Checks `telemetry_hr_chunks` + `telemetry_hr_chunk_keys` for:
+        1. O(log N) exact `idempotency_key` replay or `IdempotencyKeyConflictError`
+           (across arbitrary timestamps and shifted batch boundaries).
+        2. Exact `(measured_at, source, pulse)` duplicate when no key matched.
+        3. +-2s cross-pipeline watch dedup (e.g. Health Connect / SHDS HR arriving
+           for a sample already stored in an operational watch HR chunk).
+        """
+        if not self._has_chunk_tables():
+            return None
+
+        # 1. O(log N) blind-index lookup on telemetry_hr_chunk_keys
+        # ALWAYS run regardless of incoming source/is_historical/is_simulated/vitals so
+        # conflicting reuse of an idempotency_key (e.g. simulated vs real) raises 409 Conflict!
+        norm_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+        if norm_idem_key:
+            digests = compute_chunk_idem_digest_candidates(
+                cycle_id=cycle_id,
+                idempotency_key=norm_idem_key,
+            )
+            if digests:
+                stmt_k = (
+                    select(TelemetryHrChunk)
+                    .join(
+                        TelemetryHrChunkKey,
+                        TelemetryHrChunkKey.chunk_id == TelemetryHrChunk.id,
+                    )
+                    .where(
+                        TelemetryHrChunk.cycle_id == cycle_id,
+                        TelemetryHrChunkKey.idem_digest.in_(digests),
+                    )
+                    .distinct()
+                )
+                matched_chunks = list(self.db.execute(stmt_k).scalars().all())
+                for ch in matched_chunks:
+                    for cand in decode_telemetry_hr_chunk(ch):
+                        if bool(cand.is_deleted):
+                            continue
+                        cand_meta = cand.raw_metadata if isinstance(cand.raw_metadata, dict) else None
+                        raw_cik = cand_meta.get("idempotency_key") if cand_meta else None
+                        cand_cik = raw_cik.strip() if isinstance(raw_cik, str) else ""
+                        if cand_cik and cand_cik == norm_idem_key:
+                            cand_dt = self._normalize_dt(cand.measured_at)
+                            is_identical = (
+                                cand.cycle_id == cycle_id
+                                and cand_dt == norm_dt
+                                and cand.source == source
+                                and cand.pulse == pulse
+                                and cand.systolic == systolic
+                                and cand.diastolic == diastolic
+                                and cand.spo2 == spo2
+                                and bool(cand.is_historical) == is_historical
+                                and bool(cand.is_simulated) == is_simulated
+                            )
+                            if is_identical:
+                                return cand
+                            raise IdempotencyKeyConflictError(
+                                f"Idempotency key '{norm_idem_key}' conflicts with existing chunked record "
+                                f"(id={cand.id}, chunk_uuid={ch.chunk_uuid}). "
+                                f"Existing: measured_at={cand_dt}, source={cand.source}, pulse={cand.pulse}. "
+                                f"Incoming: measured_at={norm_dt}, source={source}, pulse={pulse}."
+                            )
+
+        if is_historical or is_simulated:
+            return None
+        if pulse is None or systolic is not None or diastolic is not None or spo2 is not None:
+            return None
+
+        # 2. Time-overlap chunk lookup (catches exact timestamp match without key AND +-2s cross-pipeline dedup)
+        window_start = norm_dt - timedelta(seconds=3)
+        window_end = norm_dt + timedelta(seconds=3)
+        stmt_t = select(TelemetryHrChunk).where(
+            TelemetryHrChunk.cycle_id == cycle_id,
+            TelemetryHrChunk.source == source,
+            TelemetryHrChunk.start_measured_at <= window_end,
+            TelemetryHrChunk.end_measured_at >= window_start,
+        )
+        incoming_origin = self._classify_watch_transport_origin(raw_metadata)
+        for ch in self.db.execute(stmt_t).scalars().all():
+            for cand in decode_telemetry_hr_chunk(ch):
+                if bool(cand.is_deleted):
+                    continue
+                if cand.pulse != pulse:
+                    continue
+                cand_dt = self._normalize_dt(cand.measured_at)
+                if cand_dt == norm_dt:
+                    return cand
+                if incoming_origin is not None:
+                    cand_origin = self._classify_watch_transport_origin(cand.raw_metadata)
+                    if (
+                        cand_origin is not None
+                        and cand_origin != incoming_origin
+                        and abs((cand_dt - norm_dt).total_seconds()) <= 2.0
+                    ):
+                        return cand
+        return None
+
+    def _prefetch_chunk_dedup_cache(
+        self,
+        *,
+        cycle_id: str,
+        idem_keys: List[str],
+        min_dt: Optional[datetime],
+        max_dt: Optional[datetime],
+    ) -> Tuple[
+        Dict[str, Tuple[HealthMeasurement, str]],
+        Dict[Tuple[datetime, str, int], HealthMeasurement],
+        Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]],
+    ]:
+        """
+        Prefetches all potentially colliding chunks for an incoming batch in 1-2 indexed
+        SQL queries so 300-sample batch ingestion performs O(1) in-memory per-sample
+        idempotency & overlap checks instead of 300+ DB roundtrips.
+        """
+        by_idem: Dict[str, Tuple[HealthMeasurement, str]] = {}
+        by_exact: Dict[Tuple[datetime, str, int], HealthMeasurement] = {}
+        by_sec: Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]] = {}
+
+        if not self._has_chunk_tables():
+            return by_idem, by_exact, by_sec
+
+        chunks_by_id: Dict[int, TelemetryHrChunk] = {}
+
+        # 1. Prefetch chunks matching any incoming idempotency_key digest
+        if idem_keys:
+            all_digests: List[bytes] = []
+            seen_d: set[bytes] = set()
+            for ik in idem_keys:
+                for d in compute_chunk_idem_digest_candidates(
+                    cycle_id=cycle_id,
+                    idempotency_key=ik,
+                ):
+                    if d not in seen_d:
+                        seen_d.add(d)
+                        all_digests.append(d)
+            for off in range(0, len(all_digests), self._SQLITE_IN_CLAUSE_BATCH):
+                slice_d = all_digests[off : off + self._SQLITE_IN_CLAUSE_BATCH]
+                stmt_k = (
+                    select(TelemetryHrChunk)
+                    .join(
+                        TelemetryHrChunkKey,
+                        TelemetryHrChunkKey.chunk_id == TelemetryHrChunk.id,
+                    )
+                    .where(
+                        TelemetryHrChunk.cycle_id == cycle_id,
+                        TelemetryHrChunkKey.idem_digest.in_(slice_d),
+                    )
+                    .distinct()
+                )
+                for ch in self.db.execute(stmt_k).scalars().all():
+                    chunks_by_id[ch.id] = ch
+
+        # 2. Prefetch chunks overlapping [min_dt - 3s, max_dt + 3s]
+        if min_dt is not None and max_dt is not None:
+            stmt_t = select(TelemetryHrChunk).where(
+                TelemetryHrChunk.cycle_id == cycle_id,
+                TelemetryHrChunk.start_measured_at <= max_dt + timedelta(seconds=3),
+                TelemetryHrChunk.end_measured_at >= min_dt - timedelta(seconds=3),
+            )
+            for ch in self.db.execute(stmt_t).scalars().all():
+                chunks_by_id[ch.id] = ch
+
+        # 3. Decode each candidate chunk ONCE and index its samples in memory
+        for ch in chunks_by_id.values():
+            for cand in decode_telemetry_hr_chunk(ch):
+                if bool(cand.is_deleted):
+                    continue
+                cand_dt = self._normalize_dt(cand.measured_at)
+                cand_meta = cand.raw_metadata if isinstance(cand.raw_metadata, dict) else None
+                if cand_meta:
+                    cik = cand_meta.get("idempotency_key")
+                    if isinstance(cik, str):
+                        cik_norm = cik.strip()
+                        if cik_norm and cik_norm not in by_idem:
+                            by_idem[cik_norm] = (cand, ch.chunk_uuid)
+                if cand.pulse is not None:
+                    ek = (cand_dt, cand.source, int(cand.pulse))
+                    if ek not in by_exact:
+                        by_exact[ek] = cand
+                    sec_bucket = int((cand_dt - datetime(1970, 1, 1)).total_seconds())
+                    cand_origin = self._classify_watch_transport_origin(cand_meta)
+                    by_sec.setdefault(sec_bucket, []).append((cand_dt, cand, cand_origin))
+
+        return by_idem, by_exact, by_sec
+
+    def _prefetch_legacy_hr_window_cache(
+        self,
+        *,
+        cycle_id: str,
+        idem_keys: List[str],
+        min_dt: Optional[datetime],
+        max_dt: Optional[datetime],
+    ) -> Tuple[
+        Dict[str, HealthMeasurement],
+        Dict[Tuple[datetime, str, int], HealthMeasurement],
+        Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]],
+    ]:
+        """
+        Prefetches potentially colliding legacy `health_measurements` rows for a batch
+        of operational HR samples in 1-2 indexed queries (zero double-counting between
+        legacy rows and new chunks).
+        """
+        by_idem: Dict[str, HealthMeasurement] = {}
+        by_exact: Dict[Tuple[datetime, str, int], HealthMeasurement] = {}
+        by_sec: Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]] = {}
+
+        not_deleted = or_(
+            HealthMeasurement.is_deleted.is_(None),
+            HealthMeasurement.is_deleted.is_(False),
+        )
+        rows_by_id: Dict[int, HealthMeasurement] = {}
+
+        if idem_keys:
+            all_cands: List[str] = []
+            seen_c: set[str] = set()
+            for ik in idem_keys:
+                for c in self._compute_index_candidates(
+                    cycle_id=cycle_id,
+                    field_type="idempotency_key",
+                    raw_value=ik,
+                ):
+                    if c not in seen_c:
+                        seen_c.add(c)
+                        all_cands.append(c)
+            for off in range(0, len(all_cands), self._SQLITE_IN_CLAUSE_BATCH):
+                slice_c = all_cands[off : off + self._SQLITE_IN_CLAUSE_BATCH]
+                stmt_idx = select(HealthMeasurement).where(
+                    HealthMeasurement.cycle_id == cycle_id,
+                    not_deleted,
+                    HealthMeasurement.idempotency_key_hash.in_(slice_c),
+                )
+                for row in self.db.execute(stmt_idx).scalars().all():
+                    rows_by_id[row.id] = row
+
+        if min_dt is not None and max_dt is not None:
+            w_start = min_dt - timedelta(seconds=3)
+            w_end = max_dt + timedelta(seconds=3)
+            if self._is_sqlite():
+                jd_col = func.julianday(HealthMeasurement.measured_at)
+                t_filters = [
+                    or_(
+                        jd_col.is_(None),
+                        jd_col >= func.julianday(w_start.strftime("%Y-%m-%d %H:%M:%S.%f")),
+                    ),
+                    or_(
+                        jd_col.is_(None),
+                        jd_col <= func.julianday(w_end.strftime("%Y-%m-%d %H:%M:%S.%f")),
+                    ),
+                ]
+            else:
+                t_filters = [
+                    HealthMeasurement.measured_at >= w_start,
+                    HealthMeasurement.measured_at <= w_end,
+                ]
+            stmt_w = select(HealthMeasurement).where(
+                HealthMeasurement.cycle_id == cycle_id,
+                not_deleted,
+                HealthMeasurement.source == "watch_sensor",
+                HealthMeasurement.is_historical.is_(False),
+                HealthMeasurement.is_simulated.is_(False),
+                *t_filters,
+            )
+            for row in self.db.execute(stmt_w).scalars().all():
+                rows_by_id[row.id] = row
+
+        for row in rows_by_id.values():
+            row_dt = self._normalize_dt(row.measured_at)
+            meta = row.raw_metadata if isinstance(row.raw_metadata, dict) else None
+            if meta:
+                rik = meta.get("idempotency_key")
+                if isinstance(rik, str):
+                    rik_norm = rik.strip()
+                    if rik_norm and rik_norm not in by_idem:
+                        by_idem[rik_norm] = row
+            if (
+                row.pulse is not None
+                and row.systolic is None
+                and row.diastolic is None
+                and row.spo2 is None
+                and not bool(row.is_historical)
+                and not bool(row.is_simulated)
+            ):
+                ek = (row_dt, row.source, int(row.pulse))
+                if ek not in by_exact:
+                    by_exact[ek] = row
+                sec_bucket = int((row_dt - datetime(1970, 1, 1)).total_seconds())
+                r_origin = self._classify_watch_transport_origin(meta)
+                by_sec.setdefault(sec_bucket, []).append((row_dt, row, r_origin))
+
+        return by_idem, by_exact, by_sec
+
+    def _persist_hr_chunk_in_tx(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        session_id: Optional[str],
+        samples: List[HrChunkSampleInput],
+    ) -> Tuple[TelemetryHrChunk, List[HealthMeasurement]]:
+        """
+        Persists a `TelemetryHrChunk` and its `telemetry_hr_chunk_keys` rows inside
+        the caller's active SQLAlchemy transaction (flushes without committing).
+        Returns `(chunk, reconstructed_measurements)`.
+        """
+        chunk = encode_telemetry_hr_chunk(
+            cycle_id=cycle_id,
+            patient_id=patient_id,
+            session_id=session_id,
+            samples=samples,
+        )
+        self.db.add(chunk)
+        self.db.flush()  # Assigns chunk.id inside active transaction
+
+        seen_digests: set[bytes] = set()
+        key_rows: List[TelemetryHrChunkKey] = []
+        for s in samples:
+            if isinstance(s.raw_metadata, dict):
+                ik = s.raw_metadata.get("idempotency_key")
+                if isinstance(ik, str) and ik.strip():
+                    digest = compute_chunk_idem_digest(
+                        cycle_id=cycle_id,
+                        idempotency_key=ik.strip(),
+                    )
+                    if digest is not None and digest not in seen_digests:
+                        seen_digests.add(digest)
+                        key_rows.append(
+                            TelemetryHrChunkKey(
+                                idem_digest=digest,
+                                chunk_id=chunk.id,
+                            )
+                        )
+        if key_rows:
+            self.db.add_all(key_rows)
+            self.db.flush()
+
+        # Reconstruct exact transient HealthMeasurement objects with deterministic chunk IDs
+        reconstructed = decode_telemetry_hr_chunk(chunk)
+        return chunk, reconstructed
 
     @staticmethod
     def _compute_index_hash(
@@ -330,6 +770,24 @@ class HealthMeasurementRepository:
                         cand_dt = self._normalize_dt(candidate.measured_at)
                         if abs((cand_dt - norm_dt).total_seconds()) <= 2.0:
                             return candidate
+
+        # HR-05 Phase 2: Also check `telemetry_hr_chunks` (prevents duplicate replay,
+        # idempotency key conflict, and legacy/HC vs chunk double-counting).
+        chunk_dup = self._find_duplicate_in_chunks(
+            cycle_id=cycle_id,
+            norm_dt=norm_dt,
+            source=source,
+            pulse=pulse,
+            systolic=systolic,
+            diastolic=diastolic,
+            spo2=spo2,
+            is_historical=is_historical,
+            is_simulated=is_simulated,
+            idempotency_key=idempotency_key,
+            raw_metadata=raw_metadata,
+        )
+        if chunk_dup is not None:
+            return chunk_dup
         return None
 
     @staticmethod
@@ -403,6 +861,43 @@ class HealthMeasurementRepository:
 
         norm_measured_at = self._normalize_dt(m.measured_at)
         now_ingested = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        # HR-05 Phase 2: Route operational watch HR to compact `telemetry_hr_chunks`
+        if self._has_chunk_tables() and self._is_chunk_eligible_hr(
+            source=src_str,
+            pulse=m.pulse,
+            systolic=m.systolic,
+            diastolic=m.diastolic,
+            spo2=m.spo2,
+            is_historical=hist_flag,
+            is_simulated=sim_flag,
+            raw_metadata=merged_metadata,
+        ):
+            patient_id = self._resolve_cycle_patient_id(target_cycle)
+            sample = HrChunkSampleInput(
+                measured_at=norm_measured_at,
+                ingested_at=now_ingested,
+                pulse=int(m.pulse),  # type: ignore[arg-type]
+                source=src_str,
+                phase=m.phase,
+                note=m.note,
+                raw_metadata=merged_metadata,
+                session_id=m.session_id,
+                is_deleted=False,
+            )
+            try:
+                _chunk, reconstructed = self._persist_hr_chunk_in_tx(
+                    cycle_id=target_cycle,
+                    patient_id=patient_id,
+                    session_id=m.session_id,
+                    samples=[sample],
+                )
+                self.db.commit()
+                return reconstructed[0], True
+            except Exception:
+                self.db.rollback()
+                raise
+
         ext_record_key = (
             (merged_metadata.get("hc_record_id") or merged_metadata.get("external_record_id"))
             if isinstance(merged_metadata, dict)
@@ -557,20 +1052,65 @@ class HealthMeasurementRepository:
                     f"which conflicts with batch envelope as_historical={as_historical}."
                 )
 
-        records: List[HealthMeasurement] = []
+        records: List[Optional[HealthMeasurement]] = []
         is_new_flags: List[bool] = []
         batch_seen_keys: set = set()
         batch_seen_idempotency: Dict[str, Tuple[Any, ...]] = {}
+        batch_key_to_slot: Dict[Tuple[Any, ...], int] = {}
+        batch_idem_to_slot: Dict[str, int] = {}
+        batch_dup_slot_links: List[Tuple[int, int]] = []  # (dup_slot, canonical_slot)
+        # Keep lightweight list of accepted batch items for intra-batch +-2s cross-pipeline dedup
+        batch_cross_items: List[Tuple[int, str, str, Optional[int], Optional[int], Optional[int], Optional[int], bool, bool, datetime, Optional[str]]] = []
         now_ingested = datetime.now(timezone.utc).replace(tzinfo=None)
         soft_deleted_count = 0
         replaced_count = 0
 
         incoming_idem_keys: set[str] = set()
+        hr_chunk_idem_keys: List[str] = []
+        hr_chunk_dts: List[datetime] = []
+        chunk_tables_ready = self._has_chunk_tables()
+        has_chunk_eligible_items = False
+
         for m in measurements:
             if isinstance(m.raw_metadata, dict):
                 ik = str(m.raw_metadata.get("idempotency_key") or "").strip()
                 if ik:
                     incoming_idem_keys.add(ik)
+            if chunk_tables_ready:
+                hist_f = (
+                    as_historical
+                    if as_historical is not None
+                    else (m.is_historical if m.is_historical is not None else False)
+                )
+                src_s = m.source.value if hasattr(m.source, "value") else str(m.source)
+                sim_f = True if (m.is_simulated or src_s in ("test_chip", "simulated")) else False
+                prep_meta = self._prepare_raw_metadata(m)
+                if self._is_chunk_eligible_hr(
+                    source=src_s,
+                    pulse=m.pulse,
+                    systolic=m.systolic,
+                    diastolic=m.diastolic,
+                    spo2=m.spo2,
+                    is_historical=hist_f,
+                    is_simulated=sim_f,
+                    raw_metadata=prep_meta,
+                ):
+                    has_chunk_eligible_items = True
+                    hr_chunk_dts.append(self._normalize_dt(m.measured_at))
+                    if isinstance(prep_meta, dict):
+                        cik = prep_meta.get("idempotency_key")
+                        if isinstance(cik, str) and cik.strip():
+                            hr_chunk_idem_keys.append(cik.strip())
+
+        chunk_by_idem: Dict[str, Tuple[HealthMeasurement, str]] = {}
+        chunk_by_exact: Dict[Tuple[datetime, str, int], HealthMeasurement] = {}
+        chunk_by_sec: Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]] = {}
+        legacy_by_idem: Dict[str, HealthMeasurement] = {}
+        legacy_by_exact: Dict[Tuple[datetime, str, int], HealthMeasurement] = {}
+        legacy_by_sec: Dict[int, List[Tuple[datetime, HealthMeasurement, Optional[str]]]] = {}
+        pending_chunks_by_session: Dict[Optional[str], List[Tuple[int, HrChunkSampleInput]]] = {}
+        # Track whether legacy table has any pre-0009 unhashed rows for this cycle (rare)
+        has_unhashed_legacy_rows = False
 
         try:
             if deleted_record_ids:
@@ -582,6 +1122,36 @@ class HealthMeasurementRepository:
                 )
                 if soft_deleted_count > 0:
                     self.db.flush()
+
+            if has_chunk_eligible_items:
+                min_hr_dt = min(hr_chunk_dts) if hr_chunk_dts else None
+                max_hr_dt = max(hr_chunk_dts) if hr_chunk_dts else None
+                chunk_by_idem, chunk_by_exact, chunk_by_sec = self._prefetch_chunk_dedup_cache(
+                    cycle_id=cycle_id,
+                    idem_keys=hr_chunk_idem_keys,
+                    min_dt=min_hr_dt,
+                    max_dt=max_hr_dt,
+                )
+                legacy_by_idem, legacy_by_exact, legacy_by_sec = self._prefetch_legacy_hr_window_cache(
+                    cycle_id=cycle_id,
+                    idem_keys=hr_chunk_idem_keys,
+                    min_dt=min_hr_dt,
+                    max_dt=max_hr_dt,
+                )
+                if hr_chunk_idem_keys:
+                    unhashed_probe = self.db.execute(
+                        select(HealthMeasurement.id)
+                        .where(
+                            HealthMeasurement.cycle_id == cycle_id,
+                            or_(
+                                HealthMeasurement.is_deleted.is_(None),
+                                HealthMeasurement.is_deleted.is_(False),
+                            ),
+                            HealthMeasurement.idempotency_key_hash.is_(None),
+                        )
+                        .limit(1)
+                    ).first()
+                    has_unhashed_legacy_rows = unhashed_probe is not None
 
             for m in measurements:
                 target_cycle = cycle_id
@@ -596,10 +1166,13 @@ class HealthMeasurementRepository:
                 norm_dt = self._normalize_dt(m.measured_at)
 
                 merged_metadata = self._prepare_raw_metadata(m)
-                idempotency_key = (
+                raw_ik = (
                     merged_metadata.get("idempotency_key")
                     if merged_metadata and isinstance(merged_metadata, dict)
                     else None
+                )
+                idempotency_key = (
+                    raw_ik.strip() if isinstance(raw_ik, str) and raw_ik.strip() else None
                 )
                 wellness_sig = self._standalone_wellness_signature(
                     m.pulse, m.systolic, m.diastolic, m.spo2, merged_metadata
@@ -629,10 +1202,7 @@ class HealthMeasurementRepository:
                     else:
                         batch_seen_idempotency[idempotency_key] = dedup_key
 
-                # Check existing in DB (if identical row already exists, treat as idempotent replay)
-                existing = self.find_duplicate(
-                    cycle_id=target_cycle,
-                    measured_at=m.measured_at,
+                is_chunk_item = chunk_tables_ready and self._is_chunk_eligible_hr(
                     source=src_str,
                     pulse=m.pulse,
                     systolic=m.systolic,
@@ -640,9 +1210,109 @@ class HealthMeasurementRepository:
                     spo2=m.spo2,
                     is_historical=hist_flag,
                     is_simulated=sim_flag,
-                    idempotency_key=idempotency_key,
                     raw_metadata=merged_metadata,
                 )
+
+                # Fast O(1) prefetched DB dedup for operational watch HR items
+                if is_chunk_item:
+                    existing: Optional[HealthMeasurement] = None
+                    if idempotency_key:
+                        if idempotency_key in chunk_by_idem:
+                            cand, ch_uuid = chunk_by_idem[idempotency_key]
+                            cand_dt = self._normalize_dt(cand.measured_at)
+                            if (
+                                cand.cycle_id == target_cycle
+                                and cand_dt == norm_dt
+                                and cand.source == src_str
+                                and cand.pulse == m.pulse
+                                and cand.systolic is None
+                                and cand.diastolic is None
+                                and cand.spo2 is None
+                                and not bool(cand.is_historical)
+                                and not bool(cand.is_simulated)
+                            ):
+                                existing = cand
+                            else:
+                                raise IdempotencyKeyConflictError(
+                                    f"Idempotency key '{idempotency_key}' conflicts with existing chunked record "
+                                    f"(id={cand.id}, chunk_uuid={ch_uuid})."
+                                )
+                        elif idempotency_key in legacy_by_idem:
+                            cand = legacy_by_idem[idempotency_key]
+                            cand_dt = self._normalize_dt(cand.measured_at)
+                            cand_ws = self._standalone_wellness_signature(
+                                cand.pulse, cand.systolic, cand.diastolic, cand.spo2, cand.raw_metadata
+                            )
+                            if (
+                                cand.cycle_id == target_cycle
+                                and cand_dt == norm_dt
+                                and cand.source == src_str
+                                and cand.pulse == m.pulse
+                                and cand.systolic == m.systolic
+                                and cand.diastolic == m.diastolic
+                                and cand.spo2 == m.spo2
+                                and bool(cand.is_historical) == hist_flag
+                                and bool(cand.is_simulated) == sim_flag
+                                and cand_ws == wellness_sig
+                            ):
+                                existing = cand
+                            else:
+                                raise IdempotencyKeyConflictError(
+                                    f"Idempotency key '{idempotency_key}' conflicts with existing legacy record (id={cand.id})."
+                                )
+                        elif has_unhashed_legacy_rows:
+                            existing = self.find_duplicate(
+                                cycle_id=target_cycle,
+                                measured_at=m.measured_at,
+                                source=src_str,
+                                pulse=m.pulse,
+                                systolic=m.systolic,
+                                diastolic=m.diastolic,
+                                spo2=m.spo2,
+                                is_historical=hist_flag,
+                                is_simulated=sim_flag,
+                                idempotency_key=idempotency_key,
+                                raw_metadata=merged_metadata,
+                            )
+
+                    if existing is None:
+                        ek = (norm_dt, src_str, int(m.pulse))  # type: ignore[arg-type]
+                        existing = chunk_by_exact.get(ek) or legacy_by_exact.get(ek)
+
+                    if existing is None:
+                        incoming_origin = self._classify_watch_transport_origin(merged_metadata)
+                        if incoming_origin is not None:
+                            sec_b = int((norm_dt - datetime(1970, 1, 1)).total_seconds())
+                            for sb in range(sec_b - 2, sec_b + 3):
+                                for bucket in (chunk_by_sec.get(sb, ()), legacy_by_sec.get(sb, ())):
+                                    for c_dt, c_rec, c_orig in bucket:
+                                        if (
+                                            c_rec.pulse == m.pulse
+                                            and c_orig is not None
+                                            and c_orig != incoming_origin
+                                            and abs((c_dt - norm_dt).total_seconds()) <= 2.0
+                                        ):
+                                            existing = c_rec
+                                            break
+                                    if existing is not None:
+                                        break
+                                if existing is not None:
+                                    break
+                else:
+                    # Standard DB dedup (checks both legacy health_measurements & telemetry_hr_chunks)
+                    existing = self.find_duplicate(
+                        cycle_id=target_cycle,
+                        measured_at=m.measured_at,
+                        source=src_str,
+                        pulse=m.pulse,
+                        systolic=m.systolic,
+                        diastolic=m.diastolic,
+                        spo2=m.spo2,
+                        is_historical=hist_flag,
+                        is_simulated=sim_flag,
+                        idempotency_key=idempotency_key,
+                        raw_metadata=merged_metadata,
+                    )
 
                 if existing is not None:
                     records.append(existing)
@@ -651,59 +1321,109 @@ class HealthMeasurementRepository:
 
                 # Intra-batch 3-way cross-pipeline +-2s watch dedup (Sensor SDK / Data SDK / Health Connect)
                 incoming_origin = self._classify_watch_transport_origin(merged_metadata)
-                intra_cross_match = None
+                intra_cross_slot: Optional[int] = None
                 if incoming_origin is not None and (m.pulse is not None or m.spo2 is not None):
-                    for prev_r in records:
+                    for (
+                        prev_slot,
+                        p_cyc,
+                        p_src,
+                        p_pulse,
+                        p_sys,
+                        p_dia,
+                        p_spo2,
+                        p_hist,
+                        p_sim,
+                        p_dt,
+                        p_orig,
+                    ) in batch_cross_items:
                         if (
-                            prev_r.cycle_id == target_cycle
-                            and prev_r.source == src_str
-                            and prev_r.pulse == m.pulse
-                            and prev_r.systolic == m.systolic
-                            and prev_r.diastolic == m.diastolic
-                            and prev_r.spo2 == m.spo2
-                            and bool(prev_r.is_historical) == hist_flag
-                            and bool(prev_r.is_simulated) == sim_flag
+                            p_cyc == target_cycle
+                            and p_src == src_str
+                            and p_pulse == m.pulse
+                            and p_sys == m.systolic
+                            and p_dia == m.diastolic
+                            and p_spo2 == m.spo2
+                            and p_hist == hist_flag
+                            and p_sim == sim_flag
+                            and p_orig is not None
+                            and p_orig != incoming_origin
+                            and abs((p_dt - norm_dt).total_seconds()) <= 2.0
                         ):
-                            prev_origin = self._classify_watch_transport_origin(prev_r.raw_metadata)
-                            if prev_origin is not None and prev_origin != incoming_origin:
-                                prev_dt = self._normalize_dt(prev_r.measured_at)
-                                if abs((prev_dt - norm_dt).total_seconds()) <= 2.0:
-                                    intra_cross_match = prev_r
-                                    break
-                if intra_cross_match is not None:
-                    records.append(intra_cross_match)
+                            intra_cross_slot = prev_slot
+                            break
+
+                cur_slot = len(records)
+                if intra_cross_slot is not None:
+                    records.append(records[intra_cross_slot])
                     is_new_flags.append(False)
-                elif dedup_key in batch_seen_keys or (idempotency_key and any(
-                    r.raw_metadata and r.raw_metadata.get("idempotency_key") == idempotency_key for r in records
-                )):
-                    match_record = next(
-                        r for r in records
-                        if (
+                    if records[intra_cross_slot] is None:
+                        batch_dup_slot_links.append((cur_slot, intra_cross_slot))
+                elif dedup_key in batch_seen_keys or (idempotency_key and idempotency_key in batch_idem_to_slot):
+                    canon_slot = (
+                        batch_idem_to_slot[idempotency_key]
+                        if (idempotency_key and idempotency_key in batch_idem_to_slot)
+                        else batch_key_to_slot[dedup_key]
+                    )
+                    records.append(records[canon_slot])
+                    is_new_flags.append(False)
+                    if records[canon_slot] is None:
+                        batch_dup_slot_links.append((cur_slot, canon_slot))
+                elif is_chunk_item:
+                    batch_seen_keys.add(dedup_key)
+                    batch_key_to_slot[dedup_key] = cur_slot
+                    if idempotency_key:
+                        batch_idem_to_slot[idempotency_key] = cur_slot
+                    if incoming_origin is not None:
+                        batch_cross_items.append(
                             (
-                                r.cycle_id == target_cycle
-                                and r.measured_at == norm_dt
-                                and r.source == src_str
-                                and r.pulse == m.pulse
-                                and r.systolic == m.systolic
-                                and r.diastolic == m.diastolic
-                                and r.spo2 == m.spo2
-                                and r.is_historical == hist_flag
-                                and r.is_simulated == sim_flag
-                                and self._standalone_wellness_signature(
-                                    r.pulse, r.systolic, r.diastolic, r.spo2, r.raw_metadata
-                                ) == wellness_sig
-                            )
-                            or (
-                                idempotency_key
-                                and r.raw_metadata
-                                and r.raw_metadata.get("idempotency_key") == idempotency_key
+                                cur_slot,
+                                target_cycle,
+                                src_str,
+                                m.pulse,
+                                m.systolic,
+                                m.diastolic,
+                                m.spo2,
+                                hist_flag,
+                                sim_flag,
+                                norm_dt,
+                                incoming_origin,
                             )
                         )
+                    sample = HrChunkSampleInput(
+                        measured_at=norm_dt,
+                        ingested_at=now_ingested,
+                        pulse=int(m.pulse),  # type: ignore[arg-type]
+                        source=src_str,
+                        phase=m.phase,
+                        note=m.note,
+                        raw_metadata=merged_metadata,
+                        session_id=target_session,
+                        is_deleted=False,
                     )
-                    records.append(match_record)
-                    is_new_flags.append(False)
+                    pending_chunks_by_session.setdefault(target_session, []).append((cur_slot, sample))
+                    records.append(None)  # Filled once chunk.id is assigned on flush
+                    is_new_flags.append(True)
                 else:
                     batch_seen_keys.add(dedup_key)
+                    batch_key_to_slot[dedup_key] = cur_slot
+                    if idempotency_key:
+                        batch_idem_to_slot[idempotency_key] = cur_slot
+                    if incoming_origin is not None and (m.pulse is not None or m.spo2 is not None):
+                        batch_cross_items.append(
+                            (
+                                cur_slot,
+                                target_cycle,
+                                src_str,
+                                m.pulse,
+                                m.systolic,
+                                m.diastolic,
+                                m.spo2,
+                                hist_flag,
+                                sim_flag,
+                                norm_dt,
+                                incoming_origin,
+                            )
+                        )
                     ext_record_key = (
                         (merged_metadata.get("hc_record_id") or merged_metadata.get("external_record_id"))
                         if isinstance(merged_metadata, dict)
@@ -760,10 +1480,30 @@ class HealthMeasurementRepository:
                     records.append(rec)
                     is_new_flags.append(True)
 
+            # Persist all pending compact HR chunks atomically in the SAME transaction
+            if pending_chunks_by_session:
+                patient_id = self._resolve_cycle_patient_id(cycle_id)
+                for sess_id, slot_samples in pending_chunks_by_session.items():
+                    samples_list = [s for _, s in slot_samples]
+                    _chunk, reconstructed = self._persist_hr_chunk_in_tx(
+                        cycle_id=cycle_id,
+                        patient_id=patient_id,
+                        session_id=sess_id,
+                        samples=samples_list,
+                    )
+                    for (slot_idx, _), rec_obj in zip(slot_samples, reconstructed):
+                        records[slot_idx] = rec_obj
+                for dup_slot, canon_slot in batch_dup_slot_links:
+                    records[dup_slot] = records[canon_slot]
+
             self.db.commit()
+            final_records: List[HealthMeasurement] = []
             for r in records:
-                self.db.refresh(r)
-            return records, is_new_flags, soft_deleted_count, replaced_count
+                assert r is not None
+                if sa_inspect(r).persistent:
+                    self.db.refresh(r)
+                final_records.append(r)
+            return final_records, is_new_flags, soft_deleted_count, replaced_count
         except Exception:
             self.db.rollback()
             raise
@@ -859,8 +1599,21 @@ class HealthMeasurementRepository:
             .where(*filters)
             .order_by(HealthMeasurement.measured_at.asc(), HealthMeasurement.id.asc())
         ).scalars().all())
-        if self._is_sqlite():
-            records.sort(key=lambda r: (self._normalize_dt(r.measured_at), r.id or 0))
+
+        # HR-05 Phase 2: Transparently merge operational HR chunks belonging to this session
+        if self._has_chunk_tables():
+            chunk_stmt = (
+                select(TelemetryHrChunk)
+                .where(TelemetryHrChunk.session_id == session_id)
+                .order_by(TelemetryHrChunk.start_measured_at.asc(), TelemetryHrChunk.id.asc())
+            )
+            for ch in self.db.execute(chunk_stmt).scalars().all():
+                for rec in decode_telemetry_hr_chunk(ch):
+                    if not include_deleted and bool(rec.is_deleted):
+                        continue
+                    records.append(rec)
+
+        records.sort(key=lambda r: (self._normalize_dt(r.measured_at), r.id or 0))
         return records
 
     def soft_delete_by_external_record_ids(
@@ -936,6 +1689,118 @@ class HealthMeasurementRepository:
             self.db.rollback()
             raise
 
+    def _list_chunks_by_cycle(
+        self,
+        *,
+        cycle_id: str,
+        norm_gte: Optional[datetime],
+        norm_lt: Optional[datetime],
+        limit: int,
+        include_deleted: bool,
+    ) -> List[HealthMeasurement]:
+        """
+        Reads matching `TelemetryHrChunk` records for `cycle_id` within `[norm_gte, norm_lt)`.
+        When `limit > 0`, scans chunks in descending `end_measured_at` order and stops as
+        soon as `limit` newer samples are guaranteed (avoiding full-cycle decryption).
+        """
+        if not self._has_chunk_tables():
+            return []
+
+        chunk_filters: List[Any] = [TelemetryHrChunk.cycle_id == cycle_id]
+        if norm_gte is not None:
+            chunk_filters.append(TelemetryHrChunk.end_measured_at >= norm_gte)
+        if norm_lt is not None:
+            chunk_filters.append(TelemetryHrChunk.start_measured_at < norm_lt)
+
+        def _in_win(dt: datetime) -> bool:
+            if norm_gte is not None and dt < norm_gte:
+                return False
+            if norm_lt is not None and dt >= norm_lt:
+                return False
+            return True
+
+        if not (limit and limit > 0):
+            stmt = (
+                select(TelemetryHrChunk)
+                .where(*chunk_filters)
+                .order_by(TelemetryHrChunk.start_measured_at.asc(), TelemetryHrChunk.id.asc())
+            )
+            out: List[HealthMeasurement] = []
+            for ch in self.db.execute(stmt).scalars().all():
+                for rec in decode_telemetry_hr_chunk(ch):
+                    if not include_deleted and bool(rec.is_deleted):
+                        continue
+                    rec_dt = self._normalize_dt(rec.measured_at)
+                    if _in_win(rec_dt):
+                        out.append(rec)
+            return out
+
+        # Bounded descending scan for `limit > 0`
+        batch_chunks = 16
+        offset = 0
+        top_matched: List[Tuple[datetime, int, HealthMeasurement]] = []
+        cutoff_dt: Optional[datetime] = None
+        done = False
+        while not done:
+            stmt = (
+                select(TelemetryHrChunk)
+                .where(*chunk_filters)
+                .order_by(TelemetryHrChunk.end_measured_at.desc(), TelemetryHrChunk.id.desc())
+                .offset(offset)
+                .limit(batch_chunks)
+            )
+            chunks = list(self.db.execute(stmt).scalars().all())
+            if not chunks:
+                break
+
+            for ch in chunks:
+                ch_end = self._normalize_dt(ch.end_measured_at)
+                # Because chunks are ordered by end_measured_at DESC, once a chunk's
+                # end_measured_at is strictly earlier than the limit-th newest sample
+                # already collected, no subsequent chunk can enter the top-`limit` set.
+                if cutoff_dt is not None and ch_end < cutoff_dt:
+                    done = True
+                    break
+
+                for rec in decode_telemetry_hr_chunk(ch):
+                    if not include_deleted and bool(rec.is_deleted):
+                        continue
+                    rec_dt = self._normalize_dt(rec.measured_at)
+                    if _in_win(rec_dt):
+                        top_matched.append((rec_dt, rec.id or 0, rec))
+
+                if len(top_matched) >= limit:
+                    top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    top_matched = top_matched[:limit]
+                    cutoff_dt = top_matched[limit - 1][0]
+
+            if len(chunks) < batch_chunks:
+                break
+
+            offset += batch_chunks
+
+        top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        top_slice = top_matched[:limit]
+        top_slice.reverse()
+        return [item[2] for item in top_slice]
+
+    def _merge_legacy_and_chunk_records(
+        self,
+        legacy_records: List[HealthMeasurement],
+        chunk_records: List[HealthMeasurement],
+        *,
+        limit: int,
+    ) -> List[HealthMeasurement]:
+        if not chunk_records:
+            return legacy_records
+        if not legacy_records:
+            return chunk_records
+        merged = list(legacy_records) + list(chunk_records)
+        merged.sort(key=lambda r: (self._normalize_dt(r.measured_at), r.id or 0))
+        if limit and limit > 0 and len(merged) > limit:
+            return merged[-limit:]
+        return merged
+
     def list_by_cycle(
         self,
         cycle_id: str,
@@ -949,19 +1814,30 @@ class HealthMeasurementRepository:
         """
         Retrieves measurements for a cycle within optional [measured_at_gte, measured_at_lt)
         window bounds and limit, strictly returning them in chronological UTC (measured_at asc, id asc) order.
-        Filters out historical or simulated data when requested.
-
-        On SQLite, timestamps may exist in mixed text formats (legacy ISO-8601 with 'T'
-        and explicit UTC offsets alongside SQLAlchemy space-separated naive UTC strings).
-        Raw SQLite string comparison ('T' > ' ') breaks same-day filtering and ordering,
-        so SQLite queries use a bounded julianday() SQL pre-filter followed by exact
-        microsecond-accurate UTC datetime filtering and O(limit) chunked ordering in Python.
-        PostgreSQL and other native-TIMESTAMP dialects retain native SQL predicates.
+        Transparently merges legacy `health_measurements` rows and compact `telemetry_hr_chunks`
+        without duplicating records.
         """
         norm_gte = self._normalize_dt(measured_at_gte) if measured_at_gte is not None else None
         norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
         if norm_gte is not None and norm_lt is not None and norm_gte >= norm_lt:
             return []
+
+        should_read_chunks = (
+            self._has_chunk_tables()
+            and is_historical is not True
+            and is_simulated is not True
+        )
+        chunk_records = (
+            self._list_chunks_by_cycle(
+                cycle_id=cycle_id,
+                norm_gte=norm_gte,
+                norm_lt=norm_lt,
+                limit=limit,
+                include_deleted=include_deleted,
+            )
+            if should_read_chunks
+            else []
+        )
 
         base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
         if not include_deleted:
@@ -997,13 +1873,14 @@ class HealthMeasurementRepository:
                 ).limit(limit)
                 records = list(self.db.execute(stmt).scalars().all())
                 records.reverse()
-                return records
+                return self._merge_legacy_and_chunk_records(records, chunk_records, limit=limit)
 
             stmt = stmt.order_by(
                 HealthMeasurement.measured_at.asc(),
                 HealthMeasurement.id.asc(),
             )
-            return list(self.db.execute(stmt).scalars().all())
+            legacy_all = list(self.db.execute(stmt).scalars().all())
+            return self._merge_legacy_and_chunk_records(legacy_all, chunk_records, limit=limit)
 
         # SQLite format-agnostic UTC filtering & ordering
         jd_col = func.julianday(HealthMeasurement.measured_at)
@@ -1035,7 +1912,8 @@ class HealthMeasurementRepository:
                 if _in_exact_window(rec_dt):
                     matched_all.append((rec_dt, rec.id or 0, rec))
             matched_all.sort(key=lambda item: (item[0], item[1]))
-            return [item[2] for item in matched_all]
+            legacy_list = [item[2] for item in matched_all]
+            return self._merge_legacy_and_chunk_records(legacy_list, chunk_records, limit=limit)
 
         # Bounded chunked descending scan for limit > 0 (O(limit) retained memory).
         # NULL-julianday rows (if any) are placed first so no parseable row is ever missed.
@@ -1086,4 +1964,5 @@ class HealthMeasurementRepository:
         top_matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
         top_slice = top_matched[:limit]
         top_slice.reverse()
-        return [item[2] for item in top_slice]
+        legacy_top = [item[2] for item in top_slice]
+        return self._merge_legacy_and_chunk_records(legacy_top, chunk_records, limit=limit)

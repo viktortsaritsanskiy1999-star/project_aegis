@@ -33,6 +33,7 @@ _ALLOWED_AAD_TABLES = frozenset(
         "anamnesis_drafts",
         "model_reports",
         "health_measurements",
+        "telemetry_hr_chunks",
         "clinical_ai_audit_reviews",
         "clinical_ai_audit_trail",
         "patient_google_identities",
@@ -40,6 +41,7 @@ _ALLOWED_AAD_TABLES = frozenset(
     }
 )
 _ENVELOPE_KEYS = frozenset({ENVELOPE_MARKER_KEY, "alg", "kid", "nonce", "ct"})
+BINARY_AEAD_MAGIC_V1 = b"AHRC1\x00"
 
 
 class EncryptionError(Exception):
@@ -671,6 +673,103 @@ class EncryptionService:
             return dict(validated_env)
         decoded = self.decrypt_json(validated_env, context=context)
         return self.encrypt_json(decoded, context=context)
+
+    def encrypt_binary_blob(
+        self,
+        plaintext_bytes: bytes,
+        *,
+        context: EncryptionContext,
+    ) -> Tuple[bytes, str]:
+        """
+        Encrypts raw bytes (e.g. GZIP-compressed telemetry chunk) into a compact binary
+        AES-256-GCM AEAD container without Base64 overhead:
+          MAGIC(6B: b"AHRC1\\x00") || KID_LEN(1B) || KID_UTF8 || NONCE(12B) || CIPHERTEXT+TAG
+        Returns (blob_bytes, active_kid).
+        """
+        if not isinstance(plaintext_bytes, (bytes, bytearray)):
+            raise EncryptionFormatError("encrypt_binary_blob expects bytes payload.")
+        raw = bytes(plaintext_bytes)
+        if len(raw) > self._max_plaintext_bytes:
+            raise EncryptionFormatError(
+                f"Plaintext payload size ({len(raw)} bytes) exceeds limit "
+                f"({self._max_plaintext_bytes} bytes)."
+            )
+
+        kid = self._key_provider.get_active_kid()
+        kid_bytes = kid.encode("utf-8")
+        if not (1 <= len(kid_bytes) <= 64):
+            raise EncryptionFormatError("Invalid active encryption kid length for binary blob.")
+
+        key = self._key_provider.get_key(kid)
+        nonce = os.urandom(GCM_NONCE_BYTES)
+        aad = context.to_aad_bytes()
+        ciphertext_and_tag = AESGCM(key).encrypt(nonce, raw, aad)
+
+        blob = (
+            BINARY_AEAD_MAGIC_V1
+            + bytes([len(kid_bytes)])
+            + kid_bytes
+            + nonce
+            + ciphertext_and_tag
+        )
+        return blob, kid
+
+    def decrypt_binary_blob(
+        self,
+        blob: Any,
+        *,
+        context: EncryptionContext,
+    ) -> Tuple[bytes, str]:
+        """
+        Strictly authenticates and decrypts a binary AEAD container produced by
+        `encrypt_binary_blob()`. Fails closed on truncated headers, unknown magic,
+        unknown kid, tampered tag/ciphertext, or AAD mismatch.
+        Returns (plaintext_bytes, kid).
+        """
+        if not isinstance(blob, (bytes, bytearray, memoryview)):
+            raise EncryptionFormatError("Expected binary AEAD blob.")
+        data = bytes(blob)
+        min_header = len(BINARY_AEAD_MAGIC_V1) + 1 + 1 + GCM_NONCE_BYTES + GCM_TAG_MIN_BYTES
+        if len(data) < min_header:
+            raise EncryptionFormatError("Binary AEAD blob is truncated or malformed.")
+        if not data.startswith(BINARY_AEAD_MAGIC_V1):
+            raise EncryptionFormatError("Unsupported or invalid binary AEAD magic header.")
+
+        pos = len(BINARY_AEAD_MAGIC_V1)
+        kid_len = data[pos]
+        pos += 1
+        if kid_len < 1 or kid_len > 64 or pos + kid_len + GCM_NONCE_BYTES + GCM_TAG_MIN_BYTES > len(data):
+            raise EncryptionFormatError("Malformed binary AEAD kid header.")
+        try:
+            kid = data[pos : pos + kid_len].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise EncryptionFormatError("Binary AEAD kid is not valid UTF-8.") from exc
+        if not _KID_PATTERN.fullmatch(kid):
+            raise EncryptionFormatError("Malformed binary AEAD key identifier.")
+        pos += kid_len
+
+        nonce = data[pos : pos + GCM_NONCE_BYTES]
+        ct = data[pos + GCM_NONCE_BYTES :]
+        if len(ct) < GCM_TAG_MIN_BYTES:
+            raise EncryptionFormatError("Binary AEAD ciphertext missing authentication tag.")
+        if len(ct) > self._max_plaintext_bytes + GCM_TAG_MIN_BYTES:
+            raise EncryptionFormatError("Binary AEAD ciphertext exceeds maximum allowed size.")
+
+        key = self._key_provider.get_key(kid)
+        aad = context.to_aad_bytes()
+        try:
+            plaintext = AESGCM(key).decrypt(nonce, ct, aad)
+        except InvalidTag as exc:
+            logger.warning(
+                "Binary AEAD authentication failure table=%s kid=%s record_id=%s",
+                context.table,
+                kid,
+                context.record_id,
+            )
+            raise EncryptionDecryptionError(
+                "Binary AEAD decryption failed: invalid key, AAD context, nonce, or authentication tag."
+            ) from exc
+        return plaintext, kid
 
     def _encrypt_bytes(
         self,
