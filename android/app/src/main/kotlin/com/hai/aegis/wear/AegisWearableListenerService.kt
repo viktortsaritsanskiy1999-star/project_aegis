@@ -31,6 +31,9 @@ class AegisWearableListenerService : WearableListenerService() {
             WearDataLayerClient.PATH_TELEMETRY_BATCH -> {
                 handleTelemetryBatchPayload(raw, sourceNodeId = messageEvent.sourceNodeId)
             }
+            WearDataLayerClient.PATH_LIVE_BPM -> {
+                handleLiveBpmPayload(raw)
+            }
             WearDataLayerClient.PATH_ACK_MESSAGE -> {
                 handleCommandAckPayload(raw)
             }
@@ -67,12 +70,54 @@ class AegisWearableListenerService : WearableListenerService() {
             val connected = capabilityInfo.nodes.isNotEmpty()
             Log.i(TAG, "Watch sensor capability changed: connected=$connected (nodes=${capabilityInfo.nodes.size})")
             WearDataLayerBridge.notifyWatchConnectionChanged(connected)
+            // HR-03A (G-05 / §5): On Watch reconnect, even when Flutter is closed (`activeBridge == null`),
+            // clear stale directive signature and fetch LIVE authoritative Backend directive via WorkManager
+            // so a rebooted/reconnected Watch recovers exact live state (Workout/Recovery/Mode 2/Normal)
+            // and NEVER re-activates a completed cycle or revoked binding.
+            if (connected) {
+                val session = WearRelayStorage.readSessionBinding(applicationContext)
+                if (session != null &&
+                    session.apiBaseUrl.isNotBlank() &&
+                    session.accessToken.isNotBlank() &&
+                    session.cycleId.isNotBlank()
+                ) {
+                    WearRelayStorage.clearLastAppliedDirectiveSignature(applicationContext)
+                    PhoneDirectiveSyncWorker.enqueueImmediateSync(
+                        context = applicationContext,
+                        reason = "watch_reconnected",
+                        expectedCycleId = session.cycleId,
+                    )
+                }
+            }
         }
     }
 
     override fun onDestroy() {
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun handleLiveBpmPayload(rawJson: String) {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ignoring malformed live BPM payload: ${t.message}")
+            return
+        }
+        val boundSession = WearRelayStorage.readSessionBinding(applicationContext)
+        val boundHash = boundSession?.patientHash?.trim().orEmpty()
+        val boundPatientId = boundSession?.patientId?.trim().orEmpty()
+        val payloadHash = obj.optNonNullString("patient_hash").orEmpty()
+        if (boundHash.isEmpty() || boundPatientId.isEmpty() || payloadHash.isEmpty() || payloadHash != boundHash) {
+            Log.w(TAG, "Dropping live BPM packet (missing or mismatched patient binding)")
+            return
+        }
+        // HR-03: Ephemeral UI-only stream -> NEVER persisted to WearRelayStorage or uploaded to Backend.
+        WearDataLayerBridge.notifyLiveBpm(
+            rawLiveBpmJson = rawJson,
+            boundPatientId = boundPatientId,
+            boundPatientHash = boundHash,
+        )
     }
 
     private fun handleTelemetryBatchPayload(rawJson: String, sourceNodeId: String?) {
@@ -122,6 +167,7 @@ class AegisWearableListenerService : WearableListenerService() {
             null
         }
         val flushCycleId = obj.optNonNullString("flush_cycle_id")
+        val batchMedicalCycleId = obj.optNonNullString("medical_cycle_id")
         val sdkCallbackCount = if (obj.has("sdk_callback_count") && !obj.isNull("sdk_callback_count")) {
             obj.optInt("sdk_callback_count")
         } else {
@@ -160,6 +206,7 @@ class AegisWearableListenerService : WearableListenerService() {
             watchQueueDegradation = watchDegradation,
             watchPipelineCounters = watchCounters,
             watchSchedulerDiagnostics = watchSchedulerDiagnostics,
+            batchMedicalCycleId = batchMedicalCycleId,
         )
 
         val ackStatus = if (addedCount < 0) "rejected_patient_mismatch" else "received"

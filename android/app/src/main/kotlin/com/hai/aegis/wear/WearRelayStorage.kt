@@ -165,6 +165,14 @@ data class RelayPendingBatch(
     val rowId: Long,
     val batchId: String,
     val records: List<JSONObject>,
+    val medicalCycleId: String? = null,
+)
+
+data class BindRelayResult(
+    val patientChanged: Boolean,
+    val cycleChanged: Boolean,
+    val previousPatientHash: String?,
+    val previousCycleId: String?,
 )
 
 private class WearRelayDbHelper(context: Context) :
@@ -188,7 +196,8 @@ private class WearRelayDbHelper(context: Context) :
                 payload_enc TEXT NOT NULL,
                 upload_state TEXT NOT NULL,
                 flutter_consumed INTEGER NOT NULL DEFAULT 0,
-                created_at_utc_ms INTEGER NOT NULL
+                created_at_utc_ms INTEGER NOT NULL,
+                medical_cycle_id TEXT
             )
             """.trimIndent()
         )
@@ -211,12 +220,17 @@ private class WearRelayDbHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE wear_relay_batches ADD COLUMN medical_cycle_id TEXT")
+            }
+        }
         onCreate(db)
     }
 
     companion object {
         const val DB_NAME = "aegis_wear_relay_v2.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }
 
@@ -254,6 +268,10 @@ object WearRelayStorage {
     private const val STATE_PENDING_UPLOAD = "pending_upload"
     private const val STATE_UPLOADED = "uploaded"
     private const val STATE_FAILED_PERMANENT = "failed_permanent"
+    // HR-03A (§4 / §5): Non-destructive isolation states — NEVER re-tag unknown legacy records
+    // to a new cycle and NEVER silently delete unconfirmed telemetry.
+    private const val STATE_QUARANTINED_UNKNOWN_CYCLE = "quarantined_unknown_cycle"
+    private const val STATE_QUARANTINED_CYCLE_BOUNDARY = "quarantined_cycle_boundary"
 
     /**
      * Compact encrypted SQLite capacity for UNACKNOWLEDGED (`pending_upload`) records on Phone:
@@ -311,33 +329,79 @@ object WearRelayStorage {
         apiBaseUrl: String,
         accessToken: String,
         cycleId: String,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = bindPatientRelayWithDetails(
+        context = context,
+        patientId = patientId,
+        apiBaseUrl = apiBaseUrl,
+        accessToken = accessToken,
+        cycleId = cycleId,
+    ).patientChanged
+
+    fun bindPatientRelayWithDetails(
+        context: Context,
+        patientId: String,
+        apiBaseUrl: String,
+        accessToken: String,
+        cycleId: String,
+    ): BindRelayResult = synchronized(lock) {
         val cleanPatient = patientId.trim()
         require(cleanPatient.isNotEmpty()) { "patientId must not be empty" }
+        val cleanCycle = cycleId.trim()
         val newHash = WearRelayKeystoreCipher.sha256Hex16(cleanPatient)
         val p = prefs(context)
-        val prevHash = p.getString(KEY_PATIENT_HASH, null)?.trim()
+        val prevHash = p.getString(KEY_PATIENT_HASH, null)?.trim()?.takeIf { it.isNotBlank() }
+        val prevSession = readSessionBindingLocked(p)
+        val prevCycleId = prevSession?.cycleId?.trim()?.takeIf { it.isNotBlank() }
         val patientChanged = prevHash != null && prevHash != newHash
+        // HR-03A (Cold-Start Safety): On cold start for the SAME patient before Flutter resolves
+        // `/api/v1/cycle/current`, `cycleId` arrives transiently empty (`""`). Preserve the
+        // persisted `prevCycleId` instead of treating `prevCycleId -> ""` as a cycle transition
+        // (which would briefly send `STOP_HR_MONITORING` and interrupt active monitoring).
+        val effectiveCycle = if (!patientChanged && cleanCycle.isBlank() && !prevCycleId.isNullOrBlank()) {
+            prevCycleId
+        } else {
+            cleanCycle
+        }
+        val cycleChanged = !patientChanged && prevCycleId != null && effectiveCycle.isNotBlank() && prevCycleId != effectiveCycle
         if (patientChanged) {
             clearAllLocked(context, p)
+        } else if (cycleChanged) {
+            // HR-03A (§4 / G-04): Cycle transition for the SAME patient.
+            // NEVER re-tag old Cycle N rows with Cycle N+1, and NEVER silently delete telemetry.
+            // Quarantine any pending legacy rows with NULL medical_cycle_id so they cannot leak into Cycle N+1,
+            // while leaving reliably-tagged Cycle N rows intact to archive into Cycle N!
+            quarantineUnknownCyclePendingRowsLocked(context, newHash, reason = "cycle_transition_unknown_legacy")
+            p.edit()
+                .remove(KEY_LAST_DIRECTIVE_SIG)
+                .remove(KEY_ACTIVE_WORKOUT_REQ_ID)
+                .remove(KEY_DISPATCHED_SPO2_IDS)
+                .apply()
         }
         val sessionJson = JSONObject().apply {
             put("patient_id", cleanPatient)
             put("patient_hash", newHash)
             put("api_base_url", apiBaseUrl.trim().trimEnd('/'))
             put("access_token", accessToken.trim())
-            put("cycle_id", cycleId.trim())
+            put("cycle_id", effectiveCycle)
         }.toString()
         val enc = WearRelayKeystoreCipher.encrypt(sessionJson, aad = "session:$newHash")
         p.edit()
             .putString(KEY_PATIENT_HASH, newHash)
             .putString(KEY_SESSION_ENC, enc)
             .apply()
-        patientChanged
+        BindRelayResult(
+            patientChanged = patientChanged,
+            cycleChanged = cycleChanged,
+            previousPatientHash = prevHash,
+            previousCycleId = prevCycleId,
+        )
     }
 
     fun readSessionBinding(context: Context): WearRelaySessionBinding? = synchronized(lock) {
-        val p = prefs(context)
+        readSessionBindingLocked(prefs(context))
+    }
+
+    private fun readSessionBindingLocked(p: SharedPreferences): WearRelaySessionBinding? {
         val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return null
         val plain = WearRelayKeystoreCipher.decrypt(p.getString(KEY_SESSION_ENC, null), aad = "session:$hash")
             ?: return null
@@ -357,13 +421,38 @@ object WearRelayStorage {
         }
     }
 
+    private fun quarantineUnknownCyclePendingRowsLocked(
+        context: Context,
+        patientHash: String,
+        reason: String,
+    ): Int {
+        val db = writableDbLocked(context)
+        val cv = ContentValues().apply { put("upload_state", STATE_QUARANTINED_UNKNOWN_CYCLE) }
+        val updated = db.update(
+            "wear_relay_batches",
+            cv,
+            "patient_hash = ? AND upload_state = ? AND (medical_cycle_id IS NULL OR TRIM(medical_cycle_id) = '')",
+            arrayOf(patientHash, STATE_PENDING_UPLOAD),
+        )
+        if (updated > 0) {
+            Log.w(TAG, "Quarantined $updated legacy Phone relay batch rows with unknown medical_cycle_id ($reason)")
+        }
+        return updated
+    }
+
     fun clearPatientRelay(context: Context) = synchronized(lock) {
         clearAllLocked(context, prefs(context))
     }
 
     private fun clearAllLocked(context: Context, p: SharedPreferences) {
         peekedRowIdsByToken.clear()
+        // HR-03A (HIGH-1): Preserve monotonic KEY_CMD_SEQ across logouts/patient switches
+        // so Watch never rejects subsequent re-login commands with REJECT_STALE_SEQ.
+        val preservedCmdSeq = p.getLong(KEY_CMD_SEQ, 0L)
         p.edit().clear().apply()
+        if (preservedCmdSeq > 0L) {
+            p.edit().putLong(KEY_CMD_SEQ, preservedCmdSeq).apply()
+        }
         runCatching {
             val db = writableDbLocked(context)
             db.beginTransaction()
@@ -379,7 +468,11 @@ object WearRelayStorage {
 
     fun nextCommandSeq(context: Context): Long = synchronized(lock) {
         val p = prefs(context)
-        val next = p.getLong(KEY_CMD_SEQ, 0L) + 1L
+        // HR-03A (HIGH-1): Anchor monotonic sequence with epoch-second floor so even after a
+        // full Phone app reinstall, new command_seq values stay strictly greater than older
+        // persisted Watch `lastAppliedSeq` values.
+        val epochSecFloor = System.currentTimeMillis() / 1000L
+        val next = maxOf(p.getLong(KEY_CMD_SEQ, 0L) + 1L, epochSecFloor)
         p.edit().putLong(KEY_CMD_SEQ, next).apply()
         next
     }
@@ -412,6 +505,7 @@ object WearRelayStorage {
         watchQueueDegradation: JSONObject? = null,
         watchPipelineCounters: JSONObject? = null,
         watchSchedulerDiagnostics: JSONObject? = null,
+        batchMedicalCycleId: String? = null,
     ): Int = synchronized(lock) {
         val p = prefs(context)
         val boundHash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return -1
@@ -509,6 +603,23 @@ object WearRelayStorage {
         val minTs = accepted.minOf { it.optLong("measured_at_utc_ms", receivedAtUtcMs) }
         val maxTs = accepted.maxOf { it.optLong("measured_at_utc_ms", receivedAtUtcMs) }
         val effectiveBatchId = batchId.ifBlank { "relay_${receivedAtUtcMs}_${accepted.size}" }
+        // HR-03A (§4 / G-04): Preserve Watch-provided medical_cycle_id verbatim.
+        // If legacy Watch omitted medical_cycle_id:
+        // - For fresh live/scheduled_batch packets (not offline delayed_batch), bind current session.cycleId if non-blank.
+        // - For offline delayed_batch with NO Watch medical_cycle_id, keep NULL (quarantined rather than mis-attributed!).
+        val explicitWatchCycleId = sanitizeRelayNullableString(batchMedicalCycleId)
+            ?: accepted.firstNotNullOfOrNull { it.optNonNullString("medical_cycle_id") }
+        val isOfflineDelayedLegacy = explicitWatchCycleId == null &&
+            (batchDeliveryMode == "delayed_batch" || accepted.all { it.optString("delivery_mode") == "delayed_batch" })
+        val resolvedMedicalCycleId = explicitWatchCycleId
+            ?: if (!isOfflineDelayedLegacy) readSessionBindingLocked(p)?.cycleId?.ifBlank { null } else null
+        val initialUploadState = if (isOfflineDelayedLegacy) STATE_QUARANTINED_UNKNOWN_CYCLE else STATE_PENDING_UPLOAD
+        if (isOfflineDelayedLegacy) {
+            Log.w(
+                TAG,
+                "Quarantining offline legacy Watch batch $effectiveBatchId (${accepted.size} records) with unknown medical_cycle_id (never re-assigned to current cycle)",
+            )
+        }
         val arr = JSONArray()
         accepted.forEach { arr.put(it) }
         val payloadEnc = WearRelayKeystoreCipher.encryptCompressed(
@@ -531,9 +642,10 @@ object WearRelayStorage {
                     put("max_measured_at_utc_ms", maxTs)
                     put("record_count", accepted.size)
                     put("payload_enc", payloadEnc)
-                    put("upload_state", STATE_PENDING_UPLOAD)
+                    put("upload_state", initialUploadState)
                     put("flutter_consumed", 0)
                     put("created_at_utc_ms", receivedAtUtcMs)
+                    if (resolvedMedicalCycleId != null) put("medical_cycle_id", resolvedMedicalCycleId) else putNull("medical_cycle_id")
                 }
                 db.insertOrThrow("wear_relay_batches", null, batchCv)
 
@@ -618,7 +730,7 @@ object WearRelayStorage {
         val corruptRows = mutableListOf<Triple<Long, Int, Pair<Long, Long>>>()
         db.rawQuery(
             """
-            SELECT row_id, batch_id, payload_enc, record_count, min_measured_at_utc_ms, max_measured_at_utc_ms
+            SELECT row_id, batch_id, payload_enc, record_count, min_measured_at_utc_ms, max_measured_at_utc_ms, medical_cycle_id
             FROM wear_relay_batches
             WHERE patient_hash = ? AND upload_state = ?
             ORDER BY min_measured_at_utc_ms ASC, row_id ASC
@@ -632,9 +744,17 @@ object WearRelayStorage {
                 val recCount = c.getInt(3)
                 val minMs = c.getLong(4)
                 val maxMs = c.getLong(5)
+                val medCycleId = if (c.isNull(6)) null else sanitizeRelayNullableString(c.getString(6))
                 val recs = decryptBatchRecords(enc, hash, batchId)
                 if (recs.isNotEmpty()) {
-                    out.add(RelayPendingBatch(rowId = rowId, batchId = batchId, records = recs))
+                    out.add(
+                        RelayPendingBatch(
+                            rowId = rowId,
+                            batchId = batchId,
+                            records = recs,
+                            medicalCycleId = medCycleId,
+                        )
+                    )
                 } else {
                     corruptRows.add(Triple(rowId, recCount.coerceAtLeast(1), minMs to maxMs))
                 }
@@ -742,11 +862,45 @@ object WearRelayStorage {
     }
 
     /**
+     * HR-03A (§4 / §5): Non-destructively quarantines batch rows (unknown legacy cycle or HTTP 422
+     * NEO temporal boundary violation) so they are NEVER re-tagged to another cycle and NEVER deleted
+     * without explicit owner permission.
+     */
+    fun quarantineBatchRows(
+        context: Context,
+        rowIds: Collection<Long>,
+        cycleBoundaryViolation: Boolean = false,
+    ) = synchronized(lock) {
+        if (rowIds.isEmpty()) return
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return
+        val db = writableDbLocked(context)
+        val state = if (cycleBoundaryViolation) STATE_QUARANTINED_CYCLE_BOUNDARY else STATE_QUARANTINED_UNKNOWN_CYCLE
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply { put("upload_state", state) }
+            for (chunk in rowIds.chunked(200)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = arrayOf(hash) + chunk.map { it.toString() }.toTypedArray()
+                db.update(
+                    "wear_relay_batches",
+                    cv,
+                    "patient_hash = ? AND row_id IN ($placeholders)",
+                    args,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
      * Two-phase non-destructive peek for Flutter `WearSensorSyncService` (HR-02A Single Owner):
      * Returns ONLY records ALREADY confirmed by Backend (`upload_state = 'uploaded'`,
      * `flutter_consumed = 0`) annotated with `uploaded_in_bg = true` & `persisted_on_backend = true`,
-     * together with the EXACT list of peeked `rowIds` bound to a monotonic `snapshotSeq` token
-     * so acknowledging can NEVER delete an un-peeked row that uploaded concurrently out-of-order.
+     * PLUS (HR-03A G-12) pre-cycle on-demand SpO2 spot measurements when `session.cycleId` is blank
+     * so on-demand SpO2 is never trapped in `pending_upload`.
      */
     fun peekRecordsForPatient(context: Context, patientId: String): WearRelayBufferSnapshot = synchronized(lock) {
         val p = prefs(context)
@@ -755,24 +909,50 @@ object WearRelayStorage {
         if (boundHash == null || boundHash != reqHash) {
             return WearRelayBufferSnapshot(0, emptyList(), emptyList())
         }
+        val sessionCycleBlank = readSessionBindingLocked(p)?.cycleId.isNullOrBlank()
         val db = readableDbLocked(context)
         val records = mutableListOf<JSONObject>()
         val peekedRowIds = mutableListOf<Long>()
-        db.rawQuery(
+        val querySql = if (sessionCycleBlank) {
             """
-            SELECT row_id, batch_id, payload_enc
+            SELECT row_id, batch_id, payload_enc, upload_state
+            FROM wear_relay_batches
+            WHERE patient_hash = ? AND upload_state IN (?, ?) AND flutter_consumed = 0
+            ORDER BY min_measured_at_utc_ms ASC, row_id ASC
+            """.trimIndent()
+        } else {
+            """
+            SELECT row_id, batch_id, payload_enc, upload_state
             FROM wear_relay_batches
             WHERE patient_hash = ? AND upload_state = ? AND flutter_consumed = 0
             ORDER BY min_measured_at_utc_ms ASC, row_id ASC
-            """.trimIndent(),
-            arrayOf(boundHash, STATE_UPLOADED),
-        ).use { c ->
+            """.trimIndent()
+        }
+        val queryArgs = if (sessionCycleBlank) {
+            arrayOf(boundHash, STATE_UPLOADED, STATE_PENDING_UPLOAD)
+        } else {
+            arrayOf(boundHash, STATE_UPLOADED)
+        }
+        db.rawQuery(querySql, queryArgs).use { c ->
             while (c.moveToNext()) {
                 val rowId = c.getLong(0)
                 val batchId = c.getString(1)
                 val enc = c.getString(2)
+                val rowState = c.getString(3)
                 val decrypted = decryptBatchRecords(enc, boundHash, batchId)
-                if (decrypted.isNotEmpty()) {
+                if (decrypted.isEmpty()) continue
+                if (rowState == STATE_PENDING_UPLOAD) {
+                    // HR-03A (G-12): Surface pre-cycle on-demand SpO2 readings ONLY (never unsynced HR)
+                    val spo2Only = decrypted.filter { it.optString("metric_type") == "spo2" }
+                    if (spo2Only.isNotEmpty()) {
+                        peekedRowIds.add(rowId)
+                        for (rec in spo2Only) {
+                            rec.put("uploaded_in_bg", false)
+                            rec.put("persisted_on_backend", false)
+                            records.add(rec)
+                        }
+                    }
+                } else {
                     peekedRowIds.add(rowId)
                     for (rec in decrypted) {
                         rec.put("uploaded_in_bg", true)
@@ -828,10 +1008,11 @@ object WearRelayStorage {
                 db.update(
                     "wear_relay_batches",
                     cv,
-                    "patient_hash = ? AND upload_state = ? AND row_id IN ($placeholders)",
-                    args,
+                    "patient_hash = ? AND upload_state IN (?, ?) AND row_id IN ($placeholders)",
+                    arrayOf(boundHash, STATE_UPLOADED, STATE_PENDING_UPLOAD) + chunk.map { it.toString() }.toTypedArray(),
                 )
             }
+            // Only delete already-uploaded UI cache rows; preserve unconfirmed pending_upload rows (HR-03A §5)
             db.delete(
                 "wear_relay_batches",
                 "patient_hash = ? AND upload_state = ? AND flutter_consumed = 1",
@@ -850,9 +1031,27 @@ object WearRelayStorage {
         val deg = loadJsonObjectLocked(p, KEY_DEGRADATION_JSON)
         val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
         val pendingUpload = if (hash != null) getPendingUploadCountLocked(readableDbLocked(context), hash) else 0
+        val quarantinedUnknown = if (hash != null) {
+            readableDbLocked(context).rawQuery(
+                "SELECT COALESCE(SUM(record_count), 0) FROM wear_relay_batches WHERE patient_hash = ? AND upload_state = ?",
+                arrayOf(hash, STATE_QUARANTINED_UNKNOWN_CYCLE),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        } else {
+            0
+        }
+        val quarantinedBoundary = if (hash != null) {
+            readableDbLocked(context).rawQuery(
+                "SELECT COALESCE(SUM(record_count), 0) FROM wear_relay_batches WHERE patient_hash = ? AND upload_state = ?",
+                arrayOf(hash, STATE_QUARANTINED_CYCLE_BOUNDARY),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        } else {
+            0
+        }
         val schedDegraded = diag.optBoolean("scheduler_degraded", false)
         JSONObject(diag.toString()).apply {
             put("pending_background_upload_count", pendingUpload)
+            put("quarantined_unknown_cycle_count", quarantinedUnknown)
+            put("quarantined_cycle_boundary_count", quarantinedBoundary)
             put("monitoring_degraded", deg.optBoolean("monitoring_degraded", false) || schedDegraded)
             put("overflow", diag.optLong("watch_overflow", 0L) + deg.optLong("phone_total_overflow_count", 0L))
             if (deg.optBoolean("monitoring_degraded", false)) {
@@ -928,6 +1127,10 @@ object WearRelayStorage {
 
     fun setLastAppliedDirectiveSignature(context: Context, sig: String) = synchronized(lock) {
         prefs(context).edit().putString(KEY_LAST_DIRECTIVE_SIG, sig).apply()
+    }
+
+    fun clearLastAppliedDirectiveSignature(context: Context) = synchronized(lock) {
+        prefs(context).edit().remove(KEY_LAST_DIRECTIVE_SIG).apply()
     }
 
     fun isSpo2RequestDispatched(context: Context, spo2RequestId: String): Boolean = synchronized(lock) {

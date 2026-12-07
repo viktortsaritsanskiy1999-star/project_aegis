@@ -55,28 +55,52 @@ class WearBackgroundUploadWorker(
             timeZone = TimeZone.getTimeZone("UTC")
         }
 
-        // HR-02A: Group consecutive SQLite batch rows into HTTP chunks of <= 350 records so
-        // Backend evaluates routine 5-minute packets atomically and row_id acknowledgments remain exact.
-        val httpGroups = mutableListOf<List<RelayPendingBatch>>()
+        // HR-02A / HR-03A (§4 / G-04): Group consecutive SQLite batch rows into HTTP chunks of
+        // <= 350 records STRICTLY partitioned by `medicalCycleId` so Cycle N and Cycle N+1 records
+        // NEVER mix in the same HTTP batch and old Cycle N rows are NEVER re-tagged with Cycle N+1!
+        val httpGroups = mutableListOf<Pair<String?, List<RelayPendingBatch>>>()
         var curGroup = mutableListOf<RelayPendingBatch>()
+        var curCycleId: String? = null
         var curCount = 0
         for (b in pendingBatches) {
-            if (curGroup.isNotEmpty() && curCount + b.records.size > MAX_HTTP_BATCH_RECORDS) {
-                httpGroups.add(curGroup)
+            val rowCycleId = sanitizeRelayNullableString(b.medicalCycleId)
+            val cycleChanged = curGroup.isNotEmpty() && rowCycleId != curCycleId
+            if (curGroup.isNotEmpty() && (cycleChanged || curCount + b.records.size > MAX_HTTP_BATCH_RECORDS)) {
+                httpGroups.add(curCycleId to curGroup)
                 curGroup = mutableListOf()
                 curCount = 0
+            }
+            if (curGroup.isEmpty()) {
+                curCycleId = rowCycleId
             }
             curGroup.add(b)
             curCount += b.records.size
         }
         if (curGroup.isNotEmpty()) {
-            httpGroups.add(curGroup)
+            httpGroups.add(curCycleId to curGroup)
         }
 
         val nowUploadMs = System.currentTimeMillis()
-        for (group in httpGroups) {
+        for ((groupCycleId, group) in httpGroups) {
             val groupRowIds = group.map { it.rowId }
             val chunk = group.flatMap { it.records }
+
+            // HR-03A (§4 / §5): NEVER stamp a new `session.cycleId` onto legacy rows whose
+            // medical_cycle_id is unknown! Quarantine them safely (zero deletion) with explicit diagnostics.
+            if (groupCycleId.isNullOrBlank()) {
+                Log.w(
+                    TAG,
+                    "Quarantining ${chunk.size} Watch telemetry records (${groupRowIds.size} rows) with unknown medical_cycle_id (never re-assigned to active cycle ${session.cycleId})",
+                )
+                WearRelayStorage.quarantineBatchRows(
+                    context = applicationContext,
+                    rowIds = groupRowIds,
+                    cycleBoundaryViolation = false,
+                )
+                continue
+            }
+            val targetCycleId = groupCycleId
+            val isHistoricalArchivedCycleUpload = targetCycleId != session.cycleId
             val measurementsArr = JSONArray()
             val chunkIds = mutableListOf<String>()
 
@@ -221,8 +245,18 @@ class WearBackgroundUploadWorker(
                     rec.optNonNullString("command_id")?.let { put("command_id", it) }
                 }
 
+                val recMonitoringMode = rec.optNonNullString("monitoring_mode")?.lowercase()
+                val recActiveSessionId = rec.optNonNullString("active_session_id")
+                val isActiveWorkoutSample =
+                    effectiveDeliveryMode != "delayed_batch" &&
+                        recMonitoringMode == "workout" &&
+                        !recActiveSessionId.isNullOrBlank()
+
                 val item = JSONObject().apply {
-                    put("cycle_id", session.cycleId)
+                    put("cycle_id", targetCycleId)
+                    if (isActiveWorkoutSample && !isHistoricalArchivedCycleUpload) {
+                        put("session_id", recActiveSessionId)
+                    }
                     put("measured_at", measuredIso)
                     put("source", "watch_sensor")
                     if (pulse != null) put("pulse", pulse)
@@ -230,7 +264,7 @@ class WearBackgroundUploadWorker(
                     put("is_simulated", false)
                     put("is_historical", false)
                     put("ingestion_mode", ingestionMode)
-                    put("phase", "standby")
+                    put("phase", if (isActiveWorkoutSample) "workout" else "standby")
                     put("note", "wear_sensor_sdk_$metricType")
                     put("raw_metadata", rawMeta)
                 }
@@ -253,7 +287,7 @@ class WearBackgroundUploadWorker(
             val reportedOverflowSnapshot = WearRelayStorage.getUnreportedOverflowSnapshot(applicationContext)
             val diagSummary = WearRelayStorage.getPipelineDiagnosticsJson(applicationContext)
             val batchBody = JSONObject().apply {
-                put("cycle_id", session.cycleId)
+                put("cycle_id", targetCycleId)
                 put("measurements", measurementsArr)
                 put("telemetry_diagnostics", diagSummary)
             }.toString()
@@ -283,35 +317,102 @@ class WearBackgroundUploadWorker(
                         TAG,
                         "Background uploaded ${chunkIds.size} Wear SDK records (HTTP $httpCode, recorded=$recorded, dedup=$deduped)",
                     )
-                    // S4-C / HR-02A: Execute authoritative Backend monitoring_directive immediately
-                    // and mirror it to Flutter if alive.
+                    // HR-03A (G-07 / §5): Re-verify patient & cycle binding did NOT change or clear
+                    // while HTTP POST was in flight before applying returned monitoring_directive!
+                    val liveSession = WearRelayStorage.readSessionBinding(applicationContext)
+                    val sessionStillMatches = liveSession != null &&
+                        liveSession.patientHash == session.patientHash &&
+                        liveSession.cycleId == targetCycleId
                     val directive = respObj?.optJSONObject("monitoring_directive")
-                    if (directive != null) {
+                    if (directive != null && sessionStillMatches) {
                         runCatching {
                             PhoneScenarioCoordinator.applyBackendDirective(applicationContext, directive)
                         }.onFailure { err ->
                             Log.w(TAG, "Failed applying Backend monitoring_directive: ${err.message}")
                         }
                         WearDataLayerBridge.notifyMonitoringDirective(directive.toString())
+                    } else if (directive != null) {
+                        Log.i(TAG, "Discarding monitoring_directive from upload for cycle=$targetCycleId (active session changed or cleared)")
                     }
                     // Notify Flutter ONLY AFTER Backend confirmed persistence (display-only catch-up;
                     // Flutter will NOT re-enqueue uploaded_in_bg=true records into VitalsSyncQueue).
-                    WearDataLayerBridge.notifyTelemetryAvailable(chunkIds.size)
+                    if (sessionStillMatches) {
+                        WearDataLayerBridge.notifyTelemetryAvailable(chunkIds.size)
+                    }
                 }
                 httpCode == 401 || httpCode == 403 -> {
                     Log.w(TAG, "Background upload auth rejected (HTTP $httpCode); preserving pending records until token refresh")
                     WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
                     return Result.success()
                 }
+                httpCode == 400 || httpCode == 422 -> {
+                    // HR-03A (MEDIUM-2 / §4 / §5): When a multi-record batch hits HTTP 400
+                    // (e.g., archived Cycle N chunk containing a trailing sample > closed_at) or
+                    // HTTP 422 (NEO temporal boundary), bisect-salvage valid records first so valid
+                    // Cycle N telemetry is persisted, then non-destructively quarantine any rejected
+                    // boundary rows (NEVER delete unconfirmed telemetry with permanentFailure=true).
+                    val itemList = buildList<JSONObject> {
+                        for (i in 0 until measurementsArr.length()) {
+                            measurementsArr.optJSONObject(i)?.let { add(it) }
+                        }
+                    }
+                    if (itemList.size > 1) {
+                        val salvage = salvageBoundaryRejectedItems(
+                            endpoint = "${session.apiBaseUrl}/api/v1/vitals/batch",
+                            accessToken = session.accessToken,
+                            targetCycleId = targetCycleId,
+                            diagSummary = diagSummary,
+                            items = itemList,
+                        )
+                        if (salvage.authFailed) {
+                            WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                            return Result.success()
+                        }
+                        if (salvage.retryableFailed) {
+                            return Result.retry()
+                        }
+                        Log.w(
+                            TAG,
+                            "Boundary salvage for HTTP $httpCode on cycle=$targetCycleId: " +
+                                "recorded=${salvage.recorded}, dedup=${salvage.deduplicated}, rejected=${salvage.rejected}",
+                        )
+                        if (salvage.rejected == 0) {
+                            WearRelayStorage.markBatchRowsUploaded(
+                                context = applicationContext,
+                                rowIds = groupRowIds,
+                                sentRecordCount = itemList.size,
+                                backendRecordedCount = salvage.recorded,
+                                backendDeduplicatedCount = salvage.deduplicated,
+                                permanentFailure = false,
+                                reportedOverflowCount = reportedOverflowSnapshot,
+                            )
+                        } else {
+                            WearRelayStorage.quarantineBatchRows(
+                                context = applicationContext,
+                                rowIds = groupRowIds,
+                                cycleBoundaryViolation = true,
+                            )
+                        }
+                    } else {
+                        Log.w(
+                            TAG,
+                            "Background upload HTTP $httpCode (cycle boundary) for ${chunkIds.size} record(s) on cycle=$targetCycleId; quarantining non-destructively",
+                        )
+                        WearRelayStorage.quarantineBatchRows(
+                            context = applicationContext,
+                            rowIds = groupRowIds,
+                            cycleBoundaryViolation = true,
+                        )
+                    }
+                }
                 httpCode in 400..499 && httpCode != 429 -> {
-                    Log.w(TAG, "Background upload non-retryable HTTP $httpCode for ${chunkIds.size} records; marking handled")
-                    WearRelayStorage.markBatchRowsUploaded(
+                    // HR-03A (§5): Non-destructively quarantine non-retryable 4xx rows instead of
+                    // hard-deleting unconfirmed telemetry from Phone SQLite.
+                    Log.w(TAG, "Background upload non-retryable HTTP $httpCode for ${chunkIds.size} records on cycle=$targetCycleId; quarantining non-destructively")
+                    WearRelayStorage.quarantineBatchRows(
                         context = applicationContext,
                         rowIds = groupRowIds,
-                        sentRecordCount = chunkIds.size,
-                        backendRecordedCount = 0,
-                        backendDeduplicatedCount = 0,
-                        permanentFailure = true,
+                        cycleBoundaryViolation = true,
                     )
                 }
                 else -> {
@@ -321,6 +422,65 @@ class WearBackgroundUploadWorker(
             }
         }
         return Result.success()
+    }
+
+    private data class SalvageResult(
+        val recorded: Int = 0,
+        val deduplicated: Int = 0,
+        val rejected: Int = 0,
+        val authFailed: Boolean = false,
+        val retryableFailed: Boolean = false,
+    )
+
+    private fun salvageBoundaryRejectedItems(
+        endpoint: String,
+        accessToken: String,
+        targetCycleId: String,
+        diagSummary: JSONObject,
+        items: List<JSONObject>,
+    ): SalvageResult {
+        if (items.isEmpty()) return SalvageResult()
+        val arr = JSONArray()
+        for (it in items) arr.put(it)
+        val body = JSONObject().apply {
+            put("cycle_id", targetCycleId)
+            put("measurements", arr)
+            put("telemetry_diagnostics", diagSummary)
+        }.toString()
+        val res = postBatch(endpoint = endpoint, accessToken = accessToken, bodyJson = body)
+        return when {
+            res.code in 200..299 -> {
+                val obj = res.body?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
+                SalvageResult(
+                    recorded = obj?.optInt("recorded_count", items.size) ?: items.size,
+                    deduplicated = obj?.optInt("deduplicated_count", 0) ?: 0,
+                )
+            }
+            res.code == 401 || res.code == 403 -> SalvageResult(authFailed = true)
+            res.code == 400 || res.code == 422 -> {
+                if (items.size <= 1) {
+                    SalvageResult(rejected = items.size)
+                } else {
+                    val mid = items.size / 2
+                    val left = salvageBoundaryRejectedItems(
+                        endpoint, accessToken, targetCycleId, diagSummary, items.subList(0, mid),
+                    )
+                    if (left.authFailed || left.retryableFailed) return left
+                    val right = salvageBoundaryRejectedItems(
+                        endpoint, accessToken, targetCycleId, diagSummary, items.subList(mid, items.size),
+                    )
+                    SalvageResult(
+                        recorded = left.recorded + right.recorded,
+                        deduplicated = left.deduplicated + right.deduplicated,
+                        rejected = left.rejected + right.rejected,
+                        authFailed = right.authFailed,
+                        retryableFailed = right.retryableFailed,
+                    )
+                }
+            }
+            res.code in 400..499 && res.code != 429 -> SalvageResult(rejected = items.size)
+            else -> SalvageResult(retryableFailed = true)
+        }
     }
 
     private data class PostBatchResult(val code: Int, val body: String?)

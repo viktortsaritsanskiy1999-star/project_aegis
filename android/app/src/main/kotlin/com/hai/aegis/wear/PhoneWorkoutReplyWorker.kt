@@ -47,6 +47,7 @@ class PhoneWorkoutReplyWorker(
         private const val KEY_IS_WORKOUT = "is_workout"
         private const val KEY_SURFACE = "surface"
         private const val KEY_EXPIRES_AT_MS = "expires_at_utc_ms"
+        const val WORK_TAG = "aegis_workout_reply_v1"
 
         fun enqueue(
             context: Context,
@@ -64,6 +65,7 @@ class PhoneWorkoutReplyWorker(
                 .putLong(KEY_EXPIRES_AT_MS, expiresAtUtcMs)
                 .build()
             val req = OneTimeWorkRequestBuilder<PhoneWorkoutReplyWorker>()
+                .addTag(WORK_TAG)
                 .setConstraints(
                     Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                 )

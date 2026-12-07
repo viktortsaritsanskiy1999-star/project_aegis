@@ -30,6 +30,7 @@ object WearDataLayerClient {
     const val PATH_ACK_DATA_PREFIX = "/aegis/s4b/ack_state/"
     const val PATH_TELEMETRY_BATCH = "/aegis/s4b/telemetry_batch"
     const val PATH_TELEMETRY_PENDING_PREFIX = "/aegis/s4b/telemetry_pending/"
+    const val PATH_LIVE_BPM = "/aegis/s4b/live_bpm"
     const val PATH_WORKOUT_REPLY_MESSAGE = "/aegis/s4b/workout_reply"
     const val PATH_WORKOUT_REPLY_DATA = "/aegis/s4b/workout_reply_state/latest"
     const val DATA_KEY_PAYLOAD_JSON = "payload_json"
@@ -164,19 +165,43 @@ object WearDataLayerClient {
         val isEphemeral = commandType in setOf(
             "FLUSH_HR",
             "PING_STATUS",
+            "POLL_LIVE_BPM",
+            "STOP_LIVE_BPM",
         )
+        // HR-03A (HIGH-1): RESET_PATIENT_BINDING uses its OWN dedicated DataClient URI
+        // (`$PATH_COMMAND_STATE/binding_reset`) so a subsequent offline Patient B `/mode`
+        // command can NEVER overwrite a pending Patient A reset DataItem before Watch reconnects.
         val dataStatePath = when (commandType) {
+            "RESET_PATIENT_BINDING" -> "$PATH_COMMAND_STATE/binding_reset"
             "SHOW_WORKOUT_CONFIRMATION", "DISMISS_WORKOUT_CONFIRMATION" -> "$PATH_COMMAND_STATE/workout_confirm"
             "MEASURE_SPO2", "CANCEL_SPO2" -> "$PATH_COMMAND_STATE/spo2"
             else -> "$PATH_COMMAND_STATE/mode"
         }
         if (isStateful || (!sentViaMessage && !isEphemeral)) {
             try {
+                val dataClient = Wearable.getDataClient(appContext)
+                if (commandType == "RESET_PATIENT_BINDING") {
+                    // Clear stale prior-patient `/mode`, `/workout_confirm`, and `/spo2` DataItems
+                    // so Watch cannot replay revoked commands after applying the reset.
+                    listOf(
+                        "$PATH_COMMAND_STATE/mode",
+                        "$PATH_COMMAND_STATE/workout_confirm",
+                        "$PATH_COMMAND_STATE/spo2",
+                    ).forEach { stalePath ->
+                        runCatching {
+                            val staleUri = android.net.Uri.Builder()
+                                .scheme(com.google.android.gms.wearable.PutDataRequest.WEAR_URI_SCHEME)
+                                .path(stalePath)
+                                .build()
+                            dataClient.deleteDataItems(staleUri).await()
+                        }
+                    }
+                }
                 val req = PutDataMapRequest.create(dataStatePath).apply {
                     dataMap.putString(DATA_KEY_PAYLOAD_JSON, payload)
                     dataMap.putLong(DATA_KEY_UPDATED_AT_MS, nowMs)
                 }.asPutDataRequest().setUrgent()
-                Wearable.getDataClient(appContext).putDataItem(req).await()
+                dataClient.putDataItem(req).await()
                 sentViaDataClient = true
             } catch (t: Throwable) {
                 if (errorMsg == null) errorMsg = t.message ?: t.javaClass.simpleName

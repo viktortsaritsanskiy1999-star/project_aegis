@@ -3,6 +3,7 @@ package com.hai.aegis.wear
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import androidx.work.WorkManager
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
@@ -57,17 +58,43 @@ class WearDataLayerBridge(context: Context) {
                     return
                 }
                 scope.launch {
-                    val changed = WearRelayStorage.bindPatientRelay(
+                    val bindRes = WearRelayStorage.bindPatientRelayWithDetails(
                         context = appContext,
                         patientId = patientId,
                         apiBaseUrl = apiBaseUrl,
                         accessToken = accessToken,
                         cycleId = cycleId,
                     )
-                    if (changed) {
+                    if (bindRes.patientChanged) {
+                        // HR-03A (G-07): Patient switch MUST cancel prior scheduler, WorkManager jobs,
+                        // notifications, and pass revoked target_patient_hash to Watch reset.
+                        PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                        PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                        PhoneDirectiveSyncWorker.cancelAll(appContext)
+                        val wm = WorkManager.getInstance(appContext)
+                        wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
+                        wm.cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
+                        val resetExtra = bindRes.previousPatientHash?.let {
+                            JSONObject().put("target_patient_hash", it)
+                        }
                         WearDataLayerClient.sendCommand(
                             context = appContext,
                             commandType = "RESET_PATIENT_BINDING",
+                            extraPayload = resetExtra,
+                        )
+                    } else if (bindRes.cycleChanged) {
+                        // HR-03A (G-04 / §4): Same-patient NEO cycle switch MUST stop old cycle monitoring,
+                        // dismiss old notifications, and stop Watch HR before new cycle directive is synced.
+                        PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                        PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                        PhoneDirectiveSyncWorker.cancelAwaitingAthenaCheck(appContext)
+                        WorkManager.getInstance(appContext).cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
+                        val stopExtra = if (cycleId.isNotEmpty()) JSONObject().put("cycle_id", cycleId) else null
+                        WearDataLayerClient.sendCommand(
+                            context = appContext,
+                            commandType = "STOP_HR_MONITORING",
+                            ttlSeconds = 600,
+                            extraPayload = stopExtra,
                         )
                     }
                     // If encrypted background records were already waiting before cycle/token became ready, upload now
@@ -78,7 +105,8 @@ class WearDataLayerBridge(context: Context) {
                         result.success(
                             mapOf(
                                 "bound" to true,
-                                "patientChanged" to changed,
+                                "patientChanged" to bindRes.patientChanged,
+                                "cycleChanged" to bindRes.cycleChanged,
                                 "patientHash" to WearRelayStorage.getBoundPatientHash(appContext),
                             )
                         )
@@ -88,6 +116,12 @@ class WearDataLayerBridge(context: Context) {
             "clearPatientRelay" -> {
                 scope.launch {
                     val prevHash = WearRelayStorage.getBoundPatientHash(appContext)
+                    // HR-03A (G-07): Cancel all background workers BEFORE wiping relay storage
+                    // so no in-flight upload/directive/reply worker can re-arm monitoring post-logout.
+                    PhoneDirectiveSyncWorker.cancelAll(appContext)
+                    val wm = WorkManager.getInstance(appContext)
+                    wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
+                    wm.cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
                     PhoneWatchFlushScheduler.cancelSchedule(appContext)
                     PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
                     WearRelayStorage.clearPatientRelay(appContext)
@@ -96,6 +130,7 @@ class WearDataLayerBridge(context: Context) {
                             context = appContext,
                             commandType = "RESET_PATIENT_BINDING",
                             explicitPatientHash = "",
+                            extraPayload = JSONObject().put("target_patient_hash", prevHash),
                         )
                     }
                     mainHandler.post { result.success(true) }
@@ -109,18 +144,22 @@ class WearDataLayerBridge(context: Context) {
                     result.error("INVALID_COMMAND", "commandType is required", null)
                     return
                 }
+                if (commandType == "START_HR_MONITORING") {
+                    // HR-03A §3 (G-13): Direct START_HR_MONITORING is disabled; continuous HR monitoring
+                    // and PhoneWatchFlushScheduler may ONLY be enabled via authoritative Backend directive.
+                    result.success(
+                        mapOf(
+                            "sentViaMessage" to false,
+                            "sentViaDataClient" to false,
+                            "rejected" to "unauthorized_direct_start",
+                        )
+                    )
+                    return
+                }
                 scope.launch {
                     when (commandType) {
                         "STOP_HR_MONITORING", "RESET_PATIENT_BINDING" -> {
                             PhoneWatchFlushScheduler.cancelSchedule(appContext)
-                        }
-                        "START_HR_MONITORING" -> {
-                            PhoneWatchFlushScheduler.syncSchedule(
-                                context = appContext,
-                                hrObservationEnabled = true,
-                                cadenceSeconds = cadenceSeconds,
-                                mode = "normal",
-                            )
                         }
                     }
                     val resp = WearDataLayerClient.sendCommand(
@@ -270,6 +309,21 @@ class WearDataLayerBridge(context: Context) {
 
         fun notifyCommandAck(rawAckJson: String) {
             activeBridge?.pushToFlutter("onWatchCommandAck", mapOf("ackJson" to rawAckJson))
+        }
+
+        fun notifyLiveBpm(
+            rawLiveBpmJson: String,
+            boundPatientId: String? = null,
+            boundPatientHash: String? = null,
+        ) {
+            val payload = mutableMapOf<String, Any>("liveBpmJson" to rawLiveBpmJson)
+            if (!boundPatientId.isNullOrBlank()) {
+                payload["boundPatientId"] = boundPatientId
+            }
+            if (!boundPatientHash.isNullOrBlank()) {
+                payload["boundPatientHash"] = boundPatientHash
+            }
+            activeBridge?.pushToFlutter("onWatchLiveBpm", payload)
         }
 
         fun notifyWatchConnectionChanged(connected: Boolean) {

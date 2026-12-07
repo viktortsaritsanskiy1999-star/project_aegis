@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
     <!-- Health Connect read permissions (S2 Baseline Vitals + S3 Background Wellness Sync) -->
@@ -88,6 +89,16 @@
         <receiver
             android:name=".wear.PhoneWatchFlushAlarmReceiver"
             android:exported="false" />
+
+        <!-- HR-03A: Phone reboot/update authoritative Backend directive resync via WorkManager -->
+        <receiver
+            android:name=".wear.PhoneBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- S4-B Wear OS Data Layer listener (wakes natively even when screen is off / app backgrounded) -->
         <service

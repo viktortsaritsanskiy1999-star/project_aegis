@@ -35,17 +35,22 @@ object PhoneScenarioCoordinator {
     suspend fun applyBackendDirective(
         context: Context,
         directive: JSONObject,
+        awaitingAttempt: Int = 0,
     ) = coordinatorMutex.withLock {
-        applyBackendDirectiveLocked(context.applicationContext, directive)
+        applyBackendDirectiveLocked(context.applicationContext, directive, awaitingAttempt)
     }
 
     private suspend fun applyBackendDirectiveLocked(
         appContext: Context,
         directive: JSONObject,
+        awaitingAttempt: Int = 0,
     ) {
+        val directiveCycleId = directive.optNonNullString("cycle_id").orEmpty()
         val mode = directive.optString("mode", "normal").trim().lowercase().ifBlank { "normal" }
         val cadenceSec = directive.optInt("hr_upload_cadence_seconds", 300).coerceIn(15, 600)
-        val hrObservationEnabled = directive.optBoolean("hr_observation_enabled", true)
+        // HR-03A (G-05): Fail-CLOSED default (`false`) — never start continuous HR if key is omitted.
+        val hrObservationEnabled = directive.optBoolean("hr_observation_enabled", false)
+        val activationGateStatus = directive.optNonNullString("activation_gate_status").orEmpty()
         val thresholds = directive.optJSONObject("observation_thresholds")
         val requestSpo2 = directive.optBoolean("request_spo2", false)
         val spo2RequestId = directive.optNonNullString("spo2_request_id").orEmpty()
@@ -55,25 +60,34 @@ object PhoneScenarioCoordinator {
         val emergencyTrigger = directive.optBoolean("emergency_trigger", false)
         val wcObj = directive.optJSONObject("workout_confirmation")
 
-        // 1. Sync Watch monitoring mode, planned upload cadence, observation gate, active session,
-        //    and read-only authoritative Backend thresholds + reference baseline.
+        // 1. Sync Watch monitoring mode, planned upload cadence, observation gate, cycle_id,
+        //    active session, and read-only authoritative Backend thresholds + reference baseline.
         //    HR-02B Hypothesis C: declare single-owner flush scheduling (`phone_datalayer`) so Watch
         //    cancels competing periodic alarms and keeps only a >=15m disconnect safety watchdog.
         val flushOwner = "phone_datalayer"
-        val sig = "$mode|$cadenceSec|$hrObservationEnabled|$flushOwner|$activeSessionId|${thresholds?.toString() ?: ""}"
+        val sig = "$directiveCycleId|$mode|$cadenceSec|$hrObservationEnabled|$flushOwner|$activeSessionId|${thresholds?.toString() ?: ""}"
         val prevSig = WearRelayStorage.getLastAppliedDirectiveSignature(appContext)
         if (sig != prevSig) {
             val cmdRes = if (!hrObservationEnabled) {
                 // Step 4: Stop watch HR sensor cleanly when Backend disables HR observation
+                val stopExtra = if (directiveCycleId.isNotEmpty()) {
+                    JSONObject().put("cycle_id", directiveCycleId)
+                } else {
+                    null
+                }
                 WearDataLayerClient.sendCommand(
                     context = appContext,
                     commandType = "STOP_HR_MONITORING",
                     ttlSeconds = 600,
+                    extraPayload = stopExtra,
                 )
             } else {
                 val extra = JSONObject().apply {
                     put("monitoring_mode", mode)
                     put("flush_scheduler_owner", flushOwner)
+                    if (directiveCycleId.isNotEmpty()) {
+                        put("cycle_id", directiveCycleId)
+                    }
                     if (activeSessionId.isNotEmpty()) {
                         put("active_session_id", activeSessionId)
                     }
@@ -93,7 +107,7 @@ object PhoneScenarioCoordinator {
             if (cmdRes["sentViaMessage"] == true) {
                 WearRelayStorage.setLastAppliedDirectiveSignature(appContext, sig)
             }
-            Log.i(TAG, "Synced Watch monitoring directive: mode=$mode cadence=${cadenceSec}s owner=$flushOwner hrObs=$hrObservationEnabled msg=${cmdRes["sentViaMessage"]} data=${cmdRes["sentViaDataClient"]}")
+            Log.i(TAG, "Synced Watch monitoring directive: cycle=$directiveCycleId mode=$mode cadence=${cadenceSec}s owner=$flushOwner hrObs=$hrObservationEnabled gate=$activationGateStatus msg=${cmdRes["sentViaMessage"]} data=${cmdRes["sentViaDataClient"]}")
         }
 
         // HR-02B Hypothesis C: Keep single authoritative Phone-side periodic FLUSH_HR alarm synchronized
@@ -104,6 +118,35 @@ object PhoneScenarioCoordinator {
             cadenceSeconds = cadenceSec,
             mode = mode,
         )
+
+        // HR-03A (§5 / G-06): Automatically detect ATHENA Stage 2 completion even when Phone is locked
+        // and Flutter is closed via bounded native WorkManager check (zero competing FLUSH_HR scheduler).
+        if (!hrObservationEnabled &&
+            directiveCycleId.isNotEmpty() &&
+            activationGateStatus in setOf("awaiting_athena_stage1", "awaiting_athena_stage2")
+        ) {
+            PhoneDirectiveSyncWorker.scheduleAwaitingAthenaCheck(
+                context = appContext,
+                cycleId = directiveCycleId,
+                nextAttempt = awaitingAttempt,
+            )
+        } else {
+            PhoneDirectiveSyncWorker.cancelAwaitingAthenaCheck(appContext)
+        }
+
+        // When Backend disables active monitoring (pre-ATHENA, NEO reassessment, completed),
+        // also dismiss any lingering workout/scenario notifications so stale UI cannot survive.
+        if (!hrObservationEnabled) {
+            PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+            WearRelayStorage.getActiveWorkoutRequestId(appContext)?.let { staleReqId ->
+                dismissWorkoutConfirmationAcrossSurfacesLocked(
+                    context = appContext,
+                    requestId = staleReqId,
+                    resolution = "monitoring_disabled",
+                )
+            }
+            return
+        }
 
         // 2. Automatic SpO2 spot measurement if Backend requests it for active Mode 2 (idempotent per episode)
         if (hrObservationEnabled &&
