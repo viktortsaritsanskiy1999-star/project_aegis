@@ -50,11 +50,85 @@ def _is_finite_number_in_range(value: Any, min_val: float, max_val: float, *, st
     return min_val <= fval <= max_val
 
 
+def _has_valid_body_composition(bc: Any) -> bool:
+    if not isinstance(bc, dict) or not bc:
+        return False
+    bounds = {
+        "weight_kg": (10.0, 400.0),
+        "height_cm": (40.0, 280.0),
+        "body_fat_pct": (1.0, 80.0),
+        "skeletal_muscle_pct": (1.0, 90.0),
+        "muscle_mass_pct": (1.0, 90.0),
+        "basal_metabolic_rate_kcal": (200.0, 10000.0),
+        "body_fat_mass_kg": (0.5, 300.0),
+        "fat_free_mass_kg": (5.0, 300.0),
+        "fat_free_pct": (10.0, 99.0),
+        "skeletal_muscle_mass_kg": (1.0, 200.0),
+        "total_body_water_l": (5.0, 150.0),
+        "bmi": (5.0, 100.0),
+    }
+    return any(
+        _is_finite_number_in_range(bc.get(k), lo, hi)
+        for k, (lo, hi) in bounds.items()
+        if k in bc
+    )
+
+
+def _has_valid_nutrition(nut: Any) -> bool:
+    if not isinstance(nut, dict) or not nut:
+        return False
+    bounds = {
+        "calories_kcal": (0.0, 25000.0),
+        "total_fat_g": (0.0, 1000.0),
+        "saturated_fat_g": (0.0, 1000.0),
+        "polysaturated_fat_g": (0.0, 1000.0),
+        "monosaturated_fat_g": (0.0, 1000.0),
+        "trans_fat_g": (0.0, 500.0),
+        "carbohydrate_g": (0.0, 2000.0),
+        "dietary_fiber_g": (0.0, 500.0),
+        "sugar_g": (0.0, 2000.0),
+        "protein_g": (0.0, 1000.0),
+        "cholesterol_mg": (0.0, 10000.0),
+        "sodium_mg": (0.0, 50000.0),
+        "potassium_mg": (0.0, 50000.0),
+        "vitamin_a_pct": (0.0, 10000.0),
+        "vitamin_a_ug": (0.0, 50000.0),
+        "vitamin_c_pct": (0.0, 10000.0),
+        "vitamin_c_mg": (0.0, 20000.0),
+        "calcium_mg": (0.0, 20000.0),
+        "iron_mg": (0.0, 1000.0),
+        "caffeine_mg": (0.0, 5000.0),
+    }
+    return any(
+        _is_finite_number_in_range(nut.get(k), lo, hi)
+        for k, (lo, hi) in bounds.items()
+        if k in nut
+    )
+
+
+# HR-04 Phase 3: Canonical Virtual Metric Shelves registry (unified structured storage contract)
+VIRTUAL_METRIC_SHELVES: Dict[str, Dict[str, Any]] = {
+    "sleep_session": {"units": ("minutes", "score_0_100"), "aggregation_semantics": "session"},
+    "energy_score": {"units": ("score_0_100",), "aggregation_semantics": "daily_score"},
+    "steps": {"units": ("count",), "aggregation_semantics": "interval"},
+    "activity_summary": {"units": ("kcal", "m", "seconds"), "aggregation_semantics": "interval"},
+    "floors_climbed": {"units": ("floors",), "aggregation_semantics": "interval"},
+    "exercise_session": {"units": ("minutes", "kcal", "m", "bpm", "ml_kg_min"), "aggregation_semantics": "session"},
+    "body_composition": {"units": ("kg", "cm", "percent", "kg_m2", "L", "kcal_day"), "aggregation_semantics": "instantaneous"},
+    "nutrition_intake": {"units": ("kcal", "g", "mg", "percent_dv"), "aggregation_semantics": "session"},
+    "water_intake": {"units": ("ml",), "aggregation_semantics": "interval"},
+    "skin_temperature": {"units": ("celsius",), "aggregation_semantics": "interval"},
+    "body_temperature": {"units": ("celsius",), "aggregation_semantics": "instantaneous"},
+    "nocturnal_spo2": {"units": ("percent",), "aggregation_semantics": "interval"},
+    "blood_glucose": {"units": ("mmol_l", "mg_dl"), "aggregation_semantics": "instantaneous"},
+}
+
+
 def has_valid_standalone_wellness_metadata(raw_metadata: Optional[Dict[str, Any]]) -> bool:
     """
     Returns True iff raw_metadata carries at least one technically valid structured
-    non-vital wellness metric already consumed by WellnessDailyService (sleep, steps,
-    activity/workout, HRV, respiratory rate, skin temperature, stress score).
+    non-vital wellness metric consumed by WellnessDailyService (all 13 HR-04 Virtual Metric
+    Shelves + legacy S3 Health Connect metrics).
     Never accepts empty dicts, booleans, NaN/Inf, or out-of-range garbage values.
     """
     if not isinstance(raw_metadata, dict) or not raw_metadata:
@@ -65,6 +139,10 @@ def has_valid_standalone_wellness_metadata(raw_metadata: Optional[Dict[str, Any]
     if _is_finite_number_in_range(raw_metadata.get("daily_steps"), 0, 300000):
         return True
     if _is_finite_number_in_range(raw_metadata.get("sleep_hours"), 0, 24, strict_min=True):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("sleep_score"), 0, 100):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("energy_score"), 0, 100):
         return True
     sleep_start = raw_metadata.get("sleep_start")
     sleep_end = raw_metadata.get("sleep_end")
@@ -86,7 +164,15 @@ def has_valid_standalone_wellness_metadata(raw_metadata: Optional[Dict[str, Any]
             pass
     if _is_finite_number_in_range(raw_metadata.get("activity_minutes"), 0, 1440):
         return True
+    if _is_finite_number_in_range(raw_metadata.get("active_time_seconds"), 0, 86400):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("distance_meters"), 0, 500000):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("floors_climbed"), 0, 5000):
+        return True
     if _is_finite_number_in_range(raw_metadata.get("workout_duration_minutes"), 0, 1440, strict_min=True):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("vo2_max"), 5.0, 120.0):
         return True
     if _is_finite_number_in_range(raw_metadata.get("hrv_rmssd_ms"), 1, 500):
         return True
@@ -94,16 +180,43 @@ def has_valid_standalone_wellness_metadata(raw_metadata: Optional[Dict[str, Any]
         return True
     if _is_finite_number_in_range(raw_metadata.get("skin_temperature_c"), 25.0, 45.0):
         return True
+    if _is_finite_number_in_range(raw_metadata.get("body_temperature_c"), 30.0, 45.0):
+        return True
     if _is_finite_number_in_range(raw_metadata.get("stress_score"), 0, 100):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("water_intake_ml"), 0, 20000):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("blood_glucose_mmol_l"), 0.5, 50.0):
+        return True
+    if _is_finite_number_in_range(raw_metadata.get("blood_glucose_mg_dl"), 10.0, 900.0):
+        return True
+    if _has_valid_body_composition(raw_metadata.get("body_composition")):
+        return True
+    if _has_valid_nutrition(raw_metadata.get("nutrition")):
         return True
 
     extra = raw_metadata.get("extra_metrics")
     if isinstance(extra, dict) and extra:
-        for cal_key in ("active_calories_kcal", "total_calories_kcal"):
-            if cal_key in extra:
-                raw_cal = extra[cal_key]
-                cal_val = raw_cal.get("value") if isinstance(raw_cal, dict) else raw_cal
-                if _is_finite_number_in_range(cal_val, 0, 25000):
+        extra_bounds = {
+            "active_calories_kcal": (0.0, 25000.0),
+            "total_calories_kcal": (0.0, 25000.0),
+            "distance_meters": (0.0, 500000.0),
+            "active_time_seconds": (0.0, 86400.0),
+            "floors_climbed": (0.0, 5000.0),
+            "water_intake_ml": (0.0, 20000.0),
+            "energy_score": (0.0, 100.0),
+            "sleep_score": (0.0, 100.0),
+            "vo2_max": (5.0, 120.0),
+            "body_temperature_c": (30.0, 45.0),
+            "blood_glucose_mmol_l": (0.5, 50.0),
+            "weight_kg": (10.0, 400.0),
+            "body_fat_pct": (1.0, 80.0),
+        }
+        for ek, (lo, hi) in extra_bounds.items():
+            if ek in extra:
+                raw_v = extra[ek]
+                val = raw_v.get("value") if isinstance(raw_v, dict) else raw_v
+                if _is_finite_number_in_range(val, lo, hi):
                     return True
 
     return False
@@ -287,10 +400,22 @@ class HealthMeasurementCreateBatch(BaseModel):
         description="If True, overrides is_historical=True on all items in batch; if False, enforces is_historical=False",
     )
     measurements: List[HealthMeasurementCreate] = Field(
-        ...,
-        min_length=1,
+        default_factory=list,
         max_length=5000,
-        description="List of measurements to ingest atomically",
+        description="List of measurements to ingest atomically (may be empty only when deleted_record_ids is non-empty)",
+    )
+    deleted_record_ids: List[str] = Field(
+        default_factory=list,
+        max_length=2000,
+        description="Optional external_record_id / hc_record_id tombstones to soft-delete atomically in the same transaction (HR-04 Phase 3).",
+    )
+    replace_existing_external_ids: bool = Field(
+        default=False,
+        description=(
+            "HR-04 Phase 3 atomic upsert flag: when True, any incoming non-historical item with a changed value "
+            "for an existing external_record_id atomically soft-deletes the prior version and inserts the new one "
+            "inside a single DB transaction (zero gap on network drop between reconcile and insert)."
+        ),
     )
     telemetry_diagnostics: Optional[Dict[str, Any]] = Field(
         default=None,
@@ -303,6 +428,8 @@ class HealthMeasurementCreateBatch(BaseModel):
 
     @model_validator(mode="after")
     def validate_batch_ingestion_mode_consistency(self) -> "HealthMeasurementCreateBatch":
+        if not self.measurements and not self.deleted_record_ids:
+            raise ValueError("Batch must contain at least one measurement or at least one deleted_record_id.")
         if self.as_historical is True:
             for idx, m in enumerate(self.measurements):
                 if m.ingestion_mode in (
@@ -451,6 +578,14 @@ class HealthMeasurementBatchResponse(BaseModel):
     persisted_count: int = Field(
         default=0,
         description="Total records confirmed persisted in Backend DB (recorded_count + deduplicated_count).",
+    )
+    soft_deleted_count: int = Field(
+        default=0,
+        description="Records atomically soft-deleted via deleted_record_ids in this batch transaction.",
+    )
+    replaced_count: int = Field(
+        default=0,
+        description="Prior record versions atomically superseded via replace_existing_external_ids in this batch transaction.",
     )
     monitoring_degraded: bool = Field(
         default=False,

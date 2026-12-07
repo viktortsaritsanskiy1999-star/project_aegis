@@ -755,11 +755,13 @@ async def ingest_batch_endpoint(
 
     meas_repo = HealthMeasurementRepository(db)
     try:
-        records, is_new_flags = meas_repo.ingest_batch(
+        records, is_new_flags, soft_deleted_count, replaced_count = meas_repo.ingest_batch_with_reconcile(
             measurements=payload.measurements,
             cycle_id=payload.cycle_id,
             default_session_id=None if reconciled_active_batch else payload.session_id,
             as_historical=payload.as_historical,
+            deleted_record_ids=payload.deleted_record_ids,
+            replace_existing_external_ids=payload.replace_existing_external_ids,
         )
     except IdempotencyKeyConflictError as ice:
         raise HTTPException(
@@ -926,6 +928,8 @@ async def ingest_batch_endpoint(
         recorded_count=recorded_count,
         deduplicated_count=deduplicated_count,
         persisted_count=persisted_count,
+        soft_deleted_count=soft_deleted_count,
+        replaced_count=replaced_count,
         monitoring_degraded=monitoring_degraded,
         data_gap_summary=data_gap_summary,
         items=items,

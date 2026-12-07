@@ -639,7 +639,7 @@ class WellnessDailyService:
                     cycle_id=cycle_id,
                     is_historical=False,
                     is_simulated=False,
-                    limit=200,
+                    limit=0,
                     measured_at_lt=norm_before,
                 )
                 prior_hr_vals = [
@@ -1298,6 +1298,7 @@ class WellnessDailyService:
         sleep_intervals: List[Tuple[datetime, datetime]] = []
         duplicate_sleep_ignored = 0
         sleep_quality: Optional[str] = None
+        sleep_score_val: Optional[float] = None
         phases_deep: Optional[float] = None
         phases_rem: Optional[float] = None
         phases_light: Optional[float] = None
@@ -1320,6 +1321,13 @@ class WellnessDailyService:
 
             if "quality" in meta and meta.get("quality") and not sleep_quality:
                 sleep_quality = str(meta["quality"])
+            if "sleep_score" in meta and meta.get("sleep_score") is not None:
+                try:
+                    raw_ss = meta["sleep_score"]
+                    if not isinstance(raw_ss, bool):
+                        sleep_score_val = round(float(raw_ss), 1)
+                except (ValueError, TypeError):
+                    pass
             if "deep_hours" in meta and meta.get("deep_hours") is not None:
                 try:
                     phases_deep = float(meta["deep_hours"])
@@ -1478,21 +1486,127 @@ class WellnessDailyService:
         workout_groups: Dict[str, Dict[str, Any]] = {}
         detected_workout_types: List[str] = []
 
-        # Conditional secondary watch metrics
+        # Conditional secondary watch metrics & HR-04 Phase 3 Virtual Metric Shelves
         hrv_vals: List[float] = []
         resp_vals: List[float] = []
         skin_temp_vals: List[float] = []
         stress_vals: List[float] = []
         extra_metric_buckets: Dict[str, Tuple[str, List[float]]] = {}
-        # S3 P2-3: Deduplicated additive interval energy buckets (active_calories_kcal / total_calories_kcal)
-        additive_calorie_keys = frozenset({"active_calories_kcal", "total_calories_kcal"})
-        additive_calorie_seen: Dict[str, set[str]] = {}
+        # Additive interval/event metrics (deduplicated strictly by external_record_id / bucket key;
+        # Backend computes total_value deterministically so AI never sums raw/cumulative values)
+        additive_metric_keys = frozenset({
+            "active_calories_kcal",
+            "total_calories_kcal",
+            "distance_meters",
+            "active_time_seconds",
+            "floors_climbed",
+            "water_intake_ml",
+            "nutrition_calories_kcal",
+            "nutrition_total_fat_g",
+            "nutrition_saturated_fat_g",
+            "nutrition_polysaturated_fat_g",
+            "nutrition_monosaturated_fat_g",
+            "nutrition_trans_fat_g",
+            "nutrition_carbohydrate_g",
+            "nutrition_dietary_fiber_g",
+            "nutrition_sugar_g",
+            "nutrition_protein_g",
+            "nutrition_cholesterol_mg",
+            "nutrition_sodium_mg",
+            "nutrition_potassium_mg",
+            "nutrition_vitamin_a_pct",
+            "nutrition_vitamin_a_ug",
+            "nutrition_vitamin_c_pct",
+            "nutrition_vitamin_c_mg",
+            "nutrition_calcium_mg",
+            "nutrition_iron_mg",
+            "nutrition_caffeine_mg",
+        })
+        additive_metric_seen: Dict[str, set[str]] = {}
+        non_additive_latest_by_day: Dict[Tuple[str, str], Tuple[datetime, str, float]] = {}
+
+        # HR-04 Phase 3 Source-Switch Anti-Double-Counting:
+        # When both Samsung Health Data SDK (`shds:`) and Health Connect (`hc:`) supply additive
+        # activity/steps/floors/calories/water/nutrition buckets on the same local day, deterministically
+        # prefer `samsung_health_data_sdk` for that (local_day, family) so source switching never doubles totals.
+        def _record_origin_tag(md: Dict[str, Any]) -> str:
+            t_orig = str(md.get("transport_origin") or "").strip().lower()
+            if t_orig in ("samsung_health_data_sdk", "health_connect", "samsung_health_sensor_sdk"):
+                return t_orig
+            ext = str(md.get("external_record_id") or md.get("hc_record_id") or "").strip().lower()
+            if ext.startswith("shds:"):
+                return "samsung_health_data_sdk"
+            if ext.startswith("hc:") or md.get("hc_record_id"):
+                return "health_connect"
+            if ext.startswith("wsdk:"):
+                return "samsung_health_sensor_sdk"
+            return "other"
+
+        shds_day_families: Set[Tuple[str, str]] = set()
+        for m in deduped:
+            meta_pre = m.raw_metadata if isinstance(m.raw_metadata, dict) else {}
+            if _record_origin_tag(meta_pre) != "samsung_health_data_sdk":
+                continue
+            lday = self._ensure_utc(m.measured_at).astimezone(user_tz).date().isoformat()
+            em_pre = meta_pre.get("extra_metrics") if isinstance(meta_pre.get("extra_metrics"), dict) else {}
+            if any(k in meta_pre for k in ("steps", "daily_steps", "cumulative_steps", "step_count")):
+                shds_day_families.add((lday, "steps"))
+            if "active_calories_kcal" in em_pre:
+                shds_day_families.add((lday, "active_calories_kcal"))
+            if "total_calories_kcal" in em_pre:
+                shds_day_families.add((lday, "total_calories_kcal"))
+            is_exercise_row = (
+                str(meta_pre.get("canonical_metric") or "").strip().lower() == "exercise_session"
+                or bool(meta_pre.get("workout_session_id"))
+            )
+            if is_exercise_row:
+                shds_day_families.add((lday, "exercise_session"))
+            if not is_exercise_row and ("distance_meters" in meta_pre or "distance_meters" in em_pre):
+                shds_day_families.add((lday, "distance_meters"))
+            if not is_exercise_row and ("active_time_seconds" in meta_pre or "active_time_seconds" in em_pre):
+                shds_day_families.add((lday, "active_time_seconds"))
+            if "floors_climbed" in meta_pre or "floors_climbed" in em_pre:
+                shds_day_families.add((lday, "floors_climbed"))
+            if "water_intake_ml" in meta_pre or "water_intake_ml" in em_pre:
+                shds_day_families.add((lday, "water_intake_ml"))
+            if isinstance(meta_pre.get("nutrition"), dict):
+                shds_day_families.add((lday, "nutrition"))
+
+        def _record_extra_metric(
+            ek_str: str,
+            val_num: float,
+            unit_lbl: str,
+            ext_rec_id: str,
+            m_dt: datetime,
+            origin_tag: str,
+            local_day_str: str,
+        ) -> None:
+            if ek_str in additive_metric_keys:
+                fam = "nutrition" if ek_str.startswith("nutrition_") else ek_str
+                if origin_tag == "health_connect" and (local_day_str, fam) in shds_day_families:
+                    return
+                dedup_token = (
+                    f"rid:{ext_rec_id}"
+                    if ext_rec_id
+                    else f"ts:{int(m_dt.timestamp())}:{round(val_num, 2)}"
+                )
+                seen_set = additive_metric_seen.setdefault(ek_str, set())
+                if dedup_token in seen_set:
+                    return
+                seen_set.add(dedup_token)
+            _, bucket = extra_metric_buckets.setdefault(ek_str, (unit_lbl, []))
+            bucket.append(val_num)
 
         for m in deduped:
             src = m.source or "unknown"
             sources_seen.add(src)
             m_dt_utc = self._ensure_utc(m.measured_at)
             meta = m.raw_metadata if isinstance(m.raw_metadata, dict) else {}
+            origin_tag = _record_origin_tag(meta)
+            local_day_str = m_dt_utc.astimezone(user_tz).date().isoformat()
+            ext_rec_id = str(
+                meta.get("hc_record_id") or meta.get("external_record_id") or ""
+            ).strip()
             point_ctx = self._classify_hr_point_context(m, m_dt_utc, user_tz, sleep_intervals)
             local_hour = m_dt_utc.astimezone(user_tz).hour
 
@@ -1557,19 +1671,29 @@ class WellnessDailyService:
                     is_cumulative = True
 
             if raw_steps is not None:
+                if origin_tag == "health_connect" and (local_day_str, "steps") in shds_day_families:
+                    raw_steps = None
+            if raw_steps is not None:
                 try:
+                    if isinstance(raw_steps, bool):
+                        raise TypeError("bool steps rejected")
                     step_int = int(raw_steps)
                     if step_int >= 0:
                         if is_cumulative:
                             counter_day = str(
                                 meta.get("steps_date")
-                                or m_dt_utc.astimezone(user_tz).date().isoformat()
+                                or local_day_str
                             )
                             cumulative_steps_records.append((m_dt_utc, step_int, counter_day))
                         else:
-                            rec_id = meta.get("step_record_id") or meta.get("record_id") or meta.get("sample_id")
-                            w_s = meta.get("steps_window_start")
-                            w_e = meta.get("steps_window_end")
+                            rec_id = (
+                                meta.get("step_record_id")
+                                or meta.get("external_record_id")
+                                or meta.get("record_id")
+                                or meta.get("sample_id")
+                            )
+                            w_s = meta.get("steps_window_start") or meta.get("window_start")
+                            w_e = meta.get("steps_window_end") or meta.get("window_end")
                             if rec_id:
                                 step_key: Tuple[Any, ...] = ("rid", str(rec_id))
                             elif w_s or w_e:
@@ -1590,8 +1714,19 @@ class WellnessDailyService:
                 except (ValueError, TypeError):
                     pass
 
+            skip_hc_overlapping_exercise = (
+                origin_tag == "health_connect"
+                and m.pulse is None
+                and (local_day_str, "exercise_session") in shds_day_families
+                and (
+                    str(meta.get("canonical_metric") or "").strip().lower() == "exercise_session"
+                    or bool(meta.get("workout_session_id"))
+                    or bool(meta.get("workout_type") or meta.get("sport"))
+                )
+            )
+
             # Active minutes (deduplicated per workout session or timestamp minute)
-            if "activity_minutes" in meta or "active_minutes" in meta:
+            if not skip_hc_overlapping_exercise and ("activity_minutes" in meta or "active_minutes" in meta):
                 raw_act = (
                     meta.get("activity_minutes")
                     if "activity_minutes" in meta
@@ -1632,9 +1767,9 @@ class WellnessDailyService:
 
             # Workout session tracking
             w_type = meta.get("workout_type") or meta.get("sport")
-            if w_type and str(w_type) not in detected_workout_types:
+            if not skip_hc_overlapping_exercise and w_type and str(w_type) not in detected_workout_types:
                 detected_workout_types.append(str(w_type))
-            if point_ctx == "workout" or w_type:
+            if not skip_hc_overlapping_exercise and (point_ctx == "workout" or w_type):
                 w_key = str(
                     m.session_id
                     or meta.get("workout_session_id")
@@ -1698,11 +1833,146 @@ class WellnessDailyService:
                     except (ValueError, TypeError):
                         pass
 
+            # HR-04 Phase 3 Virtual Metric Shelves top-level & structured shelf fields
+            if "energy_score" in meta and meta.get("energy_score") is not None and not isinstance(meta.get("energy_score"), bool):
+                try:
+                    es_v = float(meta["energy_score"])
+                    prev_es = non_additive_latest_by_day.get((local_day_str, "energy_score"))
+                    if prev_es is None or m_dt_utc >= prev_es[0]:
+                        non_additive_latest_by_day[(local_day_str, "energy_score")] = (m_dt_utc, "score_0_100", es_v)
+                except (ValueError, TypeError):
+                    pass
+
+            if "sleep_score" in meta and meta.get("sleep_score") is not None and not isinstance(meta.get("sleep_score"), bool):
+                try:
+                    ss_v = float(meta["sleep_score"])
+                    prev_ss = non_additive_latest_by_day.get((local_day_str, "sleep_score"))
+                    if prev_ss is None or m_dt_utc >= prev_ss[0]:
+                        non_additive_latest_by_day[(local_day_str, "sleep_score")] = (m_dt_utc, "score_0_100", ss_v)
+                except (ValueError, TypeError):
+                    pass
+
+            is_exercise_shelf_row = (
+                str(meta.get("canonical_metric") or "").strip().lower() == "exercise_session"
+                or bool(meta.get("workout_session_id"))
+            )
+            for shelf_key, shelf_unit in (
+                ("distance_meters", "m"),
+                ("active_time_seconds", "seconds"),
+                ("floors_climbed", "floors"),
+                ("water_intake_ml", "ml"),
+                ("vo2_max", "ml_kg_min"),
+                ("body_temperature_c", "C"),
+                ("blood_glucose_mmol_l", "mmol/L"),
+            ):
+                if is_exercise_shelf_row and shelf_key in ("distance_meters", "active_time_seconds"):
+                    # Daily ACTIVITY_SUMMARY already includes exercise distance & active time;
+                    # never double-sum workout-level distance/time on top of daily totals.
+                    continue
+                if shelf_key in meta and meta.get(shelf_key) is not None and not isinstance(meta.get(shelf_key), bool):
+                    try:
+                        _record_extra_metric(
+                            shelf_key,
+                            float(meta[shelf_key]),
+                            shelf_unit,
+                            ext_rec_id,
+                            m_dt_utc,
+                            origin_tag,
+                            local_day_str,
+                        )
+                    except (ValueError, TypeError):
+                        pass
+
+            if "blood_glucose_mg_dl" in meta and "blood_glucose_mmol_l" not in meta:
+                raw_mg = meta.get("blood_glucose_mg_dl")
+                if raw_mg is not None and not isinstance(raw_mg, bool):
+                    try:
+                        _record_extra_metric(
+                            "blood_glucose_mmol_l",
+                            round(float(raw_mg) / 18.0182, 2),
+                            "mmol/L",
+                            ext_rec_id,
+                            m_dt_utc,
+                            origin_tag,
+                            local_day_str,
+                        )
+                    except (ValueError, TypeError):
+                        pass
+
+            bc_dict = meta.get("body_composition")
+            if isinstance(bc_dict, dict):
+                bc_units = {
+                    "weight_kg": "kg",
+                    "height_cm": "cm",
+                    "body_fat_pct": "%",
+                    "skeletal_muscle_pct": "%",
+                    "muscle_mass_pct": "%",
+                    "basal_metabolic_rate_kcal": "kcal/day",
+                    "body_fat_mass_kg": "kg",
+                    "fat_free_mass_kg": "kg",
+                    "fat_free_pct": "%",
+                    "skeletal_muscle_mass_kg": "kg",
+                    "total_body_water_l": "L",
+                    "bmi": "kg/m2",
+                }
+                for bk, bu in bc_units.items():
+                    bv = bc_dict.get(bk)
+                    if bv is not None and not isinstance(bv, bool):
+                        try:
+                            _record_extra_metric(
+                                bk,
+                                float(bv),
+                                bu,
+                                ext_rec_id,
+                                m_dt_utc,
+                                origin_tag,
+                                local_day_str,
+                            )
+                        except (ValueError, TypeError):
+                            pass
+
+            nut_dict = meta.get("nutrition")
+            if isinstance(nut_dict, dict):
+                nut_map = {
+                    "calories_kcal": ("nutrition_calories_kcal", "kcal"),
+                    "total_fat_g": ("nutrition_total_fat_g", "g"),
+                    "saturated_fat_g": ("nutrition_saturated_fat_g", "g"),
+                    "polysaturated_fat_g": ("nutrition_polysaturated_fat_g", "g"),
+                    "monosaturated_fat_g": ("nutrition_monosaturated_fat_g", "g"),
+                    "trans_fat_g": ("nutrition_trans_fat_g", "g"),
+                    "carbohydrate_g": ("nutrition_carbohydrate_g", "g"),
+                    "dietary_fiber_g": ("nutrition_dietary_fiber_g", "g"),
+                    "sugar_g": ("nutrition_sugar_g", "g"),
+                    "protein_g": ("nutrition_protein_g", "g"),
+                    "cholesterol_mg": ("nutrition_cholesterol_mg", "mg"),
+                    "sodium_mg": ("nutrition_sodium_mg", "mg"),
+                    "potassium_mg": ("nutrition_potassium_mg", "mg"),
+                    "vitamin_a_pct": ("nutrition_vitamin_a_pct", "%"),
+                    "vitamin_a_ug": ("nutrition_vitamin_a_ug", "ug"),
+                    "vitamin_c_pct": ("nutrition_vitamin_c_pct", "%"),
+                    "vitamin_c_mg": ("nutrition_vitamin_c_mg", "mg"),
+                    "calcium_mg": ("nutrition_calcium_mg", "mg"),
+                    "iron_mg": ("nutrition_iron_mg", "mg"),
+                    "caffeine_mg": ("nutrition_caffeine_mg", "mg"),
+                }
+                for nk, (target_key, nu) in nut_map.items():
+                    nv = nut_dict.get(nk)
+                    if nv is not None and not isinstance(nv, bool):
+                        try:
+                            _record_extra_metric(
+                                target_key,
+                                float(nv),
+                                nu,
+                                ext_rec_id,
+                                m_dt_utc,
+                                origin_tag,
+                                local_day_str,
+                            )
+                        except (ValueError, TypeError):
+                            pass
+
             extra_m = meta.get("extra_metrics")
             if isinstance(extra_m, dict):
-                ext_rec_id = str(
-                    meta.get("hc_record_id") or meta.get("external_record_id") or ""
-                ).strip()
                 for ek, ev in extra_m.items():
                     ek_str = str(ek)
                     val_num: Optional[float] = None
@@ -1718,18 +1988,19 @@ class WellnessDailyService:
                         unit_lbl = str(ev.get("unit") or "units")
                     if val_num is None:
                         continue
-                    if ek_str in additive_calorie_keys:
-                        dedup_token = (
-                            f"rid:{ext_rec_id}"
-                            if ext_rec_id
-                            else f"ts:{int(m_dt_utc.timestamp())}:{round(val_num, 2)}"
-                        )
-                        seen_set = additive_calorie_seen.setdefault(ek_str, set())
-                        if dedup_token in seen_set:
-                            continue
-                        seen_set.add(dedup_token)
-                    _, bucket = extra_metric_buckets.setdefault(ek_str, (unit_lbl, []))
-                    bucket.append(val_num)
+                    _record_extra_metric(
+                        ek_str,
+                        val_num,
+                        unit_lbl,
+                        ext_rec_id,
+                        m_dt_utc,
+                        origin_tag,
+                        local_day_str,
+                    )
+
+        for (_, metric_k), (_, unit_lbl, score_val) in non_additive_latest_by_day.items():
+            _, bucket = extra_metric_buckets.setdefault(metric_k, (unit_lbl, []))
+            bucket.append(score_val)
 
         # Reconcile total steps (cumulative max per counter day vs deduplicated incremental sum)
         final_step_count: Optional[int] = None
@@ -1879,6 +2150,7 @@ class WellnessDailyService:
                 ),
                 phases=phases_summary,
                 quality=sleep_quality,
+                sleep_score=sleep_score_val,
                 is_confirmed_wake_up=is_wake_up or any(s.is_confirmed_wake_up for s in dedup_sleep_sessions),
                 sessions=dedup_sleep_sessions,
                 awakenings_count=awakenings_count,
@@ -1919,9 +2191,46 @@ class WellnessDailyService:
                 )
             )
 
+        # Compute deterministic totals for activity-related shelves so ActivitySummary and AI context
+        # always receive unambiguous pre-aggregated numbers (missing stays None, real 0 stays 0.0).
+        det_distance_m = (
+            round(float(sum(extra_metric_buckets["distance_meters"][1])), 1)
+            if "distance_meters" in extra_metric_buckets
+            else None
+        )
+        det_floors = (
+            round(float(sum(extra_metric_buckets["floors_climbed"][1])), 1)
+            if "floors_climbed" in extra_metric_buckets
+            else None
+        )
+        det_active_cal = (
+            round(float(sum(extra_metric_buckets["active_calories_kcal"][1])), 1)
+            if "active_calories_kcal" in extra_metric_buckets
+            else None
+        )
+        det_total_cal = (
+            round(float(sum(extra_metric_buckets["total_calories_kcal"][1])), 1)
+            if "total_calories_kcal" in extra_metric_buckets
+            else None
+        )
+        det_active_time_mins = (
+            int(round(sum(extra_metric_buckets["active_time_seconds"][1]) / 60.0))
+            if "active_time_seconds" in extra_metric_buckets
+            else None
+        )
+        eff_active_mins = (
+            max(total_active_mins, det_active_time_mins)
+            if (has_activity_mins and det_active_time_mins is not None)
+            else (total_active_mins if has_activity_mins else det_active_time_mins)
+        )
+
         has_workout_data = bool(workout_hr or recovery_hr or workout_details)
         has_sedentary = bool(sedentary_minutes_vals)
-        if final_step_count is not None or has_activity_mins or has_workout_data or has_sedentary:
+        has_activity_shelves = any(
+            v is not None
+            for v in (det_distance_m, det_floors, det_active_cal, det_total_cal, det_active_time_mins)
+        )
+        if final_step_count is not None or eff_active_mins is not None or has_workout_data or has_sedentary or has_activity_shelves:
             w_avg = round(sum(workout_hr) / len(workout_hr), 1) if workout_hr else None
             w_max = max(workout_hr) if workout_hr else None
             r_min = min(recovery_hr) if recovery_hr else None
@@ -1932,7 +2241,7 @@ class WellnessDailyService:
             )
             activity_summary = ActivitySummary(
                 step_count=final_step_count,
-                activity_minutes=total_active_mins if has_activity_mins else None,
+                activity_minutes=eff_active_mins,
                 workout_type=w_type_str,
                 workout_avg_bpm=w_avg,
                 workout_max_bpm=w_max,
@@ -1941,6 +2250,10 @@ class WellnessDailyService:
                 duplicate_step_records_ignored=duplicate_step_records_ignored,
                 workouts=workout_details,
                 sedentary_minutes=max(sedentary_minutes_vals) if has_sedentary else None,
+                distance_meters=det_distance_m,
+                floors_climbed=det_floors,
+                active_calories_kcal=det_active_cal,
+                total_calories_kcal=det_total_cal,
             )
 
         # Conditional other watch metrics
@@ -1950,7 +2263,7 @@ class WellnessDailyService:
             for ek, (unit_lbl, vals) in extra_metric_buckets.items():
                 dist = self._compute_scalar_distribution(vals, unit=unit_lbl)
                 if dist is not None:
-                    if ek in additive_calorie_keys:
+                    if ek in additive_metric_keys:
                         dist = dist.model_copy(
                             update={"total_value": round(float(sum(vals)), 1)}
                         )
@@ -2134,6 +2447,8 @@ class WellnessDailyService:
                 metrics["sleep_awakenings"] = sl.awakenings_count
             if sl.quality:
                 metrics["sleep_quality_estimate"] = sl.quality
+            if sl.sleep_score is not None:
+                metrics["sleep_score"] = sl.sleep_score
 
         if summary.activity is not None:
             act = summary.activity
@@ -2141,6 +2456,14 @@ class WellnessDailyService:
                 metrics["steps"] = act.step_count
             if act.activity_minutes is not None:
                 metrics["active_minutes"] = act.activity_minutes
+            if act.distance_meters is not None:
+                metrics["distance_meters"] = act.distance_meters
+            if act.floors_climbed is not None:
+                metrics["floors_climbed"] = act.floors_climbed
+            if act.active_calories_kcal is not None:
+                metrics["active_calories_kcal"] = act.active_calories_kcal
+            if act.total_calories_kcal is not None:
+                metrics["total_calories_kcal"] = act.total_calories_kcal
             if act.workouts:
                 metrics["workouts_count"] = len(act.workouts)
                 if act.workout_type:
@@ -2163,6 +2486,41 @@ class WellnessDailyService:
                 metrics["skin_temperature_median_c"] = om.skin_temperature_c.median_value
             if om.stress_score is not None:
                 metrics["stress_estimate_median"] = om.stress_score.median_value
+            add = om.additional_metrics or {}
+            # HR-04 Phase 3 deterministic virtual metric shelves -> verified scalar facts
+            if "energy_score" in add:
+                metrics["energy_score"] = add["energy_score"].median_value
+            if "sleep_score" in add and "sleep_score" not in metrics:
+                metrics["sleep_score"] = add["sleep_score"].median_value
+            if "vo2_max" in add:
+                metrics["vo2_max"] = add["vo2_max"].max_value
+            if "water_intake_ml" in add and add["water_intake_ml"].total_value is not None:
+                metrics["water_intake_ml"] = add["water_intake_ml"].total_value
+            if "body_temperature_c" in add:
+                metrics["body_temperature_median_c"] = add["body_temperature_c"].median_value
+            if "blood_glucose_mmol_l" in add:
+                metrics["blood_glucose_median_mmol_l"] = add["blood_glucose_mmol_l"].median_value
+            for bc_key in (
+                "weight_kg",
+                "body_fat_pct",
+                "skeletal_muscle_mass_kg",
+                "total_body_water_l",
+                "bmi",
+                "basal_metabolic_rate_kcal",
+            ):
+                if bc_key in add:
+                    metrics[bc_key] = add[bc_key].median_value
+            for nut_key in (
+                "nutrition_calories_kcal",
+                "nutrition_protein_g",
+                "nutrition_carbohydrate_g",
+                "nutrition_total_fat_g",
+                "nutrition_dietary_fiber_g",
+                "nutrition_sugar_g",
+                "nutrition_sodium_mg",
+            ):
+                if nut_key in add and add[nut_key].total_value is not None:
+                    metrics[nut_key] = add[nut_key].total_value
 
         return metrics
 
@@ -2298,6 +2656,7 @@ class WellnessDailyService:
                 "phases_source_provided": summary.sleep.phases_source_provided,
                 "awakenings_count": summary.sleep.awakenings_count,
                 "quality_estimate": summary.sleep.quality,
+                "sleep_score": summary.sleep.sleep_score,
                 "quality_is_device_estimate": summary.sleep.quality_is_device_estimate,
             }
         if summary.activity is not None and summary.activity.workouts:

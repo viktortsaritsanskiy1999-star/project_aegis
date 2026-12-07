@@ -8,6 +8,14 @@ from app.schemas.health import HealthMeasurementCreate
 
 
 _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
+    "canonical_metric",
+    "unit",
+    "aggregation_semantics",
+    "window_start",
+    "window_end",
+    "zone_offset",
+    "source_update_time",
+    "transport_origin",
     "steps",
     "daily_steps",
     "step_record_id",
@@ -15,6 +23,7 @@ _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
     "steps_window_end",
     "sleep_session_id",
     "sleep_hours",
+    "sleep_score",
     "sleep_start",
     "sleep_end",
     "deep_hours",
@@ -22,15 +31,33 @@ _STANDALONE_WELLNESS_SIGNATURE_KEYS = (
     "light_hours",
     "awake_hours",
     "awakenings_count",
+    "energy_score",
     "activity_minutes",
+    "active_time_seconds",
+    "distance_meters",
+    "floors_climbed",
     "activity_record_id",
     "sedentary_minutes",
     "workout_duration_minutes",
     "workout_type",
     "workout_session_id",
+    "vo2_max",
+    "body_composition",
+    "nutrition",
+    "water_intake_ml",
     "hrv_rmssd_ms",
     "respiratory_rate",
     "skin_temperature_c",
+    "skin_temperature_min_c",
+    "skin_temperature_max_c",
+    "body_temperature_c",
+    "blood_glucose_mmol_l",
+    "blood_glucose_mg_dl",
+    "meal_status",
+    "measurement_type",
+    "sample_source_type",
+    "spo2_min",
+    "spo2_max",
     "stress_score",
     "extra_metrics",
     "event",
@@ -314,6 +341,8 @@ class HealthMeasurementRepository:
         origin = str(raw_metadata.get("transport_origin") or "").strip().lower()
         if origin == "samsung_health_sensor_sdk":
             return "samsung_health_sensor_sdk"
+        if origin == "samsung_health_data_sdk":
+            return "samsung_health_data_sdk"
         if origin == "health_connect":
             return "health_connect"
         ext_id = str(
@@ -323,6 +352,8 @@ class HealthMeasurementRepository:
         ).strip().lower()
         if ext_id.startswith("wsdk:"):
             return "samsung_health_sensor_sdk"
+        if ext_id.startswith("shds:"):
+            return "samsung_health_data_sdk"
         if ext_id.startswith("hc:") or raw_metadata.get("hc_record_id"):
             return "health_connect"
         return None
@@ -415,6 +446,66 @@ class HealthMeasurementRepository:
             self.db.rollback()
             raise
 
+    def _soft_delete_external_ids_in_tx(
+        self,
+        *,
+        cycle_id: str,
+        record_ids: List[str],
+        non_historical_only: bool = True,
+        exclude_idempotency_keys: Optional[set[str]] = None,
+    ) -> int:
+        """
+        Internal transactional helper: marks matching active rows `is_deleted = True`
+        WITHOUT committing, so callers can combine deletions/replacements + new inserts
+        atomically in one DB commit/rollback.
+        """
+        clean_ids = [str(rid).strip() for rid in record_ids if rid is not None and str(rid).strip()]
+        if not clean_ids:
+            return 0
+
+        all_candidates: List[str] = []
+        seen_candidates: set[str] = set()
+        for rid in clean_ids:
+            for cand in self._compute_index_candidates(
+                cycle_id=cycle_id,
+                field_type="external_record_id",
+                raw_value=rid,
+            ):
+                if cand not in seen_candidates:
+                    seen_candidates.add(cand)
+                    all_candidates.append(cand)
+        if not all_candidates:
+            return 0
+
+        filters: List[Any] = [
+            HealthMeasurement.cycle_id == cycle_id,
+            or_(
+                HealthMeasurement.is_deleted.is_(None),
+                HealthMeasurement.is_deleted.is_(False),
+            ),
+            HealthMeasurement.external_record_hash.in_(all_candidates),
+        ]
+        if non_historical_only:
+            filters.append(HealthMeasurement.is_historical.is_(False))
+
+        rows = list(self.db.execute(select(HealthMeasurement).where(*filters)).scalars().all())
+        if not rows:
+            return 0
+
+        clean_set = set(clean_ids)
+        excluded_idem = exclude_idempotency_keys or set()
+        deleted_count = 0
+        for row in rows:
+            meta = row.raw_metadata if isinstance(row.raw_metadata, dict) else {}
+            row_idem = str(meta.get("idempotency_key") or "").strip()
+            if row_idem and row_idem in excluded_idem:
+                continue
+            row_ext = str(meta.get("hc_record_id") or meta.get("external_record_id") or "").strip()
+            if not row_ext or row_ext in clean_set:
+                row.is_deleted = True
+                deleted_count += 1
+        return deleted_count
+
     def ingest_batch(
         self,
         measurements: List[HealthMeasurementCreate],
@@ -426,6 +517,28 @@ class HealthMeasurementRepository:
         Atomically ingests a batch of measurements with cycle isolation, deduplication,
         historical consistency checks, and rollback on failure.
         Returns (records, is_new_flags).
+        """
+        records, is_new_flags, _, _ = self.ingest_batch_with_reconcile(
+            measurements=measurements,
+            cycle_id=cycle_id,
+            default_session_id=default_session_id,
+            as_historical=as_historical,
+        )
+        return records, is_new_flags
+
+    def ingest_batch_with_reconcile(
+        self,
+        measurements: List[HealthMeasurementCreate],
+        cycle_id: str,
+        default_session_id: Optional[str] = None,
+        as_historical: Optional[bool] = None,
+        deleted_record_ids: Optional[List[str]] = None,
+        replace_existing_external_ids: bool = False,
+    ) -> Tuple[List[HealthMeasurement], List[bool], int, int]:
+        """
+        HR-04 Phase 3 atomic batch ingestion + optional tombstone deletions & atomic
+        external_record_id replacement in ONE SQLAlchemy transaction.
+        Returns (records, is_new_flags, soft_deleted_count, replaced_count).
         """
         # Validate cycle isolation and envelope historical consistency before beginning transaction
         for idx, m in enumerate(measurements):
@@ -449,8 +562,27 @@ class HealthMeasurementRepository:
         batch_seen_keys: set = set()
         batch_seen_idempotency: Dict[str, Tuple[Any, ...]] = {}
         now_ingested = datetime.now(timezone.utc).replace(tzinfo=None)
+        soft_deleted_count = 0
+        replaced_count = 0
+
+        incoming_idem_keys: set[str] = set()
+        for m in measurements:
+            if isinstance(m.raw_metadata, dict):
+                ik = str(m.raw_metadata.get("idempotency_key") or "").strip()
+                if ik:
+                    incoming_idem_keys.add(ik)
 
         try:
+            if deleted_record_ids:
+                soft_deleted_count += self._soft_delete_external_ids_in_tx(
+                    cycle_id=cycle_id,
+                    record_ids=deleted_record_ids,
+                    non_historical_only=True,
+                    exclude_idempotency_keys=incoming_idem_keys,
+                )
+                if soft_deleted_count > 0:
+                    self.db.flush()
+
             for m in measurements:
                 target_cycle = cycle_id
                 target_session = m.session_id or default_session_id
@@ -497,7 +629,7 @@ class HealthMeasurementRepository:
                     else:
                         batch_seen_idempotency[idempotency_key] = dedup_key
 
-                # Check existing in DB
+                # Check existing in DB (if identical row already exists, treat as idempotent replay)
                 existing = self.find_duplicate(
                     cycle_id=target_cycle,
                     measured_at=m.measured_at,
@@ -515,10 +647,35 @@ class HealthMeasurementRepository:
                 if existing is not None:
                     records.append(existing)
                     is_new_flags.append(False)
+                    continue
+
+                # Intra-batch 3-way cross-pipeline +-2s watch dedup (Sensor SDK / Data SDK / Health Connect)
+                incoming_origin = self._classify_watch_transport_origin(merged_metadata)
+                intra_cross_match = None
+                if incoming_origin is not None and (m.pulse is not None or m.spo2 is not None):
+                    for prev_r in records:
+                        if (
+                            prev_r.cycle_id == target_cycle
+                            and prev_r.source == src_str
+                            and prev_r.pulse == m.pulse
+                            and prev_r.systolic == m.systolic
+                            and prev_r.diastolic == m.diastolic
+                            and prev_r.spo2 == m.spo2
+                            and bool(prev_r.is_historical) == hist_flag
+                            and bool(prev_r.is_simulated) == sim_flag
+                        ):
+                            prev_origin = self._classify_watch_transport_origin(prev_r.raw_metadata)
+                            if prev_origin is not None and prev_origin != incoming_origin:
+                                prev_dt = self._normalize_dt(prev_r.measured_at)
+                                if abs((prev_dt - norm_dt).total_seconds()) <= 2.0:
+                                    intra_cross_match = prev_r
+                                    break
+                if intra_cross_match is not None:
+                    records.append(intra_cross_match)
+                    is_new_flags.append(False)
                 elif dedup_key in batch_seen_keys or (idempotency_key and any(
                     r.raw_metadata and r.raw_metadata.get("idempotency_key") == idempotency_key for r in records
                 )):
-                    # Legitimate identical duplicate within the same incoming batch
                     match_record = next(
                         r for r in records
                         if (
@@ -552,6 +709,25 @@ class HealthMeasurementRepository:
                         if isinstance(merged_metadata, dict)
                         else None
                     )
+                    item_wants_replace = bool(
+                        replace_existing_external_ids
+                        or (
+                            isinstance(merged_metadata, dict)
+                            and merged_metadata.get("replace_by_external_record_id") is True
+                        )
+                    )
+                    if item_wants_replace and not hist_flag and ext_record_key:
+                        exclude_set = {str(idempotency_key).strip()} if idempotency_key else set()
+                        superseded = self._soft_delete_external_ids_in_tx(
+                            cycle_id=target_cycle,
+                            record_ids=[str(ext_record_key)],
+                            non_historical_only=True,
+                            exclude_idempotency_keys=exclude_set,
+                        )
+                        if superseded > 0:
+                            replaced_count += superseded
+                            self.db.flush()
+
                     idem_hash = self._compute_index_hash(
                         cycle_id=target_cycle,
                         field_type="idempotency_key",
@@ -587,7 +763,7 @@ class HealthMeasurementRepository:
             self.db.commit()
             for r in records:
                 self.db.refresh(r)
-            return records, is_new_flags
+            return records, is_new_flags, soft_deleted_count, replaced_count
         except Exception:
             self.db.rollback()
             raise

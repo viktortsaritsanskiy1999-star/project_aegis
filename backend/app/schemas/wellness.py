@@ -258,6 +258,7 @@ class SleepSummary(BaseModel):
     sleep_end_utc: Optional[str] = None
     phases: Optional[SleepPhasesSummary] = None
     quality: Optional[str] = None
+    sleep_score: Optional[float] = None
     is_confirmed_wake_up: bool = False
     sessions: List[SleepSessionDetail] = Field(default_factory=list)
     awakenings_count: Optional[int] = None
@@ -298,6 +299,10 @@ class ActivitySummary(BaseModel):
     duplicate_step_records_ignored: int = Field(default=0, ge=0)
     workouts: List[WorkoutSessionDetail] = Field(default_factory=list)
     sedentary_minutes: Optional[int] = None
+    distance_meters: Optional[float] = None
+    floors_climbed: Optional[float] = None
+    active_calories_kcal: Optional[float] = None
+    total_calories_kcal: Optional[float] = None
 
 
 class ScalarMetricDistribution(BaseModel):
