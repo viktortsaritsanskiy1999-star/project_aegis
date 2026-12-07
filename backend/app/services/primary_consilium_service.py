@@ -2004,7 +2004,9 @@ class PrimaryConsiliumService:
                 patient_id=cycle.patient_id or "unassigned_patient",
                 cycle_id=cycle_id,
                 stage="preparatory_anamnesis_m1",
-            ):
+                prompt_builder="consilium_prompts.build_anamnesis_prompt",
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ) as m1_audit_ctx:
                 parsed: AnamnesisModelOutput = await self._execute_m1_with_lease_renewal(
                     cycle_id=cycle_id,
                     lease_owner_id=lease_owner_id,
@@ -2013,6 +2015,9 @@ class PrimaryConsiliumService:
                         response_schema=AnamnesisModelOutput,
                         model=GeminiModelRole.FLASH,
                     ),
+                )
+                m1_audit_call_id = (
+                    m1_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
                 )
         except Exception:
             self._release_m1_cross_process_lease_safe(cycle_id, lease_owner_id)
@@ -2068,20 +2073,28 @@ class PrimaryConsiliumService:
 
                 m1_payload = parsed.model_dump()
                 m1_payload["agent_role"] = AegisAgentRole.ANAMNESIS_M1.value
-                m1_report = self.report_repo.create(
-                    report_id=m1_id,
+                if m1_audit_call_id:
+                    m1_payload["audit_call_id"] = m1_audit_call_id
+                with audit_scope(
+                    patient_id=cycle.patient_id or "unassigned_patient",
                     cycle_id=cycle_id,
-                    model=resolve_gateway_report_model(
-                        self.gateway,
-                        GeminiModelRole.FLASH,
-                        GeminiClinicalTask.ANAMNESIS_M1,
-                    ),
-                    report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
-                    privacy_level=PrivacyLevel.SERVER_ONLY,
-                    content=m1_payload,
-                    version=raw_version,
-                    commit=False,
-                )
+                    stage="preparatory_anamnesis_m1",
+                    audit_service=getattr(self.gateway, "audit_service", None),
+                ):
+                    m1_report = self.report_repo.create(
+                        report_id=m1_id,
+                        cycle_id=cycle_id,
+                        model=resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.FLASH,
+                            GeminiClinicalTask.ANAMNESIS_M1,
+                        ),
+                        report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                        content=m1_payload,
+                        version=raw_version,
+                        commit=False,
+                    )
 
                 self.db.commit()
                 self.db.refresh(m1_report)
@@ -2133,6 +2146,8 @@ class PrimaryConsiliumService:
             patient_id=cycle.patient_id,
             cycle_id=cycle_id,
             stage="preparatory_anamnesis_m1",
+            prompt_builder="consilium_prompts.build_anamnesis_prompt",
+            audit_service=getattr(self.gateway, "audit_service", None),
         ):
             prompt = build_anamnesis_prompt(raw_anamnesis_context)
             parsed: AnamnesisModelOutput = await self.gateway.generate_structured(
@@ -2978,12 +2993,36 @@ class PrimaryConsiliumService:
             async with semaphore:
                 if aborting["flag"]:
                     raise asyncio.CancelledError()
+                from app.services.audit_trail_service import get_current_audit_context
+
+                parent_ctx = get_current_audit_context()
                 assigned_call_id = allocate_task_call_id()
-                res = await self.gateway.generate_structured(
-                    prompt=system_prompt,
-                    response_schema=response_schema,
-                    model=GeminiModelRole.FLASH_LITE,
+                organ_prompt_builder = (
+                    "consilium_prompts.build_neo_system_agent_prompt"
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                    else "consilium_prompts.build_system_agent_prompt"
                 )
+                if parent_ctx is not None:
+                    with audit_scope(
+                        patient_id=parent_ctx.patient_id,
+                        cycle_id=parent_ctx.cycle_id,
+                        sprint_id=parent_ctx.sprint_id,
+                        stage=f"{parent_ctx.stage}_organ_{system_key}",
+                        prompt_builder=organ_prompt_builder,
+                        source_report_ids=list(parent_ctx.source_report_ids or []),
+                        audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
+                    ):
+                        res = await self.gateway.generate_structured(
+                            prompt=system_prompt,
+                            response_schema=response_schema,
+                            model=GeminiModelRole.FLASH_LITE,
+                        )
+                else:
+                    res = await self.gateway.generate_structured(
+                        prompt=system_prompt,
+                        response_schema=response_schema,
+                        model=GeminiModelRole.FLASH_LITE,
+                    )
                 task_call_id = get_current_task_call_id() or assigned_call_id
                 task_model_id = resolve_gateway_report_model(
                     self.gateway,
@@ -3131,14 +3170,14 @@ class PrimaryConsiliumService:
                 except Exception:
                     pass
 
-            audit_token = set_current_audit_context(
-                AuditContext(
-                    patient_id=cycle.patient_id,
-                    cycle_id=cycle_id,
-                    stage="primary_consilium" if consilium_mode == ConsiliumMode.INITIAL else "neo_consilium",
-                    input_context_summary={"consilium_mode": consilium_mode.value, "date": resolved_date},
-                )
+            primary_audit_ctx = AuditContext(
+                patient_id=cycle.patient_id,
+                cycle_id=cycle_id,
+                stage="primary_consilium" if consilium_mode == ConsiliumMode.INITIAL else "neo_consilium",
+                input_context_summary={"consilium_mode": consilium_mode.value, "date": resolved_date},
+                audit_service=getattr(self.gateway, "audit_service", None),
             )
+            audit_token = set_current_audit_context(primary_audit_ctx)
 
             try:
                 # 1. Load already-saved preparatory results from DB (never re-run M1 or Vision here)
@@ -3156,6 +3195,23 @@ class PrimaryConsiliumService:
                 )
                 ecg_context_dict = ecg_context.to_dict()
 
+                # Populate upstream preparatory report lineage (M1, Lab Ledger/OCR, ECG)
+                prep_source_rids: List[str] = []
+                for rtype in (
+                    PREPARATORY_ANAMNESIS_REPORT_TYPE,
+                    "laboratory_ledger",
+                    "preparatory_vision_ocr",
+                    "preparatory_vision_ecg",
+                ):
+                    latest_r = self.report_repo.get_latest_by_type(
+                        cycle_id=cycle_id,
+                        report_type=rtype,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                    )
+                    if latest_r is not None and latest_r.report_id not in prep_source_rids:
+                        prep_source_rids.append(latest_r.report_id)
+                primary_audit_ctx.source_report_ids = prep_source_rids
+
                 organ_call_ids: Dict[str, str] = {}
                 organ_model_ids: Dict[str, str] = {}
                 deputy_call_id: Optional[str] = None
@@ -3164,6 +3220,21 @@ class PrimaryConsiliumService:
                 if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
                     # Neo Reassessment Path: Fresh + Longitudinal Historical Context
                     historical_summary = self.get_historical_context_for_cycle(cycle_id)
+                    # Record historical cycle report lineage for NEO reassessment
+                    for hist_cycle in getattr(historical_summary, "cycles", None) or []:
+                        for h_rid in getattr(hist_cycle, "source_report_ids", None) or []:
+                            if isinstance(h_rid, str) and h_rid and h_rid not in primary_audit_ctx.source_report_ids:
+                                primary_audit_ctx.source_report_ids.append(h_rid)
+                        h_cid = getattr(hist_cycle, "cycle_id", None)
+                        if isinstance(h_cid, str) and h_cid:
+                            for h_rt in ("chief_physician_internal", "athena_active_strategy"):
+                                h_rep = self.report_repo.get_latest_by_type(
+                                    cycle_id=h_cid,
+                                    report_type=h_rt,
+                                    privacy_level=PrivacyLevel.SERVER_ONLY,
+                                )
+                                if h_rep is not None and h_rep.report_id not in primary_audit_ctx.source_report_ids:
+                                    primary_audit_ctx.source_report_ids.append(h_rep.report_id)
 
                     # Step 2: 8 Organ Specialists (Gemini Flash-Lite) executed in parallel
                     (
@@ -3204,11 +3275,20 @@ class PrimaryConsiliumService:
 
                     async def _run_neo_deputy() -> tuple[NeoFlashMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
-                        out: NeoFlashMasterOutput = await self.gateway.generate_structured(
-                            prompt=flash_prompt,
-                            response_schema=NeoFlashMasterOutput,
-                            model=GeminiModelRole.FLASH,
-                        )
+                        with audit_scope(
+                            patient_id=primary_audit_ctx.patient_id,
+                            cycle_id=cycle_id,
+                            stage="neo_consilium_deputy",
+                            prompt_builder="consilium_prompts.build_neo_flash_master_prompt",
+                            source_report_ids=list(primary_audit_ctx.source_report_ids or []),
+                            source_call_ids=list(organ_call_ids.values()),
+                            audit_service=primary_audit_ctx.audit_service,
+                        ):
+                            out: NeoFlashMasterOutput = await self.gateway.generate_structured(
+                                prompt=flash_prompt,
+                                response_schema=NeoFlashMasterOutput,
+                                model=GeminiModelRole.FLASH,
+                            )
                         return out, (get_current_task_call_id() or assigned_cid)
 
                     flash_output, deputy_call_id = await self._execute_with_lease_renewal(
@@ -3236,11 +3316,23 @@ class PrimaryConsiliumService:
 
                     async def _run_neo_chief() -> tuple[NeoProMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
-                        out: NeoProMasterOutput = await self.gateway.generate_structured(
-                            prompt=pro_prompt,
-                            response_schema=NeoProMasterOutput,
-                            model=GeminiModelRole.PRO,
-                        )
+                        with audit_scope(
+                            patient_id=primary_audit_ctx.patient_id,
+                            cycle_id=cycle_id,
+                            stage="neo_consilium_chief",
+                            prompt_builder="consilium_prompts.build_neo_pro_master_prompt",
+                            source_report_ids=list(primary_audit_ctx.source_report_ids or []),
+                            source_call_ids=[
+                                *list(organ_call_ids.values()),
+                                *([deputy_call_id] if deputy_call_id else []),
+                            ],
+                            audit_service=primary_audit_ctx.audit_service,
+                        ):
+                            out: NeoProMasterOutput = await self.gateway.generate_structured(
+                                prompt=pro_prompt,
+                                response_schema=NeoProMasterOutput,
+                                model=GeminiModelRole.PRO,
+                            )
                         return out, (get_current_task_call_id() or assigned_cid)
 
                     pro_output, chief_call_id = await self._execute_with_lease_renewal(
@@ -3283,11 +3375,20 @@ class PrimaryConsiliumService:
 
                     async def _run_initial_deputy() -> tuple[FlashMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
-                        out: FlashMasterOutput = await self.gateway.generate_structured(
-                            prompt=flash_prompt,
-                            response_schema=FlashMasterOutput,
-                            model=GeminiModelRole.FLASH,
-                        )
+                        with audit_scope(
+                            patient_id=primary_audit_ctx.patient_id,
+                            cycle_id=cycle_id,
+                            stage="primary_consilium_deputy",
+                            prompt_builder="consilium_prompts.build_flash_master_prompt",
+                            source_report_ids=list(primary_audit_ctx.source_report_ids or []),
+                            source_call_ids=list(organ_call_ids.values()),
+                            audit_service=primary_audit_ctx.audit_service,
+                        ):
+                            out: FlashMasterOutput = await self.gateway.generate_structured(
+                                prompt=flash_prompt,
+                                response_schema=FlashMasterOutput,
+                                model=GeminiModelRole.FLASH,
+                            )
                         return out, (get_current_task_call_id() or assigned_cid)
 
                     flash_output, deputy_call_id = await self._execute_with_lease_renewal(
@@ -3311,11 +3412,23 @@ class PrimaryConsiliumService:
 
                     async def _run_initial_chief() -> tuple[ProMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
-                        out: ProMasterOutput = await self.gateway.generate_structured(
-                            prompt=pro_prompt,
-                            response_schema=ProMasterOutput,
-                            model=GeminiModelRole.PRO,
-                        )
+                        with audit_scope(
+                            patient_id=primary_audit_ctx.patient_id,
+                            cycle_id=cycle_id,
+                            stage="primary_consilium_chief",
+                            prompt_builder="consilium_prompts.build_pro_master_prompt",
+                            source_report_ids=list(primary_audit_ctx.source_report_ids or []),
+                            source_call_ids=[
+                                *list(organ_call_ids.values()),
+                                *([deputy_call_id] if deputy_call_id else []),
+                            ],
+                            audit_service=primary_audit_ctx.audit_service,
+                        ):
+                            out: ProMasterOutput = await self.gateway.generate_structured(
+                                prompt=pro_prompt,
+                                response_schema=ProMasterOutput,
+                                model=GeminiModelRole.PRO,
+                            )
                         return out, (get_current_task_call_id() or assigned_cid)
 
                     pro_output, chief_call_id = await self._execute_with_lease_renewal(

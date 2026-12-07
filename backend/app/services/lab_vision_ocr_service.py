@@ -1430,13 +1430,40 @@ class LabVisionOcrService:
             )
 
             try:
-                extracted: VisionOcrPageExtraction = await self.gateway.generate_structured(
-                    prompt=prompt,
-                    response_schema=VisionOcrPageExtraction,
-                    model=GeminiModelRole.FLASH_LITE,
-                    inline_images=[inline_image],
-                    max_output_tokens=16384,
-                )
+                from app.services.audit_trail_service import get_current_audit_context
+
+                parent_ctx = get_current_audit_context()
+                stage1_refs = [
+                    {
+                        "source_reference": f"lab_page:{page.page_id}:sha256:{page.sha256_hash}",
+                        "original_recoverable": True,
+                    }
+                ]
+                if parent_ctx is not None:
+                    with audit_scope(
+                        patient_id=parent_ctx.patient_id,
+                        cycle_id=parent_ctx.cycle_id,
+                        sprint_id=parent_ctx.sprint_id,
+                        stage=f"lab_ocr_stage1_p{page.global_page_number}",
+                        prompt_builder="consilium_prompts.build_lab_vision_ocr_page_prompt",
+                        multimodal_refs=stage1_refs,
+                        audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
+                    ):
+                        extracted: VisionOcrPageExtraction = await self.gateway.generate_structured(
+                            prompt=prompt,
+                            response_schema=VisionOcrPageExtraction,
+                            model=GeminiModelRole.FLASH_LITE,
+                            inline_images=[inline_image],
+                            max_output_tokens=16384,
+                        )
+                else:
+                    extracted = await self.gateway.generate_structured(
+                        prompt=prompt,
+                        response_schema=VisionOcrPageExtraction,
+                        model=GeminiModelRole.FLASH_LITE,
+                        inline_images=[inline_image],
+                        max_output_tokens=16384,
+                    )
             except Exception as exc:
                 # Never log medical filenames or PHI in server logs
                 logger.error(
@@ -1713,12 +1740,32 @@ class LabVisionOcrService:
         prompt = build_lab_vision_ocr_reconciliation_prompt(stage1_extractions)
 
         try:
-            raw_reconciliation: VisionOcrReconciliationOutput = await self.gateway.generate_structured(
-                prompt=prompt,
-                response_schema=VisionOcrReconciliationOutput,
-                model=GeminiModelRole.FLASH,
-                max_output_tokens=32768,
-            )
+            from app.services.audit_trail_service import get_current_audit_context
+
+            parent_ctx = get_current_audit_context()
+            if parent_ctx is not None:
+                with audit_scope(
+                    patient_id=parent_ctx.patient_id,
+                    cycle_id=parent_ctx.cycle_id,
+                    sprint_id=parent_ctx.sprint_id,
+                    stage="lab_ocr_stage2_reconciliation",
+                    prompt_builder="consilium_prompts.build_lab_vision_ocr_reconciliation_prompt",
+                    source_call_ids=list(parent_ctx.call_ids or []),
+                    audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
+                ):
+                    raw_reconciliation: VisionOcrReconciliationOutput = await self.gateway.generate_structured(
+                        prompt=prompt,
+                        response_schema=VisionOcrReconciliationOutput,
+                        model=GeminiModelRole.FLASH,
+                        max_output_tokens=32768,
+                    )
+            else:
+                raw_reconciliation = await self.gateway.generate_structured(
+                    prompt=prompt,
+                    response_schema=VisionOcrReconciliationOutput,
+                    model=GeminiModelRole.FLASH,
+                    max_output_tokens=32768,
+                )
         except Exception as exc:
             logger.error("Stage 2 Flash Reconciliation failed across %d pages: %s", total_pages, exc)
             raise LabVisionValidationError(
@@ -2386,6 +2433,7 @@ class LabVisionOcrService:
             return pages_list, page_to_file
 
         reconciliation_output: Optional[VisionOcrReconciliationOutput] = None
+        ocr_call_ids_collected: List[str] = []
         page_num_to_file_idx: Dict[int, int] = {}
         stage1_cache: Dict[str, VisionOcrPageExtraction] = {}
         cache_token = _STAGE1_PAGE_CACHE_VAR.set(stage1_cache)
@@ -2398,7 +2446,8 @@ class LabVisionOcrService:
                         patient_id=resolved_patient_id,
                         cycle_id=cycle_id,
                         stage="preparatory_vision_ocr",
-                    ):
+                        audit_service=getattr(self.gateway, "audit_service", None),
+                    ) as ocr_audit_ctx:
                         reconciliation_output = await self._execute_ocr_with_lease_renewal(
                             cycle_id=cycle_id,
                             operation_signature=operation_signature,
@@ -2408,6 +2457,7 @@ class LabVisionOcrService:
                                 concurrency_limit=settings.lab_ocr_concurrency,
                             ),
                         )
+                        ocr_call_ids_collected = list(ocr_audit_ctx.call_ids or [])
                     break
                 except (LabVisionValidationError, GeminiGatewayError) as exc:
                     failed_f_idx = getattr(exc, "file_index", None)
@@ -2806,6 +2856,23 @@ class LabVisionOcrService:
                             created_at=now_dt,
                             commit=False,
                         )
+                        if ocr_call_ids_collected:
+                            try:
+                                from app.services.audit_trail_service import get_audit_trail_service
+                                _ocr_audit_svc = getattr(self.gateway, "audit_service", None) or get_audit_trail_service()
+                                if getattr(_ocr_audit_svc, "enabled", False):
+                                    for _ocr_cid in ocr_call_ids_collected:
+                                        _ocr_audit_svc.link_report(
+                                            call_id=_ocr_cid,
+                                            report_id=ocr_report.report_id,
+                                            patient_id=resolved_patient_id,
+                                            cycle_id=cycle_id,
+                                            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                                            report_type=PREPARATORY_OCR_REPORT_TYPE,
+                                            version=ocr_report.version,
+                                        )
+                            except Exception:
+                                pass
 
                         for d_sum in doc_summaries:
                             if not d_sum.has_error:

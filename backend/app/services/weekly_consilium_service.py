@@ -4164,14 +4164,14 @@ class WeeklyConsiliumService:
                 cycle_id, idempotency_key=idempotency_key
             )
 
-            audit_token = set_current_audit_context(
-                AuditContext(
-                    patient_id=cycle.patient_id,
-                    cycle_id=cycle_id,
-                    sprint_id=sprint_id,
-                    stage="weekly_consilium",
-                )
+            weekly_audit_ctx = AuditContext(
+                patient_id=cycle.patient_id,
+                cycle_id=cycle_id,
+                sprint_id=sprint_id,
+                stage="weekly_consilium",
+                audit_service=getattr(self.gateway, "audit_service", None),
             )
+            audit_token = set_current_audit_context(weekly_audit_ctx)
 
             try:
                 # Resolve target sprint metadata before DB writes
@@ -4244,6 +4244,25 @@ class WeeklyConsiliumService:
                 lab_rev_formatted = str(lab_rev_data.get("formatted_text") or "")
 
                 # 6. STAGE 1: Execute Weekly Deputy Chief Physician (Gemini Flash) with lease renewal
+                weekly_audit_ctx.sprint_id = resolved_sprint_id
+                wk_src_reports: List[str] = []
+                for wk_rt in (
+                    "chief_physician_internal",
+                    "weekly_chief_physician_internal",
+                    "athena_active_strategy",
+                    "background_lab_revision_report",
+                ):
+                    latest_wk_r = self.report_repo.get_latest_by_type(
+                        cycle_id=cycle_id,
+                        report_type=wk_rt,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                    )
+                    if latest_wk_r is not None and latest_wk_r.report_id not in wk_src_reports:
+                        wk_src_reports.append(latest_wk_r.report_id)
+                weekly_audit_ctx.source_report_ids = wk_src_reports
+                weekly_audit_ctx.stage = "weekly_consilium_deputy"
+                weekly_audit_ctx.prompt_builder = "consilium_prompts.build_weekly_flash_prompt"
+
                 flash_prompt = build_weekly_flash_prompt(
                     initial_context=prev_ctx["initial_context"],
                     athena_diary=athena_diary_str,
@@ -4261,6 +4280,11 @@ class WeeklyConsiliumService:
                 weekly_deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 7. STAGE 2: Execute Weekly Chief Physician (Gemini Pro) with lease renewal
+                weekly_audit_ctx.stage = "weekly_consilium_chief"
+                weekly_audit_ctx.prompt_builder = "consilium_prompts.build_weekly_pro_prompt"
+                weekly_audit_ctx.source_call_ids = (
+                    [weekly_deputy_call_id] if weekly_deputy_call_id else []
+                )
                 previous_strategy_context = (
                     f"Current Active Strategy:\n{prev_ctx['latest_pro_strategy']}\n\n"
                     f"Clinical Background:\n{prev_ctx['latest_pro_training']}\n\n"

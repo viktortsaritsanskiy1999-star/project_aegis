@@ -195,12 +195,17 @@ class ModelReportRepository:
                 if getattr(audit_svc, "enabled", False):
                     explicit_call_ids: List[str] = []
                     if isinstance(content, dict):
-                        cid_single = content.get("audit_call_id")
-                        if isinstance(cid_single, str) and cid_single.strip():
-                            explicit_call_ids.append(cid_single.strip())
+                        for single_key in ("audit_call_id", "extractor_call_id", "deputy_call_id", "chief_call_id"):
+                            cid_single = content.get(single_key)
+                            if isinstance(cid_single, str) and cid_single.strip() and cid_single.strip() not in explicit_call_ids:
+                                explicit_call_ids.append(cid_single.strip())
                         cid_list = content.get("audit_call_ids")
                         if isinstance(cid_list, list):
                             for item_cid in cid_list:
+                                if isinstance(item_cid, str) and item_cid.strip() and item_cid.strip() not in explicit_call_ids:
+                                    explicit_call_ids.append(item_cid.strip())
+                        elif isinstance(cid_list, dict):
+                            for item_cid in cid_list.values():
                                 if isinstance(item_cid, str) and item_cid.strip() and item_cid.strip() not in explicit_call_ids:
                                     explicit_call_ids.append(item_cid.strip())
                     if not explicit_call_ids and ctx and ctx.last_call_id:
@@ -213,6 +218,8 @@ class ModelReportRepository:
                             patient_id=pat_id,
                             cycle_id=cycle_id,
                             privacy_level=validated_privacy,
+                            report_type=report_type,
+                            version=version,
                         )
             except Exception:
                 pass
@@ -377,6 +384,23 @@ class ModelReportRepository:
             stmt = stmt.where(ModelReport.privacy_level == validated_privacy)
         stmt = stmt.order_by(ModelReport.version.asc(), ModelReport.created_at.asc())
         return list(self.db.execute(stmt).scalars().all())
+
+    def get_latest_by_type(
+        self,
+        cycle_id: str,
+        report_type: str,
+        privacy_level: Optional[PrivacyLevel | str] = None,
+    ) -> Optional[ModelReport]:
+        """Returns the latest version of a report for (cycle_id, report_type[, privacy_level])."""
+        stmt = select(ModelReport).where(
+            ModelReport.cycle_id == cycle_id,
+            ModelReport.report_type == report_type,
+        )
+        if privacy_level is not None:
+            validated_privacy = self._validate_privacy_level(privacy_level)
+            stmt = stmt.where(ModelReport.privacy_level == validated_privacy)
+        stmt = stmt.order_by(ModelReport.version.desc(), ModelReport.created_at.desc()).limit(1)
+        return self.db.execute(stmt).scalar_one_or_none()
 
     def list_client_facing(
         self,

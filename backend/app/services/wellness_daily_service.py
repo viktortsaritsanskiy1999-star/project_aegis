@@ -3051,6 +3051,12 @@ class WellnessDailyService:
             window_metadata=window.model_dump() if window is not None else None,
         )
 
+        from app.services.audit_trail_service import get_current_audit_context
+
+        active_ctx = get_current_audit_context()
+        if active_ctx is not None:
+            active_ctx.prompt_builder = "consilium_prompts.build_wellness_daily_analysis_prompt"
+            active_ctx.stage = "wellness_daily_internal"
         raw_response = await self.gateway.generate_structured(
             system_instruction=system_inst,
             prompt=user_prompt,
@@ -3094,6 +3100,12 @@ class WellnessDailyService:
             window_metadata=window.model_dump(),
         )
 
+        from app.services.audit_trail_service import get_current_audit_context
+
+        active_ctx = get_current_audit_context()
+        if active_ctx is not None:
+            active_ctx.prompt_builder = "consilium_prompts.build_wellness_dual_daily_analysis_prompt"
+            active_ctx.stage = "wellness_daily_dual"
         raw_envelope = await self.gateway.generate_structured(
             system_instruction=system_inst,
             prompt=user_prompt,
@@ -3142,6 +3154,12 @@ class WellnessDailyService:
             sanitized_context_notes=sanitized_context_notes,
         )
 
+        from app.services.audit_trail_service import get_current_audit_context
+
+        active_ctx = get_current_audit_context()
+        if active_ctx is not None:
+            active_ctx.prompt_builder = "consilium_prompts.build_wellness_user_daily_report_prompt"
+            active_ctx.stage = "wellness_daily_user_finalization"
         raw_response = await self.gateway.generate_structured(
             system_instruction=system_inst,
             prompt=user_prompt,
@@ -3423,7 +3441,8 @@ class WellnessDailyService:
                 "window_complete": is_window_complete,
                 "dual_generation": should_run_dual,
             },
-        ):
+            audit_service=getattr(self.gateway, "audit_service", None),
+        ) as wellness_audit_ctx:
             if should_run_dual:
                 interpretation, raw_user_dict = await self._execute_gemini_dual_wellness_analysis(
                     summary=factual_summary,
@@ -3441,7 +3460,10 @@ class WellnessDailyService:
                     calendar_day=calendar_day,
                     window=time_window,
                 )
-            wellness_call_id = getattr(self.gateway, "last_call_id", None)
+            wellness_call_id = (
+                wellness_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+            )
+            wellness_audit_svc = wellness_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
 
         ready_report = WellnessDailyReport(
             report_id=report_id,
@@ -3480,69 +3502,77 @@ class WellnessDailyService:
             ready_payload["audit_call_id"] = wellness_call_id
 
         # Persist ATHENA SERVER_ONLY report FIRST — independent of User Report outcome!
-        self.report_repo.create_next_version(
+        with audit_scope(
+            patient_id=patient_id,
             cycle_id=clean_cycle,
             sprint_id=sprint_id,
-            model=resolved_model,
-            report_type=WELLNESS_DAILY_REPORT_TYPE,
-            privacy_level=PrivacyLevel.SERVER_ONLY,
-            content=ready_payload,
-            report_id=report_id,
-            commit=commit,
-        )
+            stage="wellness_daily",
+            audit_service=wellness_audit_svc,
+        ) as persist_w_ctx:
+            persist_w_ctx.last_call_id = wellness_call_id
+            self.report_repo.create_next_version(
+                cycle_id=clean_cycle,
+                sprint_id=sprint_id,
+                model=resolved_model,
+                report_type=WELLNESS_DAILY_REPORT_TYPE,
+                privacy_level=PrivacyLevel.SERVER_ONLY,
+                content=ready_payload,
+                report_id=report_id,
+                commit=commit,
+            )
 
-        # Independently validate & persist CLIENT_FACING User Wellness Report (ONLY if 24h day is complete)
-        if (
-            is_window_complete
-            and generate_user_report_when_complete
-            and self.get_user_wellness_report_record(clean_cycle, calendar_week, calendar_day) is None
-        ):
-            try:
-                if not user_day_has_measurements:
-                    client_report = self.build_no_data_user_wellness_report(
+            # Independently validate & persist CLIENT_FACING User Wellness Report (ONLY if 24h day is complete)
+            if (
+                is_window_complete
+                and generate_user_report_when_complete
+                and self.get_user_wellness_report_record(clean_cycle, calendar_week, calendar_day) is None
+            ):
+                try:
+                    if not user_day_has_measurements:
+                        client_report = self.build_no_data_user_wellness_report(
+                            calendar_week=calendar_week,
+                            calendar_day=calendar_day,
+                            window=canonical_user_window,
+                            report_date=canonical_report_date,
+                        )
+                    else:
+                        if raw_user_dict is None:
+                            raise ValueError("Model response omitted 'user_report' payload.")
+                        narrative = UserWellnessNarrativeOutput.model_validate(raw_user_dict)
+                        client_report = self.assemble_client_user_wellness_report(
+                            narrative=narrative,
+                            summary=user_factual_summary,
+                            window=canonical_user_window,
+                            calendar_week=calendar_week,
+                            calendar_day=calendar_day,
+                            report_date=canonical_report_date,
+                        )
+                    self._persist_client_user_wellness_report(
+                        cycle_id=clean_cycle,
+                        sprint_id=sprint_id,
+                        user_report=client_report,
+                        model_name=resolved_model,
+                        commit=commit,
+                    )
+                except Exception as user_err:
+                    # Strict Failure Isolation: ATHENA report is already persisted & unaffected!
+                    logger.warning(
+                        "Isolated failure validating/persisting User Wellness Report for %s w%d d%d "
+                        "(ATHENA internal report succeeded): %s",
+                        clean_cycle,
+                        calendar_week,
+                        calendar_day,
+                        user_err,
+                    )
+                    self._record_user_wellness_day_status(
+                        cycle_id=clean_cycle,
                         calendar_week=calendar_week,
                         calendar_day=calendar_day,
-                        window=canonical_user_window,
-                        report_date=canonical_report_date,
+                        day_status=WellnessDayStatus.FAILED_RETRYABLE,
+                        period_end_utc=canonical_user_window.end_utc,
+                        error_code="user_report_validation_or_storage_failed",
+                        commit=commit,
                     )
-                else:
-                    if raw_user_dict is None:
-                        raise ValueError("Model response omitted 'user_report' payload.")
-                    narrative = UserWellnessNarrativeOutput.model_validate(raw_user_dict)
-                    client_report = self.assemble_client_user_wellness_report(
-                        narrative=narrative,
-                        summary=user_factual_summary,
-                        window=canonical_user_window,
-                        calendar_week=calendar_week,
-                        calendar_day=calendar_day,
-                        report_date=canonical_report_date,
-                    )
-                self._persist_client_user_wellness_report(
-                    cycle_id=clean_cycle,
-                    sprint_id=sprint_id,
-                    user_report=client_report,
-                    model_name=resolved_model,
-                    commit=commit,
-                )
-            except Exception as user_err:
-                # Strict Failure Isolation: ATHENA report is already persisted & unaffected!
-                logger.warning(
-                    "Isolated failure validating/persisting User Wellness Report for %s w%d d%d "
-                    "(ATHENA internal report succeeded): %s",
-                    clean_cycle,
-                    calendar_week,
-                    calendar_day,
-                    user_err,
-                )
-                self._record_user_wellness_day_status(
-                    cycle_id=clean_cycle,
-                    calendar_week=calendar_week,
-                    calendar_day=calendar_day,
-                    day_status=WellnessDayStatus.FAILED_RETRYABLE,
-                    period_end_utc=canonical_user_window.end_utc,
-                    error_code="user_report_validation_or_storage_failed",
-                    commit=commit,
-                )
 
         if auto_trigger_journal:
             await self._auto_trigger_journal(clean_cycle, calendar_week, calendar_day, effective_now)
@@ -3706,6 +3736,7 @@ class WellnessDailyService:
                     "calendar_day": calendar_day,
                     "finalization_after_partial_internal": True,
                 },
+                audit_service=getattr(self.gateway, "audit_service", None),
             ):
                 narrative = await self._execute_gemini_user_wellness_only(
                     summary=full_summary,
@@ -3714,21 +3745,21 @@ class WellnessDailyService:
                     calendar_day=calendar_day,
                     canonical_report_date=canonical_report_date,
                 )
-            client_report = self.assemble_client_user_wellness_report(
-                narrative=narrative,
-                summary=full_summary,
-                window=full_window,
-                calendar_week=calendar_week,
-                calendar_day=calendar_day,
-                report_date=canonical_report_date,
-            )
-            self._persist_client_user_wellness_report(
-                cycle_id=clean_cycle,
-                sprint_id=sprint_id,
-                user_report=client_report,
-                model_name=resolved_model,
-                commit=commit,
-            )
+                client_report = self.assemble_client_user_wellness_report(
+                    narrative=narrative,
+                    summary=full_summary,
+                    window=full_window,
+                    calendar_week=calendar_week,
+                    calendar_day=calendar_day,
+                    report_date=canonical_report_date,
+                )
+                self._persist_client_user_wellness_report(
+                    cycle_id=clean_cycle,
+                    sprint_id=sprint_id,
+                    user_report=client_report,
+                    model_name=resolved_model,
+                    commit=commit,
+                )
             return client_report, True, WellnessDayStatus.READY
         except Exception as err:
             logger.warning(

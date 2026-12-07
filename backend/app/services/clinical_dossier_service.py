@@ -245,8 +245,14 @@ class ClinicalDossierService:
         by_report_id: Dict[str, List[Any]] = {}
         for c in calls:
             by_call_id[c.call_id] = c
+            seen_rids: set[str] = set()
             if c.report_id:
+                seen_rids.add(c.report_id)
                 by_report_id.setdefault(c.report_id, []).append(c)
+            for lrid in getattr(c, "linked_report_ids", None) or []:
+                if isinstance(lrid, str) and lrid and lrid not in seen_rids:
+                    seen_rids.add(lrid)
+                    by_report_id.setdefault(lrid, []).append(c)
         return calls, by_call_id, by_report_id
 
     def extract_provenance(

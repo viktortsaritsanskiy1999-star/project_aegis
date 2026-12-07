@@ -863,8 +863,10 @@ class ReferralDocumentService:
             patient_id=effective_patient_id,
             cycle_id=clean_cycle_id,
             sprint_id=target_sprint_id,
-            stage="referral_document",
-        ):
+            stage="referral_document_extractor",
+            prompt_builder="consilium_prompts.build_referral_flash_extractor_prompt",
+            audit_service=getattr(self.gateway, "audit_service", None),
+        ) as ref_audit_ctx:
             # STEP 1: Gemini Flash — Clinical History Extractor (NEVER Flash-Lite)
             flash_prompt = build_referral_flash_extractor_prompt(snapshot)
             flash_extraction: ReferralClinicalHistoryExtraction = await self.gateway.generate_structured(
@@ -875,6 +877,9 @@ class ReferralDocumentService:
             extractor_call_id = getattr(self.gateway, "last_call_id", None)
 
             # STEP 2: Gemini Pro — Doctor Observation Document Author (NEVER Flash-Lite)
+            ref_audit_ctx.stage = "referral_document_chief"
+            ref_audit_ctx.prompt_builder = "consilium_prompts.build_referral_pro_document_prompt"
+            ref_audit_ctx.source_call_ids = [extractor_call_id] if extractor_call_id else []
             pro_prompt = build_referral_pro_document_prompt(
                 flash_extraction=flash_extraction.model_dump(),
                 referral_decision=snapshot["approved_referral_decision"],
@@ -886,6 +891,7 @@ class ReferralDocumentService:
                 model=GeminiModelRole.PRO,
             )
             chief_call_id = getattr(self.gateway, "last_call_id", None)
+            ref_audit_svc = ref_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
 
         now_dt = self._now_utc()
         now_iso = now_dt.isoformat()
@@ -974,6 +980,28 @@ class ReferralDocumentService:
                 created_at=now_dt,
                 commit=False,
             )
+            # Link BOTH server_only raw and client_facing doctor document to extractor & chief calls
+            if getattr(ref_audit_svc, "enabled", False):
+                for cid in (extractor_call_id, chief_call_id):
+                    if cid:
+                        ref_audit_svc.link_report(
+                            call_id=cid,
+                            report_id=raw_report.report_id,
+                            patient_id=effective_patient_id,
+                            cycle_id=clean_cycle_id,
+                            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                            report_type=REFERRAL_DOCTOR_DOCUMENT_RAW_REPORT_TYPE,
+                            version=raw_report.version,
+                        )
+                        ref_audit_svc.link_report(
+                            call_id=cid,
+                            report_id=client_report.report_id,
+                            patient_id=effective_patient_id,
+                            cycle_id=clean_cycle_id,
+                            privacy_level=PrivacyLevel.CLIENT_FACING.value,
+                            report_type=REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE,
+                            version=client_report.version,
+                        )
 
             # Re-read latest referral_lifecycle_state inside transaction and transition to document_ready
             latest_ref_state = self.weekly_service.get_referral_lifecycle_state(clean_cycle_id) or dict(ref_state)

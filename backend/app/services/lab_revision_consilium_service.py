@@ -2314,13 +2314,13 @@ class LabRevisionConsiliumService:
             # 1. Authoritative server-time 168-hour cooldown & cross-process lease acquisition
             lease_owner_id = self._acquire_cross_process_lease(cycle_id)
 
-            audit_token = set_current_audit_context(
-                AuditContext(
-                    patient_id=cycle.patient_id,
-                    cycle_id=cycle_id,
-                    stage="lab_revision_consilium",
-                )
+            ondemand_audit_ctx = AuditContext(
+                patient_id=cycle.patient_id,
+                cycle_id=cycle_id,
+                stage="lab_revision_consilium",
+                audit_service=getattr(self.gateway, "audit_service", None),
             )
+            audit_token = set_current_audit_context(ondemand_audit_ctx)
 
             try:
                 resolved_date = (
@@ -2353,7 +2353,25 @@ class LabRevisionConsiliumService:
                 ecg_context_dict = vitals_stream.get("ecg_context") or {}
 
                 # 3. STAGE 1: Execute 8 Organ Specialists (Gemini Flash-Lite)
+                od_src_rids: List[str] = []
+                for od_rt in (
+                    "preparatory_anamnesis_m1",
+                    "laboratory_ledger",
+                    "deputy_chief_physician_internal",
+                    "chief_physician_internal",
+                    "weekly_chief_physician_internal",
+                ):
+                    od_r = self.report_repo.get_latest_by_type(
+                        cycle_id=cycle_id,
+                        report_type=od_rt,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                    )
+                    if od_r is not None and od_r.report_id not in od_src_rids:
+                        od_src_rids.append(od_r.report_id)
+                ondemand_audit_ctx.source_report_ids = od_src_rids
+
                 system_outputs: Dict[str, SystemAgentOutput] = {}
+                od_organ_call_ids: Dict[str, str] = {}
                 for system_key in SYSTEM_KEYS:
                     organ_fact = getattr(anamnesis_m1.system_logic, system_key)
                     input_package = {
@@ -2381,6 +2399,8 @@ class LabRevisionConsiliumService:
                         previous_organ_output=previous_organ_output,
                         previous_consilium_summary=previous_consilium_summary,
                     )
+                    ondemand_audit_ctx.stage = f"lab_revision_organ_{system_key}"
+                    ondemand_audit_ctx.prompt_builder = "consilium_prompts.build_lab_revision_system_agent_prompt"
                     organ_result: SystemAgentOutput = await self._execute_with_lease_renewal(
                         cycle_id,
                         lease_owner_id,
@@ -2391,6 +2411,9 @@ class LabRevisionConsiliumService:
                         ),
                     )
                     system_outputs[system_key] = organ_result
+                    od_cid = getattr(self.gateway, "last_call_id", None)
+                    if od_cid:
+                        od_organ_call_ids[system_key] = od_cid
 
                 # 4. STAGE 2: Execute Deputy Chief Physician (Gemini Flash)
                 comparative_flash_lines = [
@@ -2444,6 +2467,9 @@ class LabRevisionConsiliumService:
 
                 comparative_flash_context = "\n".join(comparative_flash_lines)
                 flash_prompt = build_lab_revision_flash_master_prompt(comparative_flash_context)
+                ondemand_audit_ctx.stage = "lab_revision_deputy"
+                ondemand_audit_ctx.prompt_builder = "consilium_prompts.build_lab_revision_flash_master_prompt"
+                ondemand_audit_ctx.source_call_ids = list(od_organ_call_ids.values())
                 flash_output: LabRevisionFlashMasterOutput = await self._execute_with_lease_renewal(
                     cycle_id,
                     lease_owner_id,
@@ -2453,6 +2479,7 @@ class LabRevisionConsiliumService:
                         model=GeminiModelRole.FLASH,
                     ),
                 )
+                od_deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
                 # 5. STAGE 3: Execute Chief Physician (Gemini Pro)
                 draft_system_reports_dict = flash_output.user_system_reports.to_dict()
@@ -2470,6 +2497,12 @@ class LabRevisionConsiliumService:
                     "",
                 ]
                 pro_prompt = build_lab_revision_pro_master_prompt("\n".join(pro_context_lines))
+                ondemand_audit_ctx.stage = "lab_revision_chief"
+                ondemand_audit_ctx.prompt_builder = "consilium_prompts.build_lab_revision_pro_master_prompt"
+                ondemand_audit_ctx.source_call_ids = [
+                    *list(od_organ_call_ids.values()),
+                    *([od_deputy_call_id] if od_deputy_call_id else []),
+                ]
                 pro_output: ProMasterOutput = await self._execute_with_lease_renewal(
                     cycle_id,
                     lease_owner_id,
@@ -2478,6 +2511,9 @@ class LabRevisionConsiliumService:
                         response_schema=ProMasterOutput,
                         model=GeminiModelRole.PRO,
                     ),
+                )
+                od_chief_call_id = (
+                    ondemand_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
                 )
 
                 # 6. Chief Physician Quality Gate (BEFORE any database writes; failure does NOT consume cooldown)
@@ -2525,6 +2561,11 @@ class LabRevisionConsiliumService:
                         cycle_id, lease_owner_id
                     )
 
+                    # Clear implicit last_call_id during server_only persistence so non-AI deterministic
+                    # records (laboratory_diff_audit, execution_log, v1 baseline) never falsely link to Chief Pro;
+                    # every AI-produced report below explicitly specifies its own audit_call_id.
+                    ondemand_audit_ctx.last_call_id = None
+
                     # 7.1 Save deterministic laboratory diff audit (server_only)
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
@@ -2564,66 +2605,75 @@ class LabRevisionConsiliumService:
                     for system_key in SYSTEM_KEYS:
                         organ_out = system_outputs[system_key]
                         agent_role = AegisAgentRole.for_system_key(system_key)
+                        od_spec_content: Dict[str, Any] = {
+                            "agent_role": agent_role.value,
+                            "consilium_kind": "lab_revision_consilium",
+                            "consilium_stage": "lab_revision_consilium",
+                            "clinical_task": GeminiClinicalTask.ORGAN_SPECIALIST.value,
+                            "author_model": organ_model_id,
+                            "evaluated_ledger_version": ledger_state.ledger_version,
+                            "system_key": system_key,
+                            "system_view": organ_out.system_view.model_dump(),
+                            "system_logic": organ_out.system_logic.model_dump(),
+                            "training_sandbox": organ_out.training_sandbox.model_dump(),
+                        }
+                        if system_key in od_organ_call_ids:
+                            od_spec_content["audit_call_id"] = od_organ_call_ids[system_key]
                         self.report_repo.create_next_version(
                             cycle_id=cycle_id,
                             model=organ_model_id,
                             report_type=agent_role.value,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
-                            content={
-                                "agent_role": agent_role.value,
-                                "consilium_kind": "lab_revision_consilium",
-                                "consilium_stage": "lab_revision_consilium",
-                                "clinical_task": GeminiClinicalTask.ORGAN_SPECIALIST.value,
-                                "author_model": organ_model_id,
-                                "evaluated_ledger_version": ledger_state.ledger_version,
-                                "system_key": system_key,
-                                "system_view": organ_out.system_view.model_dump(),
-                                "system_logic": organ_out.system_logic.model_dump(),
-                                "training_sandbox": organ_out.training_sandbox.model_dump(),
-                            },
+                            content=od_spec_content,
                             commit=False,
                         )
 
                     # 7.3 Save Deputy Chief Physician Flash output (server_only)
+                    od_dep_content: Dict[str, Any] = {
+                        "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
+                        "consilium_kind": "lab_revision_consilium",
+                        "consilium_stage": "lab_revision_consilium",
+                        "clinical_task": GeminiClinicalTask.LAB_REVISION_DEPUTY.value,
+                        "author_model": deputy_model_id,
+                        "evaluated_ledger_version": ledger_state.ledger_version,
+                        "flash_general_shelf": flash_output.flash_general_shelf,
+                        "flash_training_shelf": flash_output.flash_training_shelf,
+                        "draft_user_system_reports": draft_system_reports_dict,
+                    }
+                    if od_deputy_call_id:
+                        od_dep_content["audit_call_id"] = od_deputy_call_id
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         model=deputy_model_id,
                         report_type="deputy_chief_physician_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
-                            "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
-                            "consilium_kind": "lab_revision_consilium",
-                            "consilium_stage": "lab_revision_consilium",
-                            "clinical_task": GeminiClinicalTask.LAB_REVISION_DEPUTY.value,
-                            "author_model": deputy_model_id,
-                            "evaluated_ledger_version": ledger_state.ledger_version,
-                            "flash_general_shelf": flash_output.flash_general_shelf,
-                            "flash_training_shelf": flash_output.flash_training_shelf,
-                            "draft_user_system_reports": draft_system_reports_dict,
-                        },
+                        content=od_dep_content,
                         commit=False,
                     )
 
                     # 7.4 Save Chief Physician Pro output (server_only)
+                    od_chief_content: Dict[str, Any] = {
+                        "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
+                        "consilium_kind": "lab_revision_consilium",
+                        "consilium_stage": "lab_revision_consilium",
+                        "clinical_task": GeminiClinicalTask.LAB_REVISION_CHIEF.value,
+                        "author_model": chief_model_id,
+                        "reviewed_deputy_model": deputy_model_id,
+                        "corrected_system_keys": sorted(list(corrected_keys_set)),
+                        "evaluated_ledger_version": ledger_state.ledger_version,
+                        "pro_general_shelf": pro_output.pro_general_shelf,
+                        "pro_training_shelf": pro_output.pro_training_shelf,
+                        "vitals_thresholds": pro_output.vitals_thresholds.model_dump(),
+                        "flash_quality_review": pro_output.flash_quality_review.model_dump(),
+                    }
+                    if od_chief_call_id:
+                        od_chief_content["audit_call_id"] = od_chief_call_id
                     self.report_repo.create_next_version(
                         cycle_id=cycle_id,
                         model=chief_model_id,
                         report_type="chief_physician_internal",
                         privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
-                            "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
-                            "consilium_kind": "lab_revision_consilium",
-                            "consilium_stage": "lab_revision_consilium",
-                            "clinical_task": GeminiClinicalTask.LAB_REVISION_CHIEF.value,
-                            "author_model": chief_model_id,
-                            "reviewed_deputy_model": deputy_model_id,
-                            "corrected_system_keys": sorted(list(corrected_keys_set)),
-                            "evaluated_ledger_version": ledger_state.ledger_version,
-                            "pro_general_shelf": pro_output.pro_general_shelf,
-                            "pro_training_shelf": pro_output.pro_training_shelf,
-                            "vitals_thresholds": pro_output.vitals_thresholds.model_dump(),
-                            "flash_quality_review": pro_output.flash_quality_review.model_dump(),
-                        },
+                        content=od_chief_content,
                         commit=False,
                     )
 
@@ -2699,6 +2749,9 @@ class LabRevisionConsiliumService:
                         created_at=self._now_utc(),
                         commit=False,
                     )
+
+                    # Restore Chief Pro call_id for client_facing Atlas & Vault publications (one-to-many linking)
+                    ondemand_audit_ctx.last_call_id = od_chief_call_id
 
                     # 7.7 Save 8 dated client_facing system reports for Atlas (appending to historical entries)
                     client_system_reports: Dict[str, ClientModelReportResponse] = {}
@@ -3006,176 +3059,216 @@ class LabRevisionConsiliumService:
                 }
                 shared_labs_table = self._build_shared_labs_table_from_active(active_markers_raw)
                 continuity_ctx = self._load_continuity_context(cycle_id)
+                bg_source_report_ids: List[str] = []
+                for prev_sec in (
+                    continuity_ctx.get("previous_flash"),
+                    continuity_ctx.get("previous_pro"),
+                    continuity_ctx.get("active_strategy"),
+                ):
+                    if isinstance(prev_sec, dict) and isinstance(prev_sec.get("report_id"), str):
+                        if prev_sec["report_id"] not in bg_source_report_ids:
+                            bg_source_report_ids.append(prev_sec["report_id"])
+                for prev_sp in (continuity_ctx.get("specialists") or {}).values():
+                    if isinstance(prev_sp, dict) and isinstance(prev_sp.get("report_id"), str):
+                        if prev_sp["report_id"] not in bg_source_report_ids:
+                            bg_source_report_ids.append(prev_sp["report_id"])
+
+                bg_audit_ctx = AuditContext(
+                    patient_id=cycle.patient_id or "unassigned_patient",
+                    cycle_id=cycle_id,
+                    stage="background_lab_revision",
+                    prompt_builder="consilium_prompts.build_lab_revision_system_agent_prompt",
+                    source_report_ids=bg_source_report_ids,
+                    audit_service=getattr(self.gateway, "audit_service", None),
+                )
+                bg_audit_token = set_current_audit_context(bg_audit_ctx)
 
                 # 1. STAGE 1: 8 Organ Specialists (Gemini Flash-Lite)
                 specialist_outputs: Dict[str, SystemAgentOutput] = {}
-                for system_key in SYSTEM_KEYS:
-                    organ_fact = getattr(anamnesis_m1.system_logic, system_key)
-                    input_package = {
-                        "system_key": system_key,
-                        "facts": organ_fact.data,
-                        "first_model_short_summary": organ_fact.internal_comment,
-                        "shared_labs_table": shared_labs_table,
-                        "vitals_stream": vitals_stream,
-                        "ecg_context": ecg_context_dict,
-                    }
-                    prev_organ = continuity_ctx["specialists"].get(system_key, {})
-                    prev_consilium_summary = {
-                        "previous_deputy_flash_summary": continuity_ctx["previous_flash"].get("summary", "N/A"),
-                        "previous_chief_pro_summary": continuity_ctx["previous_pro"].get("summary", "N/A"),
-                        "active_pro_strategy": continuity_ctx["active_strategy"].get("summary", "N/A"),
-                    }
-                    system_prompt = build_lab_revision_system_agent_prompt(
-                        system_key=system_key,
-                        input_package=input_package,
-                        lab_diff_summary=diff_summary_dict,
-                        previous_organ_output=prev_organ,
-                        previous_consilium_summary=prev_consilium_summary,
-                    )
-                    organ_result: SystemAgentOutput = await self._execute_with_lease_renewal(
+                bg_organ_call_ids: Dict[str, str] = {}
+                try:
+                    for system_key in SYSTEM_KEYS:
+                        organ_fact = getattr(anamnesis_m1.system_logic, system_key)
+                        input_package = {
+                            "system_key": system_key,
+                            "facts": organ_fact.data,
+                            "first_model_short_summary": organ_fact.internal_comment,
+                            "shared_labs_table": shared_labs_table,
+                            "vitals_stream": vitals_stream,
+                            "ecg_context": ecg_context_dict,
+                        }
+                        prev_organ = continuity_ctx["specialists"].get(system_key, {})
+                        prev_consilium_summary = {
+                            "previous_deputy_flash_summary": continuity_ctx["previous_flash"].get("summary", "N/A"),
+                            "previous_chief_pro_summary": continuity_ctx["previous_pro"].get("summary", "N/A"),
+                            "active_pro_strategy": continuity_ctx["active_strategy"].get("summary", "N/A"),
+                        }
+                        system_prompt = build_lab_revision_system_agent_prompt(
+                            system_key=system_key,
+                            input_package=input_package,
+                            lab_diff_summary=diff_summary_dict,
+                            previous_organ_output=prev_organ,
+                            previous_consilium_summary=prev_consilium_summary,
+                        )
+                        bg_audit_ctx.stage = f"background_lab_revision_organ_{system_key}"
+                        bg_audit_ctx.prompt_builder = "consilium_prompts.build_lab_revision_system_agent_prompt"
+                        organ_result: SystemAgentOutput = await self._execute_with_lease_renewal(
+                            cycle_id,
+                            effective_lease,
+                            lambda sp=system_prompt: self.gateway.generate_structured(
+                                prompt=sp,
+                                response_schema=SystemAgentOutput,
+                                model=GeminiModelRole.FLASH_LITE,
+                            ),
+                        )
+                        specialist_outputs[system_key] = organ_result
+                        sp_cid = getattr(self.gateway, "last_call_id", None)
+                        if sp_cid:
+                            bg_organ_call_ids[system_key] = sp_cid
+
+                    # 2. STAGE 2: Deputy Chief Physician (Gemini Flash)
+                    comparative_flash_lines = [
+                        "=== ANAMNESIS AND LABORATORY DATA ===",
+                        json.dumps(
+                            {
+                                "user_view": anamnesis_m1.user_view.model_dump(),
+                                "training_sandbox": anamnesis_m1.training_sandbox.model_dump(),
+                                "shared_labs_shelf": shared_labs_table,
+                                "ecg_context": ecg_context_dict,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        "",
+                        "=== DETERMINISTIC LABORATORY DIFF ===",
+                        json.dumps(diff_summary_dict, ensure_ascii=False),
+                        "",
+                        "=== VITALS STREAM ===",
+                        f"Blood pressure: {vitals_stream['blood_pressure']}",
+                        f"Heart rate: {vitals_stream['heart_rate']}",
+                        f"SpO2: {vitals_stream['spo2']}",
+                        f"ECG: {vitals_stream['ecg_summary']}",
+                        "",
+                        "=== PREVIOUS DEPUTY & CHIEF CONCLUSIONS ===",
+                        json.dumps(
+                            {
+                                "previous_deputy_flash": continuity_ctx["previous_flash"],
+                                "previous_chief_pro": continuity_ctx["previous_pro"],
+                                "active_pro_strategy": continuity_ctx["active_strategy"],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        "",
+                        "=== 8 SPECIALIST REPORTS (CURRENT EVALUATION) ===",
+                    ]
+                    for key in SYSTEM_KEYS:
+                        prev_o = continuity_ctx["specialists"].get(key, {})
+                        new_o = specialist_outputs[key]
+                        comparative_flash_lines.append(f"--- SYSTEM: {key.upper()} ---")
+                        comparative_flash_lines.append(f"Previous conclusion: {prev_o.get('summary', 'N/A')}")
+                        comparative_flash_lines.append(f"Current conclusion: {new_o.system_logic.system_general_shelf}")
+                        comparative_flash_lines.append(f"Training/rationale: {new_o.training_sandbox.system_training_shelf}")
+                        comparative_flash_lines.append("")
+
+                    deputy_context = "\n".join(comparative_flash_lines)
+                    deputy_prompt = build_background_lab_revision_deputy_prompt(deputy_context)
+
+                    bg_audit_ctx.stage = "background_lab_revision_deputy"
+                    bg_audit_ctx.prompt_builder = "consilium_prompts.build_background_lab_revision_deputy_prompt"
+                    bg_audit_ctx.source_call_ids = list(bg_organ_call_ids.values())
+                    deputy_output: BackgroundLabRevisionDeputyOutput = await self._execute_with_lease_renewal(
                         cycle_id,
                         effective_lease,
-                        lambda sp=system_prompt: self.gateway.generate_structured(
-                            prompt=sp,
-                            response_schema=SystemAgentOutput,
-                            model=GeminiModelRole.FLASH_LITE,
+                        lambda: self.gateway.generate_structured(
+                            prompt=deputy_prompt,
+                            response_schema=BackgroundLabRevisionDeputyOutput,
+                            model=GeminiModelRole.FLASH,
                         ),
                     )
-                    specialist_outputs[system_key] = organ_result
+                    bg_deputy_call_id = getattr(self.gateway, "last_call_id", None)
 
-                # 2. STAGE 2: Deputy Chief Physician (Gemini Flash)
-                comparative_flash_lines = [
-                    "=== ANAMNESIS AND LABORATORY DATA ===",
-                    json.dumps(
-                        {
-                            "user_view": anamnesis_m1.user_view.model_dump(),
-                            "training_sandbox": anamnesis_m1.training_sandbox.model_dump(),
-                            "shared_labs_shelf": shared_labs_table,
-                            "ecg_context": ecg_context_dict,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "",
-                    "=== DETERMINISTIC LABORATORY DIFF ===",
-                    json.dumps(diff_summary_dict, ensure_ascii=False),
-                    "",
-                    "=== VITALS STREAM ===",
-                    f"Blood pressure: {vitals_stream['blood_pressure']}",
-                    f"Heart rate: {vitals_stream['heart_rate']}",
-                    f"SpO2: {vitals_stream['spo2']}",
-                    f"ECG: {vitals_stream['ecg_summary']}",
-                    "",
-                    "=== PREVIOUS DEPUTY & CHIEF CONCLUSIONS ===",
-                    json.dumps(
-                        {
-                            "previous_deputy_flash": continuity_ctx["previous_flash"],
-                            "previous_chief_pro": continuity_ctx["previous_pro"],
-                            "active_pro_strategy": continuity_ctx["active_strategy"],
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "",
-                    "=== 8 SPECIALIST REPORTS (CURRENT EVALUATION) ===",
-                ]
-                for key in SYSTEM_KEYS:
-                    prev_o = continuity_ctx["specialists"].get(key, {})
-                    new_o = specialist_outputs[key]
-                    comparative_flash_lines.append(f"--- SYSTEM: {key.upper()} ---")
-                    comparative_flash_lines.append(f"Previous conclusion: {prev_o.get('summary', 'N/A')}")
-                    comparative_flash_lines.append(f"Current conclusion: {new_o.system_logic.system_general_shelf}")
-                    comparative_flash_lines.append(f"Training/rationale: {new_o.training_sandbox.system_training_shelf}")
-                    comparative_flash_lines.append("")
-
-                deputy_context = "\n".join(comparative_flash_lines)
-                deputy_prompt = build_background_lab_revision_deputy_prompt(deputy_context)
-
-                deputy_output: BackgroundLabRevisionDeputyOutput = await self._execute_with_lease_renewal(
-                    cycle_id,
-                    effective_lease,
-                    lambda: self.gateway.generate_structured(
-                        prompt=deputy_prompt,
-                        response_schema=BackgroundLabRevisionDeputyOutput,
-                        model=GeminiModelRole.FLASH,
-                    ),
-                )
-
-                # 3. STAGE 3: Chief Physician (Gemini Pro)
-                pro_context_lines = [
-                    deputy_context,
-                    "",
-                    "=== DEPUTY CHIEF PHYSICIAN SYNTHESIS (GEMINI FLASH) ===",
-                    f"Deputy Synthesis: {deputy_output.deputy_synthesis}",
-                    f"Identified Discrepancies: {json.dumps(deputy_output.specialist_discrepancies, ensure_ascii=False)}",
-                    f"Clinical Correlations: {json.dumps(deputy_output.clinical_correlations, ensure_ascii=False)}",
-                    f"Data Limitations: {json.dumps(deputy_output.data_limitations, ensure_ascii=False)}",
-                    f"Draft Hypotheses: {json.dumps(deputy_output.draft_hypotheses, ensure_ascii=False)}",
-                ]
-                pro_context = "\n".join(pro_context_lines)
-                pro_prompt = build_background_lab_revision_chief_prompt(pro_context)
-
-                chief_output: BackgroundLabRevisionChiefOutput = await self._execute_with_lease_renewal(
-                    cycle_id,
-                    effective_lease,
-                    lambda: self.gateway.generate_structured(
-                        prompt=pro_prompt,
-                        response_schema=BackgroundLabRevisionChiefOutput,
-                        model=GeminiModelRole.PRO,
-                    ),
-                )
-
-                # 4. Atomic Single-Transaction Persistence (SERVER_ONLY)
-                completed_at_iso = self._now_utc().isoformat()
-                report_id = f"lab_rev_rep_{cycle_id}_v{eval_version}_{uuid.uuid4().hex[:8]}"
-
-                doc_ids = list(source_document_ids or [])
-                if not doc_ids:
-                    doc_ids = [
-                        item.new_observation_id
-                        for item in (diff_report.added_markers + diff_report.modified_values + diff_report.new_dated_studies)
-                        if item.new_observation_id
+                    # 3. STAGE 3: Chief Physician (Gemini Pro)
+                    pro_context_lines = [
+                        deputy_context,
+                        "",
+                        "=== DEPUTY CHIEF PHYSICIAN SYNTHESIS (GEMINI FLASH) ===",
+                        f"Deputy Synthesis: {deputy_output.deputy_synthesis}",
+                        f"Identified Discrepancies: {json.dumps(deputy_output.specialist_discrepancies, ensure_ascii=False)}",
+                        f"Clinical Correlations: {json.dumps(deputy_output.clinical_correlations, ensure_ascii=False)}",
+                        f"Data Limitations: {json.dumps(deputy_output.data_limitations, ensure_ascii=False)}",
+                        f"Draft Hypotheses: {json.dumps(deputy_output.draft_hypotheses, ensure_ascii=False)}",
                     ]
+                    pro_context = "\n".join(pro_context_lines)
+                    pro_prompt = build_background_lab_revision_chief_prompt(pro_context)
 
-                try:
-                    if own_lease:
-                        self._verify_and_delete_cross_process_lease_uncommitted(cycle_id, effective_lease)
+                    bg_audit_ctx.stage = "background_lab_revision_chief"
+                    bg_audit_ctx.prompt_builder = "consilium_prompts.build_background_lab_revision_chief_prompt"
+                    bg_audit_ctx.source_call_ids = [
+                        *list(bg_organ_call_ids.values()),
+                        *([bg_deputy_call_id] if bg_deputy_call_id else []),
+                    ]
+                    chief_output: BackgroundLabRevisionChiefOutput = await self._execute_with_lease_renewal(
+                        cycle_id,
+                        effective_lease,
+                        lambda: self.gateway.generate_structured(
+                            prompt=pro_prompt,
+                            response_schema=BackgroundLabRevisionChiefOutput,
+                            model=GeminiModelRole.PRO,
+                        ),
+                    )
+                    bg_chief_call_id = getattr(self.gateway, "last_call_id", None)
 
-                    # 4.1 Save deterministic lab diff audit
-                    self.report_repo.create_next_version(
-                        cycle_id=cycle_id,
-                        model="aegis-lab-diff-engine",
-                        report_type=LABORATORY_DIFF_AUDIT_REPORT_TYPE,
-                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content=diff_summary_dict,
-                        commit=False,
-                    )
+                    # 4. Atomic Single-Transaction Persistence (SERVER_ONLY)
+                    completed_at_iso = self._now_utc().isoformat()
+                    report_id = f"lab_rev_rep_{cycle_id}_v{eval_version}_{uuid.uuid4().hex[:8]}"
 
-                    bg_organ_model_id = resolve_gateway_report_model(
-                        self.gateway,
-                        GeminiModelRole.FLASH_LITE,
-                        GeminiClinicalTask.ORGAN_SPECIALIST,
-                    )
-                    bg_deputy_model_id = resolve_gateway_report_model(
-                        self.gateway,
-                        GeminiModelRole.FLASH,
-                        GeminiClinicalTask.LAB_REVISION_DEPUTY,
-                    )
-                    bg_chief_model_id = resolve_gateway_report_model(
-                        self.gateway,
-                        GeminiModelRole.PRO,
-                        GeminiClinicalTask.LAB_REVISION_CHIEF,
-                    )
+                    doc_ids = list(source_document_ids or [])
+                    if not doc_ids:
+                        doc_ids = [
+                            item.new_observation_id
+                            for item in (diff_report.added_markers + diff_report.modified_values + diff_report.new_dated_studies)
+                            if item.new_observation_id
+                        ]
 
-                    # 4.2 Save 8 Flash-Lite specialists
-                    specialist_summaries = {}
-                    for system_key in SYSTEM_KEYS:
-                        organ_out = specialist_outputs[system_key]
-                        agent_role = AegisAgentRole.for_system_key(system_key)
-                        saved_spec = self.report_repo.create_next_version(
+                    try:
+                        if own_lease:
+                            self._verify_and_delete_cross_process_lease_uncommitted(cycle_id, effective_lease)
+
+                        # Clear implicit last_call_id so deterministic laboratory_diff_audit never falsely links to Chief Pro;
+                        # every AI-produced report below links explicitly to its own specialist/deputy/chief call_id.
+                        bg_audit_ctx.last_call_id = None
+
+                        # 4.1 Save deterministic lab diff audit
+                        self.report_repo.create_next_version(
                             cycle_id=cycle_id,
-                            model=bg_organ_model_id,
-                            report_type=agent_role.value,
+                            model="aegis-lab-diff-engine",
+                            report_type=LABORATORY_DIFF_AUDIT_REPORT_TYPE,
                             privacy_level=PrivacyLevel.SERVER_ONLY,
-                            content={
+                            content=diff_summary_dict,
+                            commit=False,
+                        )
+
+                        bg_organ_model_id = resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.FLASH_LITE,
+                            GeminiClinicalTask.ORGAN_SPECIALIST,
+                        )
+                        bg_deputy_model_id = resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.FLASH,
+                            GeminiClinicalTask.LAB_REVISION_DEPUTY,
+                        )
+                        bg_chief_model_id = resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.PRO,
+                            GeminiClinicalTask.LAB_REVISION_CHIEF,
+                        )
+
+                        # 4.2 Save 8 Flash-Lite specialists
+                        specialist_summaries = {}
+                        for system_key in SYSTEM_KEYS:
+                            organ_out = specialist_outputs[system_key]
+                            agent_role = AegisAgentRole.for_system_key(system_key)
+                            spec_content: Dict[str, Any] = {
                                 "agent_role": agent_role.value,
                                 "consilium_kind": "background_lab_revision",
                                 "evaluated_ledger_version": eval_version,
@@ -3183,92 +3276,130 @@ class LabRevisionConsiliumService:
                                 "system_view": organ_out.system_view.model_dump(),
                                 "system_logic": organ_out.system_logic.model_dump(),
                                 "training_sandbox": organ_out.training_sandbox.model_dump(),
-                            },
-                            commit=False,
-                        )
-                        specialist_summaries[system_key] = {
-                            "report_id": saved_spec.report_id,
-                            "version": saved_spec.version,
-                            "summary": organ_out.system_logic.system_general_shelf,
-                        }
+                            }
+                            if system_key in bg_organ_call_ids:
+                                spec_content["audit_call_id"] = bg_organ_call_ids[system_key]
+                            saved_spec = self.report_repo.create_next_version(
+                                cycle_id=cycle_id,
+                                model=bg_organ_model_id,
+                                report_type=agent_role.value,
+                                privacy_level=PrivacyLevel.SERVER_ONLY,
+                                content=spec_content,
+                                commit=False,
+                            )
+                            specialist_summaries[system_key] = {
+                                "report_id": saved_spec.report_id,
+                                "version": saved_spec.version,
+                                "summary": organ_out.system_logic.system_general_shelf,
+                            }
 
-                    # 4.3 Save Deputy Flash
-                    saved_deputy = self.report_repo.create_next_version(
-                        cycle_id=cycle_id,
-                        model=bg_deputy_model_id,
-                        report_type="lab_revision_deputy_internal",
-                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
+                        # 4.3 Save Deputy Flash
+                        dep_content: Dict[str, Any] = {
                             "agent_role": AegisAgentRole.DEPUTY_CHIEF_PHYSICIAN.value,
                             "consilium_kind": "background_lab_revision",
                             "evaluated_ledger_version": eval_version,
                             **deputy_output.model_dump(),
-                        },
-                        commit=False,
-                    )
+                        }
+                        if bg_deputy_call_id:
+                            dep_content["audit_call_id"] = bg_deputy_call_id
+                        saved_deputy = self.report_repo.create_next_version(
+                            cycle_id=cycle_id,
+                            model=bg_deputy_model_id,
+                            report_type="lab_revision_deputy_internal",
+                            privacy_level=PrivacyLevel.SERVER_ONLY,
+                            content=dep_content,
+                            commit=False,
+                        )
 
-                    # 4.4 Save Chief Pro
-                    saved_chief = self.report_repo.create_next_version(
-                        cycle_id=cycle_id,
-                        model=bg_chief_model_id,
-                        report_type="lab_revision_chief_internal",
-                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content={
+                        # 4.4 Save Chief Pro
+                        ch_content: Dict[str, Any] = {
                             "agent_role": AegisAgentRole.CHIEF_PHYSICIAN.value,
                             "consilium_kind": "background_lab_revision",
                             "evaluated_ledger_version": eval_version,
                             **chief_output.model_dump(),
-                        },
-                        commit=False,
-                    )
-
-                    # 4.5 Save Overall Background Lab Revision Report
-                    record = BackgroundLabRevisionReportRecord(
-                        report_id=report_id,
-                        cycle_id=cycle_id,
-                        patient_id=cycle.patient_id,
-                        evaluated_ledger_version=eval_version,
-                        baseline_ledger_version=baseline_version,
-                        source_document_ids=doc_ids,
-                        study_ids=[item.marker_key for item in diff_report.new_dated_studies],
-                        status="completed",
-                        started_at_utc=started_at_iso,
-                        completed_at_utc=completed_at_iso,
-                        specialist_reports=specialist_summaries,
-                        deputy_report={
-                            "report_id": saved_deputy.report_id,
-                            **deputy_output.model_dump(),
-                        },
-                        chief_report={
-                            "report_id": saved_chief.report_id,
-                            **chief_output.model_dump(),
-                        },
-                        summary=chief_output.analytical_summary,
-                    )
-
-                    self.report_repo.create_next_version(
-                        cycle_id=cycle_id,
-                        model=bg_chief_model_id,
-                        report_type=BACKGROUND_LAB_REVISION_REPORT_TYPE,
-                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                        content=record.model_dump(),
-                        commit=False,
-                    )
-
-                    # Re-verify cycle active status right before DB commit
-                    fresh_cycle = self.cycle_repo.get_fresh(cycle_id)
-                    if fresh_cycle is None or fresh_cycle.status != "active":
-                        self.db.rollback()
-                        raise ConsiliumCycleInactiveError(
-                            f"Lab-Revision Consilium aborting commit for cycle '{cycle_id}': "
-                            f"cycle is no longer active (status='{getattr(fresh_cycle, 'status', None)}')."
+                        }
+                        if bg_chief_call_id:
+                            ch_content["audit_call_id"] = bg_chief_call_id
+                        saved_chief = self.report_repo.create_next_version(
+                            cycle_id=cycle_id,
+                            model=bg_chief_model_id,
+                            report_type="lab_revision_chief_internal",
+                            privacy_level=PrivacyLevel.SERVER_ONLY,
+                            content=ch_content,
+                            commit=False,
                         )
 
-                    self.db.commit()
-                    return record
-                except BaseException:
-                    self.db.rollback()
-                    raise
+                        # 4.5 Save Overall Background Lab Revision Report
+                        record = BackgroundLabRevisionReportRecord(
+                            report_id=report_id,
+                            cycle_id=cycle_id,
+                            patient_id=cycle.patient_id,
+                            evaluated_ledger_version=eval_version,
+                            baseline_ledger_version=baseline_version,
+                            source_document_ids=doc_ids,
+                            study_ids=[item.marker_key for item in diff_report.new_dated_studies],
+                            status="completed",
+                            started_at_utc=started_at_iso,
+                            completed_at_utc=completed_at_iso,
+                            specialist_reports=specialist_summaries,
+                            deputy_report={
+                                "report_id": saved_deputy.report_id,
+                                **deputy_output.model_dump(),
+                            },
+                            chief_report={
+                                "report_id": saved_chief.report_id,
+                                **chief_output.model_dump(),
+                            },
+                            summary=chief_output.analytical_summary,
+                        )
+
+                        overall_bg_call_ids = [
+                            *list(bg_organ_call_ids.values()),
+                            *([bg_deputy_call_id] if bg_deputy_call_id else []),
+                            *([bg_chief_call_id] if bg_chief_call_id else []),
+                        ]
+                        saved_overall_bg = self.report_repo.create_next_version(
+                            cycle_id=cycle_id,
+                            model=bg_chief_model_id,
+                            report_type=BACKGROUND_LAB_REVISION_REPORT_TYPE,
+                            privacy_level=PrivacyLevel.SERVER_ONLY,
+                            content=record.model_dump(),
+                            commit=False,
+                        )
+                        if overall_bg_call_ids:
+                            try:
+                                from app.services.audit_trail_service import get_audit_trail_service
+                                _bg_audit_svc = getattr(self.gateway, "audit_service", None) or get_audit_trail_service()
+                                if getattr(_bg_audit_svc, "enabled", False):
+                                    for _cid in overall_bg_call_ids:
+                                        _bg_audit_svc.link_report(
+                                            call_id=_cid,
+                                            report_id=saved_overall_bg.report_id,
+                                            patient_id=cycle.patient_id,
+                                            cycle_id=cycle_id,
+                                            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                                            report_type=BACKGROUND_LAB_REVISION_REPORT_TYPE,
+                                            version=saved_overall_bg.version,
+                                        )
+                            except Exception:
+                                pass
+
+                        # Re-verify cycle active status right before DB commit
+                        fresh_cycle = self.cycle_repo.get_fresh(cycle_id)
+                        if fresh_cycle is None or fresh_cycle.status != "active":
+                            self.db.rollback()
+                            raise ConsiliumCycleInactiveError(
+                                f"Lab-Revision Consilium aborting commit for cycle '{cycle_id}': "
+                                f"cycle is no longer active (status='{getattr(fresh_cycle, 'status', None)}')."
+                            )
+
+                        self.db.commit()
+                        return record
+                    except BaseException:
+                        self.db.rollback()
+                        raise
+                finally:
+                    reset_current_audit_context(bg_audit_token)
             except BaseException:
                 if own_lease:
                     self._release_cross_process_lease_safe(cycle_id, effective_lease)

@@ -547,53 +547,92 @@ class AthenaWeeklyPlanService:
             previous_goals_summary=prev_goals_summary,
         )
 
-        plan = await self.gateway.generate_structured(
-            prompt=prompt,
-            response_schema=AthenaWeeklyPlanRecord,
-            model=GeminiModelRole.FLASH,
-        )
+        from app.services.audit_trail_service import audit_scope
 
-        # Enforce cycle and metadata consistency
-        now_iso = self._now_utc().isoformat()
-        normalized_plan = AthenaWeeklyPlanRecord(
-            plan_id=plan.plan_id or f"plan_{clean_cycle}_w{week_number}_{uuid.uuid4().hex[:8]}",
+        pre_cycle = self.cycle_repo.get(clean_cycle)
+        eff_patient_id = (
+            (pre_cycle.patient_id if pre_cycle is not None and pre_cycle.patient_id else None)
+            or "unassigned_patient"
+        )
+        cand_sprint = f"sprint_{clean_cycle}_w{week_number}"
+        pre_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
+        plan_source_report_ids = [rid for rid in (rep_id,) if isinstance(rid, str) and rid]
+
+        with audit_scope(
+            patient_id=eff_patient_id,
             cycle_id=clean_cycle,
-            week_number=week_number,
-            source_strategy_report_id=rep_id,
-            source_strategy_version=rep_ver,
-            created_at_utc=now_iso,
-            summary_for_curator=plan.summary_for_curator,
-            goals=plan.goals,
-            status="active",
-        )
-
-        if not normalized_plan.goals:
-            raise GeminiValidationError("Athena weekly plan must contain at least 1 goal.")
-
-        # Stage 8B.1: Fencing check against in-flight cycle closure
-        cycle = self.cycle_repo.get_fresh(clean_cycle)
-        if cycle is not None and cycle.status != "active":
-            raise ConsiliumCycleInactiveError(
-                f"Cannot persist weekly plan for inactive cycle '{clean_cycle}' (status='{cycle.status}')."
+            sprint_id=pre_sprint_id or cand_sprint,
+            stage="athena_weekly_plan",
+            prompt_builder="consilium_prompts.build_athena_weekly_plan_prompt",
+            source_report_ids=plan_source_report_ids,
+            audit_service=getattr(self.gateway, "audit_service", None),
+        ) as plan_audit_ctx:
+            plan = await self.gateway.generate_structured(
+                prompt=prompt,
+                response_schema=AthenaWeeklyPlanRecord,
+                model=GeminiModelRole.FLASH,
+            )
+            plan_audit_call_id = (
+                plan_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
             )
 
-        # Persist safely under SERVER_ONLY
-        cand_sprint = f"sprint_{clean_cycle}_w{week_number}"
-        eff_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
-        plan_model_id = resolve_gateway_report_model(
-            self.gateway,
-            GeminiModelRole.FLASH,
-            GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
-        )
-        self.report_repo.create_next_version(
-            cycle_id=clean_cycle,
-            sprint_id=eff_sprint_id,
-            model=plan_model_id,
-            report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
-            privacy_level=PrivacyLevel.SERVER_ONLY,
-            content=normalized_plan.model_dump(),
-            commit=True,
-        )
+            # Enforce cycle and metadata consistency
+            now_iso = self._now_utc().isoformat()
+            normalized_plan = AthenaWeeklyPlanRecord(
+                plan_id=plan.plan_id or f"plan_{clean_cycle}_w{week_number}_{uuid.uuid4().hex[:8]}",
+                cycle_id=clean_cycle,
+                week_number=week_number,
+                source_strategy_report_id=rep_id,
+                source_strategy_version=rep_ver,
+                created_at_utc=now_iso,
+                summary_for_curator=plan.summary_for_curator,
+                goals=plan.goals,
+                status="active",
+            )
+
+            if not normalized_plan.goals:
+                raise GeminiValidationError("Athena weekly plan must contain at least 1 goal.")
+
+            # Stage 8B.1: Fencing check against in-flight cycle closure
+            cycle = self.cycle_repo.get_fresh(clean_cycle)
+            if cycle is not None and cycle.status != "active":
+                raise ConsiliumCycleInactiveError(
+                    f"Cannot persist weekly plan for inactive cycle '{clean_cycle}' (status='{cycle.status}')."
+                )
+
+            # Persist safely under SERVER_ONLY (inside audit_scope so report_repo auto-links report)
+            eff_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
+            plan_model_id = resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            )
+            plan_content = normalized_plan.model_dump()
+            saved_plan_report = self.report_repo.create_next_version(
+                cycle_id=clean_cycle,
+                sprint_id=eff_sprint_id,
+                model=plan_model_id,
+                report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
+                privacy_level=PrivacyLevel.SERVER_ONLY,
+                content=plan_content,
+                commit=True,
+            )
+            if plan_audit_call_id:
+                try:
+                    from app.services.audit_trail_service import get_audit_trail_service
+                    _plan_audit_svc = getattr(self.gateway, "audit_service", None) or get_audit_trail_service()
+                    if getattr(_plan_audit_svc, "enabled", False):
+                        _plan_audit_svc.link_report(
+                            call_id=plan_audit_call_id,
+                            report_id=saved_plan_report.report_id,
+                            patient_id=eff_patient_id,
+                            cycle_id=clean_cycle,
+                            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                            report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
+                            version=saved_plan_report.version,
+                        )
+                except Exception:
+                    pass
 
         return normalized_plan
 

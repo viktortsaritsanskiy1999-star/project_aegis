@@ -2454,15 +2454,22 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             with audit_scope(
                 patient_id=clean_patient_id,
                 cycle_id=resolved_cycle_id,
+                sprint_id=active_sprint_id,
+                thread_id=emg_chat_id,
+                episode_id=ep.episode_id,
                 stage="athena_manual_sos",
-            ):
+                prompt_builder="athena_chat_service.build_manual_sos_prompt",
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ) as sos_audit_ctx:
                 raw_response, used_fallback = await self._execute_generation_with_fallback(
                     contents=contents,
                     system_instruction=system_prompt,
                     pre_emergency=has_acute_in_init,
                     clinical_task=GeminiClinicalTask.ATHENA_MODE2_ALERT,
                 )
-                sos_audit_call_id = getattr(self.gateway, "last_call_id", None)
+                sos_audit_call_id = (
+                    sos_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+                )
 
             user_message_id = f"msg_u_{uuid.uuid4().hex[:16]}"
             curator_message_id = f"msg_{uuid.uuid4().hex[:16]}"
@@ -3896,11 +3903,32 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             )
 
             # 7. Execute AI Generation with Emergency Fail-Safe Fallback & Lease Heartbeat
+            if turn_clinical_task == GeminiClinicalTask.ATHENA_MODE2_ALERT:
+                turn_audit_stage = "athena_mode2_alert"
+            elif turn_clinical_task == GeminiClinicalTask.ATHENA_GREETING:
+                turn_audit_stage = "athena_greeting"
+            elif effective_event_type == "routine_question":
+                turn_audit_stage = "athena_routine_question"
+            else:
+                turn_audit_stage = "athena_chat"
+            try:
+                pre_audit_sprint_id = self.weekly_service.resolve_active_sprint_id(
+                    resolved_cycle_id,
+                    as_of=turn_dt,
+                    commit=False,
+                )
+            except Exception:
+                pre_audit_sprint_id = None
             with audit_scope(
                 patient_id=clean_patient_id,
                 cycle_id=resolved_cycle_id,
-                stage="athena_chat",
-            ):
+                sprint_id=pre_audit_sprint_id,
+                thread_id=resolved_chat_id,
+                episode_id=active_episode_id,
+                stage=turn_audit_stage,
+                prompt_builder=f"athena_chat_service.{turn_audit_stage}",
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ) as turn_audit_ctx:
                 raw_response, used_emergency_fallback = await self._execute_with_lease_renewal(
                     resolved_cycle_id,
                     lease_owner_id,
@@ -3911,7 +3939,9 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         clinical_task=turn_clinical_task,
                     ),
                 )
-                turn_audit_call_id = getattr(self.gateway, "last_call_id", None)
+                turn_audit_call_id = (
+                    turn_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+                )
             turn_model_id = resolve_gateway_report_model(
                 self.gateway,
                 GeminiModelRole.FLASH,
@@ -5292,20 +5322,45 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         include_referral_followup=include_referral,
                     )
 
-                    # 3. Call Gemini Flash with lease renewal
+                    # 3. Call Gemini Flash with lease renewal under explicit AuditContext
                     wrapup_kwargs: Dict[str, Any] = {}
                     if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
                         wrapup_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
-                    wrapup_output: AthenaWeeklyWrapupOutput = await self._execute_with_lease_renewal(
-                        clean_cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
-                            prompt=prompt,
-                            response_schema=AthenaWeeklyWrapupOutput,
-                            model=GeminiModelRole.FLASH,
-                            **wrapup_kwargs,
-                        ),
+                    wrapup_cycle = self.cycle_repo.get(clean_cycle_id)
+                    wrapup_patient_id = (
+                        (wrapup_cycle.patient_id if wrapup_cycle is not None and wrapup_cycle.patient_id else None)
+                        or "unassigned_patient"
                     )
+                    wrapup_sprint_id = f"sprint_{clean_cycle_id}_w{sprint_number}"
+                    wrapup_chat_id_pre = self.weekly_service.build_weekly_chat_id(clean_cycle_id, sprint_number)
+                    wrapup_src_reports = (
+                        [target_report.report_id]
+                        if target_report is not None and getattr(target_report, "report_id", None)
+                        else []
+                    )
+                    with audit_scope(
+                        patient_id=wrapup_patient_id,
+                        cycle_id=clean_cycle_id,
+                        sprint_id=wrapup_sprint_id,
+                        thread_id=wrapup_chat_id_pre,
+                        stage="athena_weekly_wrapup",
+                        prompt_builder="consilium_prompts.build_athena_weekly_wrapup_prompt",
+                        source_report_ids=wrapup_src_reports,
+                        audit_service=getattr(self.gateway, "audit_service", None),
+                    ) as wrapup_audit_ctx:
+                        wrapup_output: AthenaWeeklyWrapupOutput = await self._execute_with_lease_renewal(
+                            clean_cycle_id,
+                            lease_owner_id,
+                            lambda: self.gateway.generate_structured(
+                                prompt=prompt,
+                                response_schema=AthenaWeeklyWrapupOutput,
+                                model=GeminiModelRole.FLASH,
+                                **wrapup_kwargs,
+                            ),
+                        )
+                        wrapup_audit_call_id = (
+                            wrapup_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+                        )
                     wrapup_model_id = resolve_gateway_report_model(
                         self.gateway,
                         GeminiModelRole.FLASH,
@@ -5400,6 +5455,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                 reminders_count=0,
                                 expected_version=base_turn_ver + 1,
                                 model_id=wrapup_model_id,
+                                audit_call_id=wrapup_audit_call_id,
                                 commit=False,
                             )
 
@@ -5584,16 +5640,37 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     reminder_kwargs: Dict[str, Any] = {}
                     if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
                         reminder_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
-                    reminder_output: AthenaReferralReminderOutput = await self._execute_with_lease_renewal(
-                        clean_cycle_id,
-                        lease_owner_id,
-                        lambda: self.gateway.generate_structured(
-                            prompt=prompt,
-                            response_schema=AthenaReferralReminderOutput,
-                            model=GeminiModelRole.FLASH,
-                            **reminder_kwargs,
-                        ),
+                    rem_cycle = self.cycle_repo.get(clean_cycle_id)
+                    rem_patient_id = (
+                        (rem_cycle.patient_id if rem_cycle is not None and rem_cycle.patient_id else None)
+                        or "unassigned_patient"
                     )
+                    rem_week_pre, _, _ = self.weekly_service.get_authoritative_calendar_schedule(
+                        clean_cycle_id, as_of=turn_dt
+                    )
+                    rem_chat_id_pre = self.weekly_service.build_weekly_chat_id(clean_cycle_id, rem_week_pre)
+                    with audit_scope(
+                        patient_id=rem_patient_id,
+                        cycle_id=clean_cycle_id,
+                        sprint_id=f"sprint_{clean_cycle_id}_w{rem_week_pre}",
+                        thread_id=rem_chat_id_pre,
+                        stage="athena_referral_reminder",
+                        prompt_builder="consilium_prompts.build_athena_referral_followup_reminder_prompt",
+                        audit_service=getattr(self.gateway, "audit_service", None),
+                    ) as rem_audit_ctx:
+                        reminder_output: AthenaReferralReminderOutput = await self._execute_with_lease_renewal(
+                            clean_cycle_id,
+                            lease_owner_id,
+                            lambda: self.gateway.generate_structured(
+                                prompt=prompt,
+                                response_schema=AthenaReferralReminderOutput,
+                                model=GeminiModelRole.FLASH,
+                                **reminder_kwargs,
+                            ),
+                        )
+                        reminder_audit_call_id = (
+                            rem_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+                        )
                     reminder_turn_model_id = resolve_gateway_report_model(
                         self.gateway,
                         GeminiModelRole.FLASH,
@@ -5688,6 +5765,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                 reminders_count=new_rem_count,
                                 expected_version=base_turn_ver + 1,
                                 model_id=reminder_turn_model_id,
+                                audit_call_id=reminder_audit_call_id,
                                 commit=False,
                             )
 
@@ -6398,6 +6476,30 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             payload["clinical_log_report_id"] = clinical_log_report_id
         if audit_call_id:
             payload["audit_call_id"] = audit_call_id
+            _turn_cyc = self.cycle_repo.get(cycle_id)
+            _turn_pat = (
+                (_turn_cyc.patient_id if _turn_cyc is not None and _turn_cyc.patient_id else None)
+                or "unassigned_patient"
+            )
+            with audit_scope(
+                patient_id=_turn_pat,
+                cycle_id=cycle_id,
+                sprint_id=sprint_id,
+                thread_id=chat_id,
+                episode_id=episode_id,
+                stage="athena_chat_turn_link",
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ):
+                return self.report_repo.create_next_version(
+                    cycle_id=cycle_id,
+                    sprint_id=sprint_id,
+                    model=eff_model_id,
+                    report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+                    privacy_level=PrivacyLevel.SERVER_ONLY,
+                    content=payload,
+                    expected_version=resolved_expected_ver,
+                    commit=commit,
+                )
 
         return self.report_repo.create_next_version(
             cycle_id=cycle_id,
@@ -7711,25 +7813,62 @@ YOUR INSTRUCTION:
                 if log_entry.status.upper() == "CRITICAL" or log_entry.red_flags:
                     is_critical_report = True
 
-            saved_log = self.weekly_service.save_athena_clinical_log(
-                cycle_id=cycle_id,
-                log_entry=log_entry,
-                sprint_id=sprint_id,
-                event_type=event_type,
-                as_of=as_of,
-                model_id=model_id,
-                user_message_id=user_message_id,
-                curator_message_id=curator_message_id,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                week_number=week_number,
-                calendar_day=calendar_day,
-                goal_id=goal_id,
-                question_id=question_id,
-                episode_id=episode_id,
-                audit_call_id=audit_call_id,
-                commit=commit,
-            )
+            def _save_log_with_audit_binding(entry_obj: AthenaClinicalLogEntry) -> ModelReport:
+                if audit_call_id:
+                    _log_cyc = self.cycle_repo.get(cycle_id)
+                    _log_pat = (
+                        (_log_cyc.patient_id if _log_cyc is not None and _log_cyc.patient_id else None)
+                        or "unassigned_patient"
+                    )
+                    with audit_scope(
+                        patient_id=_log_pat,
+                        cycle_id=cycle_id,
+                        sprint_id=sprint_id,
+                        thread_id=chat_id,
+                        episode_id=episode_id,
+                        stage="athena_clinical_log_link",
+                        audit_service=getattr(self.gateway, "audit_service", None),
+                    ):
+                        return self.weekly_service.save_athena_clinical_log(
+                            cycle_id=cycle_id,
+                            log_entry=entry_obj,
+                            sprint_id=sprint_id,
+                            event_type=event_type,
+                            as_of=as_of,
+                            model_id=model_id,
+                            user_message_id=user_message_id,
+                            curator_message_id=curator_message_id,
+                            chat_id=chat_id,
+                            chat_type=chat_type,
+                            week_number=week_number,
+                            calendar_day=calendar_day,
+                            goal_id=goal_id,
+                            question_id=question_id,
+                            episode_id=episode_id,
+                            audit_call_id=audit_call_id,
+                            commit=commit,
+                        )
+                return self.weekly_service.save_athena_clinical_log(
+                    cycle_id=cycle_id,
+                    log_entry=entry_obj,
+                    sprint_id=sprint_id,
+                    event_type=event_type,
+                    as_of=as_of,
+                    model_id=model_id,
+                    user_message_id=user_message_id,
+                    curator_message_id=curator_message_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    week_number=week_number,
+                    calendar_day=calendar_day,
+                    goal_id=goal_id,
+                    question_id=question_id,
+                    episode_id=episode_id,
+                    audit_call_id=audit_call_id,
+                    commit=commit,
+                )
+
+            saved_log = _save_log_with_audit_binding(log_entry)
             self._last_clinical_log_report_id = getattr(saved_log, "report_id", None)
             self._last_clinical_log_report_obj = saved_log
 
@@ -7748,25 +7887,60 @@ YOUR INSTRUCTION:
             )
             if log_entry.status.upper() == "CRITICAL" or log_entry.red_flags:
                 is_critical_report = True
-            saved_log = self.weekly_service.save_athena_clinical_log(
-                cycle_id=cycle_id,
-                log_entry=log_entry,
-                sprint_id=sprint_id,
-                event_type=event_type,
-                as_of=as_of,
-                model_id=model_id,
-                user_message_id=user_message_id,
-                curator_message_id=curator_message_id,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                week_number=week_number,
-                calendar_day=calendar_day,
-                goal_id=goal_id,
-                question_id=question_id,
-                episode_id=episode_id,
-                audit_call_id=audit_call_id,
-                commit=commit,
-            )
+            if audit_call_id:
+                _log_cyc = self.cycle_repo.get(cycle_id)
+                _log_pat = (
+                    (_log_cyc.patient_id if _log_cyc is not None and _log_cyc.patient_id else None)
+                    or "unassigned_patient"
+                )
+                with audit_scope(
+                    patient_id=_log_pat,
+                    cycle_id=cycle_id,
+                    sprint_id=sprint_id,
+                    thread_id=chat_id,
+                    episode_id=episode_id,
+                    stage="athena_clinical_log_link",
+                    audit_service=getattr(self.gateway, "audit_service", None),
+                ):
+                    saved_log = self.weekly_service.save_athena_clinical_log(
+                        cycle_id=cycle_id,
+                        log_entry=log_entry,
+                        sprint_id=sprint_id,
+                        event_type=event_type,
+                        as_of=as_of,
+                        model_id=model_id,
+                        user_message_id=user_message_id,
+                        curator_message_id=curator_message_id,
+                        chat_id=chat_id,
+                        chat_type=chat_type,
+                        week_number=week_number,
+                        calendar_day=calendar_day,
+                        goal_id=goal_id,
+                        question_id=question_id,
+                        episode_id=episode_id,
+                        audit_call_id=audit_call_id,
+                        commit=commit,
+                    )
+            else:
+                saved_log = self.weekly_service.save_athena_clinical_log(
+                    cycle_id=cycle_id,
+                    log_entry=log_entry,
+                    sprint_id=sprint_id,
+                    event_type=event_type,
+                    as_of=as_of,
+                    model_id=model_id,
+                    user_message_id=user_message_id,
+                    curator_message_id=curator_message_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    week_number=week_number,
+                    calendar_day=calendar_day,
+                    goal_id=goal_id,
+                    question_id=question_id,
+                    episode_id=episode_id,
+                    audit_call_id=audit_call_id,
+                    commit=commit,
+                )
             self._last_clinical_log_report_id = getattr(saved_log, "report_id", None)
             self._last_clinical_log_report_obj = saved_log
 

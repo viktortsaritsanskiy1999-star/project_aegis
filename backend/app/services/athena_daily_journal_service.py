@@ -1333,6 +1333,9 @@ class AthenaDailyJournalService:
             raise RuntimeError(
                 "GeminiGateway is required to generate Athena daily Gemini assessment."
             )
+        # Reset any prior assessment call metadata before starting a new invocation
+        self._last_assessment_call_id = None
+        self._last_assessment_audit_service = None
 
         # Load approved Athena system prompt with current Chief Physician strategy
         athena_chat = AthenaChatService(
@@ -1381,14 +1384,48 @@ class AthenaDailyJournalService:
 
         prompt = build_athena_daily_assessment_prompt(daily_evidence_payload)
 
-        model_out: AthenaDailyAssessmentModelOutput = (
-            await self.gateway.generate_structured(
-                prompt=prompt,
-                response_schema=AthenaDailyAssessmentModelOutput,
-                model=GeminiModelRole.FLASH,
-                system_instruction=system_prompt,
-            )
+        cycle_obj = self.cycle_repo.get(cycle_id)
+        eff_patient_id = (
+            (cycle_obj.patient_id if cycle_obj is not None and cycle_obj.patient_id else None)
+            or "unassigned_patient"
         )
+        eff_sprint_id = f"sprint_{cycle_id}_w{journal_record.calendar_week}"[:64]
+        source_refs = self._collect_source_references(cycle_id, journal_record)
+        journal_source_report_ids: List[str] = []
+        for item in logs_in_window:
+            rid = item.get("report_id") if isinstance(item, dict) else None
+            if isinstance(rid, str) and rid and rid not in journal_source_report_ids:
+                journal_source_report_ids.append(rid)
+        if isinstance(source_refs, list):
+            for sref in source_refs:
+                if isinstance(sref, str) and sref.startswith("rep_") and sref not in journal_source_report_ids:
+                    journal_source_report_ids.append(sref)
+
+        from app.services.audit_trail_service import audit_scope
+
+        with audit_scope(
+            patient_id=eff_patient_id,
+            cycle_id=cycle_id,
+            sprint_id=eff_sprint_id,
+            stage="athena_daily_journal",
+            prompt_builder="consilium_prompts.build_athena_daily_assessment_prompt",
+            source_report_ids=journal_source_report_ids,
+            audit_service=getattr(self.gateway, "audit_service", None),
+        ) as journal_audit_ctx:
+            model_out: AthenaDailyAssessmentModelOutput = (
+                await self.gateway.generate_structured(
+                    prompt=prompt,
+                    response_schema=AthenaDailyAssessmentModelOutput,
+                    model=GeminiModelRole.FLASH,
+                    system_instruction=system_prompt,
+                )
+            )
+            self._last_assessment_call_id = (
+                journal_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+            )
+            self._last_assessment_audit_service = (
+                journal_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
+            )
 
         # Merge deterministic contradiction guards with Gemini's detected contradictions
         det_contradictions = self._detect_deterministic_contradictions(
@@ -1405,8 +1442,6 @@ class AthenaDailyJournalService:
         for decl in journal_record.wellness_evidence.missing_data_declarations:
             if decl not in merged_uncertainties:
                 merged_uncertainties.append(decl)
-
-        source_refs = self._collect_source_references(cycle_id, journal_record)
 
         return AthenaClinicalAssessment(
             is_available=True,
@@ -1702,6 +1737,35 @@ class AthenaDailyJournalService:
 
         now_dt = self._now_utc()
         content_dict = journal_record.model_dump(mode="json")
+        if journal_record.athena_clinical_assessment.is_available:
+            assessment_call_id = getattr(self, "_last_assessment_call_id", None)
+            assessment_audit_svc = getattr(self, "_last_assessment_audit_service", None)
+            # Consume once so subsequent days saved on a reused service instance never inherit a stale call_id
+            self._last_assessment_call_id = None
+            self._last_assessment_audit_service = None
+        else:
+            assessment_call_id = None
+            assessment_audit_svc = None
+
+        def _link_journal_audit_report(persisted_row: ModelReport) -> None:
+            if not assessment_call_id:
+                return
+            try:
+                from app.services.audit_trail_service import get_audit_trail_service
+
+                audit_svc = assessment_audit_svc or getattr(self.gateway, "audit_service", None) or get_audit_trail_service()
+                if getattr(audit_svc, "enabled", False):
+                    audit_svc.link_report(
+                        call_id=assessment_call_id,
+                        report_id=persisted_row.report_id,
+                        patient_id=cycle.patient_id if cycle is not None else None,
+                        cycle_id=cycle_id,
+                        privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                        report_type=persisted_row.report_type,
+                        version=persisted_row.version,
+                    )
+            except Exception:
+                pass
 
         existing_row = (
             self.db.query(ModelReport)
@@ -1725,6 +1789,7 @@ class AthenaDailyJournalService:
                 if commit:
                     self.db.commit()
                     self.db.refresh(existing_row)
+                _link_journal_audit_report(existing_row)
             return existing_row
 
         # Ensure sprint row exists for foreign key constraint
@@ -1756,6 +1821,7 @@ class AthenaDailyJournalService:
             if commit:
                 self.db.commit()
                 self.db.refresh(row)
+            _link_journal_audit_report(row)
             return row
         except Exception:
             if commit:

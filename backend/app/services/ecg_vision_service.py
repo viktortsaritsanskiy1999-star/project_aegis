@@ -845,7 +845,19 @@ class EcgVisionService:
                 patient_id=cycle.patient_id or "unassigned_patient",
                 cycle_id=cycle_id,
                 stage="preparatory_vision_ecg",
-            ):
+                prompt_builder="consilium_prompts.build_vision_ecg_prompt",
+                multimodal_refs=[
+                    {
+                        "source_reference": f"preparatory_vision_ecg:sha256:{image_hash}",
+                        "original_recoverable": False,
+                        "recovery_limitation": (
+                            "ECG image SHA-256 hash, MIME type, and byte size are recorded; "
+                            "original raw ECG image bytes are not separately persisted in SQLite after intake."
+                        ),
+                    }
+                ],
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ) as ecg_audit_ctx:
                 parsed_output: VisionEcgModelOutput = await self._execute_ecg_with_lease_renewal(
                     cycle_id=cycle_id,
                     lease_owner_id=lease_owner_id,
@@ -856,6 +868,10 @@ class EcgVisionService:
                         inline_images=inline_images,
                     ),
                 )
+                ecg_audit_call_id = (
+                    ecg_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
+                )
+                ecg_audit_svc = ecg_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
         except Exception:
             self._release_ecg_cross_process_lease_safe(cycle_id, lease_owner_id)
             raise
@@ -899,6 +915,8 @@ class EcgVisionService:
                 "lease_owner_id": lease_owner_id,
                 "ingested_at": now_iso,
             }
+            if ecg_audit_call_id:
+                ecg_payload["audit_call_id"] = ecg_audit_call_id
             if clean_idempotency_key:
                 ecg_payload["idempotency_key"] = clean_idempotency_key
 
@@ -906,19 +924,25 @@ class EcgVisionService:
                 self._verify_and_delete_ecg_cross_process_lease_uncommitted(
                     cycle_id, lease_owner_id
                 )
-                new_report = self.report_repo.create_next_version(
+                with audit_scope(
+                    patient_id=cycle.patient_id or "unassigned_patient",
                     cycle_id=cycle_id,
-                    model=resolve_gateway_report_model(
-                        self.gateway,
-                        GeminiModelRole.VISION,
-                        GeminiClinicalTask.ECG_VISION,
-                    ),
-                    report_type=PREPARATORY_ECG_REPORT_TYPE,
-                    privacy_level=PrivacyLevel.SERVER_ONLY,
-                    content=ecg_payload,
-                    created_at=now_dt,
-                    commit=False,
-                )
+                    stage="preparatory_vision_ecg",
+                    audit_service=ecg_audit_svc,
+                ):
+                    new_report = self.report_repo.create_next_version(
+                        cycle_id=cycle_id,
+                        model=resolve_gateway_report_model(
+                            self.gateway,
+                            GeminiModelRole.VISION,
+                            GeminiClinicalTask.ECG_VISION,
+                        ),
+                        report_type=PREPARATORY_ECG_REPORT_TYPE,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                        content=ecg_payload,
+                        created_at=now_dt,
+                        commit=False,
+                    )
                 self.db.commit()
             except Exception:
                 self.db.rollback()

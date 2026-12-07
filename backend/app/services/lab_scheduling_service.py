@@ -768,15 +768,31 @@ class LabSchedulingService:
             }]
 
             from app.schemas.consilium import VisionOcrModelOutput
+            from app.services.audit_trail_service import audit_scope
             from app.services.consilium_prompts import build_lab_vision_ocr_prompt
 
             ocr_prompt = build_lab_vision_ocr_prompt(page_count=1)
-            parsed_output: VisionOcrModelOutput = await self.gateway.generate_structured(
-                prompt=ocr_prompt,
-                response_schema=VisionOcrModelOutput,
-                model=GeminiModelRole.VISION,
-                inline_images=inline_images,
-            )
+            legacy_ocr_call_id: Optional[str] = None
+            with audit_scope(
+                patient_id=patient_id,
+                cycle_id=cycle_id,
+                stage="legacy_lab_vision_ocr",
+                prompt_builder="consilium_prompts.build_lab_vision_ocr_prompt",
+                multimodal_refs=[
+                    {
+                        "source_reference": f"lab_document_record:{doc_record.document_id}:page:1",
+                        "original_recoverable": True,
+                    }
+                ],
+                audit_service=getattr(self.gateway, "audit_service", None),
+            ) as legacy_ocr_ctx:
+                parsed_output: VisionOcrModelOutput = await self.gateway.generate_structured(
+                    prompt=ocr_prompt,
+                    response_schema=VisionOcrModelOutput,
+                    model=GeminiModelRole.VISION,
+                    inline_images=inline_images,
+                )
+                legacy_ocr_call_id = legacy_ocr_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
         except Exception as exc:
             logger.error("OCR extraction failed for document '%s': %s", doc_record.document_id, exc)
             doc_record.status = LabDocumentStatus.ERROR
@@ -936,6 +952,28 @@ class LabSchedulingService:
         doc_record.processed_at_utc = self._now_utc().isoformat()
         doc_record.extracted_markers_count = len(confirmed_markers)
         self.update_document_record(doc_record)
+        if legacy_ocr_call_id:
+            try:
+                from app.services.audit_trail_service import get_audit_trail_service
+                _leg_audit = getattr(self.gateway, "audit_service", None) or get_audit_trail_service()
+                if getattr(_leg_audit, "enabled", False):
+                    latest_doc_rep = self.report_repo.get_latest_by_type(
+                        cycle_id=cycle_id,
+                        report_type=LAB_DOCUMENT_REPORT_TYPE,
+                        privacy_level=PrivacyLevel.SERVER_ONLY,
+                    )
+                    if latest_doc_rep is not None:
+                        _leg_audit.link_report(
+                            call_id=legacy_ocr_call_id,
+                            report_id=latest_doc_rep.report_id,
+                            patient_id=patient_id,
+                            cycle_id=cycle_id,
+                            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                            report_type=latest_doc_rep.report_type,
+                            version=latest_doc_rep.version,
+                        )
+            except Exception:
+                pass
 
         return change_type, doc_record
 
