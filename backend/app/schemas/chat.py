@@ -566,6 +566,10 @@ class BiometricsSummary(BaseModel):
     activity_summary: Optional[Dict[str, Any]] = None
     raw_records_count: int = 0
     records: List[BiometricMeasurementPoint] = Field(default_factory=list)
+    heart_rate_by_phase: Optional[Dict[str, Any]] = None
+    observation_coverage: Optional[Dict[str, Any]] = None
+    source_references: Optional[Dict[str, Any]] = None
+    records_truncated_for_bulk_hr: bool = False
 
 
 class WellnessEvidence(BaseModel):

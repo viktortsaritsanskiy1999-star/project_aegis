@@ -706,96 +706,75 @@ class AthenaDailyJournalService:
                 f"Independent wellness report is unavailable for Day {calendar_day}."
             )
 
-        # 2. Genuine HealthMeasurements Discovery
+        # 2. Genuine HealthMeasurements Discovery — HR-05 Phase 4A bounded-memory
+        #    chunk-by-chunk aggregation over the FULL medical-day window [window_start, window_end)
+        #    (legacy rows + telemetry_hr_chunks) with ZERO silent limit=2000 truncation.
+        from app.services.telemetry_aggregation_service import aggregate_telemetry_window
+
         norm_start = self.measurement_repo._normalize_dt(window_start)
         norm_end = self.measurement_repo._normalize_dt(window_end)
 
-        all_measurements = self.measurement_repo.list_by_cycle(
-            cycle_id=cycle_id,
+        # Mode 2 episodes discovery FIRST so critical_event_references are linked in source_references
+        mode2_episodes_map: Dict[str, Mode2EpisodeWellnessSummary] = {}
+        if wellness_report_match is not None:
+            c = wellness_report_match.content or {}
+            fact_sum = c.get("factual_summary") or {}
+            raw_eps = fact_sum.get("mode2_episodes") or c.get("mode2_episodes") or []
+            for ep_data in raw_eps:
+                try:
+                    if isinstance(ep_data, dict):
+                        ep_obj = Mode2EpisodeWellnessSummary.model_validate(ep_data)
+                        mode2_episodes_map[ep_obj.episode_id] = ep_obj
+                except Exception:
+                    pass
+
+        try:
+            from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
+            mode2_svc = Mode2VitalsMonitoringService(db=self.db, now_provider=self.now_provider)
+            direct_eps = mode2_svc.get_wellness_episodes_for_window(cycle_id, window_start, window_end)
+            for ep_obj in direct_eps:
+                if ep_obj.episode_id not in mode2_episodes_map:
+                    mode2_episodes_map[ep_obj.episode_id] = ep_obj
+        except Exception:
+            pass
+
+        final_mode2_episodes = list(mode2_episodes_map.values())
+        final_mode2_episodes.sort(key=lambda x: x.started_at_utc)
+
+        for ep_obj in final_mode2_episodes:
+            if ep_obj.objective_metrics.spo2_min is None:
+                decl = f"Mode 2 episode {ep_obj.episode_id}: SpO2 telemetry not available (pulse-only monitoring)."
+                if decl not in missing_declarations:
+                    missing_declarations.append(decl)
+
+        cycle_row = self.cycle_repo.get(cycle_id)
+        expected_pat_id = cycle_row.patient_id if cycle_row is not None else None
+
+        agg = aggregate_telemetry_window(
+            self.db,
+            cycle_id,
+            expected_patient_id=expected_pat_id,
+            window_start=norm_start,
+            window_end=norm_end,
             is_historical=False,
             is_simulated=False,
-            limit=2000,
-            measured_at_gte=norm_start,
-            measured_at_lt=norm_end,
+            deduplicate=True,
+            collect_inline_records=True,
+            max_inline_records=60,
+            critical_event_references=[ep.episode_id for ep in final_mode2_episodes],
+            repo=self.measurement_repo,
         )
 
-        records_in_window: List[HealthMeasurement] = []
-        for m in all_measurements:
-            m_dt = self.measurement_repo._normalize_dt(m.measured_at)
-            if norm_start <= m_dt < norm_end:
-                records_in_window.append(m)
+        measurement_points: List[BiometricMeasurementPoint] = [
+            BiometricMeasurementPoint(**pt) for pt in agg.inline_records
+        ]
+        sleep_records = agg.sleep_records
+        step_records = agg.step_records
 
-        measurement_points: List[BiometricMeasurementPoint] = []
-        pulse_values: List[int] = []
-        sys_values: List[int] = []
-        dia_values: List[int] = []
-        spo2_values: List[int] = []
-        sleep_records: List[Dict[str, Any]] = []
-        step_records: List[Dict[str, Any]] = []
-
-        for m in records_in_window:
-            pt = BiometricMeasurementPoint(
-                timestamp_utc=m.measured_at.isoformat(),
-                source=m.source,
-                pulse=m.pulse,
-                systolic=m.systolic,
-                diastolic=m.diastolic,
-                spo2=m.spo2,
-                raw_metadata=m.raw_metadata,
-            )
-            measurement_points.append(pt)
-
-            if m.pulse is not None:
-                pulse_values.append(m.pulse)
-            if m.systolic is not None:
-                sys_values.append(m.systolic)
-            if m.diastolic is not None:
-                dia_values.append(m.diastolic)
-            if m.spo2 is not None:
-                spo2_values.append(m.spo2)
-
-            meta = m.raw_metadata or {}
-            if "sleep_hours" in meta or "sleep" in meta:
-                sleep_records.append(meta)
-            if "steps" in meta or "step_count" in meta:
-                step_records.append(meta)
-
-        # Biometric summaries
-        heart_rate_summary = (
-            {
-                "min_bpm": min(pulse_values),
-                "avg_bpm": round(sum(pulse_values) / len(pulse_values), 1),
-                "max_bpm": max(pulse_values),
-                "sample_count": len(pulse_values),
-            }
-            if pulse_values
-            else None
-        )
-
-        blood_pressure_summary = (
-            {
-                "min_systolic": min(sys_values),
-                "avg_systolic": round(sum(sys_values) / len(sys_values), 1),
-                "max_systolic": max(sys_values),
-                "min_diastolic": min(dia_values) if dia_values else None,
-                "avg_diastolic": round(sum(dia_values) / len(dia_values), 1) if dia_values else None,
-                "max_diastolic": max(dia_values) if dia_values else None,
-                "sample_count": len(sys_values),
-            }
-            if sys_values
-            else None
-        )
-
-        spo2_summary = (
-            {
-                "min_spo2": min(spo2_values),
-                "avg_spo2": round(sum(spo2_values) / len(spo2_values), 1),
-                "max_spo2": max(spo2_values),
-                "sample_count": len(spo2_values),
-            }
-            if spo2_values
-            else None
-        )
+        # Biometric summaries (exact count, min, max, arithmetic mean, exact median)
+        heart_rate_summary = agg.heart_rate_summary
+        blood_pressure_summary = agg.blood_pressure_summary
+        spo2_summary = agg.spo2_summary
 
         sleep_summary = (
             sleep_records[-1]
@@ -831,45 +810,12 @@ class AthenaDailyJournalService:
                 f"No step count telemetry recorded for Day {calendar_day}."
             )
 
-        if not measurement_points:
+        if agg.total_sample_count == 0:
             missing_declarations.append(
                 f"No wearable or manual biometric measurements recorded for Day {calendar_day}."
             )
 
-        # Mode 2 episodes discovery
-        mode2_episodes_map: Dict[str, Mode2EpisodeWellnessSummary] = {}
-        if wellness_report_match is not None:
-            c = wellness_report_match.content or {}
-            fact_sum = c.get("factual_summary") or {}
-            raw_eps = fact_sum.get("mode2_episodes") or c.get("mode2_episodes") or []
-            for ep_data in raw_eps:
-                try:
-                    if isinstance(ep_data, dict):
-                        ep_obj = Mode2EpisodeWellnessSummary.model_validate(ep_data)
-                        mode2_episodes_map[ep_obj.episode_id] = ep_obj
-                except Exception:
-                    pass
-
-        try:
-            from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
-            mode2_svc = Mode2VitalsMonitoringService(db=self.db, now_provider=self.now_provider)
-            direct_eps = mode2_svc.get_wellness_episodes_for_window(cycle_id, window_start, window_end)
-            for ep_obj in direct_eps:
-                if ep_obj.episode_id not in mode2_episodes_map:
-                    mode2_episodes_map[ep_obj.episode_id] = ep_obj
-        except Exception:
-            pass
-
-        final_mode2_episodes = list(mode2_episodes_map.values())
-        final_mode2_episodes.sort(key=lambda x: x.started_at_utc)
-
-        for ep_obj in final_mode2_episodes:
-            if ep_obj.objective_metrics.spo2_min is None:
-                decl = f"Mode 2 episode {ep_obj.episode_id}: SpO2 telemetry not available (pulse-only monitoring)."
-                if decl not in missing_declarations:
-                    missing_declarations.append(decl)
-
-        # Activity summary (routine workouts & steps)
+        # Activity summary (routine workouts & steps) — reuse independent Wellness report when present
         activity_summary_data = None
         if wellness_report_match is not None:
             fact_sum = (wellness_report_match.content or {}).get("factual_summary") or {}
@@ -878,28 +824,24 @@ class AthenaDailyJournalService:
                 activity_summary_data = act
 
         if activity_summary_data is None:
-            workout_pulses: List[int] = []
-            recovery_pulses: List[int] = []
-            detected_types: List[str] = []
-            for m in records_in_window:
-                m_phase = str(m.phase or "").lower()
-                meta = m.raw_metadata or {}
-                meta_phase = str(meta.get("phase") or "").lower() if isinstance(meta, dict) else ""
-                w_t = meta.get("workout_type") or meta.get("sport") if isinstance(meta, dict) else None
-                if w_t and str(w_t) not in detected_types:
-                    detected_types.append(str(w_t))
-                if m.pulse is not None:
-                    if m_phase == "workout" or meta_phase == "workout":
-                        workout_pulses.append(m.pulse)
-                    elif m_phase in ("recovery_0_10", "recovery_10_50", "recovery") or "recovery" in meta_phase:
-                        recovery_pulses.append(m.pulse)
-            if workout_pulses or recovery_pulses or step_records:
+            workout_phase = agg.heart_rate_by_phase.get("workout")
+            recovery_phase = agg.heart_rate_by_phase.get("recovery")
+            detected_types = agg.detected_workout_types
+            if workout_phase or recovery_phase or step_records:
                 activity_summary_data = {
-                    "step_count": step_records[-1].get("steps") or step_records[-1].get("step_count") if step_records else None,
-                    "workout_type": detected_types[0] if detected_types else ("workout" if (workout_pulses or recovery_pulses) else None),
-                    "workout_avg_bpm": round(sum(workout_pulses) / len(workout_pulses), 1) if workout_pulses else None,
-                    "workout_max_bpm": max(workout_pulses) if workout_pulses else None,
-                    "recovery_min_bpm": min(recovery_pulses) if recovery_pulses else None,
+                    "step_count": (
+                        steps_summary.get("steps")
+                        if isinstance(steps_summary, dict) and steps_summary.get("steps") is not None
+                        else (step_records[-1].get("steps") or step_records[-1].get("step_count") if step_records else None)
+                    ),
+                    "workout_type": detected_types[0] if detected_types else ("workout" if (workout_phase or recovery_phase) else None),
+                    "workout_avg_bpm": workout_phase.get("avg_bpm") if workout_phase else None,
+                    "workout_median_bpm": workout_phase.get("median_bpm") if workout_phase else None,
+                    "workout_max_bpm": workout_phase.get("max_bpm") if workout_phase else None,
+                    "workout_sample_count": workout_phase.get("sample_count") if workout_phase else 0,
+                    "recovery_min_bpm": recovery_phase.get("min_bpm") if recovery_phase else None,
+                    "recovery_median_bpm": recovery_phase.get("median_bpm") if recovery_phase else None,
+                    "recovery_sample_count": recovery_phase.get("sample_count") if recovery_phase else 0,
                 }
 
         biometrics = BiometricsSummary(
@@ -909,8 +851,12 @@ class AthenaDailyJournalService:
             sleep_summary=sleep_summary,
             steps_summary=steps_summary,
             activity_summary=activity_summary_data,
-            raw_records_count=len(measurement_points),
+            raw_records_count=agg.total_sample_count,
             records=measurement_points,
+            heart_rate_by_phase=agg.heart_rate_by_phase or None,
+            observation_coverage=agg.coverage or None,
+            source_references=agg.to_source_references_dict(),
+            records_truncated_for_bulk_hr=agg.inline_records_truncated,
         )
 
         return WellnessEvidence(
@@ -1361,6 +1307,16 @@ class AthenaDailyJournalService:
                 )
             ]
 
+        wellness_evidence_for_ai = journal_record.wellness_evidence.model_dump(mode="json")
+        # Never forward bulk raw HR arrays into Gemini: deterministic aggregates,
+        # phase breakdown, coverage, clinical/manual records, and source_references carry full facts.
+        bio_dict = wellness_evidence_for_ai.get("biometrics")
+        if isinstance(bio_dict, dict):
+            recs = bio_dict.get("records")
+            if isinstance(recs, list) and len(recs) > 60:
+                bio_dict["records"] = recs[-60:]
+                bio_dict["records_truncated_for_bulk_hr"] = True
+
         daily_evidence_payload: Dict[str, Any] = {
             "cycle_id": journal_record.cycle_id,
             "calendar_week": journal_record.calendar_week,
@@ -1370,9 +1326,7 @@ class AthenaDailyJournalService:
             "patient_reported_evidence": journal_record.patient_reported_evidence.model_dump(
                 mode="json"
             ),
-            "wellness_evidence": journal_record.wellness_evidence.model_dump(
-                mode="json"
-            ),
+            "wellness_evidence": wellness_evidence_for_ai,
             "exceptional_events": [
                 e.model_dump(mode="json") for e in journal_record.exceptional_events
             ],

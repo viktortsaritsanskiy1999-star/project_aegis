@@ -1127,19 +1127,31 @@ class ClinicalDossierService:
                     }
                     ecg_items.append(eb)
 
-        # Objective Health Measurements (legacy rows + HR-05 compact chunks, excluding S3 tombstones)
+        # Objective Health Measurements (legacy rows + HR-05 compact chunks, bounded-memory)
         from app.repositories.measurement_repository import HealthMeasurementRepository
+        from app.services.telemetry_aggregation_service import aggregate_telemetry_window
 
-        measurements = HealthMeasurementRepository(self.db).list_by_cycle(
+        m_repo = HealthMeasurementRepository(self.db)
+        meas_agg = aggregate_telemetry_window(
+            self.db,
+            clean_cyc,
+            expected_patient_id=clean_pat,
+            is_historical=None,
+            is_simulated=None,
+            include_deleted=False,
+            deduplicate=False,
+            collect_inline_records=False,
+            repo=m_repo,
+        )
+        latest_25 = m_repo.list_by_cycle(
             cycle_id=clean_cyc,
-            limit=0,
+            limit=25,
             include_deleted=False,
         )
-        pulses = [m.pulse for m in measurements if m.pulse is not None]
-        systolics = [m.systolic for m in measurements if m.systolic is not None]
-        diastolics = [m.diastolic for m in measurements if m.diastolic is not None]
-        spo2s = [m.spo2 for m in measurements if m.spo2 is not None]
-        sources = sorted(list({m.source or "unknown" for m in measurements}))
+        sources = list(meas_agg.sources)
+        hr_sum = meas_agg.heart_rate_summary
+        bp_sum = meas_agg.blood_pressure_summary
+        spo2_sum = meas_agg.spo2_summary
 
         section_a = {
             "section_code": "A",
@@ -1152,23 +1164,23 @@ class ClinicalDossierService:
             },
             "ecg_extractions": ecg_items,
             "objective_measurements": {
-                "total_count": len(measurements),
+                "total_count": meas_agg.total_sample_count,
                 "sources": sources,
                 "pulse_range_bpm": (
-                    {"min": min(pulses), "max": max(pulses)} if pulses else None
+                    {"min": hr_sum["min_bpm"], "max": hr_sum["max_bpm"]} if hr_sum else None
                 ),
                 "bp_range_mmhg": (
                     {
-                        "systolic_min": min(systolics),
-                        "systolic_max": max(systolics),
-                        "diastolic_min": min(diastolics),
-                        "diastolic_max": max(diastolics),
+                        "systolic_min": bp_sum["min_systolic"],
+                        "systolic_max": bp_sum["max_systolic"],
+                        "diastolic_min": bp_sum["min_diastolic"],
+                        "diastolic_max": bp_sum["max_diastolic"],
                     }
-                    if systolics and diastolics
+                    if bp_sum and bp_sum.get("min_diastolic") is not None
                     else None
                 ),
                 "spo2_range_pct": (
-                    {"min": min(spo2s), "max": max(spo2s)} if spo2s else None
+                    {"min": spo2_sum["min_spo2"], "max": spo2_sum["max_spo2"]} if spo2_sum else None
                 ),
                 "latest_samples": [
                     {
@@ -1182,7 +1194,7 @@ class ClinicalDossierService:
                         "spo2": m.spo2,
                         "note": m.note,
                     }
-                    for m in measurements[-25:]
+                    for m in latest_25
                 ],
             },
         }

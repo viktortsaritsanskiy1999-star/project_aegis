@@ -2319,25 +2319,22 @@ class PrimaryConsiliumService:
         ):
             pulse = int(auth_baseline.median_hr_bpm)
 
-        live_measurements = self.measurement_repo.list_by_cycle(
+        # HR-05 Phase 4A: O(1)-RAM targeted vital lookup prevents high-frequency operational
+        # watch HR chunks from shadowing/pushing out manual BP (SYS/DIA) or SpO2 records
+        # while strictly preserving authoritative HR-01 baseline `pulse` when already set above.
+        live_latest = self.measurement_repo.get_latest_vital_metrics(
             cycle_id=cycle_id,
             is_historical=False,
             is_simulated=False,
-            limit=100,
         )
-        for m in reversed(live_measurements):
-            if m.cycle_id != cycle_id:
-                continue
-            if systolic is None and m.systolic is not None:
-                systolic = m.systolic
-            if diastolic is None and m.diastolic is not None:
-                diastolic = m.diastolic
-            if pulse is None and m.pulse is not None:
-                pulse = m.pulse
-            if spo2 is None and m.spo2 is not None:
-                spo2 = m.spo2
-            if all(v is not None for v in (systolic, diastolic, pulse, spo2)):
-                break
+        if systolic is None and live_latest.get("systolic") is not None:
+            systolic = live_latest["systolic"]
+        if diastolic is None and live_latest.get("diastolic") is not None:
+            diastolic = live_latest["diastolic"]
+        if pulse is None and live_latest.get("pulse") is not None:
+            pulse = live_latest["pulse"]
+        if spo2 is None and live_latest.get("spo2") is not None:
+            spo2 = live_latest["spo2"]
 
         if not all(v is not None for v in (systolic, diastolic, pulse, spo2)):
             hist_measurements = self.measurement_repo.list_by_cycle(
@@ -2367,19 +2364,20 @@ class PrimaryConsiliumService:
                 sorted_s = sorted(autofill_spo2s)
                 spo2 = sorted_s[(len(sorted_s) - 1) // 2]
 
-            for m in reversed(hist_measurements):
-                if m.cycle_id != cycle_id:
-                    continue
-                if systolic is None and m.systolic is not None:
-                    systolic = m.systolic
-                if diastolic is None and m.diastolic is not None:
-                    diastolic = m.diastolic
-                if pulse is None and m.pulse is not None:
-                    pulse = m.pulse
-                if spo2 is None and m.spo2 is not None:
-                    spo2 = m.spo2
-                if all(v is not None for v in (systolic, diastolic, pulse, spo2)):
-                    break
+            if not all(v is not None for v in (systolic, diastolic, pulse, spo2)):
+                hist_latest = self.measurement_repo.get_latest_vital_metrics(
+                    cycle_id=cycle_id,
+                    is_historical=True,
+                    is_simulated=False,
+                )
+                if systolic is None and hist_latest.get("systolic") is not None:
+                    systolic = hist_latest["systolic"]
+                if diastolic is None and hist_latest.get("diastolic") is not None:
+                    diastolic = hist_latest["diastolic"]
+                if pulse is None and hist_latest.get("pulse") is not None:
+                    pulse = hist_latest["pulse"]
+                if spo2 is None and hist_latest.get("spo2") is not None:
+                    spo2 = hist_latest["spo2"]
 
         if pulse is None or spo2 is None:
             sim_hist_measurements = self.measurement_repo.list_by_cycle(

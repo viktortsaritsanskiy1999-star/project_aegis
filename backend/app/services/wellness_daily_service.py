@@ -634,23 +634,23 @@ class WellnessDailyService:
             # (never bootstrap a day's own measurements as its own pre-existing baseline).
             has_prior_hr = True
             if before_dt is not None:
+                from app.services.telemetry_aggregation_service import aggregate_hr_exact_stats
+
                 norm_before = self.measurement_repo._normalize_dt(before_dt)
-                prior_recs = self.measurement_repo.list_by_cycle(
-                    cycle_id=cycle_id,
+                prior_hr_stats = aggregate_hr_exact_stats(
+                    self.db,
+                    cycle_id,
                     is_historical=False,
                     is_simulated=False,
-                    limit=0,
                     measured_at_lt=norm_before,
+                    repo=self.measurement_repo,
                 )
-                prior_hr_vals = [
-                    r.pulse
-                    for r in prior_recs
-                    if r.pulse is not None
-                    and self.measurement_repo._normalize_dt(r.measured_at) < norm_before
-                ]
-                has_prior_hr = len(prior_hr_vals) >= 3
-                if has_prior_hr:
-                    baseline_bpm = int(round(float(statistics.median(prior_hr_vals))))
+                has_prior_hr = bool(
+                    prior_hr_stats is not None
+                    and int(prior_hr_stats.get("sample_count") or 0) >= 3
+                )
+                if has_prior_hr and prior_hr_stats is not None and prior_hr_stats.get("median_bpm_exact") is not None:
+                    baseline_bpm = int(round(float(prior_hr_stats["median_bpm_exact"])))
                     baseline_source = "verified_prior_cycle_history"
             else:
                 sentinel = -1

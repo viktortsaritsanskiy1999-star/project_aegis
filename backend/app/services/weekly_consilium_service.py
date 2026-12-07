@@ -3803,18 +3803,18 @@ class WeeklyConsiliumService:
                     f"Training log: {train_shelf}\n"
                 )
 
-        # Load latest vitals measurements (strictly excluding historical data from live stream)
-        measurements = self.measurement_repo.list_by_cycle(
+        # Load latest vitals measurements via O(1)-RAM targeted lookup (HR-05 Phase 4A),
+        # preventing operational watch HR bursts from shadowing BP/SpO2 and avoiding loading 2,000 ORM rows.
+        latest_vitals = self.measurement_repo.get_latest_vital_metrics(
             cycle_id=cycle_id,
             is_historical=False,
             is_simulated=False,
-            limit=2000,
             measured_at_lt=as_of,
         )
-        systolic = next((m.systolic for m in reversed(measurements) if m.systolic is not None), None)
-        diastolic = next((m.diastolic for m in reversed(measurements) if m.diastolic is not None), None)
-        pulse = next((m.pulse for m in reversed(measurements) if m.pulse is not None), None)
-        spo2 = next((m.spo2 for m in reversed(measurements) if m.spo2 is not None), None)
+        systolic = latest_vitals.get("systolic")
+        diastolic = latest_vitals.get("diastolic")
+        pulse = latest_vitals.get("pulse")
+        spo2 = latest_vitals.get("spo2")
 
         from app.services.ecg_context_service import assemble_consilium_ecg_context
 

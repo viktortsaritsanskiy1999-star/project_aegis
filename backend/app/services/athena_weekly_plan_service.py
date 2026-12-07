@@ -393,27 +393,32 @@ class AthenaWeeklyPlanService:
         Summarizes known real baseline measurements (strictly excluding simulated data:
         HealthMeasurement.is_simulated == False) alongside available laboratory and ECG findings.
         """
-        from app.repositories.measurement_repository import HealthMeasurementRepository
         from app.services.ecg_context_service import assemble_consilium_ecg_context
         from app.services.lab_context_service import assemble_consilium_laboratory_context
+        from app.services.telemetry_aggregation_service import aggregate_telemetry_window
 
-        measurements = HealthMeasurementRepository(self.db).list_by_cycle(
-            cycle_id=cycle_id,
+        # HR-05 Phase 4A: Bounded-memory chunk-by-chunk aggregation (avoids materializing
+        # multi-month cycle ORM arrays with limit=0 just for min/max pulse, last 3 BPs, and SpO2).
+        agg = aggregate_telemetry_window(
+            self.db,
+            cycle_id,
+            is_historical=None,
             is_simulated=False,
-            limit=0,
+            deduplicate=False,
+            collect_inline_records=False,
         )
 
         parts: List[str] = []
-        if measurements:
-            pulses = [m.pulse for m in measurements if m.pulse is not None]
-            bps = [f"{m.systolic}/{m.diastolic}" for m in measurements if m.systolic and m.diastolic]
-            spo2s = [m.spo2 for m in measurements if m.spo2 is not None]
-            if pulses:
-                parts.append(f"Зафиксированный пульс: min {min(pulses)}, max {max(pulses)} bpm")
-            if bps:
-                parts.append(f"Последние замеры АД: {', '.join(bps[-3:])}")
-            if spo2s:
-                parts.append(f"Сатурация SpO2: {spo2s[-1]}%")
+        if agg.total_sample_count > 0:
+            if agg.heart_rate_summary is not None:
+                parts.append(
+                    f"Зафиксированный пульс: min {agg.heart_rate_summary['min_bpm']}, "
+                    f"max {agg.heart_rate_summary['max_bpm']} bpm"
+                )
+            if agg.recent_bp_formatted:
+                parts.append(f"Последние замеры АД: {', '.join(agg.recent_bp_formatted[-3:])}")
+            if agg.latest_spo2 is not None:
+                parts.append(f"Сатурация SpO2: {agg.latest_spo2}%")
 
         try:
             lab_ctx = assemble_consilium_laboratory_context(self.db, cycle_id)
@@ -451,16 +456,13 @@ class AthenaWeeklyPlanService:
         from app.services.lab_context_service import assemble_consilium_laboratory_context
 
         gaps: List[str] = []
+        latest_real = HealthMeasurementRepository(self.db).get_latest_vital_metrics(
+            cycle_id=cycle_id,
+            is_historical=None,
+            is_simulated=False,
+        )
         has_real_vitals = any(
-            m.pulse is not None
-            or m.systolic is not None
-            or m.diastolic is not None
-            or m.spo2 is not None
-            for m in HealthMeasurementRepository(self.db).list_by_cycle(
-                cycle_id=cycle_id,
-                is_simulated=False,
-                limit=0,
-            )
+            latest_real.get(k) is not None for k in ("pulse", "systolic", "diastolic", "spo2")
         )
         if not has_real_vitals or not measurements_summary or "отсутствуют" in measurements_summary:
             gaps.append("Нет исходных данных пульса в покое и динамики АД")

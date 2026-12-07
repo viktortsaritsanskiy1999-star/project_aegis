@@ -379,12 +379,44 @@ class ReferralDocumentService:
                 "note": "NO ECG OR INSTRUMENTAL EXAMINATION RECORDED. Do not invent ECG findings or intervals.",
             }
 
-        raw_measurements = self.measurement_repo.list_by_cycle(
+        # HR-05 Phase 4A: Prioritize clinical/non-HR-only measurements (BP, SpO2, notes, manual)
+        # so high-frequency watch HR bursts cannot push manual BP/SpO2 out of MAX_SNAPSHOT_VITALS=60,
+        # and include compact deterministic cycle HR aggregate + authoritative baseline.
+        from app.services.clinical_baseline_service import ClinicalBaselineService
+        from app.services.telemetry_aggregation_service import aggregate_hr_exact_stats
+
+        clinical_non_hr = self.measurement_repo.list_recent_non_hr_only_by_cycle(
             cycle_id=cycle_id,
             is_historical=False,
             is_simulated=False,
             limit=MAX_SNAPSHOT_VITALS,
         )
+        remaining_slots = max(0, MAX_SNAPSHOT_VITALS - len(clinical_non_hr))
+        raw_tail = (
+            self.measurement_repo.list_by_cycle(
+                cycle_id=cycle_id,
+                is_historical=False,
+                is_simulated=False,
+                limit=remaining_slots,
+            )
+            if remaining_slots > 0
+            else []
+        )
+        seen_m_ids: set[int] = set()
+        raw_measurements = []
+        for m in list(clinical_non_hr) + list(raw_tail):
+            mid = int(m.id) if m.id is not None else None
+            if mid is not None:
+                if mid in seen_m_ids:
+                    continue
+                seen_m_ids.add(mid)
+            raw_measurements.append(m)
+        raw_measurements.sort(
+            key=lambda r: (self.measurement_repo._normalize_dt(r.measured_at), r.id or 0)
+        )
+        if len(raw_measurements) > MAX_SNAPSHOT_VITALS:
+            raw_measurements = raw_measurements[-MAX_SNAPSHOT_VITALS:]
+
         admissible_vitals: List[Dict[str, Any]] = []
         for m in raw_measurements:
             if m.cycle_id != cycle_id or not m.is_medically_admissible:
@@ -417,14 +449,48 @@ class ReferralDocumentService:
                 entry["patient_note"] = sanitize_pii_text(m.note)
             admissible_vitals.append(entry)
 
+        cycle_hr_summary = aggregate_hr_exact_stats(
+            self.db,
+            cycle_id,
+            is_historical=False,
+            is_simulated=False,
+            repo=self.measurement_repo,
+        )
+        auth_baseline = ClinicalBaselineService(
+            self.db, now_provider=self.now_provider
+        ).get_latest_baseline(cycle_id=cycle_id)
+        baseline_block: Optional[Dict[str, Any]] = None
+        if (
+            auth_baseline is not None
+            and auth_baseline.status == "ready"
+            and auth_baseline.median_hr_bpm is not None
+        ):
+            baseline_block = {
+                "origin": auth_baseline.origin,
+                "median_hr_bpm": auth_baseline.median_hr_bpm,
+                "median_hr_bpm_exact": auth_baseline.median_hr_bpm_exact,
+                "valid_measurement_count": auth_baseline.valid_measurement_count,
+                "is_authoritative": True,
+            }
+
         objective_vitals_block: Dict[str, Any] = (
             {
                 "available": True,
                 "source_attribution": "health_measurements",
                 "count": len(admissible_vitals),
                 "measurements": admissible_vitals,
+                **(
+                    {"heart_rate_cycle_summary": cycle_hr_summary}
+                    if cycle_hr_summary is not None
+                    else {}
+                ),
+                **(
+                    {"clinical_baseline_hr": baseline_block}
+                    if baseline_block is not None
+                    else {}
+                ),
             }
-            if admissible_vitals
+            if (admissible_vitals or cycle_hr_summary is not None)
             else {
                 "available": False,
                 "status": "NOT_RECORDED",

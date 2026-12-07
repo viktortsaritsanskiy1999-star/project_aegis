@@ -2178,24 +2178,55 @@ class LabRevisionConsiliumService:
         return AnamnesisModelOutput.model_validate(latest_content)
 
     def _load_preparatory_ecg_and_vitals(self, cycle_id: str) -> Dict[str, Any]:
+        from app.services.clinical_baseline_service import ClinicalBaselineService
         from app.services.ecg_context_service import assemble_consilium_ecg_context
 
         ecg_ctx = assemble_consilium_ecg_context(self.db, cycle_id)
         ecg_summary = ecg_ctx.ecg_summary
 
-        measurements = self.measurement_repo.list_by_cycle(cycle_id=cycle_id, is_historical=False, is_simulated=False, limit=50)
-        systolic = next((m.systolic for m in reversed(measurements) if m.systolic is not None), None)
-        diastolic = next((m.diastolic for m in reversed(measurements) if m.diastolic is not None), None)
-        pulse = next((m.pulse for m in reversed(measurements) if m.pulse is not None), None)
-        spo2 = next((m.spo2 for m in reversed(measurements) if m.spo2 is not None), None)
+        # HR-05 Phase 4A: Preserve authoritative HR-01 clinical baseline as single source of truth
+        # and use O(1)-RAM targeted vital lookup so high-frequency HR chunks never shadow BP/SpO2.
+        auth_baseline = ClinicalBaselineService(
+            self.db, now_provider=self.now_provider
+        ).get_latest_baseline(cycle_id=cycle_id)
+        latest_vitals = self.measurement_repo.get_latest_vital_metrics(
+            cycle_id=cycle_id,
+            is_historical=False,
+            is_simulated=False,
+        )
+        systolic = latest_vitals.get("systolic")
+        diastolic = latest_vitals.get("diastolic")
+        spo2 = latest_vitals.get("spo2")
+        pulse = (
+            int(auth_baseline.median_hr_bpm)
+            if (
+                auth_baseline is not None
+                and auth_baseline.status == "ready"
+                and auth_baseline.median_hr_bpm is not None
+            )
+            else latest_vitals.get("pulse")
+        )
 
-        return {
+        res: Dict[str, Any] = {
             "blood_pressure": f"{systolic if systolic is not None else '--'}/{diastolic if diastolic is not None else '--'} mmHg",
             "heart_rate": f"{pulse if pulse is not None else '--'} bpm",
             "spo2": f"{spo2 if spo2 is not None else '--'}%",
             "ecg_summary": ecg_summary,
             "ecg_context": ecg_ctx.to_dict(),
         }
+        if (
+            auth_baseline is not None
+            and auth_baseline.status == "ready"
+            and auth_baseline.median_hr_bpm is not None
+        ):
+            res["clinical_baseline_hr"] = {
+                "origin": auth_baseline.origin,
+                "median_hr_bpm": auth_baseline.median_hr_bpm,
+                "median_hr_bpm_exact": auth_baseline.median_hr_bpm_exact,
+                "valid_measurement_count": auth_baseline.valid_measurement_count,
+                "is_authoritative": True,
+            }
+        return res
 
     def _load_previous_models_state(self, cycle_id: str) -> Dict[str, Any]:
         """
