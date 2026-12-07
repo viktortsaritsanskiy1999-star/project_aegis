@@ -8,10 +8,21 @@ import androidx.health.connect.client.changes.DeletionChange
 import androidx.health.connect.client.changes.UpsertionChange
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
+import androidx.health.connect.client.records.BasalMetabolicRateRecord
+import androidx.health.connect.client.records.BloodGlucoseRecord
 import androidx.health.connect.client.records.BloodPressureRecord
+import androidx.health.connect.client.records.BodyFatRecord
+import androidx.health.connect.client.records.BodyTemperatureRecord
+import androidx.health.connect.client.records.BodyWaterMassRecord
+import androidx.health.connect.client.records.DistanceRecord
 import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.FloorsClimbedRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.HeightRecord
+import androidx.health.connect.client.records.HydrationRecord
+import androidx.health.connect.client.records.LeanBodyMassRecord
+import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.OxygenSaturationRecord
 import androidx.health.connect.client.records.Record
 import androidx.health.connect.client.records.RespiratoryRateRecord
@@ -20,6 +31,7 @@ import androidx.health.connect.client.records.SkinTemperatureRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
+import androidx.health.connect.client.records.WeightRecord
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.request.ChangesTokenRequest
@@ -81,6 +93,30 @@ object HealthConnectSyncEngine {
         HealthPermission.getReadPermission(SkinTemperatureRecord::class)
     val PERM_READ_HRV: String =
         HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class)
+    val PERM_READ_DISTANCE: String =
+        HealthPermission.getReadPermission(DistanceRecord::class)
+    val PERM_READ_FLOORS_CLIMBED: String =
+        HealthPermission.getReadPermission(FloorsClimbedRecord::class)
+    val PERM_READ_WEIGHT: String =
+        HealthPermission.getReadPermission(WeightRecord::class)
+    val PERM_READ_HEIGHT: String =
+        HealthPermission.getReadPermission(HeightRecord::class)
+    val PERM_READ_BODY_FAT: String =
+        HealthPermission.getReadPermission(BodyFatRecord::class)
+    val PERM_READ_LEAN_BODY_MASS: String =
+        HealthPermission.getReadPermission(LeanBodyMassRecord::class)
+    val PERM_READ_BODY_WATER_MASS: String =
+        HealthPermission.getReadPermission(BodyWaterMassRecord::class)
+    val PERM_READ_BASAL_METABOLIC_RATE: String =
+        HealthPermission.getReadPermission(BasalMetabolicRateRecord::class)
+    val PERM_READ_NUTRITION: String =
+        HealthPermission.getReadPermission(NutritionRecord::class)
+    val PERM_READ_HYDRATION: String =
+        HealthPermission.getReadPermission(HydrationRecord::class)
+    val PERM_READ_BODY_TEMPERATURE: String =
+        HealthPermission.getReadPermission(BodyTemperatureRecord::class)
+    val PERM_READ_BLOOD_GLUCOSE: String =
+        HealthPermission.getReadPermission(BloodGlucoseRecord::class)
     val PERM_READ_BACKGROUND: String =
         HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
 
@@ -100,8 +136,20 @@ object HealthConnectSyncEngine {
         MetricDescriptor("exercise", PERM_READ_EXERCISE, ExerciseSessionRecord::class),
         MetricDescriptor("active_calories", PERM_READ_ACTIVE_CALORIES, ActiveCaloriesBurnedRecord::class),
         MetricDescriptor("total_calories", PERM_READ_TOTAL_CALORIES, TotalCaloriesBurnedRecord::class),
+        MetricDescriptor("distance", PERM_READ_DISTANCE, DistanceRecord::class),
+        MetricDescriptor("floors_climbed", PERM_READ_FLOORS_CLIMBED, FloorsClimbedRecord::class),
+        MetricDescriptor("weight", PERM_READ_WEIGHT, WeightRecord::class),
+        MetricDescriptor("height", PERM_READ_HEIGHT, HeightRecord::class),
+        MetricDescriptor("body_fat", PERM_READ_BODY_FAT, BodyFatRecord::class),
+        MetricDescriptor("lean_body_mass", PERM_READ_LEAN_BODY_MASS, LeanBodyMassRecord::class),
+        MetricDescriptor("body_water_mass", PERM_READ_BODY_WATER_MASS, BodyWaterMassRecord::class),
+        MetricDescriptor("basal_metabolic_rate", PERM_READ_BASAL_METABOLIC_RATE, BasalMetabolicRateRecord::class),
+        MetricDescriptor("nutrition", PERM_READ_NUTRITION, NutritionRecord::class),
+        MetricDescriptor("hydration", PERM_READ_HYDRATION, HydrationRecord::class),
         MetricDescriptor("respiratory_rate", PERM_READ_RESPIRATORY_RATE, RespiratoryRateRecord::class),
         MetricDescriptor("skin_temperature", PERM_READ_SKIN_TEMPERATURE, SkinTemperatureRecord::class),
+        MetricDescriptor("body_temperature", PERM_READ_BODY_TEMPERATURE, BodyTemperatureRecord::class),
+        MetricDescriptor("blood_glucose", PERM_READ_BLOOD_GLUCOSE, BloodGlucoseRecord::class),
         MetricDescriptor("hrv_rmssd", PERM_READ_HRV, HeartRateVariabilityRmssdRecord::class),
     )
 
@@ -427,12 +475,13 @@ object HealthConnectSyncEngine {
         val timeFilter = TimeRangeFilter.between(startInstant, nowInstant)
 
         val serialized = mutableListOf<Map<String, Any?>>()
+        val upsertedIds = LinkedHashSet<String>()
         val metricCounts = LinkedHashMap<String, Int>()
         val exerciseWindows = mutableListOf<ExerciseWindow>()
 
         // P1-3: Read low-volume, high-signal wellness metrics BEFORE continuous heart_rate,
-        // with independent per-metric budgets so high-frequency HR can NEVER starve sleep,
-        // steps, SpO2, BP, resting HR, calories, or secondary metrics!
+        // with independent per-metric budgets and `ascendingOrder = false` (newest-first) so
+        // high-frequency records can NEVER silently drop recent hours or starve other metrics!
         val priorityOrder = mapOf(
             "exercise" to 0,
             "sleep" to 1,
@@ -442,9 +491,21 @@ object HealthConnectSyncEngine {
             "steps" to 5,
             "active_calories" to 6,
             "total_calories" to 7,
-            "respiratory_rate" to 8,
-            "skin_temperature" to 9,
-            "hrv_rmssd" to 10,
+            "distance" to 8,
+            "floors_climbed" to 9,
+            "weight" to 10,
+            "height" to 11,
+            "body_fat" to 12,
+            "lean_body_mass" to 13,
+            "body_water_mass" to 14,
+            "basal_metabolic_rate" to 15,
+            "nutrition" to 16,
+            "hydration" to 17,
+            "body_temperature" to 18,
+            "blood_glucose" to 19,
+            "respiratory_rate" to 20,
+            "skin_temperature" to 21,
+            "hrv_rmssd" to 22,
             "heart_rate" to 99,
         )
         val orderedMetrics = grantedMetrics.sortedBy { priorityOrder[it.key] ?: 50 }
@@ -462,10 +523,15 @@ object HealthConnectSyncEngine {
                         ReadRecordsRequest(
                             recordType = metric.recordClass,
                             timeRangeFilter = timeFilter,
+                            ascendingOrder = false,
                             pageToken = pageToken,
                         ),
                     )
                     for (rec in response.records) {
+                        val recId = rec.metadata.id.trim()
+                        if (recId.isNotEmpty()) {
+                            upsertedIds.add(recId)
+                        }
                         if (rec is ExerciseSessionRecord) {
                             exerciseWindows.add(
                                 ExerciseWindow(
@@ -512,7 +578,7 @@ object HealthConnectSyncEngine {
             "tokenExpiredRecovered" to tokenExpiredRecovered,
             "records" to serialized,
             "deletedRecordIds" to emptyList<String>(),
-            "upsertedRecordIds" to emptyList<String>(),
+            "upsertedRecordIds" to upsertedIds.toList(),
             "metricCounts" to metricCounts,
             "grantedMetricKeys" to grantedMetricKeys,
         )
@@ -796,6 +862,220 @@ object HealthConnectSyncEngine {
                         measuredAtEpochMs = tsMs,
                         prov = prov,
                     ) + mapOf("hrvRmssdMs" to rmssd),
+                )
+            }
+
+            is DistanceRecord -> {
+                val meters = round1(record.distance.inMeters)
+                if (meters < 0.0 || meters > 500_000.0) return emptyList()
+                val endMs = record.endTime.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "distance",
+                        recordId = recordId,
+                        sampleKey = "hc:distance:$recordId",
+                        measuredAtEpochMs = endMs,
+                        prov = prov,
+                    ) + mapOf(
+                        "distanceMeters" to meters,
+                        "windowStartEpochMs" to record.startTime.toEpochMilli(),
+                        "windowEndEpochMs" to endMs,
+                    ),
+                )
+            }
+
+            is FloorsClimbedRecord -> {
+                val floors = round2(record.floors)
+                if (floors < 0.0 || floors > 5_000.0) return emptyList()
+                val endMs = record.endTime.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "floors_climbed",
+                        recordId = recordId,
+                        sampleKey = "hc:floors:$recordId",
+                        measuredAtEpochMs = endMs,
+                        prov = prov,
+                    ) + mapOf(
+                        "floorsClimbed" to floors,
+                        "windowStartEpochMs" to record.startTime.toEpochMilli(),
+                        "windowEndEpochMs" to endMs,
+                    ),
+                )
+            }
+
+            is WeightRecord -> {
+                val kg = round2(record.weight.inKilograms)
+                if (kg < 2.0 || kg > 500.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "weight",
+                        recordId = recordId,
+                        sampleKey = "hc:weight:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("weightKg" to kg),
+                )
+            }
+
+            is HeightRecord -> {
+                val cm = round1(record.height.inMeters * 100.0)
+                if (cm < 30.0 || cm > 300.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "height",
+                        recordId = recordId,
+                        sampleKey = "hc:height:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("heightCm" to cm),
+                )
+            }
+
+            is BodyFatRecord -> {
+                val pct = round2(record.percentage.value)
+                if (pct < 0.0 || pct > 100.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "body_fat",
+                        recordId = recordId,
+                        sampleKey = "hc:body_fat:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("bodyFatPct" to pct),
+                )
+            }
+
+            is LeanBodyMassRecord -> {
+                val kg = round2(record.mass.inKilograms)
+                if (kg <= 0.0 || kg > 400.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "lean_body_mass",
+                        recordId = recordId,
+                        sampleKey = "hc:lean_body_mass:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("fatFreeMassKg" to kg),
+                )
+            }
+
+            is BodyWaterMassRecord -> {
+                val liters = round2(record.mass.inKilograms)
+                if (liters <= 0.0 || liters > 250.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "body_water_mass",
+                        recordId = recordId,
+                        sampleKey = "hc:body_water:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("totalBodyWaterL" to liters),
+                )
+            }
+
+            is BasalMetabolicRateRecord -> {
+                val kcal = record.basalMetabolicRate.inKilocaloriesPerDay.roundToInt()
+                if (kcal < 200 || kcal > 15_000) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "basal_metabolic_rate",
+                        recordId = recordId,
+                        sampleKey = "hc:bmr:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("basalMetabolicRateKcal" to kcal),
+                )
+            }
+
+            is NutritionRecord -> {
+                val nut = LinkedHashMap<String, Any>()
+                record.energy?.inKilocalories?.takeIf { it >= 0.0 }?.let { nut["calories_kcal"] = round1(it) }
+                record.protein?.inGrams?.takeIf { it >= 0.0 }?.let { nut["protein_g"] = round2(it) }
+                record.totalCarbohydrate?.inGrams?.takeIf { it >= 0.0 }?.let { nut["carbohydrate_g"] = round2(it) }
+                record.totalFat?.inGrams?.takeIf { it >= 0.0 }?.let { nut["total_fat_g"] = round2(it) }
+                record.saturatedFat?.inGrams?.takeIf { it >= 0.0 }?.let { nut["saturated_fat_g"] = round2(it) }
+                record.polyunsaturatedFat?.inGrams?.takeIf { it >= 0.0 }?.let { nut["polysaturated_fat_g"] = round2(it) }
+                record.monounsaturatedFat?.inGrams?.takeIf { it >= 0.0 }?.let { nut["monosaturated_fat_g"] = round2(it) }
+                record.transFat?.inGrams?.takeIf { it >= 0.0 }?.let { nut["trans_fat_g"] = round2(it) }
+                record.dietaryFiber?.inGrams?.takeIf { it >= 0.0 }?.let { nut["dietary_fiber_g"] = round2(it) }
+                record.sugar?.inGrams?.takeIf { it >= 0.0 }?.let { nut["sugar_g"] = round2(it) }
+                record.cholesterol?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["cholesterol_mg"] = round2(it) }
+                record.sodium?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["sodium_mg"] = round2(it) }
+                record.potassium?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["potassium_mg"] = round2(it) }
+                record.calcium?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["calcium_mg"] = round2(it) }
+                record.iron?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["iron_mg"] = round2(it) }
+                record.vitaminA?.inMicrograms?.takeIf { it >= 0.0 }?.let { nut["vitamin_a_ug"] = round2(it) }
+                record.vitaminC?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["vitamin_c_mg"] = round2(it) }
+                record.caffeine?.inMilligrams?.takeIf { it >= 0.0 }?.let { nut["caffeine_mg"] = round2(it) }
+                if (nut.isEmpty()) return emptyList()
+                val endMs = record.endTime.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "nutrition",
+                        recordId = recordId,
+                        sampleKey = "hc:nutrition:$recordId",
+                        measuredAtEpochMs = endMs,
+                        prov = prov,
+                    ) + mapOf(
+                        "nutrition" to nut,
+                        "windowStartEpochMs" to record.startTime.toEpochMilli(),
+                        "windowEndEpochMs" to endMs,
+                    ),
+                )
+            }
+
+            is HydrationRecord -> {
+                val ml = round1(record.volume.inMilliliters)
+                if (ml < 0.0 || ml > 50_000.0) return emptyList()
+                val endMs = record.endTime.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "hydration",
+                        recordId = recordId,
+                        sampleKey = "hc:hydration:$recordId",
+                        measuredAtEpochMs = endMs,
+                        prov = prov,
+                    ) + mapOf(
+                        "waterIntakeMl" to ml,
+                        "windowStartEpochMs" to record.startTime.toEpochMilli(),
+                        "windowEndEpochMs" to endMs,
+                    ),
+                )
+            }
+
+            is BodyTemperatureRecord -> {
+                val tempC = round2(record.temperature.inCelsius)
+                if (tempC < 30.0 || tempC > 45.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "body_temperature",
+                        recordId = recordId,
+                        sampleKey = "hc:body_temp:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("bodyTemperatureC" to tempC),
+                )
+            }
+
+            is BloodGlucoseRecord -> {
+                val mmol = round2(record.level.inMillimolesPerLiter)
+                if (mmol <= 0.0 || mmol > 60.0) return emptyList()
+                val tsMs = record.time.toEpochMilli()
+                listOf(
+                    baseRecordMap(
+                        metricType = "blood_glucose",
+                        recordId = recordId,
+                        sampleKey = "hc:glucose:$recordId",
+                        measuredAtEpochMs = tsMs,
+                        prov = prov,
+                    ) + mapOf("bloodGlucoseMmolL" to mmol),
                 )
             }
 

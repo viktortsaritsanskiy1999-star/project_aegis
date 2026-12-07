@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
     <!-- Debug-only cleartext HTTP permission for local Wi-Fi LAN test harness (NEVER included in release APKs) -->
     <application android:usesCleartextTraffic="true">
         <!-- Debug-only S4-B physical test command trigger (NEVER included in release APKs) -->
@@ -7,6 +8,21 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.hai.aegis.debug.SEND_WEAR_COMMAND" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Debug-only HR-04 Phase 2 Samsung Health Data SDK diagnostic pilot (NEVER included in release APKs) -->
+        <activity
+            android:name=".samsungdata.SamsungHealthDataPilotActivity"
+            android:exported="true"
+            android:label="AEGIS HR-04 Data SDK Pilot"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <receiver
+            android:name=".samsungdata.SamsungHealthDataPilotReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.hai.aegis.debug.RUN_DATA_SDK_PILOT" />
             </intent-filter>
         </receiver>
     </application>

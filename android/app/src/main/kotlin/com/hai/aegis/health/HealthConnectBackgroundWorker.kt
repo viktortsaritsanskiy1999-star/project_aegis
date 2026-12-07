@@ -168,24 +168,14 @@ class HealthConnectBackgroundWorker(
                 }
             }
 
-            val safeInterval = intervalMinutes.coerceAtLeast(MIN_INTERVAL_MINUTES)
-            val request = PeriodicWorkRequestBuilder<HealthConnectBackgroundWorker>(
-                safeInterval,
-                TimeUnit.MINUTES,
-            )
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiresBatteryNotLow(false)
-                        .build(),
-                )
-                .build()
-
-            WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
-                PERIODIC_WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                request,
-            )
-            return true
+            // HR-04 Phase 3: Delegate scheduling to the ONE unified 60m HealthMetricsSyncWorker
+            // (which automatically cancels legacy duplicate `aegis_hc_background_sync_periodic`).
+            val unifiedInterval = if (intervalMinutes < HealthMetricsSyncConfig.TARGET_PERIODIC_INTERVAL_MINUTES) {
+                HealthMetricsSyncConfig.TARGET_PERIODIC_INTERVAL_MINUTES
+            } else {
+                intervalMinutes
+            }
+            return HealthMetricsSyncWorker.schedulePeriodic60m(appCtx, unifiedInterval)
         }
 
         fun enqueueOneShotNow(
@@ -231,42 +221,36 @@ class HealthConnectBackgroundWorker(
                 }
             }
 
-            val request = OneTimeWorkRequestBuilder<HealthConnectBackgroundWorker>().build()
-            WorkManager.getInstance(appCtx).enqueueUniqueWork(
-                ONESHOT_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                request,
-            )
-            return true
+            // HR-04 Phase 3: Route one-shot sync through the unified HealthMetricsSyncWorker
+            return HealthMetricsSyncWorker.enqueueControlledOneShot(appCtx, delaySeconds = 0L)
         }
 
         fun cancelAndClearPatientState(context: Context) {
             val appCtx = context.applicationContext
-            try {
-                val wm = WorkManager.getInstance(appCtx)
-                wm.cancelUniqueWork(PERIODIC_WORK_NAME)
-                wm.cancelUniqueWork(ONESHOT_WORK_NAME)
-            } catch (_: Exception) {
-            }
+            HealthMetricsSyncWorker.cancelAll(appCtx)
             synchronized(lock) {
                 prefs(appCtx).edit().clear().apply()
             }
         }
 
         fun readWorkerStatus(context: Context): Map<String, Any?> {
+            val appCtx = context.applicationContext
+            val unified = HealthMetricsCursorStore.readOperationalStatus(appCtx)
             synchronized(lock) {
-                val p = prefs(context.applicationContext)
-                val lastRun = p.getLong(KEY_LAST_RUN_MS, 0L)
+                val p = prefs(appCtx)
+                val lastRun = (unified["lastRunAtMs"] as? Number)?.toLong()
+                    ?.takeIf { it > 0L } ?: p.getLong(KEY_LAST_RUN_MS, 0L)
                 return mapOf(
-                    "scheduled" to p.getBoolean(KEY_SCHEDULED, false),
-                    "hasBoundPatient" to !p.getString(KEY_BOUND_PATIENT_HASH, null).isNullOrBlank(),
+                    "scheduled" to ((unified["periodicScheduled"] == true) || p.getBoolean(KEY_SCHEDULED, false)),
+                    "hasBoundPatient" to ((unified["hasBoundPatient"] == true) || !p.getString(KEY_BOUND_PATIENT_HASH, null).isNullOrBlank()),
                     "bufferedRecordCount" to p.getInt(KEY_BUFFERED_COUNT, 0),
                     "lastWorkerRunAtEpochMs" to (if (lastRun > 0L) lastRun else null),
-                    "lastWorkerStatus" to p.getString(KEY_LAST_STATUS, null),
-                    "lastWorkerRecordCount" to p.getInt(KEY_LAST_COUNT, 0),
-                    "lastWorkerError" to p.getString(KEY_LAST_ERROR, null),
+                    "lastWorkerStatus" to (unified["lastStatus"]?.toString()?.takeIf { it != "never_run" } ?: p.getString(KEY_LAST_STATUS, null)),
+                    "lastWorkerRecordCount" to ((unified["lastUploadedCount"] as? Number)?.toInt() ?: p.getInt(KEY_LAST_COUNT, 0)),
+                    "lastWorkerError" to (unified["lastDataSdkError"]?.toString()?.takeIf { it.isNotBlank() } ?: p.getString(KEY_LAST_ERROR, null)),
                     "lastDeviceTimezone" to p.getString(KEY_LAST_TIMEZONE, null),
                     "encryptedAtRest" to true,
+                    "unifiedSyncStatus" to unified,
                 )
             }
         }

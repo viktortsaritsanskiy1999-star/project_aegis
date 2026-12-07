@@ -148,6 +148,11 @@ class HealthConnectBridge(
             "acknowledgeBackgroundBuffer" -> handleAcknowledgeBackgroundBuffer(call, result)
             "clearPatientBackgroundState" -> handleClearPatientBackgroundState(result)
             "runBackgroundWorkerNow" -> handleRunBackgroundWorkerNow(call, result)
+            // HR-04 Phase 3 Unified Health Metrics (Samsung Health Data SDK primary + HC fallback)
+            "bindHealthMetricsSession" -> handleBindHealthMetricsSession(call, result)
+            "getHealthMetricsSyncStatus" -> handleGetHealthMetricsSyncStatus(result)
+            "requestSamsungDataPermissions" -> handleRequestSamsungDataPermissions(result)
+            "runHealthMetricsSyncNow" -> handleRunHealthMetricsSyncNow(call, result)
             else -> result.notImplemented()
         }
     }
@@ -410,6 +415,87 @@ class HealthConnectBridge(
             patientId = patientId,
             seedChangesToken = seedToken,
             seedGrantedSignature = seedSig,
+        )
+        result.success(ok)
+    }
+
+    private fun handleBindHealthMetricsSession(call: MethodCall, result: MethodChannel.Result) {
+        val patientId = call.argument<String>("patientId")?.trim() ?: ""
+        val cycleId = call.argument<String>("cycleId")?.trim() ?: ""
+        val apiBaseUrl = call.argument<String>("apiBaseUrl")?.trim() ?: ""
+        val accessToken = call.argument<String>("accessToken")?.trim() ?: ""
+        val cycleFloorUtcMs = call.argument<Number>("cycleFloorUtcMs")?.toLong()
+        val intervalMinutes = call.argument<Number>("intervalMinutes")?.toLong()
+            ?: HealthMetricsSyncConfig.TARGET_PERIODIC_INTERVAL_MINUTES
+        val schedulePeriodic = call.argument<Boolean>("schedulePeriodic") ?: true
+
+        val appCtx = activity.applicationContext
+        val bound = HealthMetricsCursorStore.bindSession(
+            context = appCtx,
+            patientId = patientId,
+            cycleId = cycleId,
+            apiBaseUrl = apiBaseUrl,
+            accessToken = accessToken,
+            cycleFloorUtcMs = cycleFloorUtcMs,
+        )
+        if (!bound) {
+            result.success(false)
+            return
+        }
+        if (schedulePeriodic) {
+            HealthMetricsSyncWorker.schedulePeriodic60m(appCtx, intervalMinutes)
+        }
+        result.success(true)
+    }
+
+    private fun handleGetHealthMetricsSyncStatus(result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    val appCtx = activity.applicationContext
+                    val dataSdkStatus = SamsungHealthDataSyncAdapter.getStatus(appCtx)
+                    val opStatus = HealthMetricsCursorStore.readOperationalStatus(appCtx)
+                    mapOf(
+                        "dataSdk" to dataSdkStatus,
+                        "worker" to opStatus,
+                        "targetIntervalMinutes" to HealthMetricsSyncConfig.TARGET_PERIODIC_INTERVAL_MINUTES,
+                    )
+                }
+                result.success(payload)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                result.error(
+                    "HR04_STATUS_ERROR",
+                    e.message ?: "Failed to query unified health metrics status.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun handleRequestSamsungDataPermissions(result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val res = SamsungHealthDataSyncAdapter.requestReadOnlyPermissions(activity)
+                result.success(res)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                result.error(
+                    "SHDS_PERMISSION_ERROR",
+                    e.message ?: "Failed to request Samsung Health Data SDK read-only permissions.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun handleRunHealthMetricsSyncNow(call: MethodCall, result: MethodChannel.Result) {
+        val delaySeconds = call.argument<Number>("delaySeconds")?.toLong() ?: 0L
+        val ok = HealthMetricsSyncWorker.enqueueControlledOneShot(
+            context = activity.applicationContext,
+            delaySeconds = delaySeconds,
         )
         result.success(ok)
     }
