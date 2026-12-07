@@ -8,10 +8,12 @@ from app.models.medical_cycle import MedicalCycle
 from app.models.telemetry_hr_chunk import TelemetryHrChunk, TelemetryHrChunkKey
 from app.schemas.health import HealthMeasurementCreate
 from app.services.telemetry_hr_codec import (
+    DecodedHrChunkColumnar,
     HrChunkSampleInput,
     compute_chunk_idem_digest,
     compute_chunk_idem_digest_candidates,
     decode_telemetry_hr_chunk,
+    decode_telemetry_hr_chunk_columnar,
     encode_telemetry_hr_chunk,
 )
 
@@ -1966,3 +1968,603 @@ class HealthMeasurementRepository:
         top_slice.reverse()
         legacy_top = [item[2] for item in top_slice]
         return self._merge_legacy_and_chunk_records(legacy_top, chunk_records, limit=limit)
+
+    # ==========================================================================
+    # HR-05 PHASE 4A: BOUNDED-MEMORY UNIFIED STREAMING & TARGETED VITAL QUERIES
+    # ==========================================================================
+
+    def iter_legacy_batches(
+        self,
+        cycle_id: str,
+        *,
+        is_historical: Optional[bool] = None,
+        is_simulated: Optional[bool] = None,
+        measured_at_gte: Optional[datetime] = None,
+        measured_at_lt: Optional[datetime] = None,
+        include_deleted: bool = False,
+        batch_size: int = 500,
+    ):
+        """
+        Streams legacy `health_measurements` rows for `cycle_id` within optional
+        exact UTC `[measured_at_gte, measured_at_lt)` bounds in bounded keyset batches
+        ordered by `id ASC`, keeping SQLAlchemy identity-map RAM O(batch_size).
+        """
+        norm_gte = self._normalize_dt(measured_at_gte) if measured_at_gte is not None else None
+        norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
+        if norm_gte is not None and norm_lt is not None and norm_gte >= norm_lt:
+            return
+
+        eff_batch = max(16, int(batch_size))
+        base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
+        if not include_deleted:
+            base_filters.append(
+                or_(
+                    HealthMeasurement.is_deleted.is_(None),
+                    HealthMeasurement.is_deleted.is_(False),
+                )
+            )
+        if is_historical is not None:
+            base_filters.append(HealthMeasurement.is_historical == is_historical)
+        if is_simulated is not None:
+            if is_simulated is False:
+                base_filters.append(HealthMeasurement.is_simulated.is_(False))
+                base_filters.append(~HealthMeasurement.source.in_(["test_chip", "simulated"]))
+            else:
+                base_filters.append(
+                    (HealthMeasurement.is_simulated.is_(True))
+                    | (HealthMeasurement.source.in_(["test_chip", "simulated"]))
+                )
+
+        if self._is_sqlite():
+            jd_col = func.julianday(HealthMeasurement.measured_at)
+            if norm_gte is not None:
+                coarse_gte_str = (norm_gte - self._SQLITE_COARSE_MARGIN).strftime("%Y-%m-%d %H:%M:%S.%f")
+                base_filters.append(
+                    or_(jd_col.is_(None), jd_col >= func.julianday(coarse_gte_str))
+                )
+            if norm_lt is not None:
+                coarse_lt_str = (norm_lt + self._SQLITE_COARSE_MARGIN).strftime("%Y-%m-%d %H:%M:%S.%f")
+                base_filters.append(
+                    or_(jd_col.is_(None), jd_col <= func.julianday(coarse_lt_str))
+                )
+        else:
+            if norm_gte is not None:
+                base_filters.append(HealthMeasurement.measured_at >= norm_gte)
+            if norm_lt is not None:
+                base_filters.append(HealthMeasurement.measured_at < norm_lt)
+
+        last_id = 0
+        while True:
+            stmt = (
+                select(HealthMeasurement)
+                .where(*base_filters, HealthMeasurement.id > last_id)
+                .order_by(HealthMeasurement.id.asc())
+                .limit(eff_batch)
+            )
+            rows = list(self.db.execute(stmt).scalars().all())
+            if not rows:
+                break
+            last_id = int(rows[-1].id or 0)
+
+            matched: List[HealthMeasurement] = []
+            for rec in rows:
+                rec_dt = self._normalize_dt(rec.measured_at)
+                if norm_gte is not None and rec_dt < norm_gte:
+                    continue
+                if norm_lt is not None and rec_dt >= norm_lt:
+                    continue
+                matched.append(rec)
+
+            if matched:
+                yield matched
+
+            # Release unmodified ORM objects from session identity map to bound RAM
+            for rec in rows:
+                if rec not in self.db.dirty and rec not in self.db.new and rec not in self.db.deleted:
+                    try:
+                        self.db.expunge(rec)
+                    except Exception:
+                        pass
+
+            if len(rows) < eff_batch:
+                break
+
+    def iter_hr_chunks(
+        self,
+        cycle_id: str,
+        *,
+        expected_patient_id: Optional[str] = None,
+        measured_at_gte: Optional[datetime] = None,
+        measured_at_lt: Optional[datetime] = None,
+        include_deleted: bool = False,
+        chunk_batch_size: int = 16,
+    ):
+        """
+        Streams compact `telemetry_hr_chunks` overlapping `[measured_at_gte, measured_at_lt)`
+        in bounded SQL batches, decoding ONE chunk at a time (preserving CODEC_VERSION_V1
+        lossless fidelity) and enforcing strict cycle/patient isolation.
+        Yields `(chunk_meta_dict, decoded_samples_in_window)`.
+        """
+        if not self._has_chunk_tables():
+            return
+
+        norm_gte = self._normalize_dt(measured_at_gte) if measured_at_gte is not None else None
+        norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
+        if norm_gte is not None and norm_lt is not None and norm_gte >= norm_lt:
+            return
+
+        eff_batch = max(1, int(chunk_batch_size))
+        filters: List[Any] = [TelemetryHrChunk.cycle_id == cycle_id]
+        if expected_patient_id is not None and expected_patient_id.strip():
+            filters.append(
+                or_(
+                    TelemetryHrChunk.patient_id.is_(None),
+                    TelemetryHrChunk.patient_id == expected_patient_id.strip(),
+                )
+            )
+        if norm_gte is not None:
+            filters.append(TelemetryHrChunk.end_measured_at >= norm_gte - self._SQLITE_COARSE_MARGIN)
+        if norm_lt is not None:
+            filters.append(TelemetryHrChunk.start_measured_at <= norm_lt + self._SQLITE_COARSE_MARGIN)
+
+        last_start: Optional[datetime] = None
+        last_id: int = 0
+        while True:
+            page_filters = list(filters)
+            if last_start is not None:
+                page_filters.append(
+                    or_(
+                        TelemetryHrChunk.start_measured_at > last_start,
+                        (TelemetryHrChunk.start_measured_at == last_start) & (TelemetryHrChunk.id > last_id),
+                    )
+                )
+            stmt = (
+                select(TelemetryHrChunk)
+                .where(*page_filters)
+                .order_by(TelemetryHrChunk.start_measured_at.asc(), TelemetryHrChunk.id.asc())
+                .limit(eff_batch)
+            )
+            chunks = list(self.db.execute(stmt).scalars().all())
+            if not chunks:
+                break
+            last_start = chunks[-1].start_measured_at
+            last_id = int(chunks[-1].id or 0)
+
+            for ch in chunks:
+                if ch.cycle_id != cycle_id:
+                    continue
+                if (
+                    expected_patient_id is not None
+                    and expected_patient_id.strip()
+                    and ch.patient_id
+                    and ch.patient_id != expected_patient_id.strip()
+                ):
+                    continue
+                decoded = decode_telemetry_hr_chunk(ch)
+                in_win: List[HealthMeasurement] = []
+                for rec in decoded:
+                    if not include_deleted and bool(rec.is_deleted):
+                        continue
+                    rec_dt = self._normalize_dt(rec.measured_at)
+                    if norm_gte is not None and rec_dt < norm_gte:
+                        continue
+                    if norm_lt is not None and rec_dt >= norm_lt:
+                        continue
+                    in_win.append(rec)
+                chunk_meta = {
+                    "chunk_id": ch.id,
+                    "chunk_uuid": ch.chunk_uuid,
+                    "cycle_id": ch.cycle_id,
+                    "patient_id": ch.patient_id,
+                    "source": ch.source,
+                    "start_measured_at": self._normalize_dt(ch.start_measured_at),
+                    "end_measured_at": self._normalize_dt(ch.end_measured_at),
+                    "sample_count": int(ch.sample_count or 0),
+                }
+                if in_win:
+                    yield chunk_meta, in_win
+
+                if ch not in self.db.dirty and ch not in self.db.new and ch not in self.db.deleted:
+                    try:
+                        self.db.expunge(ch)
+                    except Exception:
+                        pass
+
+            if len(chunks) < eff_batch:
+                break
+
+    def iter_hr_chunks_columnar(
+        self,
+        cycle_id: str,
+        *,
+        expected_patient_id: Optional[str] = None,
+        measured_at_gte: Optional[datetime] = None,
+        measured_at_lt: Optional[datetime] = None,
+        chunk_batch_size: int = 16,
+    ):
+        """
+        Zero-ORM columnar streaming over `telemetry_hr_chunks` overlapping
+        `[measured_at_gte, measured_at_lt)`. Enforces identical cycle/patient
+        isolation, fail-closed AEAD + AAD verification, and bounded keyset paging
+        as `iter_hr_chunks`, yielding `(chunk_meta_dict, DecodedHrChunkColumnar)`.
+        """
+        if not self._has_chunk_tables():
+            return
+
+        norm_gte = self._normalize_dt(measured_at_gte) if measured_at_gte is not None else None
+        norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
+        if norm_gte is not None and norm_lt is not None and norm_gte >= norm_lt:
+            return
+
+        eff_batch = max(1, int(chunk_batch_size))
+        filters: List[Any] = [TelemetryHrChunk.cycle_id == cycle_id]
+        if expected_patient_id is not None and expected_patient_id.strip():
+            filters.append(
+                or_(
+                    TelemetryHrChunk.patient_id.is_(None),
+                    TelemetryHrChunk.patient_id == expected_patient_id.strip(),
+                )
+            )
+        if norm_gte is not None:
+            filters.append(TelemetryHrChunk.end_measured_at >= norm_gte - self._SQLITE_COARSE_MARGIN)
+        if norm_lt is not None:
+            filters.append(TelemetryHrChunk.start_measured_at <= norm_lt + self._SQLITE_COARSE_MARGIN)
+
+        last_start: Optional[datetime] = None
+        last_id: int = 0
+        while True:
+            page_filters = list(filters)
+            if last_start is not None:
+                page_filters.append(
+                    or_(
+                        TelemetryHrChunk.start_measured_at > last_start,
+                        (TelemetryHrChunk.start_measured_at == last_start) & (TelemetryHrChunk.id > last_id),
+                    )
+                )
+            stmt = (
+                select(TelemetryHrChunk)
+                .where(*page_filters)
+                .order_by(TelemetryHrChunk.start_measured_at.asc(), TelemetryHrChunk.id.asc())
+                .limit(eff_batch)
+            )
+            chunks = list(self.db.execute(stmt).scalars().all())
+            if not chunks:
+                break
+            last_start = chunks[-1].start_measured_at
+            last_id = int(chunks[-1].id or 0)
+
+            for ch in chunks:
+                if ch.cycle_id != cycle_id:
+                    continue
+                if (
+                    expected_patient_id is not None
+                    and expected_patient_id.strip()
+                    and ch.patient_id
+                    and ch.patient_id != expected_patient_id.strip()
+                ):
+                    continue
+                col_data = decode_telemetry_hr_chunk_columnar(ch)
+                chunk_meta = {
+                    "chunk_id": ch.id,
+                    "chunk_uuid": ch.chunk_uuid,
+                    "cycle_id": ch.cycle_id,
+                    "patient_id": ch.patient_id,
+                    "source": ch.source,
+                    "start_measured_at": self._normalize_dt(ch.start_measured_at),
+                    "end_measured_at": self._normalize_dt(ch.end_measured_at),
+                    "sample_count": int(ch.sample_count or 0),
+                }
+                yield chunk_meta, col_data
+
+                if ch not in self.db.dirty and ch not in self.db.new and ch not in self.db.deleted:
+                    try:
+                        self.db.expunge(ch)
+                    except Exception:
+                        pass
+
+            if len(chunks) < eff_batch:
+                break
+
+    def get_latest_vital_metrics(
+        self,
+        cycle_id: str,
+        *,
+        is_historical: Optional[bool] = False,
+        is_simulated: Optional[bool] = False,
+        measured_at_lt: Optional[datetime] = None,
+        include_deleted: bool = False,
+    ) -> Dict[str, Optional[int]]:
+        """
+        O(1)-RAM targeted lookup of the latest non-null `(systolic, diastolic, pulse, spo2)`
+        strictly belonging to `cycle_id`.
+        Unlike `list_by_cycle(..., limit=N)`, operational pulse-only watch HR bursts in
+        `telemetry_hr_chunks` or `health_measurements` can NEVER shadow or push out manual
+        blood pressure (SYS/DIA) or SpO2 measurements.
+        """
+        norm_lt = self._normalize_dt(measured_at_lt) if measured_at_lt is not None else None
+        base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
+        if not include_deleted:
+            base_filters.append(
+                or_(
+                    HealthMeasurement.is_deleted.is_(None),
+                    HealthMeasurement.is_deleted.is_(False),
+                )
+            )
+        if is_historical is not None:
+            base_filters.append(HealthMeasurement.is_historical == is_historical)
+        if is_simulated is not None:
+            if is_simulated is False:
+                base_filters.append(HealthMeasurement.is_simulated.is_(False))
+                base_filters.append(~HealthMeasurement.source.in_(["test_chip", "simulated"]))
+            else:
+                base_filters.append(
+                    (HealthMeasurement.is_simulated.is_(True))
+                    | (HealthMeasurement.source.in_(["test_chip", "simulated"]))
+                )
+
+        is_sqlite = self._is_sqlite()
+        jd_col = func.julianday(HealthMeasurement.measured_at) if is_sqlite else None
+        if is_sqlite:
+            if norm_lt is not None:
+                coarse_lt_str = (norm_lt + self._SQLITE_COARSE_MARGIN).strftime("%Y-%m-%d %H:%M:%S.%f")
+                base_filters.append(
+                    or_(jd_col.is_(None), jd_col <= func.julianday(coarse_lt_str))
+                )
+            order_cols = (
+                jd_col.is_(None).desc(),
+                jd_col.desc(),
+                HealthMeasurement.id.desc(),
+            )
+        else:
+            if norm_lt is not None:
+                base_filters.append(HealthMeasurement.measured_at < norm_lt)
+            order_cols = (
+                HealthMeasurement.measured_at.desc(),
+                HealthMeasurement.id.desc(),
+            )
+
+        # Bounded descending page scan over `health_measurements` (O(page) RAM).
+        # Inspects decrypted ORM attributes in Python because Stage 3.2B.2 encrypted rows
+        # store pulse/systolic/diastolic/spo2 inside `encrypted_payload` with NULL SQL columns.
+        best_sys: Optional[Tuple[datetime, int, int]] = None
+        best_dia: Optional[Tuple[datetime, int, int]] = None
+        best_spo2: Optional[Tuple[datetime, int, int]] = None
+        best_pulse: Optional[Tuple[datetime, int, int]] = None
+
+        offset = 0
+        page = 128
+        while True:
+            if is_sqlite:
+                stmt = (
+                    select(HealthMeasurement, jd_col)
+                    .where(*base_filters)
+                    .order_by(*order_cols)
+                    .offset(offset)
+                    .limit(page)
+                )
+                raw_rows = list(self.db.execute(stmt).all())
+                if not raw_rows:
+                    break
+                row_pairs = [(r, jd_val) for r, jd_val in raw_rows]
+            else:
+                stmt = (
+                    select(HealthMeasurement)
+                    .where(*base_filters)
+                    .order_by(*order_cols)
+                    .offset(offset)
+                    .limit(page)
+                )
+                raw_orm = list(self.db.execute(stmt).scalars().all())
+                if not raw_orm:
+                    break
+                row_pairs = [(r, 1.0) for r in raw_orm]
+
+            page_min_valid_jd_dt: Optional[datetime] = None
+            for row, jd_val in row_pairs:
+                r_dt = self._normalize_dt(row.measured_at)
+                if jd_val is not None:
+                    if page_min_valid_jd_dt is None or r_dt < page_min_valid_jd_dt:
+                        page_min_valid_jd_dt = r_dt
+                if norm_lt is not None and r_dt >= norm_lt:
+                    continue
+                r_id = int(row.id or 0)
+                if row.systolic is not None:
+                    if best_sys is None or (r_dt, r_id) > (best_sys[0], best_sys[1]):
+                        best_sys = (r_dt, r_id, int(row.systolic))
+                if row.diastolic is not None:
+                    if best_dia is None or (r_dt, r_id) > (best_dia[0], best_dia[1]):
+                        best_dia = (r_dt, r_id, int(row.diastolic))
+                if row.spo2 is not None:
+                    if best_spo2 is None or (r_dt, r_id) > (best_spo2[0], best_spo2[1]):
+                        best_spo2 = (r_dt, r_id, int(row.spo2))
+                if row.pulse is not None:
+                    if best_pulse is None or (r_dt, r_id) > (best_pulse[0], best_pulse[1]):
+                        best_pulse = (r_dt, r_id, int(row.pulse))
+
+            # Release unmodified ORM objects after scalar extraction to keep RAM O(page)
+            for row, _ in row_pairs:
+                if row not in self.db.dirty and row not in self.db.new and row not in self.db.deleted:
+                    try:
+                        self.db.expunge(row)
+                    except Exception:
+                        pass
+
+            if len(row_pairs) < page:
+                break
+
+            # Early exit once all 4 vital types are found and valid-julianday cursor
+            # has safely passed any SQLite tie margin (ignoring NULL-julianday rows).
+            if (
+                best_sys is not None
+                and best_dia is not None
+                and best_spo2 is not None
+                and best_pulse is not None
+                and page_min_valid_jd_dt is not None
+            ):
+                oldest_best_dt = min(best_sys[0], best_dia[0], best_spo2[0], best_pulse[0])
+                if page_min_valid_jd_dt < oldest_best_dt - self._SQLITE_TIE_MARGIN:
+                    break
+
+            offset += page
+
+        latest_pulse: Optional[int] = best_pulse[2] if best_pulse is not None else None
+        latest_pulse_key = (best_pulse[0], best_pulse[1]) if best_pulse is not None else None
+
+        # Also compare against latest operational watch HR chunk when eligible
+        if self._has_chunk_tables() and is_historical is not True and is_simulated is not True:
+            chunk_tail = self._list_chunks_by_cycle(
+                cycle_id=cycle_id,
+                norm_gte=None,
+                norm_lt=norm_lt,
+                limit=1,
+                include_deleted=include_deleted,
+            )
+            if chunk_tail:
+                c_rec = chunk_tail[-1]
+                if c_rec.pulse is not None:
+                    c_dt = self._normalize_dt(c_rec.measured_at)
+                    c_key = (c_dt, int(c_rec.id or 0))
+                    if latest_pulse_key is None or c_key > latest_pulse_key:
+                        latest_pulse = int(c_rec.pulse)
+
+        return {
+            "systolic": best_sys[2] if best_sys is not None else None,
+            "diastolic": best_dia[2] if best_dia is not None else None,
+            "pulse": latest_pulse,
+            "spo2": best_spo2[2] if best_spo2 is not None else None,
+        }
+
+    def list_recent_non_hr_only_by_cycle(
+        self,
+        cycle_id: str,
+        *,
+        is_historical: Optional[bool] = False,
+        is_simulated: Optional[bool] = False,
+        limit: int = 60,
+        include_deleted: bool = False,
+    ) -> List[HealthMeasurement]:
+        """
+        Returns the latest `limit` clinical measurements in `health_measurements` that carry
+        blood pressure, SpO2, clinical notes, or manual/non-watch-HR context, ensuring
+        high-frequency operational watch HR streams cannot crowd out BP/SpO2 clinical entries
+        in bounded snapshots (e.g., Referral Document).
+        Streams in bounded descending pages and evaluates decrypted attributes in Python so
+        Stage 3.2B.2 encrypted rows (whose plaintext SQL columns are NULL) are matched identically.
+        """
+        if limit <= 0:
+            return []
+        base_filters: List[Any] = [HealthMeasurement.cycle_id == cycle_id]
+        if not include_deleted:
+            base_filters.append(
+                or_(
+                    HealthMeasurement.is_deleted.is_(None),
+                    HealthMeasurement.is_deleted.is_(False),
+                )
+            )
+        if is_historical is not None:
+            base_filters.append(HealthMeasurement.is_historical == is_historical)
+        if is_simulated is not None:
+            if is_simulated is False:
+                base_filters.append(HealthMeasurement.is_simulated.is_(False))
+                base_filters.append(~HealthMeasurement.source.in_(["test_chip", "simulated"]))
+            else:
+                base_filters.append(
+                    (HealthMeasurement.is_simulated.is_(True))
+                    | (HealthMeasurement.source.in_(["test_chip", "simulated"]))
+                )
+
+        is_sqlite = self._is_sqlite()
+        jd_col = func.julianday(HealthMeasurement.measured_at) if is_sqlite else None
+        if is_sqlite:
+            order_cols = (
+                jd_col.is_(None).desc(),
+                jd_col.desc(),
+                HealthMeasurement.id.desc(),
+            )
+        else:
+            order_cols = (
+                HealthMeasurement.measured_at.desc(),
+                HealthMeasurement.id.desc(),
+            )
+
+        collected: List[Tuple[datetime, int, HealthMeasurement]] = []
+        offset = 0
+        page = max(64, int(limit) * 2)
+        while True:
+            if is_sqlite:
+                stmt = (
+                    select(HealthMeasurement, jd_col)
+                    .where(*base_filters)
+                    .order_by(*order_cols)
+                    .offset(offset)
+                    .limit(page)
+                )
+                raw_rows = list(self.db.execute(stmt).all())
+                if not raw_rows:
+                    break
+                row_pairs = [(r, jd_val) for r, jd_val in raw_rows]
+            else:
+                stmt = (
+                    select(HealthMeasurement)
+                    .where(*base_filters)
+                    .order_by(*order_cols)
+                    .offset(offset)
+                    .limit(page)
+                )
+                raw_orm = list(self.db.execute(stmt).scalars().all())
+                if not raw_orm:
+                    break
+                row_pairs = [(r, 1.0) for r in raw_orm]
+
+            page_min_valid_jd_dt: Optional[datetime] = None
+            kept_ids: set[int] = set()
+            for row, jd_val in row_pairs:
+                r_dt = self._normalize_dt(row.measured_at)
+                if jd_val is not None:
+                    if page_min_valid_jd_dt is None or r_dt < page_min_valid_jd_dt:
+                        page_min_valid_jd_dt = r_dt
+                is_non_hr_clinical = (
+                    row.systolic is not None
+                    or row.diastolic is not None
+                    or row.spo2 is not None
+                    or bool(row.note)
+                    or str(row.source or "") != "watch_sensor"
+                )
+                if is_non_hr_clinical:
+                    collected.append((r_dt, int(row.id or 0), row))
+                    kept_ids.add(id(row))
+
+            # Trim to top `limit` and expunge non-retained rows to keep RAM bounded
+            if len(collected) > limit:
+                collected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                dropped = collected[limit:]
+                collected = collected[:limit]
+                for _, _, d_row in dropped:
+                    kept_ids.discard(id(d_row))
+                    if d_row not in self.db.dirty and d_row not in self.db.new and d_row not in self.db.deleted:
+                        try:
+                            self.db.expunge(d_row)
+                        except Exception:
+                            pass
+
+            for row, _ in row_pairs:
+                if id(row) not in kept_ids:
+                    if row not in self.db.dirty and row not in self.db.new and row not in self.db.deleted:
+                        try:
+                            self.db.expunge(row)
+                        except Exception:
+                            pass
+
+            if len(row_pairs) < page:
+                break
+
+            if len(collected) >= limit and page_min_valid_jd_dt is not None:
+                collected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                cutoff_dt = collected[limit - 1][0]
+                if page_min_valid_jd_dt < cutoff_dt - self._SQLITE_TIE_MARGIN:
+                    break
+
+            offset += page
+
+        collected.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in collected]

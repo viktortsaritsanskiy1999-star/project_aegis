@@ -367,14 +367,27 @@ def _encode_codec_v1_payload(samples: Sequence[HrChunkSampleInput]) -> bytes:
 
 
 def _decompress_gzip_bounded(gz_bytes: bytes) -> bytes:
+    chunks: List[bytes] = []
+    total_len = 0
+    step = 65536
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes), mode="rb") as gf:
-            decompressed = gf.read(_GZIP_MAX_DECOMPRESSED_BYTES + 1)
+            while True:
+                remaining = (_GZIP_MAX_DECOMPRESSED_BYTES + 1) - total_len
+                block = gf.read(min(step, remaining))
+                if not block:
+                    break
+                total_len += len(block)
+                if total_len > _GZIP_MAX_DECOMPRESSED_BYTES:
+                    raise TelemetryChunkCodecError(
+                        "Decompressed TelemetryHrChunk exceeds maximum allowed size."
+                    )
+                chunks.append(block)
+    except TelemetryChunkCodecError:
+        raise
     except Exception as exc:
         raise TelemetryChunkCodecError("Corrupted GZIP stream in TelemetryHrChunk.") from exc
-    if len(decompressed) > _GZIP_MAX_DECOMPRESSED_BYTES:
-        raise TelemetryChunkCodecError("Decompressed TelemetryHrChunk exceeds maximum allowed size.")
-    return decompressed
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def _decode_codec_v1_payload(
@@ -598,23 +611,37 @@ def encode_telemetry_hr_chunk(
     )
 
 
-def decode_telemetry_hr_chunk(
+@dataclass(slots=True)
+class DecodedHrChunkColumnar:
+    """
+    Lightweight zero-ORM columnar representation of a decoded CODEC_VERSION_V1 chunk.
+    Uses the exact same fail-closed AEAD + GZIP + schema validation as
+    `decode_telemetry_hr_chunk` while avoiding per-sample SQLAlchemy ORM instantiation
+    during high-volume multi-day telemetry aggregation.
+    """
+
+    chunk_pk: int
+    n: int
+    meas_us: List[int]
+    bpms: List[int]
+    shared_source: Optional[str]
+    var_sources: Optional[List[str]]
+    shared_phase: Optional[str]
+    var_phases: Optional[List[str]]
+    deleted_indices: set[int]
+    meta_none_indices: set[int]
+    shared_meta: Dict[str, Any]
+    var_meta: Dict[str, List[Any]]
+    ext_eq_idem: bool
+    meas_orig_fmt: Optional[str]
+
+
+def _decrypt_chunk_gzip_bytes(
     chunk: TelemetryHrChunk,
     *,
     encryption_service: Optional[EncryptionService] = None,
-) -> List[HealthMeasurement]:
-    """
-    Fail-closed decoder reconstructing 100% lossless transient `HealthMeasurement`
-    instances from a persisted `TelemetryHrChunk`.
-
-    Raises:
-    - `TelemetryChunkCodecError`: unknown codec_version, corrupt magic/gzip/JSON/schema.
-    - `EncryptionConfigurationError`: encrypted chunk encountered without active keys.
-    - `EncryptionFormatError`: unencrypted chunk encountered when encryption is active
-      and `allow_plaintext_legacy_read` is False.
-    - `EncryptionDecryptionError`: tampered ciphertext, wrong key, or AAD mismatch
-      (cross-patient / cross-cycle / cross-chunk transplant).
-    """
+) -> bytes:
+    """Shared fail-closed envelope + AEAD + plaintext-policy gate for all decoders."""
     if chunk.codec_version not in SUPPORTED_CODEC_VERSIONS:
         raise TelemetryChunkCodecError(
             f"Unsupported TelemetryHrChunk codec_version={chunk.codec_version!r}."
@@ -654,7 +681,136 @@ def decode_telemetry_hr_chunk(
         if chunk.is_encrypted or svc is not None:
             raise EncryptionFormatError("Unrecognized or corrupted TelemetryHrChunk binary envelope magic.")
         raise TelemetryChunkCodecError("Unrecognized TelemetryHrChunk binary payload magic.")
+    return gz_bytes
 
+
+def decode_telemetry_hr_chunk_columnar(
+    chunk: TelemetryHrChunk,
+    *,
+    encryption_service: Optional[EncryptionService] = None,
+) -> DecodedHrChunkColumnar:
+    """
+    Fail-closed zero-ORM columnar decoder for `TelemetryHrChunk`.
+    Identical security & validation guarantees to `decode_telemetry_hr_chunk`.
+    """
+    gz_bytes = _decrypt_chunk_gzip_bytes(chunk, encryption_service=encryption_service)
+    raw_json = _decompress_gzip_bounded(gz_bytes)
+    try:
+        doc = json.loads(raw_json.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise TelemetryChunkCodecError("Corrupted UTF-8/JSON in TelemetryHrChunk.") from exc
+
+    if not isinstance(doc, dict):
+        raise TelemetryChunkCodecError("TelemetryHrChunk payload must be a JSON object.")
+
+    cv = doc.get("cv")
+    if cv not in SUPPORTED_CODEC_VERSIONS:
+        raise TelemetryChunkCodecError(f"Unsupported TelemetryHrChunk codec version: {cv!r}.")
+
+    expected_sample_count = int(chunk.sample_count)
+    n = doc.get("n")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n != expected_sample_count:
+        raise TelemetryChunkCodecError(
+            f"TelemetryHrChunk sample count mismatch: header={expected_sample_count}, payload={n!r}."
+        )
+
+    t0 = doc.get("t0")
+    dt_arr = doc.get("dt")
+    bpm_arr = doc.get("bpm")
+    if (
+        not isinstance(t0, int)
+        or not isinstance(dt_arr, list)
+        or not isinstance(bpm_arr, list)
+        or len(dt_arr) != n
+        or len(bpm_arr) != n
+    ):
+        raise TelemetryChunkCodecError("Corrupted columnar arrays in TelemetryHrChunk.")
+
+    for i, bpm in enumerate(bpm_arr):
+        if not isinstance(bpm, int) or isinstance(bpm, bool):
+            raise TelemetryChunkCodecError(f"Corrupted BPM value at sample {i}.")
+
+    meas_us_list = _decode_delta_int_array(t0, dt_arr)
+
+    shared_source: Optional[str] = None
+    var_sources: Optional[List[str]] = None
+    if "src" in doc:
+        shared_source = str(doc["src"])
+    elif isinstance(doc.get("srcs"), list) and len(doc["srcs"]) == n:
+        var_sources = [str(x) for x in doc["srcs"]]
+    else:
+        raise TelemetryChunkCodecError("Missing source column in TelemetryHrChunk.")
+
+    shared_phase: Optional[str] = None
+    var_phases: Optional[List[str]] = None
+    if "ph" in doc:
+        shared_phase = str(doc["ph"])
+    elif isinstance(doc.get("phs"), list) and len(doc["phs"]) == n:
+        var_phases = [str(x) for x in doc["phs"]]
+    else:
+        raise TelemetryChunkCodecError("Missing phase column in TelemetryHrChunk.")
+
+    deleted_set = set(doc.get("del") or [])
+    meta_none_set = set(doc.get("mn") or [])
+    ext_eq_idem = bool(doc.get("eei", False))
+    meas_orig_fmt = doc.get("mof")
+    shared_meta = doc.get("sm") if isinstance(doc.get("sm"), dict) else {}
+    var_meta_raw = doc.get("vm") if isinstance(doc.get("vm"), dict) else {}
+    delta_keys = set(doc.get("dk") or [])
+
+    decoded_var_meta: Dict[str, List[Any]] = {}
+    for k, raw_col in var_meta_raw.items():
+        if k in delta_keys:
+            if (
+                not isinstance(raw_col, list)
+                or len(raw_col) != 2
+                or not isinstance(raw_col[0], int)
+                or not isinstance(raw_col[1], list)
+                or len(raw_col[1]) != n
+            ):
+                raise TelemetryChunkCodecError(f"Corrupted delta metadata column '{k}'.")
+            decoded_var_meta[k] = _decode_delta_int_array(raw_col[0], raw_col[1])
+        else:
+            if not isinstance(raw_col, list) or len(raw_col) != n:
+                raise TelemetryChunkCodecError(f"Corrupted variable metadata column '{k}'.")
+            decoded_var_meta[k] = raw_col
+
+    return DecodedHrChunkColumnar(
+        chunk_pk=int(chunk.id or 0),
+        n=n,
+        meas_us=meas_us_list,
+        bpms=bpm_arr,
+        shared_source=shared_source,
+        var_sources=var_sources,
+        shared_phase=shared_phase,
+        var_phases=var_phases,
+        deleted_indices=deleted_set,
+        meta_none_indices=meta_none_set,
+        shared_meta=shared_meta,
+        var_meta=decoded_var_meta,
+        ext_eq_idem=ext_eq_idem,
+        meas_orig_fmt=meas_orig_fmt,
+    )
+
+
+def decode_telemetry_hr_chunk(
+    chunk: TelemetryHrChunk,
+    *,
+    encryption_service: Optional[EncryptionService] = None,
+) -> List[HealthMeasurement]:
+    """
+    Fail-closed decoder reconstructing 100% lossless transient `HealthMeasurement`
+    instances from a persisted `TelemetryHrChunk`.
+
+    Raises:
+    - `TelemetryChunkCodecError`: unknown codec_version, corrupt magic/gzip/JSON/schema.
+    - `EncryptionConfigurationError`: encrypted chunk encountered without active keys.
+    - `EncryptionFormatError`: unencrypted chunk encountered when encryption is active
+      and `allow_plaintext_legacy_read` is False.
+    - `EncryptionDecryptionError`: tampered ciphertext, wrong key, or AAD mismatch
+      (cross-patient / cross-cycle / cross-chunk transplant).
+    """
+    gz_bytes = _decrypt_chunk_gzip_bytes(chunk, encryption_service=encryption_service)
     return _decode_codec_v1_payload(
         gz_bytes,
         expected_sample_count=int(chunk.sample_count),
