@@ -565,12 +565,28 @@ def get_call_inspection_detail(
             )
 
         persisted_report: Optional[PersistedReportDetail] = None
+        linked_persisted_reports: List[PersistedReportDetail] = []
+        seen_rep_ids: set[str] = set()
+        linked_ref_ids: List[str] = []
         if call_record.report_id:
-            report = eff_db.scalar(
-                select(ModelReport).where(ModelReport.report_id == call_record.report_id)
-            )
-            if report:
-                persisted_report = PersistedReportDetail.model_validate(report)
+            linked_ref_ids.append(call_record.report_id)
+        for lr in (call_record.linked_reports or []):
+            if lr.report_id and lr.report_id not in linked_ref_ids:
+                linked_ref_ids.append(lr.report_id)
+
+        if linked_ref_ids:
+            reports_found = eff_db.scalars(
+                select(ModelReport).where(ModelReport.report_id.in_(linked_ref_ids))
+            ).all()
+            by_id = {r.report_id: r for r in reports_found}
+            for rid in linked_ref_ids:
+                rep_obj = by_id.get(rid)
+                if rep_obj is not None and rid not in seen_rep_ids:
+                    seen_rep_ids.add(rid)
+                    detail = PersistedReportDetail.model_validate(rep_obj)
+                    linked_persisted_reports.append(detail)
+                    if persisted_report is None:
+                        persisted_report = detail
         elif call_record.cycle_id:
             query = select(ModelReport).where(ModelReport.cycle_id == call_record.cycle_id)
             if call_record.sprint_id:
@@ -578,6 +594,7 @@ def get_call_inspection_detail(
             report = eff_db.scalars(query).first()
             if report:
                 persisted_report = PersistedReportDetail.model_validate(report)
+                linked_persisted_reports.append(persisted_report)
 
         review_record = eff_db.scalar(
             select(ClinicalAIAuditReview).where(ClinicalAIAuditReview.call_id == clean_call_id)
@@ -591,6 +608,7 @@ def get_call_inspection_detail(
         return CallInspectionDetailResponse(
             call=call_record,
             persisted_report=persisted_report,
+            linked_persisted_reports=linked_persisted_reports,
             review=review_response,
         )
 

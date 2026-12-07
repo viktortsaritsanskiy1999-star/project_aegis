@@ -11,17 +11,95 @@ class ClinicalReviewStatus(str, Enum):
     NEEDS_CLINICAL_REVIEW = "NEEDS_CLINICAL_REVIEW"
 
 
-class AuditRecord(BaseModel):
+class AuditMultimodalAttachment(BaseModel):
     """
-    Immutable record of a single Gemini LLM call stored as an audit artifact.
-    Preserves exact unparsed model output and structured result separately.
+    Immutable traceability metadata for a multimodal image/document attachment
+    sent to Gemini Vision models without duplicating large raw medical binaries
+    inside audit JSON files.
     """
     model_config = ConfigDict(extra="ignore")
 
-    call_id: str = Field(..., description="Unique identifier of this model invocation")
+    index: int = Field(..., description="Zero-based attachment order in the model request")
+    sha256: str = Field(..., description="SHA-256 hex digest of decoded raw attachment bytes")
+    mime_type: str = Field(..., description="MIME type sent in inlineData.mimeType")
+    size_bytes: int = Field(..., description="Exact decoded byte length of the attachment")
+    source_reference: Optional[str] = Field(
+        None,
+        description="Immutable reference to source document/report/page if available",
+    )
+    original_recoverable: bool = Field(
+        default=False,
+        description="True only when original binary bytes are persisted immutably in a linked store",
+    )
+    recovery_limitation: Optional[str] = Field(
+        None,
+        description="Explicit explanation when raw binary cannot be reconstructed from hash alone",
+    )
+
+
+class AuditAttemptRecord(BaseModel):
+    """
+    Record of a single physically executed provider API attempt belonging to a
+    logical AI invocation (`AuditRecord.call_id`).
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    attempt_number: int = Field(..., description="1-based physical attempt index")
+    started_at_utc: str = Field(..., description="ISO-8601 UTC start timestamp of this attempt")
+    completed_at_utc: str = Field(..., description="ISO-8601 UTC completion timestamp of this attempt")
+    latency_ms: float = Field(default=0.0, description="Duration of this physical attempt in milliseconds")
+    model_name: str = Field(..., description="Exact resolved Gemini model identifier used in this attempt")
+    http_status: Optional[int] = Field(None, description="HTTP status code returned by provider, if any")
+    outcome: str = Field(
+        ...,
+        description="Attempt outcome (SUCCESS, HTTP_ERROR, TIMEOUT, TRANSPORT_ERROR, JSON_DECODE_ERROR, SCHEMA_ERROR, AUTH_OR_BILLING_ERROR)",
+    )
+    retry_reason: Optional[str] = Field(
+        None,
+        description="Reason triggering subsequent retry (None for terminal attempt)",
+    )
+    error_message: Optional[str] = Field(None, description="Sanitized error detail if attempt failed")
+    token_usage: Optional[Dict[str, Optional[int]]] = Field(
+        None,
+        description="Provider-reported token usage for this attempt (None when absent; never fabricated)",
+    )
+    finish_reason: Optional[str] = Field(
+        None,
+        description="Provider-reported candidate finishReason for this attempt (None when absent)",
+    )
+    raw_response_text: Optional[str] = Field(
+        None,
+        description="Redacted verbatim response text received on this attempt, if available",
+    )
+
+
+class AuditLinkedReportRef(BaseModel):
+    """Reference to a persisted SQLite ModelReport produced by or linked to an AI call."""
+    model_config = ConfigDict(extra="ignore")
+
+    report_id: str
+    report_type: Optional[str] = None
+    privacy_level: Optional[str] = None
+    version: Optional[int] = None
+    linked_at_utc: Optional[str] = None
+
+
+class AuditRecord(BaseModel):
+    """
+    Immutable record of a logical Gemini LLM invocation stored as an encrypted audit artifact.
+    Preserves exact unparsed model output, structured result, prompt hash/revision,
+    structured multi-turn contents, multimodal references, full physical retry history,
+    and one-to-many report lineage separately.
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    call_id: str = Field(..., description="Unique identifier of this logical model invocation")
     patient_id: str = Field(..., description="Target patient identifier")
     cycle_id: str = Field(..., description="Macro-cycle identifier")
     sprint_id: Optional[str] = Field(None, description="Weekly sprint identifier if applicable")
+    session_id: Optional[str] = Field(None, description="Workout or clinical session identifier if applicable")
+    thread_id: Optional[str] = Field(None, description="Athena chat thread identifier if applicable")
+    episode_id: Optional[str] = Field(None, description="Emergency / Mode 2 episode identifier if applicable")
     stage: str = Field(..., description="Pipeline stage or consilium step name")
 
     model_role: str = Field(..., description="Model cascade role (flash_lite, flash, pro, vision)")
@@ -29,26 +107,76 @@ class AuditRecord(BaseModel):
     clinical_task: Optional[str] = Field(None, description="Resolved GeminiClinicalTask value")
     thinking_level: Optional[str] = Field(None, description="Effective thinkingLevel applied to this call")
 
+    max_output_tokens: Optional[int] = Field(None, description="Configured maxOutputTokens for this call")
+    response_mime_type: Optional[str] = Field(None, description="Configured responseMimeType for this call")
+    request_params: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Exact effective provider request parameters (absent provider defaults remain omitted/None)",
+    )
+
+    git_revision: Optional[str] = Field(None, description="Git commit SHA or build revision if available")
+    prompt_builder: Optional[str] = Field(None, description="Identifier of the prompt builder function/module")
+    prompt_sha256: Optional[str] = Field(
+        None,
+        description="SHA-256 hex digest of the exact canonical system instruction + contents sent to the model",
+    )
+
     system_instruction: Optional[str] = Field(None, description="Exact system prompt provided to the model")
-    prompt: Optional[str] = Field(None, description="Exact user prompt or payload sent to the model")
-    input_context_summary: Optional[Dict[str, Any]] = Field(None, description="Synthetic input parameters or context")
+    prompt: Optional[str] = Field(None, description="Exact user prompt text when single-turn prompt was sent")
+    structured_contents: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Exact structured multi-turn contents array (inline binary replaced by immutable refs)",
+    )
+    multimodal_attachments: List[AuditMultimodalAttachment] = Field(
+        default_factory=list,
+        description="Ordered multimodal attachment hashes, MIME types, sizes, and immutable source refs",
+    )
+    input_context_summary: Optional[Dict[str, Any]] = Field(None, description="Structured input parameters or context summary")
 
     raw_response_text: str = Field(..., description="Unaltered verbatim raw response text directly from model")
     cleaned_json_text: Optional[str] = Field(None, description="Raw text stripped only of outer markdown code fences")
     parsed_json: Optional[Dict[str, Any]] = Field(None, description="JSON dictionary successfully parsed from raw text")
 
-    status: str = Field(..., description="Inference outcome status (SUCCESS, SCHEMA_ERROR, JSON_DECODE_ERROR, etc.)")
+    status: str = Field(..., description="Logical invocation outcome status (SUCCESS, SCHEMA_ERROR, JSON_DECODE_ERROR, etc.)")
     schema_name: Optional[str] = Field(None, description="Expected Pydantic response schema name if structured")
     validation_error: Optional[str] = Field(None, description="Validation or decode error message if validation failed")
 
-    latency_ms: float = Field(default=0.0, description="End-to-end call latency in milliseconds")
+    token_usage: Optional[Dict[str, Optional[int]]] = Field(
+        None,
+        description="Provider-reported token usage for final attempt (None when not reported; never fabricated)",
+    )
+    finish_reason: Optional[str] = Field(
+        None,
+        description="Provider-reported finishReason for final attempt (None when not reported)",
+    )
+
+    started_at_utc: Optional[str] = Field(None, description="ISO-8601 UTC timestamp when logical invocation started")
+    completed_at_utc: Optional[str] = Field(None, description="ISO-8601 UTC timestamp when logical invocation completed")
+    latency_ms: float = Field(default=0.0, description="End-to-end logical call latency in milliseconds")
     created_at_utc: str = Field(..., description="ISO-8601 timestamp in UTC when inference finished")
 
-    report_id: Optional[str] = Field(None, description="Linked ModelReport.report_id in SQLite database")
-    privacy_level: Optional[str] = Field(None, description="Linked report privacy level (server_only or client_facing)")
+    report_id: Optional[str] = Field(None, description="Primary linked ModelReport.report_id in SQLite database")
+    privacy_level: Optional[str] = Field(None, description="Primary linked report privacy level (server_only or client_facing)")
+    linked_reports: List[AuditLinkedReportRef] = Field(
+        default_factory=list,
+        description="All persisted SQLite reports (server_only and client_facing) linked to this logical call",
+    )
+    source_report_ids: List[str] = Field(
+        default_factory=list,
+        description="Upstream ModelReport.report_id references consumed as input context",
+    )
+    source_call_ids: List[str] = Field(
+        default_factory=list,
+        description="Upstream AuditRecord.call_id references consumed by this downstream stage",
+    )
 
-    attempt_number: int = Field(default=1, description="Attempt number if retried")
-    total_attempts: int = Field(default=1, description="Total attempts executed")
+    attempt_number: int = Field(default=1, description="Final physical attempt number executed")
+    total_attempts: int = Field(default=1, description="Total physical attempts executed for this logical call")
+    physical_attempts_count: int = Field(default=1, description="Exact count of physical API attempts executed")
+    attempts: List[AuditAttemptRecord] = Field(
+        default_factory=list,
+        description="Chronological history of every physical attempt associated with this logical call_id",
+    )
     error_diagnostic_log: Optional[str] = Field(None, description="Diagnostic notes or retry logs")
 
 
@@ -60,16 +188,24 @@ class AuditRecordSummary(BaseModel):
     patient_id: str
     cycle_id: str
     sprint_id: Optional[str] = None
+    thread_id: Optional[str] = None
+    episode_id: Optional[str] = None
     stage: str
     model_role: str
     model_name: str
     clinical_task: Optional[str] = None
     thinking_level: Optional[str] = None
+    prompt_builder: Optional[str] = None
+    prompt_sha256: Optional[str] = None
     status: str
     schema_name: Optional[str] = None
     latency_ms: float
     created_at_utc: str
     report_id: Optional[str] = None
+    linked_report_ids: List[str] = Field(default_factory=list)
+    physical_attempts_count: int = 1
+    token_usage: Optional[Dict[str, Optional[int]]] = None
+    finish_reason: Optional[str] = None
     review_status: str = ClinicalReviewStatus.NOT_REVIEWED.value
 
 
@@ -130,10 +266,11 @@ class PersistedReportDetail(BaseModel):
 class CallInspectionDetailResponse(BaseModel):
     """
     Complete inspection view returned to the local administrative dashboard.
-    Combines audit record from storage, persisted SQLite medical report, and human review.
+    Combines audit record from storage, persisted SQLite medical report(s), and human review.
     """
     call: AuditRecord
     persisted_report: Optional[PersistedReportDetail] = None
+    linked_persisted_reports: List[PersistedReportDetail] = Field(default_factory=list)
     review: Optional[ClinicalReviewResponse] = None
 
 

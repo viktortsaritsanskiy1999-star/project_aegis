@@ -498,9 +498,10 @@ class Settings(BaseSettings):
         default=False,
         alias="AEGIS_ENABLE_LAB_REVISION",
     )
-    # Stage 9 Clinical AI Audit Trail & Local Admin Inspection Dashboard
+    # Stage 9 / HR-05 Phase 3 Clinical AI Audit Trail & Local Admin Inspection Dashboard
+    # Enabled by default in target server configuration (encrypted at rest; no plaintext fallback).
     enable_clinical_audit: bool = Field(
-        default=False,
+        default=True,
         alias="AEGIS_ENABLE_CLINICAL_AUDIT",
     )
     audit_storage_dir: str = Field(

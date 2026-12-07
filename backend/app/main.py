@@ -48,6 +48,11 @@ async def lifespan(app: FastAPI):
     backup_dir = getattr(app.state, "backup_dir", None)
     init_db(db_engine, backup_dir=backup_dir)
 
+    if not is_test_execution_context() and getattr(app.state, "engine", None) is None:
+        from app.services.audit_trail_service import get_audit_trail_service
+
+        get_audit_trail_service().validate_startup_configuration()
+
     worker = None
     enable_worker = getattr(
         app.state,

@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -11,12 +13,14 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type, 
 import httpx
 from pydantic import BaseModel, ValidationError
 from app.config import settings
+from app.schemas.audit import AuditAttemptRecord, AuditMultimodalAttachment
 from app.services.audit_trail_service import (
     AuditContext,
     AuditRecord,
     AuditTrailService,
     get_audit_trail_service,
     get_current_audit_context,
+    get_git_revision,
 )
 
 logger = logging.getLogger("aegis.gemini_gateway")
@@ -98,6 +102,9 @@ _CTX_LAST_RESOLVED_MODEL: contextvars.ContextVar[Optional[str]] = (
 )
 _CTX_LAST_DIAGNOSTIC_INFO: contextvars.ContextVar[Optional[str]] = (
     contextvars.ContextVar("aegis_ctx_last_diagnostic_info", default=None)
+)
+_CTX_LAST_EXECUTION_TRACE: contextvars.ContextVar[Optional[Dict[str, Any]]] = (
+    contextvars.ContextVar("aegis_ctx_last_execution_trace", default=None)
 )
 
 
@@ -375,6 +382,155 @@ class GeminiGateway:
         """Checks if clinical audit logging is active."""
         return self.audit_service is not None and getattr(self.audit_service, "enabled", True)
 
+    @staticmethod
+    def _extract_provider_token_usage(payload: Any) -> Optional[Dict[str, Optional[int]]]:
+        """
+        Extracts provider-reported token usage fields strictly when present in
+        Gemini's `usageMetadata`. Returns None when absent; never fabricates counts.
+        """
+        if not isinstance(payload, dict):
+            return None
+        um = payload.get("usageMetadata")
+        if not isinstance(um, dict) or not um:
+            return None
+        mapping = {
+            "prompt_tokens": um.get("promptTokenCount"),
+            "candidates_tokens": um.get("candidatesTokenCount"),
+            "thoughts_tokens": um.get("thoughtsTokenCount"),
+            "cached_tokens": um.get("cachedContentTokenCount"),
+            "total_tokens": um.get("totalTokenCount"),
+        }
+        cleaned: Dict[str, Optional[int]] = {}
+        for k, v in mapping.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                cleaned[k] = v
+        return cleaned if cleaned else None
+
+    @staticmethod
+    def _extract_finish_reason(payload: Any) -> Optional[str]:
+        if not isinstance(payload, dict):
+            return None
+        candidates = payload.get("candidates")
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            fr = candidates[0].get("finishReason")
+            if isinstance(fr, str) and fr.strip():
+                return fr.strip()
+        return None
+
+    @staticmethod
+    def _sanitize_contents_and_extract_multimodal(
+        request_contents: List[Dict[str, Any]],
+        multimodal_refs: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[AuditMultimodalAttachment]]:
+        """
+        Produces a structured, non-flattened copy of Gemini `contents` (never `str(contents)`)
+        while replacing inline base64 binaries with compact immutable reference objects
+        and returning ordered `AuditMultimodalAttachment` metadata.
+        """
+        sanitized: List[Dict[str, Any]] = []
+        attachments: List[AuditMultimodalAttachment] = []
+        refs = multimodal_refs if isinstance(multimodal_refs, list) else []
+        img_idx = 0
+
+        for turn in request_contents:
+            if not isinstance(turn, dict):
+                continue
+            role = turn.get("role")
+            raw_parts = turn.get("parts")
+            clean_parts: List[Dict[str, Any]] = []
+            if isinstance(raw_parts, list):
+                for part in raw_parts:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("inlineData"), dict):
+                        inline = part["inlineData"]
+                        mime_type = str(inline.get("mimeType") or "application/octet-stream")
+                        b64_data = inline.get("data")
+                        raw_bytes = b""
+                        if isinstance(b64_data, str) and b64_data:
+                            try:
+                                raw_bytes = base64.b64decode(b64_data, validate=False)
+                            except Exception:
+                                raw_bytes = b64_data.encode("utf-8", errors="ignore")
+                        digest = hashlib.sha256(raw_bytes).hexdigest()
+                        size_bytes = len(raw_bytes)
+
+                        ref_meta = refs[img_idx] if img_idx < len(refs) and isinstance(refs[img_idx], dict) else {}
+                        source_ref = ref_meta.get("source_reference")
+                        orig_rec = bool(ref_meta.get("original_recoverable", False))
+                        rec_lim = ref_meta.get("recovery_limitation")
+                        if not orig_rec and not rec_lim:
+                            rec_lim = (
+                                "SHA-256 hash and attachment metadata recorded; original binary bytes "
+                                "are not separately duplicated in the audit trail and cannot be reconstructed from hash alone."
+                            )
+
+                        att = AuditMultimodalAttachment(
+                            index=img_idx,
+                            sha256=digest,
+                            mime_type=mime_type,
+                            size_bytes=size_bytes,
+                            source_reference=str(source_ref) if source_ref else None,
+                            original_recoverable=orig_rec,
+                            recovery_limitation=str(rec_lim) if rec_lim else None,
+                        )
+                        attachments.append(att)
+                        clean_parts.append(
+                            {
+                                "inlineDataRef": {
+                                    "index": img_idx,
+                                    "sha256": digest,
+                                    "mimeType": mime_type,
+                                    "sizeBytes": size_bytes,
+                                    "sourceReference": att.source_reference,
+                                    "originalRecoverable": orig_rec,
+                                }
+                            }
+                        )
+                        img_idx += 1
+                    else:
+                        clean_parts.append(dict(part))
+            sanitized.append({"role": role, "parts": clean_parts})
+
+        return sanitized, attachments
+
+    @staticmethod
+    def _compute_prompt_sha256(
+        system_instruction: Optional[str],
+        structured_contents: Optional[List[Dict[str, Any]]],
+        prompt: Optional[str],
+    ) -> str:
+        canonical_obj = {
+            "system_instruction": (system_instruction or "").strip(),
+            "structured_contents": structured_contents if structured_contents is not None else (
+                [{"role": "user", "parts": [{"text": prompt or ""}]}]
+            ),
+        }
+        encoded = json.dumps(
+            canonical_obj,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _extract_last_user_text(contents: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+        if not isinstance(contents, list):
+            return None
+        for turn in reversed(contents):
+            if isinstance(turn, dict) and turn.get("role") == "user":
+                parts = turn.get("parts")
+                if isinstance(parts, list):
+                    texts = [
+                        p["text"]
+                        for p in parts
+                        if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    ]
+                    if texts:
+                        return "\n".join(texts)
+        return None
+
     def _record_audit_event(
         self,
         call_id: str,
@@ -395,6 +551,19 @@ class GeminiGateway:
         clinical_task: Optional[GeminiClinicalTask | str] = None,
         thinking_level: Optional[GeminiThinkingLevel | str] = None,
         contents: Optional[List[Dict[str, Any]]] = None,
+        *,
+        started_at_utc: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        response_mime_type: Optional[str] = None,
+        request_params: Optional[Dict[str, Any]] = None,
+        token_usage: Optional[Dict[str, Optional[int]]] = None,
+        finish_reason: Optional[str] = None,
+        prompt_builder: Optional[str] = None,
+        prompt_sha256: Optional[str] = None,
+        structured_contents: Optional[List[Dict[str, Any]]] = None,
+        multimodal_attachments: Optional[List[AuditMultimodalAttachment]] = None,
+        attempts: Optional[List[AuditAttemptRecord]] = None,
+        append_logical_attempt: bool = False,
     ) -> None:
         """Internal helper to dispatch audit record creation to AuditTrailService."""
         if not self.is_audit_enabled() or not self.audit_service:
@@ -411,9 +580,15 @@ class GeminiGateway:
         patient_id = (ctx.patient_id if (ctx and ctx.patient_id) else "unassigned_patient")
         cycle_id = (ctx.cycle_id if (ctx and ctx.cycle_id) else "unassigned_cycle")
         sprint_id = ctx.sprint_id if ctx else None
+        session_id = ctx.session_id if ctx else None
+        thread_id = getattr(ctx, "thread_id", None) if ctx else None
+        episode_id = getattr(ctx, "episode_id", None) if ctx else None
         stage = ctx.stage if ctx else "general"
         input_summary = ctx.input_context_summary if ctx else None
         report_id = ctx.report_id if ctx else None
+        eff_prompt_builder = prompt_builder or (getattr(ctx, "prompt_builder", None) if ctx else None)
+        src_report_ids = list(getattr(ctx, "source_report_ids", None) or []) if ctx else []
+        src_call_ids = list(getattr(ctx, "source_call_ids", None) or []) if ctx else []
 
         role_str = model.value if isinstance(model, GeminiModelRole) else str(model)
         resolved_task, resolved_name, resolved_thinking = self.resolve_clinical_routing(
@@ -444,18 +619,63 @@ class GeminiGateway:
             new_cid_map[resolved_task] = call_id
             _CTX_LAST_CALL_IDS_BY_TASK.set(new_cid_map)
 
+        completed_iso = datetime.now(timezone.utc).isoformat()
+        eff_attempts = list(attempts) if attempts else []
+        phys_count = len(eff_attempts) if eff_attempts else max(1, int(attempt))
+        eff_attempt_num = len(eff_attempts) if eff_attempts else max(1, int(attempt))
+        eff_total_attempts = len(eff_attempts) if eff_attempts else max(1, int(total_attempts))
+
+        eff_structured_contents = structured_contents
+        eff_attachments = list(multimodal_attachments) if multimodal_attachments else []
+        if eff_structured_contents is None and contents is not None:
+            eff_structured_contents, eff_attachments = self._sanitize_contents_and_extract_multimodal(
+                contents,
+                multimodal_refs=getattr(ctx, "multimodal_refs", None) if ctx else None,
+            )
+
+        eff_prompt_sha = prompt_sha256 or self._compute_prompt_sha256(
+            system_instruction=system_instruction,
+            structured_contents=eff_structured_contents,
+            prompt=prompt,
+        )
+
+        eff_req_params = request_params
+        if eff_req_params is None:
+            eff_req_params = {
+                "max_output_tokens": max_output_tokens,
+                "response_mime_type": response_mime_type,
+                "thinking_level": eff_thinking_str,
+                "temperature": None,
+                "top_p": None,
+                "top_k": None,
+                "timeout_seconds": self.timeout_seconds,
+                "max_retries": self.max_retries,
+                "base_url": self.base_url,
+            }
+
         record = AuditRecord(
             call_id=call_id,
             patient_id=patient_id,
             cycle_id=cycle_id,
             sprint_id=sprint_id,
+            session_id=session_id,
+            thread_id=thread_id,
+            episode_id=episode_id,
             stage=stage,
             model_role=role_str,
             model_name=resolved_name,
             clinical_task=resolved_task_str,
             thinking_level=eff_thinking_str,
+            max_output_tokens=max_output_tokens,
+            response_mime_type=response_mime_type,
+            request_params=eff_req_params,
+            git_revision=get_git_revision(),
+            prompt_builder=eff_prompt_builder,
+            prompt_sha256=eff_prompt_sha,
             system_instruction=system_instruction,
             prompt=prompt,
+            structured_contents=eff_structured_contents,
+            multimodal_attachments=eff_attachments,
             input_context_summary=input_summary,
             raw_response_text=raw_response_text,
             cleaned_json_text=cleaned_json_text,
@@ -463,15 +683,26 @@ class GeminiGateway:
             status=status,
             schema_name=schema_name,
             validation_error=validation_error,
+            token_usage=token_usage,
+            finish_reason=finish_reason,
+            started_at_utc=started_at_utc or completed_iso,
+            completed_at_utc=completed_iso,
             latency_ms=round(latency_ms, 2),
-            created_at_utc=datetime.now(timezone.utc).isoformat(),
+            created_at_utc=completed_iso,
             report_id=report_id,
             privacy_level=None,
-            attempt_number=attempt,
-            total_attempts=total_attempts,
+            source_report_ids=src_report_ids,
+            source_call_ids=src_call_ids,
+            attempt_number=eff_attempt_num,
+            total_attempts=eff_total_attempts,
+            physical_attempts_count=phys_count,
+            attempts=eff_attempts,
             error_diagnostic_log=diagnostic_log,
         )
-        self.audit_service.record_call(record)
+        if append_logical_attempt and hasattr(self.audit_service, "append_attempt_to_call"):
+            self.audit_service.append_attempt_to_call(record)
+        else:
+            self.audit_service.record_call(record)
 
     def resolve_model_name(self, model_or_role: GeminiModelRole | str) -> str:
         """Resolves a GeminiModelRole or explicit model identifier into a target model string."""
@@ -1221,12 +1452,16 @@ class GeminiGateway:
         clinical_task: Optional[GeminiClinicalTask | str] = None,
         thinking_level: Optional[GeminiThinkingLevel | str] = None,
         _schema_name: Optional[str] = None,
+        prompt_builder: Optional[str] = None,
+        logical_call_id: Optional[str] = None,
     ) -> str:
         """
         Executes a call to Gemini generateContent endpoint with bounded retries on transient 429/503/timeout.
         Supports multimodal requests with inline base64 images and multi-turn contents sequences.
         Never retries auth, billing, or validation errors.
+        Records every physically executed attempt into `_CTX_LAST_EXECUTION_TRACE` and encrypted `AuditRecord`.
         """
+        _CTX_LAST_EXECUTION_TRACE.set(None)
         api_key = self._require_api_key()
 
         if contents is not None:
@@ -1267,6 +1502,11 @@ class GeminiGateway:
             contents=request_contents,
         )
         thinking_cfg = self.build_thinking_config(resolved_model, resolved_thinking)
+        eff_thinking_str = (
+            thinking_cfg.get("thinkingLevel")
+            if isinstance(thinking_cfg, dict) and thinking_cfg.get("thinkingLevel")
+            else resolved_thinking
+        )
         url = f"{self.base_url}/models/{resolved_model}:generateContent"
 
         gen_config: Dict[str, Any] = {
@@ -1290,230 +1530,489 @@ class GeminiGateway:
             "x-goog-api-key": api_key,
         }
 
-        call_id = self._resolve_or_create_call_id(call_id)
+        append_mode = bool(isinstance(logical_call_id, str) and logical_call_id.strip())
+        call_id = self._resolve_or_create_call_id(logical_call_id if append_mode else call_id)
         _CTX_LAST_DIAGNOSTIC_INFO.set(None)
+
+        sanitized_contents, multimodal_attachments = self._sanitize_contents_and_extract_multimodal(
+            request_contents,
+            multimodal_refs=getattr(active_ctx, "multimodal_refs", None) if active_ctx else None,
+        )
+        prompt_sha256 = self._compute_prompt_sha256(
+            system_instruction=system_instruction,
+            structured_contents=sanitized_contents,
+            prompt=prompt,
+        )
+        eff_prompt_for_record = prompt if prompt is not None else self._extract_last_user_text(sanitized_contents)
+        request_params: Dict[str, Any] = {
+            "max_output_tokens": max_output_tokens,
+            "response_mime_type": response_mime_type,
+            "thinking_level": eff_thinking_str,
+            "temperature": None,
+            "top_p": None,
+            "top_k": None,
+            "timeout_seconds": self.timeout_seconds,
+            "max_retries": self.max_retries,
+            "base_url": self.base_url,
+        }
+
+        logical_started_utc = datetime.now(timezone.utc).isoformat()
         start_time = time.perf_counter()
+        attempts_log: List[AuditAttemptRecord] = []
+        final_token_usage: Optional[Dict[str, Optional[int]]] = None
+        final_finish_reason: Optional[str] = None
+        final_http_status: Optional[int] = None
+        final_raw_http_text: str = ""
 
         backoff = self.initial_backoff_seconds
         last_transient_error: Optional[Exception] = None
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout_seconds),
-            transport=self._transport,
-        ) as client:
-            for attempt in range(1, self.max_retries + 1):
-                try:
-                    response = await client.post(url, json=request_body, headers=headers)
-                except (httpx.TimeoutException, httpx.NetworkError) as net_err:
-                    last_transient_error = GeminiTransientError(
-                        f"Network or timeout error communicating with Gemini API ({type(net_err).__name__})."
-                    )
-                    if attempt < self.max_retries:
-                        logger.warning(
-                            f"Transient network error on model '{resolved_model}' "
-                            f"(attempt {attempt}/{self.max_retries}). Retrying..."
-                        )
-                        if backoff > 0:
-                            await self._sleep_func(backoff)
-                            backoff *= 2
-                        continue
+        def _publish_exec_trace() -> None:
+            _CTX_LAST_EXECUTION_TRACE.set(
+                {
+                    "call_id": call_id,
+                    "started_at_utc": logical_started_utc,
+                    "attempts": list(attempts_log),
+                    "token_usage": final_token_usage,
+                    "finish_reason": final_finish_reason,
+                    "http_status": final_http_status,
+                    "raw_http_text": final_raw_http_text,
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                    "request_params": request_params,
+                    "structured_contents": sanitized_contents,
+                    "multimodal_attachments": multimodal_attachments,
+                    "prompt_sha256": prompt_sha256,
+                    "resolved_task": resolved_task,
+                    "resolved_model": resolved_model,
+                    "resolved_thinking": eff_thinking_str,
+                }
+            )
 
-                    if not _skip_audit_record and self.is_audit_enabled():
-                        latency_ms = (time.perf_counter() - start_time) * 1000.0
-                        ctx = audit_context or get_current_audit_context()
-                        err_status = "TIMEOUT" if isinstance(net_err, httpx.TimeoutException) else "TRANSPORT_ERROR"
-                        self._record_audit_event(
-                            call_id=call_id,
-                            ctx=ctx,
-                            model=model,
-                            system_instruction=system_instruction,
-                            prompt=prompt or str(contents),
-                            raw_response_text="",
-                            cleaned_json_text=None,
-                            parsed_json=None,
-                            status=err_status,
-                            schema_name=None,
-                            validation_error=str(last_transient_error),
-                            latency_ms=latency_ms,
-                            attempt=attempt,
-                            total_attempts=self.max_retries,
-                            diagnostic_log=f"Exhausted retries: {last_transient_error}",
-                            clinical_task=resolved_task,
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_seconds),
+                transport=self._transport,
+            ) as client:
+                for attempt in range(1, self.max_retries + 1):
+                    att_started_utc = datetime.now(timezone.utc).isoformat()
+                    att_t0 = time.perf_counter()
+                    try:
+                        response = await client.post(url, json=request_body, headers=headers)
+                    except (httpx.TimeoutException, httpx.NetworkError) as net_err:
+                        att_completed_utc = datetime.now(timezone.utc).isoformat()
+                        att_ms = round((time.perf_counter() - att_t0) * 1000.0, 2)
+                        is_to = isinstance(net_err, httpx.TimeoutException)
+                        err_outcome = "TIMEOUT" if is_to else "TRANSPORT_ERROR"
+                        last_transient_error = GeminiTransientError(
+                            f"Network or timeout error communicating with Gemini API ({type(net_err).__name__})."
                         )
-                    raise last_transient_error from net_err
-
-                if response.status_code != 200:
-                    classified_err = self._classify_http_error(
-                        response.status_code,
-                        response.text,
-                    )
-                    if isinstance(classified_err, GeminiTransientError):
-                        last_transient_error = classified_err
-                        if attempt < self.max_retries:
+                        will_retry = attempt < self.max_retries
+                        attempts_log.append(
+                            AuditAttemptRecord(
+                                attempt_number=attempt,
+                                started_at_utc=att_started_utc,
+                                completed_at_utc=att_completed_utc,
+                                latency_ms=att_ms,
+                                model_name=resolved_model,
+                                http_status=None,
+                                outcome=err_outcome,
+                                retry_reason=("timeout" if is_to else "transport_error") if will_retry else None,
+                                error_message=str(last_transient_error),
+                                token_usage=None,
+                                finish_reason=None,
+                                raw_response_text=None,
+                            )
+                        )
+                        if will_retry:
                             logger.warning(
-                                f"Transient HTTP {response.status_code} on model '{resolved_model}' "
-                                f"(attempt {attempt}/{self.max_retries}). Retrying..."
+                                "Transient network error on model '%s' (attempt %d/%d). Retrying...",
+                                resolved_model,
+                                attempt,
+                                self.max_retries,
                             )
                             if backoff > 0:
                                 await self._sleep_func(backoff)
                                 backoff *= 2
                             continue
-                    # Non-retryable error OR retries exhausted
+
+                        if not _skip_audit_record and self.is_audit_enabled():
+                            latency_ms = (time.perf_counter() - start_time) * 1000.0
+                            ctx = audit_context or get_current_audit_context()
+                            self._record_audit_event(
+                                call_id=call_id,
+                                ctx=ctx,
+                                model=model,
+                                system_instruction=system_instruction,
+                                prompt=eff_prompt_for_record,
+                                raw_response_text="",
+                                cleaned_json_text=None,
+                                parsed_json=None,
+                                status=err_outcome,
+                                schema_name=None,
+                                validation_error=str(last_transient_error),
+                                latency_ms=latency_ms,
+                                attempt=attempt,
+                                total_attempts=len(attempts_log),
+                                diagnostic_log=f"Exhausted retries: {last_transient_error}",
+                                clinical_task=resolved_task,
+                                contents=request_contents,
+                                started_at_utc=logical_started_utc,
+                                max_output_tokens=max_output_tokens,
+                                response_mime_type=response_mime_type,
+                                request_params=request_params,
+                                token_usage=None,
+                                finish_reason=None,
+                                prompt_builder=prompt_builder,
+                                prompt_sha256=prompt_sha256,
+                                structured_contents=sanitized_contents,
+                                multimodal_attachments=multimodal_attachments,
+                                attempts=attempts_log,
+                                append_logical_attempt=append_mode,
+                            )
+                        raise last_transient_error from net_err
+
+                    final_http_status = response.status_code
+                    final_raw_http_text = response.text or ""
+                    if response.status_code != 200:
+                        att_completed_utc = datetime.now(timezone.utc).isoformat()
+                        att_ms = round((time.perf_counter() - att_t0) * 1000.0, 2)
+                        classified_err = self._classify_http_error(
+                            response.status_code,
+                            response.text,
+                        )
+                        is_transient = isinstance(classified_err, GeminiTransientError)
+                        will_retry = is_transient and attempt < self.max_retries
+                        err_outcome = (
+                            "AUTH_OR_BILLING_ERROR"
+                            if isinstance(classified_err, GeminiAuthOrBillingError)
+                            else "HTTP_ERROR"
+                        )
+                        attempts_log.append(
+                            AuditAttemptRecord(
+                                attempt_number=attempt,
+                                started_at_utc=att_started_utc,
+                                completed_at_utc=att_completed_utc,
+                                latency_ms=att_ms,
+                                model_name=resolved_model,
+                                http_status=response.status_code,
+                                outcome=err_outcome,
+                                retry_reason=f"http_{response.status_code}" if will_retry else None,
+                                error_message=str(classified_err),
+                                token_usage=None,
+                                finish_reason=None,
+                                raw_response_text=response.text or None,
+                            )
+                        )
+                        if is_transient:
+                            last_transient_error = classified_err
+                            if will_retry:
+                                logger.warning(
+                                    "Transient HTTP %d on model '%s' (attempt %d/%d). Retrying...",
+                                    response.status_code,
+                                    resolved_model,
+                                    attempt,
+                                    self.max_retries,
+                                )
+                                if backoff > 0:
+                                    await self._sleep_func(backoff)
+                                    backoff *= 2
+                                continue
+                        # Non-retryable error OR retries exhausted
+                        if not _skip_audit_record and self.is_audit_enabled():
+                            latency_ms = (time.perf_counter() - start_time) * 1000.0
+                            ctx = audit_context or get_current_audit_context()
+                            self._record_audit_event(
+                                call_id=call_id,
+                                ctx=ctx,
+                                model=model,
+                                system_instruction=system_instruction,
+                                prompt=eff_prompt_for_record,
+                                raw_response_text=response.text,
+                                cleaned_json_text=None,
+                                parsed_json=None,
+                                status="HTTP_ERROR",
+                                schema_name=None,
+                                validation_error=str(classified_err),
+                                latency_ms=latency_ms,
+                                attempt=attempt,
+                                total_attempts=len(attempts_log),
+                                diagnostic_log=f"HTTP {response.status_code}: {classified_err}",
+                                clinical_task=resolved_task,
+                                contents=request_contents,
+                                started_at_utc=logical_started_utc,
+                                max_output_tokens=max_output_tokens,
+                                response_mime_type=response_mime_type,
+                                request_params=request_params,
+                                token_usage=None,
+                                finish_reason=None,
+                                prompt_builder=prompt_builder,
+                                prompt_sha256=prompt_sha256,
+                                structured_contents=sanitized_contents,
+                                multimodal_attachments=multimodal_attachments,
+                                attempts=attempts_log,
+                                append_logical_attempt=append_mode,
+                            )
+                        raise classified_err
+
+                    try:
+                        payload = response.json()
+                    except ValueError as json_err:
+                        att_completed_utc = datetime.now(timezone.utc).isoformat()
+                        att_ms = round((time.perf_counter() - att_t0) * 1000.0, 2)
+                        attempts_log.append(
+                            AuditAttemptRecord(
+                                attempt_number=attempt,
+                                started_at_utc=att_started_utc,
+                                completed_at_utc=att_completed_utc,
+                                latency_ms=att_ms,
+                                model_name=resolved_model,
+                                http_status=200,
+                                outcome="JSON_DECODE_ERROR",
+                                retry_reason=None,
+                                error_message="Gemini API HTTP 200 response was not valid JSON.",
+                                token_usage=None,
+                                finish_reason=None,
+                                raw_response_text=response.text or None,
+                            )
+                        )
+                        if not _skip_audit_record and self.is_audit_enabled():
+                            latency_ms = (time.perf_counter() - start_time) * 1000.0
+                            ctx = audit_context or get_current_audit_context()
+                            self._record_audit_event(
+                                call_id=call_id,
+                                ctx=ctx,
+                                model=model,
+                                system_instruction=system_instruction,
+                                prompt=eff_prompt_for_record,
+                                raw_response_text=response.text,
+                                cleaned_json_text=None,
+                                parsed_json=None,
+                                status="JSON_DECODE_ERROR",
+                                schema_name=None,
+                                validation_error="Gemini API HTTP 200 response was not valid JSON.",
+                                latency_ms=latency_ms,
+                                attempt=attempt,
+                                total_attempts=len(attempts_log),
+                                clinical_task=resolved_task,
+                                contents=request_contents,
+                                started_at_utc=logical_started_utc,
+                                max_output_tokens=max_output_tokens,
+                                response_mime_type=response_mime_type,
+                                request_params=request_params,
+                                token_usage=None,
+                                finish_reason=None,
+                                prompt_builder=prompt_builder,
+                                prompt_sha256=prompt_sha256,
+                                structured_contents=sanitized_contents,
+                                multimodal_attachments=multimodal_attachments,
+                                attempts=attempts_log,
+                                append_logical_attempt=append_mode,
+                            )
+                        raise GeminiValidationError(
+                            "Gemini API HTTP 200 response was not valid JSON."
+                        ) from json_err
+
+                    att_completed_utc = datetime.now(timezone.utc).isoformat()
+                    att_ms = round((time.perf_counter() - att_t0) * 1000.0, 2)
+                    final_token_usage = self._extract_provider_token_usage(payload)
+                    final_finish_reason = self._extract_finish_reason(payload)
+
+                    try:
+                        raw_text = self._extract_text_from_response_payload(payload)
+                    except GeminiValidationError as ext_err:
+                        attempts_log.append(
+                            AuditAttemptRecord(
+                                attempt_number=attempt,
+                                started_at_utc=att_started_utc,
+                                completed_at_utc=att_completed_utc,
+                                latency_ms=att_ms,
+                                model_name=resolved_model,
+                                http_status=200,
+                                outcome="VALIDATION_ERROR",
+                                retry_reason=None,
+                                error_message=str(ext_err),
+                                token_usage=final_token_usage,
+                                finish_reason=final_finish_reason,
+                                raw_response_text=response.text or None,
+                            )
+                        )
+                        if not _skip_audit_record and self.is_audit_enabled():
+                            latency_ms = (time.perf_counter() - start_time) * 1000.0
+                            ctx = audit_context or get_current_audit_context()
+                            self._record_audit_event(
+                                call_id=call_id,
+                                ctx=ctx,
+                                model=model,
+                                system_instruction=system_instruction,
+                                prompt=eff_prompt_for_record,
+                                raw_response_text=response.text or "",
+                                cleaned_json_text=None,
+                                parsed_json=None,
+                                status="VALIDATION_ERROR",
+                                schema_name=None,
+                                validation_error=str(ext_err),
+                                latency_ms=latency_ms,
+                                attempt=attempt,
+                                total_attempts=len(attempts_log),
+                                clinical_task=resolved_task,
+                                contents=request_contents,
+                                started_at_utc=logical_started_utc,
+                                max_output_tokens=max_output_tokens,
+                                response_mime_type=response_mime_type,
+                                request_params=request_params,
+                                token_usage=final_token_usage,
+                                finish_reason=final_finish_reason,
+                                prompt_builder=prompt_builder,
+                                prompt_sha256=prompt_sha256,
+                                structured_contents=sanitized_contents,
+                                multimodal_attachments=multimodal_attachments,
+                                attempts=attempts_log,
+                                append_logical_attempt=append_mode,
+                            )
+                        raise
+
+                    attempts_log.append(
+                        AuditAttemptRecord(
+                            attempt_number=attempt,
+                            started_at_utc=att_started_utc,
+                            completed_at_utc=att_completed_utc,
+                            latency_ms=att_ms,
+                            model_name=resolved_model,
+                            http_status=200,
+                            outcome="SUCCESS",
+                            retry_reason=None,
+                            error_message=None,
+                            token_usage=final_token_usage,
+                            finish_reason=final_finish_reason,
+                            raw_response_text=raw_text,
+                        )
+                    )
+
+                    self.last_resolved_model = resolved_model
+                    if resolved_task is not None:
+                        self.last_resolved_models_by_task[resolved_task] = resolved_model
+                        self.last_call_ids_by_task[resolved_task] = call_id
+                        prev_ctx_map = _CTX_LAST_RESOLVED_MODELS_BY_TASK.get()
+                        new_ctx_map = dict(prev_ctx_map) if prev_ctx_map is not None else {}
+                        new_ctx_map[resolved_task] = resolved_model
+                        _CTX_LAST_RESOLVED_MODELS_BY_TASK.set(new_ctx_map)
+                        prev_cid_map = _CTX_LAST_CALL_IDS_BY_TASK.get()
+                        new_cid_map = dict(prev_cid_map) if prev_cid_map is not None else {}
+                        new_cid_map[resolved_task] = call_id
+                        _CTX_LAST_CALL_IDS_BY_TASK.set(new_cid_map)
+                    latency_ms = (time.perf_counter() - start_time) * 1000.0
+                    ctx = audit_context or get_current_audit_context()
+
+                    diagnostic_info = None
+                    if final_token_usage is not None or final_finish_reason is not None:
+                        p_tok = final_token_usage.get("prompt_tokens") if final_token_usage else None
+                        c_tok = final_token_usage.get("candidates_tokens") if final_token_usage else None
+                        th_tok = final_token_usage.get("thoughts_tokens") if final_token_usage else None
+                        tot_tok = final_token_usage.get("total_tokens") if final_token_usage else None
+                        cached_tok = final_token_usage.get("cached_tokens") if final_token_usage else None
+                        diagnostic_info = (
+                            f"[USAGE] prompt={p_tok}, candidates={c_tok}, thoughts={th_tok}, "
+                            f"total={tot_tok}, cached={cached_tok}, finish_reason={final_finish_reason}"
+                        )
+                        self._last_diagnostic_info = diagnostic_info
+                        _CTX_LAST_DIAGNOSTIC_INFO.set(diagnostic_info)
+                        if final_token_usage is not None:
+                            if not hasattr(self, "usage_records") or self.usage_records is None:
+                                self.usage_records = []
+                            # HR-05 Phase 3 (R-6): Keep in-memory diagnostics only; NEVER write
+                            # hardcoded plaintext backend/data/synthetic_patient_001_gemini_usage.jsonl.
+                            # All durable usage metadata is persisted inside encrypted AuditRecord.
+                            rec = {
+                                "call_id": call_id,
+                                "model_role": model.value if isinstance(model, GeminiModelRole) else str(model),
+                                "model_name": resolved_model,
+                                "task_key": resolved_task.value if resolved_task is not None else None,
+                                "thinking_level": eff_thinking_str,
+                                "prompt_tokens": p_tok,
+                                "candidates_tokens": c_tok,
+                                "thoughts_tokens": th_tok,
+                                "cached_tokens": cached_tok,
+                                "total_tokens": tot_tok,
+                                "finish_reason": final_finish_reason,
+                                "latency_ms": round(latency_ms, 2),
+                                "stage": ctx.stage if ctx else "unknown",
+                            }
+                            self.usage_records.append(rec)
+
                     if not _skip_audit_record and self.is_audit_enabled():
-                        latency_ms = (time.perf_counter() - start_time) * 1000.0
-                        ctx = audit_context or get_current_audit_context()
                         self._record_audit_event(
                             call_id=call_id,
                             ctx=ctx,
                             model=model,
                             system_instruction=system_instruction,
-                            prompt=prompt or str(contents),
-                            raw_response_text=response.text,
+                            prompt=eff_prompt_for_record,
+                            raw_response_text=raw_text,
                             cleaned_json_text=None,
                             parsed_json=None,
-                            status="HTTP_ERROR",
+                            status="SUCCESS",
                             schema_name=None,
-                            validation_error=str(classified_err),
+                            validation_error=None,
                             latency_ms=latency_ms,
                             attempt=attempt,
-                            total_attempts=self.max_retries,
-                            diagnostic_log=f"HTTP {response.status_code}: {classified_err}",
+                            total_attempts=len(attempts_log),
+                            diagnostic_log=diagnostic_info,
                             clinical_task=resolved_task,
+                            contents=request_contents,
+                            started_at_utc=logical_started_utc,
+                            max_output_tokens=max_output_tokens,
+                            response_mime_type=response_mime_type,
+                            request_params=request_params,
+                            token_usage=final_token_usage,
+                            finish_reason=final_finish_reason,
+                            prompt_builder=prompt_builder,
+                            prompt_sha256=prompt_sha256,
+                            structured_contents=sanitized_contents,
+                            multimodal_attachments=multimodal_attachments,
+                            attempts=attempts_log,
+                            append_logical_attempt=append_mode,
                         )
-                    raise classified_err
+                    return raw_text
 
-                try:
-                    payload = response.json()
-                except ValueError as json_err:
-                    if not _skip_audit_record and self.is_audit_enabled():
-                        latency_ms = (time.perf_counter() - start_time) * 1000.0
-                        ctx = audit_context or get_current_audit_context()
-                        self._record_audit_event(
-                            call_id=call_id,
-                            ctx=ctx,
-                            model=model,
-                            system_instruction=system_instruction,
-                            prompt=prompt or str(contents),
-                            raw_response_text=response.text,
-                            cleaned_json_text=None,
-                            parsed_json=None,
-                            status="JSON_DECODE_ERROR",
-                            schema_name=None,
-                            validation_error="Gemini API HTTP 200 response was not valid JSON.",
-                            latency_ms=latency_ms,
-                            attempt=attempt,
-                            total_attempts=self.max_retries,
-                            clinical_task=resolved_task,
-                        )
-                    raise GeminiValidationError(
-                        "Gemini API HTTP 200 response was not valid JSON."
-                    ) from json_err
-
-                raw_text = self._extract_text_from_response_payload(payload)
-                self.last_resolved_model = resolved_model
-                if resolved_task is not None:
-                    self.last_resolved_models_by_task[resolved_task] = resolved_model
-                    self.last_call_ids_by_task[resolved_task] = call_id
-                    prev_ctx_map = _CTX_LAST_RESOLVED_MODELS_BY_TASK.get()
-                    new_ctx_map = dict(prev_ctx_map) if prev_ctx_map is not None else {}
-                    new_ctx_map[resolved_task] = resolved_model
-                    _CTX_LAST_RESOLVED_MODELS_BY_TASK.set(new_ctx_map)
-                    prev_cid_map = _CTX_LAST_CALL_IDS_BY_TASK.get()
-                    new_cid_map = dict(prev_cid_map) if prev_cid_map is not None else {}
-                    new_cid_map[resolved_task] = call_id
-                    _CTX_LAST_CALL_IDS_BY_TASK.set(new_cid_map)
+            final_err = last_transient_error or GeminiTransientError(
+                f"Failed to receive response from Gemini after {self.max_retries} attempts."
+            )
+            if not _skip_audit_record and self.is_audit_enabled():
                 latency_ms = (time.perf_counter() - start_time) * 1000.0
                 ctx = audit_context or get_current_audit_context()
-
-                usage_metadata = payload.get("usageMetadata") if isinstance(payload, dict) else None
-                candidates = payload.get("candidates") if isinstance(payload, dict) else None
-                finish_reason = candidates[0].get("finishReason") if (candidates and isinstance(candidates, list) and isinstance(candidates[0], dict)) else None
-
-                diagnostic_info = None
-                if usage_metadata:
-                    p_tok = usage_metadata.get("promptTokenCount", 0)
-                    c_tok = usage_metadata.get("candidatesTokenCount", 0)
-                    th_tok = usage_metadata.get("thoughtsTokenCount", 0)
-                    tot_tok = usage_metadata.get("totalTokenCount", 0)
-                    cached_tok = usage_metadata.get("cachedContentTokenCount", 0)
-                    diagnostic_info = (
-                        f"[USAGE] prompt={p_tok}, candidates={c_tok}, thoughts={th_tok}, "
-                        f"total={tot_tok}, cached={cached_tok}, finish_reason={finish_reason}"
-                    )
-                    self._last_diagnostic_info = diagnostic_info
-                    _CTX_LAST_DIAGNOSTIC_INFO.set(diagnostic_info)
-                    if not hasattr(self, "usage_records") or self.usage_records is None:
-                        self.usage_records = []
-                    rec = {
-                        "call_id": call_id,
-                        "model_role": model.value if isinstance(model, GeminiModelRole) else str(model),
-                        "model_name": resolved_model,
-                        "task_key": resolved_task.value if resolved_task is not None else None,
-                        "thinking_level": resolved_thinking,
-                        "prompt_tokens": p_tok,
-                        "candidates_tokens": c_tok,
-                        "thoughts_tokens": th_tok,
-                        "cached_tokens": cached_tok,
-                        "total_tokens": tot_tok,
-                        "finish_reason": finish_reason,
-                        "latency_ms": round(latency_ms, 2),
-                        "stage": ctx.stage if ctx else "unknown",
-                    }
-                    self.usage_records.append(rec)
-                    try:
-                        from pathlib import Path
-                        usage_log_file = Path("backend/data/synthetic_patient_001_gemini_usage.jsonl")
-                        usage_log_file.parent.mkdir(parents=True, exist_ok=True)
-                        with open(usage_log_file, "a", encoding="utf-8") as uf:
-                            uf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    except Exception:
-                        pass
-
-                if not _skip_audit_record and self.is_audit_enabled():
-                    self._record_audit_event(
-                        call_id=call_id,
-                        ctx=ctx,
-                        model=model,
-                        system_instruction=system_instruction,
-                        prompt=prompt or str(contents),
-                        raw_response_text=raw_text,
-                        cleaned_json_text=None,
-                        parsed_json=None,
-                        status="SUCCESS",
-                        schema_name=None,
-                        validation_error=None,
-                        latency_ms=latency_ms,
-                        attempt=attempt,
-                        total_attempts=self.max_retries,
-                        diagnostic_log=diagnostic_info,
-                        clinical_task=resolved_task,
-                    )
-                return raw_text
-
-        final_err = last_transient_error or GeminiTransientError(
-            f"Failed to receive response from Gemini after {self.max_retries} attempts."
-        )
-        if not _skip_audit_record and self.is_audit_enabled():
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-            ctx = audit_context or get_current_audit_context()
-            self._record_audit_event(
-                call_id=call_id,
-                ctx=ctx,
-                model=model,
-                system_instruction=system_instruction,
-                prompt=prompt or str(contents),
-                raw_response_text="",
-                cleaned_json_text=None,
-                parsed_json=None,
-                status="TRANSIENT_EXHAUSTED",
-                schema_name=None,
-                validation_error=str(final_err),
-                latency_ms=latency_ms,
-                attempt=self.max_retries,
-                total_attempts=self.max_retries,
-                clinical_task=resolved_task,
-            )
-        raise final_err
+                self._record_audit_event(
+                    call_id=call_id,
+                    ctx=ctx,
+                    model=model,
+                    system_instruction=system_instruction,
+                    prompt=eff_prompt_for_record,
+                    raw_response_text="",
+                    cleaned_json_text=None,
+                    parsed_json=None,
+                    status="TRANSIENT_EXHAUSTED",
+                    schema_name=None,
+                    validation_error=str(final_err),
+                    latency_ms=latency_ms,
+                    attempt=len(attempts_log) or self.max_retries,
+                    total_attempts=len(attempts_log) or self.max_retries,
+                    clinical_task=resolved_task,
+                    contents=request_contents,
+                    started_at_utc=logical_started_utc,
+                    max_output_tokens=max_output_tokens,
+                    response_mime_type=response_mime_type,
+                    request_params=request_params,
+                    token_usage=None,
+                    finish_reason=None,
+                    prompt_builder=prompt_builder,
+                    prompt_sha256=prompt_sha256,
+                    structured_contents=sanitized_contents,
+                    multimodal_attachments=multimodal_attachments,
+                    attempts=attempts_log,
+                    append_logical_attempt=append_mode,
+                )
+            raise final_err
+        finally:
+            _publish_exec_trace()
 
     async def generate_json(
         self,
@@ -1528,6 +2027,8 @@ class GeminiGateway:
         clinical_task: Optional[GeminiClinicalTask | str] = None,
         thinking_level: Optional[GeminiThinkingLevel | str] = None,
         _schema_name: Optional[str] = None,
+        prompt_builder: Optional[str] = None,
+        logical_call_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generates content and parses the response into a validated Python dictionary."""
         eff_task = clinical_task if clinical_task is not None else task
@@ -1545,10 +2046,14 @@ class GeminiGateway:
                 clinical_task=clinical_task,
                 thinking_level=thinking_level,
                 _schema_name=_schema_name,
+                prompt_builder=prompt_builder,
+                logical_call_id=logical_call_id,
             )
             return self.parse_json_object(raw_text)
 
-        call_id = self._resolve_or_create_call_id()
+        _CTX_LAST_EXECUTION_TRACE.set(None)
+        append_mode = bool(isinstance(logical_call_id, str) and logical_call_id.strip())
+        call_id = self._resolve_or_create_call_id(logical_call_id if append_mode else None)
         start_time = time.perf_counter()
         ctx = audit_context or get_current_audit_context()
 
@@ -1567,32 +2072,64 @@ class GeminiGateway:
                 clinical_task=clinical_task,
                 thinking_level=thinking_level,
                 _schema_name=_schema_name,
+                prompt_builder=prompt_builder,
             )
         except Exception as net_err:
+            trace = _CTX_LAST_EXECUTION_TRACE.get() or {}
+            trace_attempts: List[AuditAttemptRecord] = list(trace.get("attempts") or [])
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            err_status = "TIMEOUT" if "timeout" in str(net_err).lower() else "TRANSPORT_ERROR"
+            if trace_attempts and trace_attempts[-1].outcome in (
+                "HTTP_ERROR",
+                "AUTH_OR_BILLING_ERROR",
+                "JSON_DECODE_ERROR",
+                "TIMEOUT",
+                "TRANSPORT_ERROR",
+                "VALIDATION_ERROR",
+            ):
+                err_status = trace_attempts[-1].outcome
+            else:
+                err_status = "TIMEOUT" if "timeout" in str(net_err).lower() else "TRANSPORT_ERROR"
             self._record_audit_event(
                 call_id=call_id,
                 ctx=ctx,
                 model=model,
                 system_instruction=system_instruction,
                 prompt=prompt,
-                raw_response_text="",
+                raw_response_text=str(trace.get("raw_http_text") or ""),
                 cleaned_json_text=None,
                 parsed_json=None,
                 status=err_status,
                 schema_name=None,
                 validation_error=str(net_err),
                 latency_ms=latency_ms,
-                total_attempts=self.max_retries,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or self.max_retries,
                 clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
             )
             raise
+
+        trace = _CTX_LAST_EXECUTION_TRACE.get() or {}
+        trace_attempts = [a.model_copy(deep=True) for a in (trace.get("attempts") or [])]
 
         cleaned = self._strip_outer_markdown_fence(raw_text)
         try:
             parsed = self.parse_json_object(raw_text)
         except GeminiValidationError as json_err:
+            if trace_attempts:
+                trace_attempts[-1].outcome = "JSON_DECODE_ERROR"
+                trace_attempts[-1].error_message = str(json_err)
             latency_ms = (time.perf_counter() - start_time) * 1000.0
             self._record_audit_event(
                 call_id=call_id,
@@ -1607,7 +2144,22 @@ class GeminiGateway:
                 schema_name=None,
                 validation_error=str(json_err),
                 latency_ms=latency_ms,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or 1,
+                diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
                 clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
             )
             raise json_err
 
@@ -1625,8 +2177,22 @@ class GeminiGateway:
             schema_name=None,
             validation_error=None,
             latency_ms=latency_ms,
+            attempt=len(trace_attempts) or 1,
+            total_attempts=len(trace_attempts) or 1,
             diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
             clinical_task=eff_task,
+            started_at_utc=trace.get("started_at_utc"),
+            max_output_tokens=max_output_tokens,
+            response_mime_type="application/json",
+            request_params=trace.get("request_params"),
+            token_usage=trace.get("token_usage"),
+            finish_reason=trace.get("finish_reason"),
+            prompt_builder=prompt_builder,
+            prompt_sha256=trace.get("prompt_sha256"),
+            structured_contents=trace.get("structured_contents"),
+            multimodal_attachments=trace.get("multimodal_attachments"),
+            attempts=trace_attempts,
+            append_logical_attempt=append_mode,
         )
         return parsed
 
@@ -1642,11 +2208,13 @@ class GeminiGateway:
         task: Optional[GeminiClinicalTask | str] = None,
         clinical_task: Optional[GeminiClinicalTask | str] = None,
         thinking_level: Optional[GeminiThinkingLevel | str] = None,
+        prompt_builder: Optional[str] = None,
+        logical_call_id: Optional[str] = None,
     ) -> T:
         """
         Generates content, parses JSON strictly, and validates against a Pydantic BaseModel schema.
         Raises GeminiValidationError if the response does not conform to response_schema.
-        Preserves raw text and schema validation errors for clinical auditability.
+        Preserves raw text, full physical retry history, and schema validation errors for clinical auditability.
         """
         eff_task = clinical_task if clinical_task is not None else task
         schema_name = getattr(response_schema, "__name__", str(response_schema))
@@ -1662,6 +2230,8 @@ class GeminiGateway:
                 clinical_task=clinical_task,
                 thinking_level=thinking_level,
                 _schema_name=schema_name,
+                prompt_builder=prompt_builder,
+                logical_call_id=logical_call_id,
             )
             try:
                 return response_schema.model_validate(parsed_dict)
@@ -1670,7 +2240,9 @@ class GeminiGateway:
                     f"Model response failed structured schema validation for {response_schema.__name__}: {val_err}"
                 ) from val_err
 
-        call_id = self._resolve_or_create_call_id()
+        _CTX_LAST_EXECUTION_TRACE.set(None)
+        append_mode = bool(isinstance(logical_call_id, str) and logical_call_id.strip())
+        call_id = self._resolve_or_create_call_id(logical_call_id if append_mode else None)
         start_time = time.perf_counter()
         ctx = audit_context or get_current_audit_context()
 
@@ -1689,32 +2261,64 @@ class GeminiGateway:
                 clinical_task=clinical_task,
                 thinking_level=thinking_level,
                 _schema_name=schema_name,
+                prompt_builder=prompt_builder,
             )
         except Exception as net_err:
+            trace = _CTX_LAST_EXECUTION_TRACE.get() or {}
+            trace_attempts: List[AuditAttemptRecord] = list(trace.get("attempts") or [])
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            err_status = "TIMEOUT" if "timeout" in str(net_err).lower() else "TRANSPORT_ERROR"
+            if trace_attempts and trace_attempts[-1].outcome in (
+                "HTTP_ERROR",
+                "AUTH_OR_BILLING_ERROR",
+                "JSON_DECODE_ERROR",
+                "TIMEOUT",
+                "TRANSPORT_ERROR",
+                "VALIDATION_ERROR",
+            ):
+                err_status = trace_attempts[-1].outcome
+            else:
+                err_status = "TIMEOUT" if "timeout" in str(net_err).lower() else "TRANSPORT_ERROR"
             self._record_audit_event(
                 call_id=call_id,
                 ctx=ctx,
                 model=model,
                 system_instruction=system_instruction,
                 prompt=prompt,
-                raw_response_text="",
+                raw_response_text=str(trace.get("raw_http_text") or ""),
                 cleaned_json_text=None,
                 parsed_json=None,
                 status=err_status,
                 schema_name=response_schema.__name__,
                 validation_error=str(net_err),
                 latency_ms=latency_ms,
-                total_attempts=self.max_retries,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or self.max_retries,
                 clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
             )
             raise
+
+        trace = _CTX_LAST_EXECUTION_TRACE.get() or {}
+        trace_attempts = [a.model_copy(deep=True) for a in (trace.get("attempts") or [])]
 
         cleaned = self._strip_outer_markdown_fence(raw_text)
         try:
             parsed_dict = self.parse_json_object(raw_text)
         except GeminiValidationError as json_err:
+            if trace_attempts:
+                trace_attempts[-1].outcome = "JSON_DECODE_ERROR"
+                trace_attempts[-1].error_message = str(json_err)
             latency_ms = (time.perf_counter() - start_time) * 1000.0
             self._record_audit_event(
                 call_id=call_id,
@@ -1729,7 +2333,22 @@ class GeminiGateway:
                 schema_name=response_schema.__name__,
                 validation_error=str(json_err),
                 latency_ms=latency_ms,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or 1,
+                diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
                 clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
             )
             raise json_err
 
@@ -1740,6 +2359,9 @@ class GeminiGateway:
             val_msg = (
                 f"Model response failed structured schema validation for {response_schema.__name__}: {val_err}"
             )
+            if trace_attempts:
+                trace_attempts[-1].outcome = "SCHEMA_ERROR"
+                trace_attempts[-1].error_message = val_msg
             self._record_audit_event(
                 call_id=call_id,
                 ctx=ctx,
@@ -1753,7 +2375,22 @@ class GeminiGateway:
                 schema_name=response_schema.__name__,
                 validation_error=val_msg,
                 latency_ms=latency_ms,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or 1,
+                diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
                 clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
             )
             raise GeminiValidationError(val_msg) from val_err
 
@@ -1771,8 +2408,22 @@ class GeminiGateway:
             schema_name=response_schema.__name__,
             validation_error=None,
             latency_ms=latency_ms,
+            attempt=len(trace_attempts) or 1,
+            total_attempts=len(trace_attempts) or 1,
             diagnostic_log=_CTX_LAST_DIAGNOSTIC_INFO.get() or getattr(self, "_last_diagnostic_info", None),
             clinical_task=eff_task,
+            started_at_utc=trace.get("started_at_utc"),
+            max_output_tokens=max_output_tokens,
+            response_mime_type="application/json",
+            request_params=trace.get("request_params"),
+            token_usage=trace.get("token_usage"),
+            finish_reason=trace.get("finish_reason"),
+            prompt_builder=prompt_builder,
+            prompt_sha256=trace.get("prompt_sha256"),
+            structured_contents=trace.get("structured_contents"),
+            multimodal_attachments=trace.get("multimodal_attachments"),
+            attempts=trace_attempts,
+            append_logical_attempt=append_mode,
         )
         return validated
 
