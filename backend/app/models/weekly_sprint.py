@@ -18,7 +18,7 @@ class WeeklySprint(Base):
     """
     __tablename__ = "weekly_sprints"
 
-    sprint_id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    sprint_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     cycle_id: Mapped[str] = mapped_column(
         String(64),
         ForeignKey("medical_cycles.cycle_id", ondelete="CASCADE"),

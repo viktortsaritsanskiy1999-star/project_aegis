@@ -159,10 +159,13 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
         try:
-            if is_test_execution_context():
-                for row in cursor.execute("PRAGMA database_list").fetchall():
-                    attached_file = row[2] if len(row) > 2 else ""
-                    if attached_file:
+            is_file_db = False
+            db_rows = cursor.execute("PRAGMA database_list").fetchall()
+            for row in db_rows:
+                attached_file = row[2] if len(row) > 2 else ""
+                if attached_file:
+                    is_file_db = True
+                    if is_test_execution_context():
                         try:
                             assert_safe_sqlite_connection_target(
                                 Path(attached_file).resolve(),
@@ -177,6 +180,18 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA secure_delete=ON")
             cursor.execute("PRAGMA busy_timeout=5000")
+            if is_file_db:
+                # HR-05 Phase 2: WAL concurrency with strict FULL durability.
+                # For medical telemetry/records, synchronous=FULL ensures every committed
+                # transaction (and every HTTP 201 ACK) is fsynced to the WAL before returning,
+                # preventing silent loss of acknowledged medical data on OS crash/power loss.
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError as wal_err:
+                    if "readonly" not in str(wal_err).lower():
+                        raise
+                cursor.execute("PRAGMA synchronous=FULL")
+                cursor.execute("PRAGMA wal_autocheckpoint=1000")
         finally:
             try:
                 cursor.close()

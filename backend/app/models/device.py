@@ -21,7 +21,6 @@ class Device(Base):
     device_id: Mapped[str] = mapped_column(
         String(64),
         primary_key=True,
-        index=True,
     )
     patient_id: Mapped[str] = mapped_column(
         String(64),

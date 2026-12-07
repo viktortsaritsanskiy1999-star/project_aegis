@@ -23,7 +23,6 @@ class BetaAccessWhitelist(Base):
     id: Mapped[str] = mapped_column(
         String(64),
         primary_key=True,
-        index=True,
         default=lambda: str(uuid.uuid4()),
     )
     identifier_type: Mapped[str] = mapped_column(
@@ -33,7 +32,6 @@ class BetaAccessWhitelist(Base):
     identifier_value: Mapped[str] = mapped_column(
         Text,
         nullable=False,
-        index=True,
     )  # encrypted email envelope or google_sub
     identifier_blind_index: Mapped[Optional[str]] = mapped_column(
         String(128),

@@ -21,7 +21,7 @@ class MedicalCycle(Base):
     """
     __tablename__ = "medical_cycles"
 
-    cycle_id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    cycle_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     patient_id: Mapped[str | None] = mapped_column(
         String(64),
         ForeignKey("patients.patient_id", ondelete="RESTRICT"),

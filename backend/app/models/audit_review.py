@@ -11,7 +11,7 @@ class ClinicalAIAuditReview(Base):
     """
     __tablename__ = "clinical_ai_audit_reviews"
 
-    review_id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    review_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     call_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     patient_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     cycle_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)

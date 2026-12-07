@@ -16,7 +16,6 @@ class AuthRateLimit(Base):
     bucket_key: Mapped[str] = mapped_column(
         String(128),
         primary_key=True,
-        index=True,
     )
     scope: Mapped[str] = mapped_column(
         String(32),

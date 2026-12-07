@@ -27,7 +27,6 @@ class PatientGoogleIdentity(Base):
     id: Mapped[str] = mapped_column(
         String(64),
         primary_key=True,
-        index=True,
         default=lambda: str(uuid.uuid4()),
     )
     google_sub: Mapped[str] = mapped_column(

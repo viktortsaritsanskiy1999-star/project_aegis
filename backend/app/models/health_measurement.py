@@ -45,6 +45,12 @@ class HealthMeasurement(Base):
     __table_args__ = (
         Index("ix_health_measurements_cycle_idem_hash", "cycle_id", "idempotency_key_hash"),
         Index("ix_health_measurements_cycle_ext_hash", "cycle_id", "external_record_hash"),
+        Index(
+            "ix_health_measurements_cycle_del_time",
+            "cycle_id",
+            "is_deleted",
+            "measured_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

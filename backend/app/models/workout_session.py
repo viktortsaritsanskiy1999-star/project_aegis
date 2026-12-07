@@ -18,7 +18,7 @@ class WorkoutSession(Base):
     """
     __tablename__ = "workout_sessions"
 
-    session_id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     cycle_id: Mapped[str] = mapped_column(
         String(64),
         ForeignKey("medical_cycles.cycle_id", ondelete="CASCADE"),

@@ -13,6 +13,7 @@ from app.models.audit_review import ClinicalAIAuditReview
 from app.models.patient_google_identity import PatientGoogleIdentity
 from app.models.beta_whitelist import BetaAccessWhitelist
 from app.models.anamnesis_draft import AnamnesisDraft
+from app.models.telemetry_hr_chunk import TelemetryHrChunk, TelemetryHrChunkKey
 
 __all__ = [
     "Base",
@@ -30,4 +31,6 @@ __all__ = [
     "PatientGoogleIdentity",
     "BetaAccessWhitelist",
     "AnamnesisDraft",
+    "TelemetryHrChunk",
+    "TelemetryHrChunkKey",
 ]

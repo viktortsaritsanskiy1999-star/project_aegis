@@ -71,6 +71,35 @@ def create_sqlite_backup(
     return backup_file
 
 
+def checkpoint_sqlite_wal(
+    db_path: Path | str,
+    *,
+    mode: str = "PASSIVE",
+) -> tuple[int, int, int]:
+    """
+    Executes an explicit SQLite WAL checkpoint (`PASSIVE`, `FULL`, `RESTART`, or `TRUNCATE`)
+    without logging any sensitive data.
+    Returns `(busy, log_frames, checkpointed_frames)` as reported by `PRAGMA wal_checkpoint(...)`.
+    """
+    clean_mode = (mode or "PASSIVE").strip().upper()
+    if clean_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+        raise ValueError(f"Unsupported SQLite WAL checkpoint mode: {mode!r}")
+
+    target_path = _resolve_explicit_db_path(db_path)
+    if not target_path.exists():
+        raise FileNotFoundError(f"SQLite database file not found: {target_path}")
+
+    conn = sqlite3.connect(str(target_path))
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        row = conn.execute(f"PRAGMA wal_checkpoint({clean_mode})").fetchone()
+        if not row or len(row) < 3:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+    finally:
+        conn.close()
+
+
 def restore_sqlite_backup(
     backup_file: Path | str,
     target_db_path: Optional[Path | str] = None,

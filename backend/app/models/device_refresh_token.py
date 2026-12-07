@@ -22,7 +22,6 @@ class DeviceRefreshToken(Base):
     token_id: Mapped[str] = mapped_column(
         String(64),
         primary_key=True,
-        index=True,
         default=lambda: str(uuid.uuid4()),
     )
     device_id: Mapped[str] = mapped_column(
