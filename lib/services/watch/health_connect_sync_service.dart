@@ -43,9 +43,30 @@ abstract class HealthConnectSyncChannelClient {
   });
 }
 
+/// HR-04 Phase 3 extension over `com.hai.aegis/health_connect` for the unified 60m
+/// Samsung Health Data SDK (primary) + Health Connect (fallback) background sync worker.
+abstract class UnifiedHealthMetricsChannelClient
+    implements HealthConnectSyncChannelClient {
+  Future<bool> bindHealthMetricsSession({
+    required String patientId,
+    required String cycleId,
+    required String apiBaseUrl,
+    required String accessToken,
+    int? cycleFloorUtcMs,
+    int intervalMinutes = 60,
+    bool schedulePeriodic = true,
+  });
+
+  Future<Map<String, dynamic>> getHealthMetricsSyncStatus();
+
+  Future<Map<String, dynamic>> requestSamsungDataPermissions();
+
+  Future<bool> runHealthMetricsSyncNow({int delaySeconds = 0});
+}
+
 /// Production MethodChannel client backed by Android's `HealthConnectBridge.kt`.
 class MethodChannelHealthConnectSyncClient
-    implements HealthConnectSyncChannelClient {
+    implements UnifiedHealthMetricsChannelClient {
   static const MethodChannel _channel =
       MethodChannel('com.hai.aegis/health_connect');
 
@@ -158,6 +179,54 @@ class MethodChannelHealthConnectSyncClient
         'seedChangesToken': ?seedChangesToken,
         'seedGrantedSignature': ?seedGrantedSignature,
       },
+    );
+    return raw == true;
+  }
+
+  @override
+  Future<bool> bindHealthMetricsSession({
+    required String patientId,
+    required String cycleId,
+    required String apiBaseUrl,
+    required String accessToken,
+    int? cycleFloorUtcMs,
+    int intervalMinutes = 60,
+    bool schedulePeriodic = true,
+  }) async {
+    final raw = await _channel.invokeMethod<dynamic>(
+      'bindHealthMetricsSession',
+      <String, dynamic>{
+        'patientId': patientId,
+        'cycleId': cycleId,
+        'apiBaseUrl': apiBaseUrl,
+        'accessToken': accessToken,
+        if (cycleFloorUtcMs != null) 'cycleFloorUtcMs': cycleFloorUtcMs,
+        'intervalMinutes': intervalMinutes,
+        'schedulePeriodic': schedulePeriodic,
+      },
+    );
+    return raw == true;
+  }
+
+  @override
+  Future<Map<String, dynamic>> getHealthMetricsSyncStatus() async {
+    final raw =
+        await _channel.invokeMethod<dynamic>('getHealthMetricsSyncStatus');
+    return _normalizeMap(raw);
+  }
+
+  @override
+  Future<Map<String, dynamic>> requestSamsungDataPermissions() async {
+    final raw =
+        await _channel.invokeMethod<dynamic>('requestSamsungDataPermissions');
+    return _normalizeMap(raw);
+  }
+
+  @override
+  Future<bool> runHealthMetricsSyncNow({int delaySeconds = 0}) async {
+    final raw = await _channel.invokeMethod<dynamic>(
+      'runHealthMetricsSyncNow',
+      <String, dynamic>{'delaySeconds': delaySeconds},
     );
     return raw == true;
   }
@@ -435,9 +504,95 @@ class HealthConnectSyncService extends ChangeNotifier {
     }
     _lastAutoSyncAttemptUtc = nowUtc;
 
+    await _bindUnifiedHealthMetricsSession(
+      patientId: pid,
+      cycleId: cid,
+    );
+
     await refreshStatus();
     if (_state.hasAnyReadPermission) {
       await syncNow();
+    }
+  }
+
+  /// HR-04 Phase 3: Binds active patient/cycle/auth credentials to Android's hardware-encrypted
+  /// [HealthMetricsCursorStore] and schedules the single unified 60m [HealthMetricsSyncWorker]
+  /// (Samsung Health Data SDK primary + Health Connect automatic fallback).
+  Future<bool> _bindUnifiedHealthMetricsSession({
+    required String patientId,
+    required String cycleId,
+    DateTime? cycleFloorUtc,
+  }) async {
+    final client = _channelClient;
+    if (client is! UnifiedHealthMetricsChannelClient) return false;
+    try {
+      String? token = await _authSessionManager.getValidAccessToken();
+      token ??= await _apiClient.getAuthToken();
+      if (token == null || token.trim().isEmpty) return false;
+      final baseUrl = _apiClient.baseUrl.trim();
+      if (baseUrl.isEmpty) return false;
+      return await client.bindHealthMetricsSession(
+        patientId: patientId,
+        cycleId: cycleId,
+        apiBaseUrl: baseUrl,
+        accessToken: token.trim(),
+        cycleFloorUtcMs: cycleFloorUtc?.toUtc().millisecondsSinceEpoch,
+        intervalMinutes: 60,
+        schedulePeriodic: true,
+      );
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('[HealthConnectSyncService] Unified session bind warning: $e');
+      return false;
+    }
+  }
+
+  /// Requests strictly READ-ONLY Samsung Health Data SDK permissions (13 approved metrics).
+  Future<Map<String, dynamic>> requestSamsungHealthDataPermissions() async {
+    final client = _channelClient;
+    if (client is! UnifiedHealthMetricsChannelClient) {
+      return const <String, dynamic>{'available': false, 'error': 'unsupported_client'};
+    }
+    try {
+      return await client.requestSamsungDataPermissions();
+    } on MissingPluginException {
+      return const <String, dynamic>{'available': false, 'error': 'missing_plugin'};
+    } catch (e) {
+      return <String, dynamic>{'available': false, 'error': '$e'};
+    }
+  }
+
+  /// Queries unified HR-04 status (Samsung Health Data SDK + 60m production worker).
+  Future<Map<String, dynamic>> getUnifiedHealthMetricsStatus() async {
+    final client = _channelClient;
+    if (client is! UnifiedHealthMetricsChannelClient) {
+      return const <String, dynamic>{};
+    }
+    try {
+      return await client.getHealthMetricsSyncStatus();
+    } on MissingPluginException {
+      return const <String, dynamic>{};
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  /// Controlled trigger for the EXACT SAME production 60m worker without waiting 60 minutes.
+  Future<bool> runUnifiedHealthMetricsSyncNow({int delaySeconds = 0}) async {
+    final client = _channelClient;
+    if (client is! UnifiedHealthMetricsChannelClient) return false;
+    final pid = _activePatientId;
+    final cid = _activeConfirmedCycleId;
+    if (pid != null && cid != null) {
+      await _bindUnifiedHealthMetricsSession(patientId: pid, cycleId: cid);
+    }
+    try {
+      return await client.runHealthMetricsSyncNow(delaySeconds: delaySeconds);
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -630,6 +785,14 @@ class HealthConnectSyncService extends ChangeNotifier {
         } catch (e) {
           debugPrint('[HealthConnectSyncService] Cycle-rollover native clear warning: $e');
         }
+        // HIGH-3 fix: Immediately re-bind the unified 60m HealthMetricsSyncWorker with the new
+        // cycleId and strict cycleFloorUtc so early returns below (e.g. HC no_permissions /
+        // unavailable / error) NEVER leave the unified worker cancelled or unbound!
+        await _bindUnifiedHealthMetricsSession(
+          patientId: patientId,
+          cycleId: cycleId,
+          cycleFloorUtc: cycleFloorUtc,
+        );
       } else {
         cycleFloorUtc = DateTime.tryParse(
           persisted['cycle_floor_utc']?.toString().trim() ?? '',
@@ -984,12 +1147,17 @@ class HealthConnectSyncService extends ChangeNotifier {
           } catch (_) {}
         }
 
-        // 8. Ensure WorkManager periodic background sync is scheduled for this patient
+        // 8. Ensure unified 60m WorkManager periodic background sync is bound & scheduled for this patient
+        await _bindUnifiedHealthMetricsSession(
+          patientId: patientId,
+          cycleId: cycleId,
+          cycleFloorUtc: cycleFloorUtc,
+        );
         bool scheduled = _state.backgroundSyncScheduled;
         try {
           scheduled = await _channelClient.scheduleBackgroundSync(
             patientId: patientId,
-            intervalMinutes: 30,
+            intervalMinutes: 60,
             seedChangesToken: tokenToPersist,
             seedGrantedSignature: sigToPersist,
           );
@@ -1246,33 +1414,120 @@ class HealthConnectSyncService extends ChangeNotifier {
         if (durMin == null || durMin <= 0 || durMin > 1440) return null;
         final wType = raw['workoutType']?.toString().trim();
         phase = 'workout';
+        meta['canonical_metric'] = 'exercise_session';
         meta['workout_session_id'] = 'hc:exercise:$hcRecordId';
         meta['activity_record_id'] = 'hc:exercise:$hcRecordId';
         meta['workout_type'] = (wType != null && wType.isNotEmpty) ? wType : 'workout';
         meta['workout_duration_minutes'] = durMin;
         meta['activity_minutes'] = durMin;
+        final exStart = (raw['windowStartEpochMs'] as num?)?.toInt();
+        final exEnd = (raw['windowEndEpochMs'] as num?)?.toInt();
+        if (exStart != null && exStart > 0) {
+          meta['window_start'] =
+              DateTime.fromMillisecondsSinceEpoch(exStart, isUtc: true)
+                  .toIso8601String();
+        }
+        if (exEnd != null && exEnd > 0) {
+          meta['window_end'] =
+              DateTime.fromMillisecondsSinceEpoch(exEnd, isUtc: true)
+                  .toIso8601String();
+        }
         break;
 
       case 'active_calories':
         final kcal = (raw['activeCaloriesKcal'] as num?)?.toDouble();
         if (kcal == null || kcal <= 0 || kcal > 25000) return null;
+        meta['canonical_metric'] = 'activity_summary';
         meta['extra_metrics'] = <String, dynamic>{
           'active_calories_kcal': <String, dynamic>{
             'value': kcal,
             'unit': 'kcal',
           },
         };
+        final acStart = (raw['windowStartEpochMs'] as num?)?.toInt();
+        final acEnd = (raw['windowEndEpochMs'] as num?)?.toInt();
+        if (acStart != null && acStart > 0) {
+          meta['window_start'] =
+              DateTime.fromMillisecondsSinceEpoch(acStart, isUtc: true)
+                  .toIso8601String();
+        }
+        if (acEnd != null && acEnd > 0) {
+          meta['window_end'] =
+              DateTime.fromMillisecondsSinceEpoch(acEnd, isUtc: true)
+                  .toIso8601String();
+        }
         break;
 
       case 'total_calories':
         final kcal = (raw['totalCaloriesKcal'] as num?)?.toDouble();
         if (kcal == null || kcal <= 0 || kcal > 25000) return null;
+        meta['canonical_metric'] = 'activity_summary';
         meta['extra_metrics'] = <String, dynamic>{
           'total_calories_kcal': <String, dynamic>{
             'value': kcal,
             'unit': 'kcal',
           },
         };
+        final tcStart = (raw['windowStartEpochMs'] as num?)?.toInt();
+        final tcEnd = (raw['windowEndEpochMs'] as num?)?.toInt();
+        if (tcStart != null && tcStart > 0) {
+          meta['window_start'] =
+              DateTime.fromMillisecondsSinceEpoch(tcStart, isUtc: true)
+                  .toIso8601String();
+        }
+        if (tcEnd != null && tcEnd > 0) {
+          meta['window_end'] =
+              DateTime.fromMillisecondsSinceEpoch(tcEnd, isUtc: true)
+                  .toIso8601String();
+        }
+        break;
+
+      case 'distance':
+        final meters = (raw['distanceMeters'] as num?)?.toDouble();
+        if (meters == null || meters < 0 || meters > 500000) return null;
+        meta['canonical_metric'] = 'activity_summary';
+        meta['distance_meters'] = meters;
+        break;
+
+      case 'floors_climbed':
+        final floors = (raw['floorsClimbed'] as num?)?.toDouble();
+        if (floors == null || floors < 0 || floors > 5000) return null;
+        meta['canonical_metric'] = 'floors_climbed';
+        meta['floors_climbed'] = floors;
+        break;
+
+      case 'weight':
+      case 'height':
+      case 'body_fat':
+      case 'lean_body_mass':
+      case 'body_water_mass':
+      case 'basal_metabolic_rate':
+        final bc = <String, dynamic>{};
+        if (raw['weightKg'] is num) bc['weight_kg'] = (raw['weightKg'] as num).toDouble();
+        if (raw['heightCm'] is num) bc['height_cm'] = (raw['heightCm'] as num).toDouble();
+        if (raw['bodyFatPct'] is num) bc['body_fat_pct'] = (raw['bodyFatPct'] as num).toDouble();
+        if (raw['fatFreeMassKg'] is num) bc['fat_free_mass_kg'] = (raw['fatFreeMassKg'] as num).toDouble();
+        if (raw['totalBodyWaterL'] is num) bc['total_body_water_l'] = (raw['totalBodyWaterL'] as num).toDouble();
+        if (raw['basalMetabolicRateKcal'] is num) {
+          bc['basal_metabolic_rate_kcal'] = (raw['basalMetabolicRateKcal'] as num).toInt();
+        }
+        if (bc.isEmpty) return null;
+        meta['canonical_metric'] = 'body_composition';
+        meta['body_composition'] = bc;
+        break;
+
+      case 'nutrition':
+        final nutRaw = raw['nutrition'];
+        if (nutRaw is! Map || nutRaw.isEmpty) return null;
+        meta['canonical_metric'] = 'nutrition_intake';
+        meta['nutrition'] = nutRaw.map((k, v) => MapEntry(k.toString(), v));
+        break;
+
+      case 'hydration':
+        final ml = (raw['waterIntakeMl'] as num?)?.toDouble();
+        if (ml == null || ml < 0 || ml > 50000) return null;
+        meta['canonical_metric'] = 'water_intake';
+        meta['water_intake_ml'] = ml;
         break;
 
       case 'respiratory_rate':
@@ -1284,7 +1539,22 @@ class HealthConnectSyncService extends ChangeNotifier {
       case 'skin_temperature':
         final tempC = (raw['skinTemperatureC'] as num?)?.toDouble();
         if (tempC == null || tempC < 25.0 || tempC > 45.0) return null;
+        meta['canonical_metric'] = 'skin_temperature';
         meta['skin_temperature_c'] = tempC;
+        break;
+
+      case 'body_temperature':
+        final tempC = (raw['bodyTemperatureC'] as num?)?.toDouble();
+        if (tempC == null || tempC < 30.0 || tempC > 45.0) return null;
+        meta['canonical_metric'] = 'body_temperature';
+        meta['body_temperature_c'] = tempC;
+        break;
+
+      case 'blood_glucose':
+        final mmol = (raw['bloodGlucoseMmolL'] as num?)?.toDouble();
+        if (mmol == null || mmol <= 0.0 || mmol > 60.0) return null;
+        meta['canonical_metric'] = 'blood_glucose';
+        meta['blood_glucose_mmol_l'] = mmol;
         break;
 
       case 'hrv_rmssd':
