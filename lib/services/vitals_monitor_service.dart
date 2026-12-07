@@ -367,13 +367,17 @@ class VitalsMonitorService extends ChangeNotifier {
     if (_activePatientId == _normalizePatientId(_vaultService.activePatientId)) {
       final String? newCycleId = _vaultService.activeOnboardingCycleId;
       if (newCycleId != _activeCycleId) {
+        final bool hadPriorCycle = _activeCycleId != null && _activeCycleId!.isNotEmpty;
         _activeCycleId = newCycleId;
-        // HR-02: Clear authoritative baseline across cycle boundaries until Backend provides
-        // the new cycle's authoritative monitoring directive.
+        // HR-02 / HR-03A (G-09): Clear authoritative baseline AND stale workout/recovery/Mode 2
+        // session state across cycle boundaries (e.g., Cycle 1 -> NEO Cycle 2).
         _authoritativeBaselinePulse = null;
         _authoritativeBaselineSource = 'unavailable';
         _authoritativeParametersAvailable = false;
         _baselinePulse = 60;
+        if (hadPriorCycle) {
+          _clearActiveMonitoringRuntimeStateLocked();
+        }
       }
       // If a pending Mode 2 response was hydrated from encrypted Vault after app restart,
       // notify listeners without blindly firing any network/AI request.
@@ -389,6 +393,48 @@ class VitalsMonitorService extends ChangeNotifier {
         notifyListeners();
       }
     }
+  }
+
+  /// HR-03A (G-09): Clears stale local workout / recovery / confirmation / Mode 2 UI state
+  /// when Backend disables monitoring (`hr_observation_enabled == false`) or on cycle rollover.
+  void resetForMonitoringDisabled() {
+    final bool wasActive = currentState != AlertState.idle ||
+        _currentSessionId != null ||
+        _confirmedServerEpisodeId != null ||
+        _activeWorkoutConfirmationRequestId != null ||
+        _pendingWorkoutEmergencyEscalation != null;
+    _clearActiveMonitoringRuntimeStateLocked();
+    if (wasActive && !_isDisposed) {
+      notifyListeners();
+    }
+  }
+
+  void _clearActiveMonitoringRuntimeStateLocked() {
+    currentState = AlertState.idle;
+    currentEvent = null;
+    criticalAnomalyReason = null;
+    _workoutStartTime = null;
+    _workoutEndTime = null;
+    _lastRecordedTime = null;
+    _zeroPulseStartTime = null;
+    _anomalyDetectedTime = null;
+    _activityConfirmedTime = null;
+    _currentSessionId = null;
+    _isSubmittingMode2Response = false;
+    _activeMode2SubmissionFuture = null;
+    _isWorkoutServerConfirmed = false;
+    _isCurrentWorkoutSimulated = false;
+    _confirmedServerEpisodeId = null;
+    _activeWorkoutConfirmationRequestId = null;
+    _reconfirmationAlertContext = null;
+    _resolvedWorkoutConfirmationRequestIds.clear();
+    _handledServerEscalationEpisodeIds.clear();
+    _pendingWorkoutEmergencyEscalation = null;
+    _pendingEmergencyTrigger = false;
+    _lastMode2ErrorMessage = null;
+    _lastMode2ErrorCode = null;
+    _lastHandledSpikeEpochMs = null;
+    _pulseBuffer.clear();
   }
 
   /// Explicitly updates active patient attribution (e.g. for testing or direct session transitions).

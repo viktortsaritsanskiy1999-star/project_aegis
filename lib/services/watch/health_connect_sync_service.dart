@@ -348,6 +348,11 @@ class HealthConnectSyncService extends ChangeNotifier {
 
   void _onDependenciesChanged() {
     if (_isDisposed) return;
+    // HR-03A (CRITICAL-1): Wait until AuthSessionManager has finished loading persisted
+    // session before treating null patient as logged-out on cold start.
+    if (!_authSessionManager.isInitialized) {
+      return;
+    }
     final currentPatient = _activePatientId;
     final currentCycle = _activeConfirmedCycleId;
 
@@ -596,18 +601,52 @@ class HealthConnectSyncService extends ChangeNotifier {
         );
       }
 
-      String? currentToken =
-          forceBackfill ? null : persisted['changes_token']?.toString();
-      String? currentSig =
-          forceBackfill ? null : persisted['granted_types_signature']?.toString();
+      final String? persistedCycleId = persisted['cycle_id']?.toString().trim();
+      final bool isCycleRollover = persistedCycleId != null &&
+          persistedCycleId.isNotEmpty &&
+          persistedCycleId != cycleId;
+
+      DateTime? cycleFloorUtc;
+      String? currentToken;
+      String? currentSig;
+      final Set<String> pendingDeleted;
+      final Set<String> pendingReplaced;
+      final Map<String, int> cumulativeCounts;
+
+      if (isCycleRollover) {
+        // HR-03A (G-04B / M-02): NEO cycle transition for the SAME patient!
+        // Clear native WorkManager buffer & changes_token so Cycle N Health Connect samples
+        // can NEVER drain into Cycle N+1, and establish a strict `cycle_floor_utc` boundary.
+        cycleFloorUtc = _nowProvider().toUtc();
+        currentToken = null;
+        currentSig = null;
+        pendingDeleted = <String>{};
+        pendingReplaced = <String>{};
+        cumulativeCounts = <String, int>{};
+        try {
+          await _channelClient.clearPatientBackgroundState();
+        } on MissingPluginException {
+          // Non-Android / unit test environment
+        } catch (e) {
+          debugPrint('[HealthConnectSyncService] Cycle-rollover native clear warning: $e');
+        }
+      } else {
+        cycleFloorUtc = DateTime.tryParse(
+          persisted['cycle_floor_utc']?.toString().trim() ?? '',
+        )?.toUtc();
+        currentToken =
+            forceBackfill ? null : persisted['changes_token']?.toString();
+        currentSig =
+            forceBackfill ? null : persisted['granted_types_signature']?.toString();
+        pendingDeleted =
+            _parseStringList(persisted['pending_deleted_record_ids']).toSet();
+        pendingReplaced =
+            _parseStringList(persisted['pending_replaced_record_ids']).toSet();
+        cumulativeCounts = _parseIntMap(persisted['metric_synced_counts']);
+      }
       final String? lastSyncedTz = persisted['last_synced_timezone']?.toString();
       final String? lastSyncedTzCycle =
           persisted['last_synced_timezone_cycle_id']?.toString();
-      final pendingDeleted =
-          _parseStringList(persisted['pending_deleted_record_ids']).toSet();
-      final pendingReplaced =
-          _parseStringList(persisted['pending_replaced_record_ids']).toSet();
-      final cumulativeCounts = _parseIntMap(persisted['metric_synced_counts']);
 
       // 2. Non-destructive peek of WorkManager private buffer (P1-2: acknowledged only after enqueue + Vault write!)
       final workerRecords = <Map<String, dynamic>>[];
@@ -856,6 +895,13 @@ class HealthConnectSyncService extends ChangeNotifier {
           maxAllowedUtc: maxAllowedUtc,
         );
         if (mapped == null) continue;
+        // HR-03A (G-04B / M-02): On NEO cycles (`cycleFloorUtc != null`), strictly exclude
+        // pre-transition Health Connect samples (even on expired-token 48h fallback), while
+        // preserving Cycle 1's initial 48h `sync_backfill` (`cycleFloorUtc == null`).
+        if (cycleFloorUtc != null &&
+            !mapped.measurement.timestamp.isAfter(cycleFloorUtc)) {
+          continue;
+        }
 
         final ok = await _healthDataProvider.ingestMeasurement(
           mapped.measurement,
@@ -896,6 +942,8 @@ class HealthConnectSyncService extends ChangeNotifier {
           <String, dynamic>{
             'patient_id': patientId,
             'cycle_id': cycleId,
+            if (cycleFloorUtc != null)
+              'cycle_floor_utc': cycleFloorUtc.toIso8601String(),
             if (tokenToPersist != null && tokenToPersist.isNotEmpty)
               'changes_token': tokenToPersist,
             if (sigToPersist != null && sigToPersist.isNotEmpty)

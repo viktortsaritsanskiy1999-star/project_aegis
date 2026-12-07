@@ -66,6 +66,7 @@ class AuthSessionManager extends ChangeNotifier {
     if (hasAttemptedScopeUpgrade != null) {
       _hasAttemptedScopeUpgrade = hasAttemptedScopeUpgrade;
     }
+    _isInitialized = true;
     notifyListeners();
   }
 
@@ -383,6 +384,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _isRefreshIndeterminate = true;
       _status = AuthSessionStatus.expired;
+      _isInitialized = true;
       notifyListeners();
       // Fail closed: do NOT delete records, do NOT transition to authenticated
       return null;
@@ -396,6 +398,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _isRefreshIndeterminate = true;
       _status = AuthSessionStatus.expired;
+      _isInitialized = true;
       notifyListeners();
       return null;
     }
@@ -410,6 +413,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _isRefreshIndeterminate = true;
       _status = AuthSessionStatus.expired;
+      _isInitialized = true;
       notifyListeners();
       return null;
     } catch (_) {
@@ -422,6 +426,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _isRefreshIndeterminate = true;
       _status = AuthSessionStatus.expired;
+      _isInitialized = true;
       notifyListeners();
       return null;
     }
@@ -438,6 +443,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _status = AuthSessionStatus.unauthenticated;
       _isRefreshIndeterminate = false;
+      _isInitialized = true;
       notifyListeners();
       return null;
     }
@@ -448,6 +454,7 @@ class AuthSessionManager extends ChangeNotifier {
       _unregisterActiveDevice(_session?.deviceId);
       _session = null;
       _status = AuthSessionStatus.unauthenticated;
+      _isInitialized = true;
       notifyListeners();
       throw const AegisAuthException(
         'Stored access token is not a valid mobile JWT (static secrets are prohibited).',
@@ -470,6 +477,7 @@ class AuthSessionManager extends ChangeNotifier {
       _isRefreshIndeterminate = true;
       _status = AuthSessionStatus.expired;
       _log('Detected uncommitted in-flight refresh token upon restart. Session marked expired.');
+      _isInitialized = true;
       notifyListeners();
       return stored;
     }
@@ -494,6 +502,7 @@ class AuthSessionManager extends ChangeNotifier {
       _hasAttemptedScopeUpgrade = false;
     }
 
+    _isInitialized = true;
     notifyListeners();
     return stored;
   }

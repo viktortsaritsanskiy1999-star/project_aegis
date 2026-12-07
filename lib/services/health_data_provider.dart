@@ -134,6 +134,7 @@ class HealthDataProvider extends ChangeNotifier {
   VitalsSyncQueue? _syncQueue;
   VitalsSyncQueue? _observedQueue;
   int? _trackedVitalsEpoch;
+  String? _trackedVitalsPatientId;
   int? _trackedQueueGeneration;
   bool _isDisposed = false;
 
@@ -165,14 +166,26 @@ class HealthDataProvider extends ChangeNotifier {
   void _onVitalsServiceChanged() {
     if (_isDisposed) return;
     final currentEpoch = _vitalsMonitorService.sessionEpoch;
+    final currentPatientId = _vitalsMonitorService.activePatientId;
     if (_trackedVitalsEpoch != null && currentEpoch != _trackedVitalsEpoch) {
-      _latestMeasurement = null;
-      _lastEnqueueError = null;
-      _lastEnqueueErrorAt = null;
-      _resetPatientScopedWatchSyncState();
-      notifyListeners();
+      // HR-03A (Physical Cold-Start Fix): Initial cold-start session hydration (`null -> pat_A`)
+      // is NOT a logout or patient switch. Firing `onPatientSessionReset` on `null -> pat_A`
+      // triggers `wearSync.resetForPatientSwitch()` -> `RESET_PATIENT_BINDING`, wiping Phone/Watch
+      // SQLite buffers and interrupting active monitoring on every OS process kill / app launch.
+      // Cross-restart foreign patient switches (`pat_X -> pat_A`) are independently enforced by
+      // native `WearRelayStorage.bindPatientRelayWithDetails` (`prevHash != newHash`).
+      final bool isInitialColdStartHydration =
+          _trackedVitalsPatientId == null && currentPatientId != null;
+      if (!isInitialColdStartHydration) {
+        _latestMeasurement = null;
+        _lastEnqueueError = null;
+        _lastEnqueueErrorAt = null;
+        _resetPatientScopedWatchSyncState();
+        notifyListeners();
+      }
     }
     _trackedVitalsEpoch = currentEpoch;
+    _trackedVitalsPatientId = currentPatientId;
   }
 
   void Function()? _onPatientSessionReset;
@@ -205,6 +218,7 @@ class HealthDataProvider extends ChangeNotifier {
   void _attachVitalsListener(VitalsMonitorService service) {
     _observedVitalsService = service;
     _trackedVitalsEpoch = service.sessionEpoch;
+    _trackedVitalsPatientId = service.activePatientId;
     service.addListener(_onVitalsServiceChanged);
   }
 

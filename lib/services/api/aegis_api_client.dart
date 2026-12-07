@@ -1177,6 +1177,53 @@ class AegisApiClient {
     }
   }
 
+  /// HR-03: Fetches the authoritative full-session telemetry and exact MIN/AVG/MAX
+  /// statistics for a single WorkoutSession from Backend (no rolling window).
+  Future<WorkoutSessionTelemetryResponseDto?> getWorkoutSessionTelemetry({
+    required String cycleId,
+    required String sessionId,
+    String? accessToken,
+  }) async {
+    final cleanCycle = cycleId.trim();
+    final cleanSession = sessionId.trim();
+    if (cleanCycle.isEmpty || cleanSession.isEmpty) return null;
+
+    final encodedSession = Uri.encodeComponent(cleanSession);
+    final uri = Uri.parse(
+      '$baseUrl/api/v1/vitals/workout/session/$encodedSession/telemetry',
+    ).replace(queryParameters: {'cycle_id': cleanCycle});
+    final requestTimeout = crudTimeout;
+
+    try {
+      final response = await _sendWithAuthRetry(
+        sendRequest: (token) async {
+          final headers = await _buildHeaders(accessToken: token);
+          _log('GET $uri');
+          return await _client.get(uri, headers: headers).timeout(requestTimeout);
+        },
+        explicitAccessToken: accessToken,
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body) as Map<String, dynamic>;
+        return WorkoutSessionTelemetryResponseDto.fromJson(data);
+      }
+      if (response.statusCode == 404) {
+        return null;
+      }
+      _handleErrorResponse(response);
+    } on TimeoutException catch (e) {
+      _log('Timeout on $uri: $e');
+      return null;
+    } on SocketException catch (e) {
+      _log('Socket error on $uri: $e');
+      return null;
+    } on http.ClientException catch (e) {
+      _log('Client error on $uri: $e');
+      return null;
+    }
+  }
+
   /// Submit raw 17-card anamnesis questionnaire answers (`POST /api/v1/client/cascade/intake/anamnesis`).
   /// Requires `cascade:intake` scope.
   /// Preserves caller-supplied [idempotencyKey] across 401 auth retries and technical retries.

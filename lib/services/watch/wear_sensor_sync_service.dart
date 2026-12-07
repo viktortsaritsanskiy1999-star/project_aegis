@@ -272,6 +272,70 @@ class AthenaChatDeepLinkRequest {
   }
 }
 
+/// HR-03: Ephemeral UI-only Live BPM sample pushed directly Watch -> Phone via
+/// Wear OS Data Layer `/aegis/s4b/live_bpm` while the Workout Monitoring screen is open.
+class WatchLiveBpmSample {
+  final int? bpm;
+  final DateTime? measuredAtUtc;
+  final DateTime receivedAtUtc;
+  final bool valid;
+  final int statusCode;
+  final String? activeSessionId;
+  final bool watchScreenInteractive;
+  final String? patientId;
+  final String? patientHash;
+  final String? reason;
+
+  const WatchLiveBpmSample({
+    required this.bpm,
+    required this.measuredAtUtc,
+    required this.receivedAtUtc,
+    required this.valid,
+    required this.statusCode,
+    this.activeSessionId,
+    this.watchScreenInteractive = false,
+    this.patientId,
+    this.patientHash,
+    this.reason,
+  });
+
+  static WatchLiveBpmSample? tryParseJson(
+    String? raw, {
+    required DateTime receivedAtUtc,
+    String? patientId,
+  }) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final rawBpm = (decoded['bpm'] as num?)?.toInt();
+      final validBpm = (rawBpm != null && rawBpm >= 20 && rawBpm <= 300) ? rawBpm : null;
+      final measMs = (decoded['measured_at_utc_ms'] as num?)?.toInt();
+      final measuredAt = (measMs != null && measMs > 0)
+          ? DateTime.fromMillisecondsSinceEpoch(measMs, isUtc: true)
+          : null;
+      final sid = decoded['active_session_id']?.toString().trim();
+      final pHash = decoded['patient_hash']?.toString().trim();
+      final reason = decoded['reason']?.toString().trim();
+      final isValid = decoded['valid'] == true && validBpm != null && measuredAt != null;
+      return WatchLiveBpmSample(
+        bpm: isValid ? validBpm : null,
+        measuredAtUtc: measuredAt,
+        receivedAtUtc: receivedAtUtc.toUtc(),
+        valid: isValid,
+        statusCode: (decoded['status_code'] as num?)?.toInt() ?? 0,
+        activeSessionId: (sid != null && sid.isNotEmpty && sid.toLowerCase() != 'null') ? sid : null,
+        watchScreenInteractive: decoded['watch_screen_interactive'] == true,
+        patientId: patientId,
+        patientHash: (pHash != null && pHash.isNotEmpty && pHash.toLowerCase() != 'null') ? pHash : null,
+        reason: (reason != null && reason.isNotEmpty && reason.toLowerCase() != 'null') ? reason : null,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 /// S4-B / S4-C Watch <-> Phone Live Sensor Data Layer Coordinator.
 ///
 /// Strictly scoped to Samsung Health Sensor SDK HR Continuous, IBI (diagnostic non-validated RMSSD),
@@ -296,12 +360,26 @@ class WearSensorSyncService extends ChangeNotifier {
   /// requests opening an existing ATHENA chat thread in Flutter.
   void Function(AthenaChatDeepLinkRequest request)? onOpenAthenaChatDeepLink;
 
+  /// HR-03: Ephemeral UI-only Live BPM sample received directly Watch -> Phone
+  /// while the Workout Monitoring screen is actively open.
+  WatchLiveBpmSample? _latestLiveBpm;
+  bool _workoutLiveBpmStreamActive = false;
+  String? _workoutLiveBpmSessionId;
+  Timer? _workoutLiveBpmPollTimer;
+  Timer? _awaitingActivationPollTimer;
+  int _awaitingActivationPollAttempts = 0;
+  String? _awaitingActivationPollCycleId;
+  bool _clearedUnauthenticatedRelayOnBoot = false;
+  int _telemetryAvailableRevision = 0;
+
   bool _isDisposed = false;
   bool _isResolvingCycle = false;
   Future<int>? _inFlightDrainFuture;
   bool _drainRequestedAgain = false;
   bool _isWatchLiveConnected = false;
   String? _lastBoundSignature;
+  String? _boundPatientHash;
+  bool _suppressNextWorkoutCompletedDirectiveSync = false;
   String? _lastDirectiveSyncedScope;
   DateTime? _lastAppliedDirectiveGeneratedAtUtc;
   String? _lastWatchModel;
@@ -349,6 +427,10 @@ class WearSensorSyncService extends ChangeNotifier {
       _previousWorkoutCompletedCb = _vitalsMonitorService.onWorkoutCompleted;
       _vitalsMonitorService.onWorkoutCompleted = (sessionId, completedAt) {
         _previousWorkoutCompletedCb?.call(sessionId, completedAt);
+        if (_suppressNextWorkoutCompletedDirectiveSync) {
+          _suppressNextWorkoutCompletedDirectiveSync = false;
+          return;
+        }
         unawaited(syncMonitoringDirectiveFromBackend());
       };
     }
@@ -369,6 +451,116 @@ class WearSensorSyncService extends ChangeNotifier {
   Map<String, dynamic>? get queueDegradation => _queueDegradation;
   Map<String, dynamic>? get pipelineDiagnostics => _pipelineDiagnostics;
   int get pendingBackgroundUploadCount => _pendingBackgroundUploadCount;
+  WatchLiveBpmSample? get latestLiveBpm => _latestLiveBpm;
+  bool get isWorkoutLiveBpmStreamActive => _workoutLiveBpmStreamActive;
+  int get telemetryAvailableRevision => _telemetryAvailableRevision;
+
+  /// HR-03: Returns the current direct Watch -> Phone live BPM strictly when it is
+  /// valid (`20..300`, `valid == true`), belongs to the active patient, the Watch is
+  /// connected, and the measurement is fresh within [maxAge] (default 15s).
+  /// Never falls back to baseline, stale history, or artificial values.
+  WatchLiveBpmSample? getFreshLiveBpm({
+    DateTime? nowUtc,
+    Duration maxAge = const Duration(seconds: 15),
+  }) {
+    final sample = _latestLiveBpm;
+    if (sample == null || !sample.valid) return null;
+    if (!_isWatchLiveConnected) return null;
+    final bpm = sample.bpm;
+    if (bpm == null || bpm < 20 || bpm > 300) return null;
+    final activePatientId = _authSessionManager.confirmedAttributionPatientId?.trim();
+    if (activePatientId != null &&
+        activePatientId.isNotEmpty &&
+        sample.patientId != null &&
+        sample.patientId!.isNotEmpty &&
+        sample.patientId != activePatientId) {
+      return null;
+    }
+    final measuredAt = sample.measuredAtUtc;
+    if (measuredAt == null) return null;
+    final now = (nowUtc ?? _nowProvider()).toUtc();
+    final age = now.difference(measuredAt);
+    if (age > maxAge || age < const Duration(seconds: -10)) {
+      return null;
+    }
+    return sample;
+  }
+
+  /// HR-03: Prevents a premature `GET /monitoring/directive` inside `onWorkoutCompleted`
+  /// when `WorkoutSessionModal` is about to dispatch `POST /mode2/workout-finish` first
+  /// and sync the directive right after the POST completes.
+  void suppressNextWorkoutCompletedDirectiveSync() {
+    _suppressNextWorkoutCompletedDirectiveSync = true;
+  }
+
+  /// HR-03: Starts the ephemeral UI-only Watch -> Phone Live BPM stream strictly while
+  /// the Workout Monitoring screen is visible in foreground. Does NOT start a second
+  /// HR tracker, does NOT create a competing background scheduler, and does NOT upload
+  /// duplicate records to Backend.
+  void startWorkoutLiveBpmStream({
+    String? sessionId,
+    Duration pollInterval = const Duration(seconds: 3),
+  }) {
+    if (_isDisposed) return;
+    _workoutLiveBpmSessionId = sessionId?.trim();
+    if (_workoutLiveBpmStreamActive && _workoutLiveBpmPollTimer != null) {
+      return;
+    }
+    _workoutLiveBpmStreamActive = true;
+    unawaited(_dispatchLiveBpmPoll());
+    _workoutLiveBpmPollTimer?.cancel();
+    _workoutLiveBpmPollTimer = Timer.periodic(pollInterval, (_) {
+      if (_isDisposed || !_workoutLiveBpmStreamActive) {
+        _workoutLiveBpmPollTimer?.cancel();
+        _workoutLiveBpmPollTimer = null;
+        return;
+      }
+      unawaited(_dispatchLiveBpmPoll());
+    });
+    _safeNotify();
+  }
+
+  /// HR-03: Immediately stops the additional UI Live BPM stream when the user leaves
+  /// or backgrounds the Workout Monitoring screen. Authoritative HR-02 / HR-02B
+  /// background monitoring continues completely untouched.
+  void stopWorkoutLiveBpmStream({
+    bool clearSample = false,
+    bool notify = true,
+  }) {
+    final wasActive = _workoutLiveBpmStreamActive || _workoutLiveBpmPollTimer != null;
+    _workoutLiveBpmStreamActive = false;
+    _workoutLiveBpmSessionId = null;
+    _workoutLiveBpmPollTimer?.cancel();
+    _workoutLiveBpmPollTimer = null;
+    if (clearSample) {
+      _latestLiveBpm = null;
+    }
+    if (wasActive && !_isDisposed) {
+      unawaited(
+        _channelClient
+            .sendCommand(
+              commandType: 'STOP_LIVE_BPM',
+              ttlSeconds: 30,
+            )
+            .catchError((_) => const <String, dynamic>{'sent': false}),
+      );
+      if (notify) {
+        _safeNotify();
+      }
+    }
+  }
+
+  Future<void> _dispatchLiveBpmPoll() async {
+    if (_isDisposed || !_workoutLiveBpmStreamActive) return;
+    try {
+      await _channelClient.sendCommand(
+        commandType: 'POLL_LIVE_BPM',
+        ttlSeconds: 30,
+      );
+    } on MissingPluginException {
+      // Non-Android / unit test environment
+    } catch (_) {}
+  }
 
   Future<void> initialize() async {
     if (_isDisposed) return;
@@ -421,6 +613,8 @@ class WearSensorSyncService extends ChangeNotifier {
     if (!enableLiveMedicalTriggers) return;
     if (!_authSessionManager.isAuthenticated) {
       _lastDirectiveSyncedScope = null;
+      _boundPatientHash = null;
+      stopWorkoutLiveBpmStream(clearSample: true);
       return;
     }
     final patientId = _authSessionManager.confirmedAttributionPatientId?.trim() ?? '';
@@ -472,9 +666,68 @@ class WearSensorSyncService extends ChangeNotifier {
     unawaited(syncMonitoringDirectiveFromBackend());
   }
 
+  bool get isMonitoringActivationPermitted =>
+      _lastBackendDirective?['hr_observation_enabled'] == true;
+
+  String? get activationGateStatus =>
+      _lastBackendDirective?['activation_gate_status']?.toString().trim();
+
+  void _cancelAwaitingActivationPoll() {
+    _awaitingActivationPollTimer?.cancel();
+    _awaitingActivationPollTimer = null;
+    _awaitingActivationPollAttempts = 0;
+    _awaitingActivationPollCycleId = null;
+  }
+
+  void _reconcileAwaitingActivationPoll(Map<String, dynamic> directive) {
+    final bool hrEnabled = directive['hr_observation_enabled'] == true;
+    final String gateStatus =
+        directive['activation_gate_status']?.toString().trim() ?? '';
+    final String dirCycleId = directive['cycle_id']?.toString().trim() ?? '';
+    final bool shouldPoll = !hrEnabled &&
+        enableLiveMedicalTriggers &&
+        _authSessionManager.isAuthenticated &&
+        dirCycleId.isNotEmpty &&
+        (gateStatus == 'awaiting_athena_stage1' ||
+            gateStatus == 'awaiting_athena_stage2');
+    if (!shouldPoll) {
+      _cancelAwaitingActivationPoll();
+      return;
+    }
+    if (_awaitingActivationPollCycleId != dirCycleId) {
+      _cancelAwaitingActivationPoll();
+      _awaitingActivationPollCycleId = dirCycleId;
+    }
+    if (_awaitingActivationPollTimer?.isActive == true) {
+      return;
+    }
+    if (_awaitingActivationPollAttempts >= 18) {
+      return;
+    }
+    final int delaySec = _awaitingActivationPollAttempts < 6 ? 10 : 20;
+    _awaitingActivationPollAttempts += 1;
+    _awaitingActivationPollTimer = Timer(Duration(seconds: delaySec), () {
+      _awaitingActivationPollTimer = null;
+      if (_isDisposed || !_authSessionManager.isAuthenticated) {
+        _cancelAwaitingActivationPoll();
+        return;
+      }
+      final currentCycleId = _syncQueue.activeCycleId?.trim() ?? '';
+      if (currentCycleId.isEmpty ||
+          currentCycleId != _awaitingActivationPollCycleId) {
+        _cancelAwaitingActivationPoll();
+        return;
+      }
+      unawaited(syncMonitoringDirectiveFromBackend());
+    });
+  }
+
   void _onBatchMonitoringDirectiveReceived(Map<String, dynamic> directive) {
     if (_isDisposed || !enableLiveMedicalTriggers) return;
     _lastBackendDirective = directive;
+    // HR-03A (G-16): Increment once when Flutter's VitalsSyncQueue uploads a batch directly
+    // (native WearBackgroundUploadWorker batches increment strictly in onWatchTelemetryAvailable).
+    _telemetryAvailableRevision += 1;
     final scenarioClient = _channelClient;
     if (scenarioClient is WearScenarioChannelClient) {
       unawaited(
@@ -484,6 +737,7 @@ class WearSensorSyncService extends ChangeNotifier {
       );
     }
     _applyDirectiveToFlutterMonitor(directive);
+    _reconcileAwaitingActivationPoll(directive);
     _safeNotify();
   }
 
@@ -512,6 +766,7 @@ class WearSensorSyncService extends ChangeNotifier {
       }
 
       _applyDirectiveToFlutterMonitor(directive);
+      _reconcileAwaitingActivationPoll(directive);
       _safeNotify();
       return directive;
     } catch (e) {
@@ -546,6 +801,7 @@ class WearSensorSyncService extends ChangeNotifier {
       _lastAppliedDirectiveGeneratedAtUtc = generatedAtUtc;
     }
 
+    final bool hrObservationEnabled = directive['hr_observation_enabled'] == true;
     final mode = directive['mode']?.toString().trim().toLowerCase() ?? '';
     final activeEpisodeId = directive['active_episode_id']?.toString().trim() ?? '';
     final activeSessionId = directive['active_session_id']?.toString().trim();
@@ -584,6 +840,14 @@ class WearSensorSyncService extends ChangeNotifier {
       if (gap is Map) {
         _queueDegradation = gap.map((k, v) => MapEntry(k.toString(), v));
       }
+    }
+
+    // HR-03A (G-09): When Backend disables active monitoring (`hr_observation_enabled == false`),
+    // stop any live BPM stream and clear stale local workout/recovery/confirmation UI immediately.
+    if (!hrObservationEnabled) {
+      stopWorkoutLiveBpmStream(clearSample: true);
+      monitor.resetForMonitoringDisabled();
+      return;
     }
 
     final wc = directive['workout_confirmation'];
@@ -633,6 +897,32 @@ class WearSensorSyncService extends ChangeNotifier {
         );
       } else {
         monitor.dismissWorkoutConfirmationIfMatches('');
+      }
+    }
+
+    // HR-03: Cold-start / app-relaunch recovery when Backend is ALREADY in `mode == 'workout'`
+    // (e.g., patient confirmed YES via Watch or Android notification while Flutter was terminated).
+    // Restores AlertState.workoutActive + canonical session_id so WorkoutSessionModal opens cleanly,
+    // starts POLL_LIVE_BPM, and displays FINISH WORKOUT + authoritative full-session chart.
+    if (mode == 'workout' &&
+        activeSessionId != null &&
+        activeSessionId.isNotEmpty &&
+        monitor.currentState != AlertState.workoutActive &&
+        !monitor.isAwaitingWorkoutConfirmation &&
+        monitor.currentState != AlertState.inChatWithAthena) {
+      final bool justFinishedLocally =
+          (monitor.currentState == AlertState.postWorkoutRecovery &&
+              monitor.currentSessionId == activeSessionId) ||
+          _syncQueue.pendingWorkoutFinishes.any(
+            (item) => item.sessionId == activeSessionId,
+          );
+      if (!justFinishedLocally) {
+        monitor.applyExternalWorkoutResolution(
+          requestId: '',
+          isWorkout: true,
+          episodeId: activeEpisodeId.isNotEmpty ? activeEpisodeId : null,
+          sessionId: activeSessionId,
+        );
       }
     }
 
@@ -707,7 +997,56 @@ class WearSensorSyncService extends ChangeNotifier {
     if (_isDisposed) return;
     switch (method) {
       case 'onWatchTelemetryAvailable':
+        _telemetryAvailableRevision += 1;
         await drainIncomingWatchBuffer();
+        _safeNotify();
+        break;
+      case 'onWatchLiveBpm':
+        // HR-03: Fail-closed patient isolation, stream-active gating, and session matching.
+        // Drop any in-flight live BPM packet when logged out, unbound, stream stopped, or mismatched.
+        final activePatientId = _authSessionManager.confirmedAttributionPatientId?.trim() ?? '';
+        if (!_authSessionManager.isAuthenticated ||
+            activePatientId.isEmpty ||
+            !_workoutLiveBpmStreamActive) {
+          break;
+        }
+        final argPatientId = args['boundPatientId']?.toString().trim() ?? '';
+        if (argPatientId.isNotEmpty && argPatientId != activePatientId) {
+          break;
+        }
+        final argBoundHash = args['boundPatientHash']?.toString().trim() ?? '';
+        final rawLive = args['liveBpmJson']?.toString();
+        if (rawLive != null && rawLive.isNotEmpty) {
+          final parsed = WatchLiveBpmSample.tryParseJson(
+            rawLive,
+            receivedAtUtc: _nowProvider().toUtc(),
+            patientId: activePatientId,
+          );
+          final payloadHash = parsed?.patientHash?.trim() ?? '';
+          if (parsed == null || payloadHash.isEmpty) {
+            break;
+          }
+          if (argBoundHash.isNotEmpty && payloadHash != argBoundHash) {
+            break;
+          }
+          if (_boundPatientHash != null &&
+              _boundPatientHash!.isNotEmpty &&
+              payloadHash != _boundPatientHash) {
+            break;
+          }
+          final expectedSessionId = _workoutLiveBpmSessionId?.trim() ?? '';
+          final packetSessionId = parsed.activeSessionId?.trim() ?? '';
+          if (expectedSessionId.isNotEmpty &&
+              packetSessionId.isNotEmpty &&
+              packetSessionId != expectedSessionId) {
+            break;
+          }
+          _latestLiveBpm = parsed;
+          if (!_isWatchLiveConnected) {
+            _isWatchLiveConnected = true;
+          }
+          _safeNotify();
+        }
         break;
       case 'onBackendMonitoringDirective':
         final rawBackendDir = args['directiveJson']?.toString();
@@ -717,7 +1056,11 @@ class WearSensorSyncService extends ChangeNotifier {
             if (decoded is Map) {
               final map = decoded.map((k, v) => MapEntry(k.toString(), v));
               _lastBackendDirective = map;
+              // HR-03A (G-16): Do NOT increment `_telemetryAvailableRevision` here —
+              // WearBackgroundUploadWorker already emits `onWatchTelemetryAvailable` right after,
+              // so incrementing in both caused duplicate `GET /vitals/workout/session/{id}/telemetry`.
               _applyDirectiveToFlutterMonitor(map);
+              _reconcileAwaitingActivationPoll(map);
               _safeNotify();
             }
           } catch (_) {}
@@ -813,6 +1156,14 @@ class WearSensorSyncService extends ChangeNotifier {
   /// securely even when BOTH screens are off and Flutter is closed.
   Future<void> syncPatientRelayBinding({bool force = false}) async {
     if (_isDisposed) return;
+    // HR-03A (CRITICAL-1): NEVER treat uninitialized AuthSessionManager as logged out during
+    // cold start! `WearSensorSyncService` is `lazy: false` in MultiProvider and initializes
+    // before `RootGateScreen` runs `auth.initialize()`. Calling `clearPatientRelay()` prior to
+    // auth initialization would wipe Phone/Watch SQLite queues and kill active Watch monitoring
+    // on every launch of an already-logged-in user.
+    if (!_authSessionManager.isInitialized) {
+      return;
+    }
     final patientId = _authSessionManager.confirmedAttributionPatientId;
     final session = _authSessionManager.currentSession;
     final accessToken = session?.accessToken.trim() ?? '';
@@ -822,26 +1173,36 @@ class WearSensorSyncService extends ChangeNotifier {
         patientId == null ||
         patientId.isEmpty ||
         accessToken.isEmpty) {
-      if (_lastBoundSignature != null) {
+      _boundPatientHash = null;
+      _cancelAwaitingActivationPoll();
+      stopWorkoutLiveBpmStream(clearSample: true);
+      // HR-03A (G-13): Also clear any stale native relay on cold start when logged out/expired.
+      if (_lastBoundSignature != null || !_clearedUnauthenticatedRelayOnBoot) {
         _lastBoundSignature = null;
+        _clearedUnauthenticatedRelayOnBoot = true;
         try {
           await _channelClient.clearPatientRelay();
         } catch (_) {}
       }
       return;
     }
+    _clearedUnauthenticatedRelayOnBoot = false;
 
     final sig = '$patientId|${_apiClient.baseUrl}|$cycleId|${accessToken.hashCode}';
     if (!force && sig == _lastBoundSignature) return;
     _lastBoundSignature = sig;
 
     try {
-      await _channelClient.bindPatientRelay(
+      final res = await _channelClient.bindPatientRelay(
         patientId: patientId,
         apiBaseUrl: _apiClient.baseUrl,
         accessToken: accessToken,
         cycleId: cycleId,
       );
+      final returnedHash = res['patientHash']?.toString().trim();
+      if (returnedHash != null && returnedHash.isNotEmpty) {
+        _boundPatientHash = returnedHash;
+      }
     } on MissingPluginException {
       // Non-Android / unit test environment without native channel
     } catch (e) {
@@ -850,9 +1211,15 @@ class WearSensorSyncService extends ChangeNotifier {
   }
 
   Future<void> resetForPatientSwitch() async {
+    _cancelAwaitingActivationPoll();
+    stopWorkoutLiveBpmStream(clearSample: true);
     _lastBoundSignature = null;
+    _boundPatientHash = null;
+    _suppressNextWorkoutCompletedDirectiveSync = false;
     _lastDirectiveSyncedScope = null;
     _lastAppliedDirectiveGeneratedAtUtc = null;
+    _lastBackendDirective = null;
+    _pendingDeepLink = null;
     _lastCommandAck = null;
     _lastTelemetryReceivedUtc = null;
     _ingestedRecordCount = 0;
@@ -951,8 +1318,20 @@ class WearSensorSyncService extends ChangeNotifier {
 
   Future<Map<String, dynamic>> startHeartRateMonitoring({
     int cadenceSeconds = 300,
-  }) =>
-      _sendCommandSafe('START_HR_MONITORING', cadenceSeconds: cadenceSeconds);
+  }) async {
+    // HR-03A §3: Direct START_HR_MONITORING is disabled; synchronize with authoritative Backend directive instead.
+    if (!isMonitoringActivationPermitted) {
+      return const <String, dynamic>{
+        'sent': false,
+        'rejected': 'awaiting_backend_monitoring_gate',
+      };
+    }
+    final directive = await syncMonitoringDirectiveFromBackend();
+    return <String, dynamic>{
+      'sent': directive?['hr_observation_enabled'] == true,
+      'mode': directive?['mode'] ?? 'normal',
+    };
+  }
 
   Future<Map<String, dynamic>> stopHeartRateMonitoring() =>
       _sendCommandSafe('STOP_HR_MONITORING');
@@ -1289,33 +1668,24 @@ class WearSensorSyncService extends ChangeNotifier {
           if (ok) {
             ingested += alreadyUploadedBackfill.length;
             _ingestedRecordCount += alreadyUploadedBackfill.length;
-            if (enableLiveMedicalTriggers &&
-                _vitalsMonitorService?.currentState == AlertState.workoutActive) {
-              for (final m in alreadyUploadedBackfill) {
-                if (m.pulse != null && m.pulse! >= 20) {
-                  _vitalsMonitorService!.recordBufferedWorkoutPulse(
-                    pulse: m.pulse!,
-                    timestamp: m.timestamp,
-                    source: 'watch_sensor',
-                    isSimulated: false,
-                    externalRecordId: m.metadata['external_record_id']?.toString(),
-                  );
-                }
-              }
-            }
+            // HR-03: sync_backfill Watch batches MUST NEVER pollute local WorkoutSession telemetry.
           } else {
             allIngested = false;
           }
         }
 
-        // 2. Fallback atomic batch enqueue ONLY for records NOT yet confirmed by Native worker
+        // 2. Fallback atomic batch enqueue ONLY for records NOT yet confirmed by Native worker.
+        // HR-03A (G-09): NEVER allow fallback unsynced drain to fire local Mode 2/spike alerts
+        // while Backend monitoring activation gate is OFF (`hr_observation_enabled != true`).
+        final bool liveTriggersAuthorized =
+            enableLiveMedicalTriggers && isMonitoringActivationPermitted;
         if (unsyncedActive.isNotEmpty) {
           final ok = await _healthDataProvider.ingestWatchBatch(
             unsyncedActive,
             enqueueToSyncQueue: true,
-            triggerLiveMonitoring: enableLiveMedicalTriggers,
-            attachActiveWorkoutSession: enableLiveMedicalTriggers,
-            phaseOverride: enableLiveMedicalTriggers ? null : 'standby',
+            triggerLiveMonitoring: liveTriggersAuthorized,
+            attachActiveWorkoutSession: liveTriggersAuthorized,
+            phaseOverride: liveTriggersAuthorized ? null : 'standby',
           );
           if (ok) {
             ingested += unsyncedActive.length;
@@ -1335,20 +1705,7 @@ class WearSensorSyncService extends ChangeNotifier {
           if (ok) {
             ingested += unsyncedBackfill.length;
             _ingestedRecordCount += unsyncedBackfill.length;
-            if (enableLiveMedicalTriggers &&
-                _vitalsMonitorService?.currentState == AlertState.workoutActive) {
-              for (final m in unsyncedBackfill) {
-                if (m.pulse != null && m.pulse! >= 20) {
-                  _vitalsMonitorService!.recordBufferedWorkoutPulse(
-                    pulse: m.pulse!,
-                    timestamp: m.timestamp,
-                    source: 'watch_sensor',
-                    isSimulated: false,
-                    externalRecordId: m.metadata['external_record_id']?.toString(),
-                  );
-                }
-              }
-            }
+            // HR-03: sync_backfill Watch batches MUST NEVER pollute local WorkoutSession telemetry.
           } else {
             allIngested = false;
           }
@@ -1385,6 +1742,11 @@ class WearSensorSyncService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _cancelAwaitingActivationPoll();
+    _workoutLiveBpmStreamActive = false;
+    _workoutLiveBpmPollTimer?.cancel();
+    _workoutLiveBpmPollTimer = null;
+    _latestLiveBpm = null;
     _isDisposed = true;
     _channelClient.setIncomingEventHandler(null);
     _authSessionManager.removeListener(_onSessionOrQueueChanged);

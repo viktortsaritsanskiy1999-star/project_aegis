@@ -943,3 +943,101 @@ class ClinicalBaselineResponseDto {
     );
   }
 }
+
+/// HR-03: Authoritative valid HR point inside a single Backend WorkoutSession.
+class WorkoutSessionTelemetryPointDto {
+  final DateTime measuredAtUtc;
+  final int pulse;
+  final String? externalRecordId;
+  final String source;
+
+  const WorkoutSessionTelemetryPointDto({
+    required this.measuredAtUtc,
+    required this.pulse,
+    this.externalRecordId,
+    this.source = 'watch_sensor',
+  });
+
+  factory WorkoutSessionTelemetryPointDto.fromJson(Map<String, dynamic> json) {
+    return WorkoutSessionTelemetryPointDto(
+      measuredAtUtc: DateTime.parse(json['measured_at_utc'].toString()).toUtc(),
+      pulse: (json['pulse'] as num).toInt(),
+      externalRecordId: json['external_record_id']?.toString(),
+      source: json['source']?.toString() ?? 'watch_sensor',
+    );
+  }
+}
+
+/// HR-03: Authoritative full-session telemetry and statistics from Backend
+/// `GET /api/v1/vitals/workout/session/{session_id}/telemetry`.
+class WorkoutSessionTelemetryResponseDto {
+  final String sessionId;
+  final String cycleId;
+  final String status;
+  final DateTime startedAtUtc;
+  final DateTime? activityConfirmedAtUtc;
+  final DateTime? workoutCompletedAtUtc;
+  final int totalValidCount;
+  final int? minBpm;
+  final int? avgBpm;
+  final double? avgBpmExact;
+  final int? maxBpm;
+  final DateTime? lastMeasuredAtUtc;
+  final DateTime generatedAtUtc;
+  final List<WorkoutSessionTelemetryPointDto> points;
+
+  const WorkoutSessionTelemetryResponseDto({
+    required this.sessionId,
+    required this.cycleId,
+    required this.status,
+    required this.startedAtUtc,
+    this.activityConfirmedAtUtc,
+    this.workoutCompletedAtUtc,
+    this.totalValidCount = 0,
+    this.minBpm,
+    this.avgBpm,
+    this.avgBpmExact,
+    this.maxBpm,
+    this.lastMeasuredAtUtc,
+    required this.generatedAtUtc,
+    this.points = const <WorkoutSessionTelemetryPointDto>[],
+  });
+
+  factory WorkoutSessionTelemetryResponseDto.fromJson(Map<String, dynamic> json) {
+    DateTime? parseDt(dynamic raw) =>
+        raw != null ? DateTime.tryParse(raw.toString())?.toUtc() : null;
+
+    final rawPoints = json['points'];
+    final parsedPoints = <WorkoutSessionTelemetryPointDto>[];
+    if (rawPoints is List) {
+      for (final item in rawPoints) {
+        if (item is Map) {
+          try {
+            parsedPoints.add(
+              WorkoutSessionTelemetryPointDto.fromJson(
+                Map<String, dynamic>.from(item),
+              ),
+            );
+          } catch (_) {}
+        }
+      }
+    }
+
+    return WorkoutSessionTelemetryResponseDto(
+      sessionId: json['session_id']?.toString() ?? '',
+      cycleId: json['cycle_id']?.toString() ?? '',
+      status: json['status']?.toString() ?? 'active',
+      startedAtUtc: parseDt(json['started_at_utc']) ?? DateTime.now().toUtc(),
+      activityConfirmedAtUtc: parseDt(json['activity_confirmed_at_utc']),
+      workoutCompletedAtUtc: parseDt(json['workout_completed_at_utc']),
+      totalValidCount: (json['total_valid_count'] as num?)?.toInt() ?? parsedPoints.length,
+      minBpm: (json['min_bpm'] as num?)?.toInt(),
+      avgBpm: (json['avg_bpm'] as num?)?.toInt(),
+      avgBpmExact: (json['avg_bpm_exact'] as num?)?.toDouble(),
+      maxBpm: (json['max_bpm'] as num?)?.toInt(),
+      lastMeasuredAtUtc: parseDt(json['last_measured_at_utc']),
+      generatedAtUtc: parseDt(json['generated_at_utc']) ?? DateTime.now().toUtc(),
+      points: List<WorkoutSessionTelemetryPointDto>.unmodifiable(parsedPoints),
+    );
+  }
+}

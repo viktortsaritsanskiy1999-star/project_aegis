@@ -2854,6 +2854,12 @@ class AtlasScreenState extends State<AtlasScreen>
         _fetchPrimaryConsiliumReports(force: true);
         _fetchLabLedgerState(force: true);
         _refreshWellnessJournalFromServer();
+        try {
+          unawaited(
+            Provider.of<WearSensorSyncService>(context, listen: false)
+                .syncMonitoringDirectiveFromBackend(),
+          );
+        } catch (_) {}
       }
     } catch (_) {
       // Safe failure recovery: do NOT mark hasSeenAthenaBriefing on launch error;
@@ -2922,6 +2928,12 @@ class AtlasScreenState extends State<AtlasScreen>
         _fetchPrimaryConsiliumReports(force: true);
         _fetchLabLedgerState(force: true);
         _refreshWellnessJournalFromServer();
+        try {
+          unawaited(
+            Provider.of<WearSensorSyncService>(context, listen: false)
+                .syncMonitoringDirectiveFromBackend(),
+          );
+        } catch (_) {}
       }
     });
   }
