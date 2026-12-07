@@ -32,6 +32,7 @@ data class PendingTelemetryBatch(
     val queueDegradation: WearQueueDegradationState? = null,
     val pipelineCounters: WearPipelineCounters? = null,
     val schedulerDiagnosticsJson: String? = null,
+    val medicalCycleId: String? = null,
 ) {
     fun toWirePayloadJson(
         watchModel: String,
@@ -70,6 +71,7 @@ data class PendingTelemetryBatch(
             if (sdkCallbackDelayMs != null) put("sdk_callback_delay_ms", sdkCallbackDelayMs)
             if (sdkFlushCompletedDelayMs != null) put("sdk_flush_completed_delay_ms", sdkFlushCompletedDelayMs)
             sanitizeNullableField(flushCycleId)?.let { put("flush_cycle_id", it) }
+            sanitizeNullableField(medicalCycleId)?.let { put("medical_cycle_id", it) }
             if (sdkCallbackCount != null && sdkCallbackCount > 0) put("sdk_callback_count", sdkCallbackCount)
             if (queueDegradation != null && (queueDegradation.monitoringDegraded || queueDegradation.hasUnreportedGap())) {
                 put("queue_degradation", queueDegradation.toJson())
@@ -119,6 +121,7 @@ private class WearTelemetryQueueDbHelper(context: Context) :
                 active_session_id TEXT,
                 sdk_callback_at_utc_ms INTEGER,
                 flush_cycle_id TEXT,
+                medical_cycle_id TEXT,
                 batch_id TEXT
             )
             """.trimIndent()
@@ -149,7 +152,8 @@ private class WearTelemetryQueueDbHelper(context: Context) :
                 reported_gap_from_utc_ms INTEGER,
                 reported_gap_to_utc_ms INTEGER,
                 reported_degradation_reason TEXT,
-                scheduler_diagnostics_json TEXT
+                scheduler_diagnostics_json TEXT,
+                medical_cycle_id TEXT
             )
             """.trimIndent()
         )
@@ -172,12 +176,20 @@ private class WearTelemetryQueueDbHelper(context: Context) :
                 db.execSQL("ALTER TABLE wear_in_flight_batches ADD COLUMN scheduler_diagnostics_json TEXT")
             }
         }
+        if (oldVersion < 3) {
+            runCatching {
+                db.execSQL("ALTER TABLE wear_telemetry_records ADD COLUMN medical_cycle_id TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE wear_in_flight_batches ADD COLUMN medical_cycle_id TEXT")
+            }
+        }
         onCreate(db)
     }
 
     companion object {
         const val DB_NAME = "aegis_wear_telemetry_queue_v2.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
     }
 }
 
@@ -221,7 +233,26 @@ class WearTelemetryQueueStore(context: Context) {
         prefs.getString(KEY_BOUND_PATIENT_HASH, null)?.takeIf { it.isNotBlank() }
     }
 
-    fun bindPatientHash(patientHash: String): Boolean = synchronized(lock) {
+    fun getBoundAtUtcMs(): Long = synchronized(lock) {
+        prefs.getLong(KEY_BOUND_AT_UTC_MS, 0L)
+    }
+
+    fun getBoundCycleId(): String? = synchronized(lock) {
+        sanitizeNullableField(prefs.getString(KEY_BOUND_CYCLE_ID, null))
+    }
+
+    fun setBoundCycleId(cycleId: String?) = synchronized(lock) {
+        val clean = sanitizeNullableField(cycleId)
+        val ed = prefs.edit()
+        if (clean != null) {
+            ed.putString(KEY_BOUND_CYCLE_ID, clean)
+        } else {
+            ed.remove(KEY_BOUND_CYCLE_ID)
+        }
+        ed.apply()
+    }
+
+    fun bindPatientHash(patientHash: String, boundAtUtcMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val clean = patientHash.trim()
         val prev = prefs.getString(KEY_BOUND_PATIENT_HASH, null)?.trim()
         if (clean.isEmpty()) return false
@@ -229,7 +260,16 @@ class WearTelemetryQueueStore(context: Context) {
         if (changed) {
             clearAllPatientScopedStateLocked()
         }
-        prefs.edit().putString(KEY_BOUND_PATIENT_HASH, clean).apply()
+        val prevBoundAt = prefs.getLong(KEY_BOUND_AT_UTC_MS, 0L)
+        val effectiveBoundAt = if (changed || prevBoundAt <= 0L) {
+            boundAtUtcMs.coerceAtLeast(1L)
+        } else {
+            maxOf(prevBoundAt, boundAtUtcMs)
+        }
+        prefs.edit()
+            .putString(KEY_BOUND_PATIENT_HASH, clean)
+            .putLong(KEY_BOUND_AT_UTC_MS, effectiveBoundAt)
+            .apply()
         changed
     }
 
@@ -240,15 +280,19 @@ class WearTelemetryQueueStore(context: Context) {
     private fun clearAllPatientScopedStateLocked() {
         prefs.edit()
             .remove(KEY_BOUND_PATIENT_HASH)
+            .remove(KEY_BOUND_AT_UTC_MS)
+            .remove(KEY_BOUND_CYCLE_ID)
             .remove(KEY_LAST_COMMAND_SEQ)
             .remove("${KEY_LAST_COMMAND_SEQ}_mode")
             .remove("${KEY_LAST_COMMAND_SEQ}_spo2")
             .remove("${KEY_LAST_COMMAND_SEQ}_workout_confirm")
             .remove("${KEY_LAST_COMMAND_SEQ}_control")
+            .remove("${KEY_LAST_COMMAND_SEQ}_live_ui")
             .remove(KEY_PROCESSED_COMMAND_IDS)
             .remove(KEY_PENDING_RECORDS)
             .remove(KEY_IN_FLIGHT_BATCHES)
             .remove(KEY_SEEN_RECORD_IDS)
+            .remove(KEY_FLUSH_CADENCE_SEC)
             .remove(KEY_MONITORING_MODE)
             .remove(KEY_FLUSH_SCHEDULER_OWNER)
             .remove(KEY_ACTIVE_SESSION_ID)
@@ -554,15 +598,23 @@ class WearTelemetryQueueStore(context: Context) {
         if (queued.isNotEmpty()) {
             val chunks = mutableListOf<List<WearTelemetryRecord>>()
             var currentChunk = mutableListOf<WearTelemetryRecord>()
+            var currentChunkCycle: String? = null
             var currentBytes = 768 // envelope + diagnostics header budget
             for (rec in queued) {
+                val recCycle = sanitizeNullableField(rec.medicalCycleId)
                 val estBytes = rec.toJson(nowUtcMs, deliveryMode).toString().length + 4
+                // HR-03A (G-04 / §4): NEVER mix records from different medical_cycle_ids (or legacy null vs known)
+                // inside the same outbound Wear batch.
+                val cycleBoundaryChanged = currentChunk.isNotEmpty() && recCycle != currentChunkCycle
                 if (currentChunk.isNotEmpty() &&
-                    (currentChunk.size >= maxRecordsPerBatch || currentBytes + estBytes > maxPayloadBytes)
+                    (cycleBoundaryChanged || currentChunk.size >= maxRecordsPerBatch || currentBytes + estBytes > maxPayloadBytes)
                 ) {
                     chunks.add(currentChunk)
                     currentChunk = mutableListOf()
                     currentBytes = 768
+                }
+                if (currentChunk.isEmpty()) {
+                    currentChunkCycle = recCycle
                 }
                 currentChunk.add(rec)
                 currentBytes += estBytes
@@ -588,6 +640,7 @@ class WearTelemetryQueueStore(context: Context) {
                     val batchId = "wb_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                     val chunkCycleId = sanitizeNullableField(flushCycleId)
                         ?: chunk.firstNotNullOfOrNull { sanitizeNullableField(it.flushCycleId) }
+                    val chunkMedicalCycleId = sanitizeNullableField(chunk.firstOrNull()?.medicalCycleId)
                     val attachGapHere = shouldAttachGap && idx == 0
 
                     val batchCv = ContentValues().apply {
@@ -606,6 +659,7 @@ class WearTelemetryQueueStore(context: Context) {
                         if (sdkCallbackDelayMs != null) put("sdk_callback_delay_ms", sdkCallbackDelayMs)
                         if (sdkFlushCompletedDelayMs != null) put("sdk_flush_completed_delay_ms", sdkFlushCompletedDelayMs)
                         if (chunkCycleId != null) put("flush_cycle_id", chunkCycleId)
+                        if (chunkMedicalCycleId != null) put("medical_cycle_id", chunkMedicalCycleId)
                         if (sdkCallbackCount != null && sdkCallbackCount > 0) put("sdk_callback_count", sdkCallbackCount)
                         if (attachGapHere) {
                             put("reported_overflow_count", degradation.unreportedOverflowCount)
@@ -786,6 +840,7 @@ class WearTelemetryQueueStore(context: Context) {
                 putNull("sdk_callback_at_utc_ms")
             }
             sanitizeNullableField(rec.flushCycleId)?.let { put("flush_cycle_id", it) } ?: putNull("flush_cycle_id")
+            sanitizeNullableField(rec.medicalCycleId)?.let { put("medical_cycle_id", it) } ?: putNull("medical_cycle_id")
             if (batchId != null) put("batch_id", batchId) else putNull("batch_id")
         }
         val rowId = db.insertWithOnConflict("wear_telemetry_records", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -903,7 +958,7 @@ class WearTelemetryQueueStore(context: Context) {
                    unit, sensor_status_code, sensor_quality, ibi_csv, ibi_valid_count,
                    diagnostic_rmssd_ms, accuracy_flag, command_id, screen_interactive,
                    watch_model, monitoring_mode, planned_cadence_sec, active_session_id,
-                   sdk_callback_at_utc_ms, flush_cycle_id
+                   sdk_callback_at_utc_ms, flush_cycle_id, medical_cycle_id
             FROM wear_telemetry_records
             WHERE $selection
             ORDER BY measured_at_utc_ms ASC, row_id ASC
@@ -939,6 +994,7 @@ class WearTelemetryQueueStore(context: Context) {
                         activeSessionId = if (c.isNull(17)) null else sanitizeNullableField(c.getString(17)),
                         sdkCallbackAtUtcMs = if (c.isNull(18)) null else c.getLong(18),
                         flushCycleId = if (c.isNull(19)) null else sanitizeNullableField(c.getString(19)),
+                        medicalCycleId = if (c.isNull(20)) null else sanitizeNullableField(c.getString(20)),
                     )
                 )
             }
@@ -957,7 +1013,8 @@ class WearTelemetryQueueStore(context: Context) {
                    scheduled_flush_at_utc_ms, actual_flush_at_utc_ms, scheduler_delay_ms,
                    sdk_callback_delay_ms, sdk_flush_completed_delay_ms, flush_cycle_id,
                    sdk_callback_count, reported_overflow_count, reported_gap_from_utc_ms,
-                   reported_gap_to_utc_ms, reported_degradation_reason, scheduler_diagnostics_json
+                   reported_gap_to_utc_ms, reported_degradation_reason, scheduler_diagnostics_json,
+                   medical_cycle_id
             FROM wear_in_flight_batches
             ORDER BY created_at_utc_ms ASC
             """.trimIndent(),
@@ -1004,6 +1061,7 @@ class WearTelemetryQueueStore(context: Context) {
                         queueDegradation = batchDeg,
                         pipelineCounters = counters,
                         schedulerDiagnosticsJson = if (c.isNull(19)) null else sanitizeNullableField(c.getString(19)),
+                        medicalCycleId = if (c.isNull(20)) null else sanitizeNullableField(c.getString(20)),
                     )
                 )
             }
@@ -1146,6 +1204,8 @@ class WearTelemetryQueueStore(context: Context) {
         private const val TAG = "AegisWearQueueStore"
         private const val PREFS_NAME = "aegis_wear_s4b_transport_v1"
         private const val KEY_BOUND_PATIENT_HASH = "bound_patient_hash"
+        private const val KEY_BOUND_AT_UTC_MS = "bound_at_utc_ms"
+        private const val KEY_BOUND_CYCLE_ID = "bound_cycle_id"
         private const val KEY_LAST_COMMAND_SEQ = "last_command_seq"
         private const val KEY_PROCESSED_COMMAND_IDS = "processed_command_ids"
         private const val KEY_PENDING_RECORDS = "pending_records"

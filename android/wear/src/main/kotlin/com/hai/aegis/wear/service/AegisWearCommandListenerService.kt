@@ -26,12 +26,20 @@ class AegisWearCommandListenerService : WearableListenerService() {
             WearTransportPaths.PATH_COMMAND_MESSAGE -> {
                 Log.i(TAG, "Received Data Layer command message from ${messageEvent.sourceNodeId}")
                 val isFlushCommand = payload.contains("\"FLUSH_HR\"")
+                val isLiveBpmPoll = payload.contains("\"POLL_LIVE_BPM\"")
                 if (isFlushCommand) {
                     // HR-02B Hypothesis C: hold bounded handoff PARTIAL_WAKE_LOCK (<= 15s) across
                     // GMS IPC -> coroutine flush handoff so Watch AP CPU cannot re-suspend mid-flush.
                     WearFlushWakeLockHandoff.acquireBounded(this)
+                } else if (isLiveBpmPoll) {
+                    // HR-03: dedicated bounded <=5s WakeLock strictly for foreground Workout live BPM poll.
+                    WearLiveBpmWakeLock.acquireBounded(this)
                 }
-                runtime.handleIncomingCommandJson(payload, releaseFlushWakeLockOnFinish = isFlushCommand)
+                runtime.handleIncomingCommandJson(
+                    rawJson = payload,
+                    releaseFlushWakeLockOnFinish = isFlushCommand,
+                    releaseLiveBpmWakeLockOnFinish = isLiveBpmPoll,
+                )
             }
             WearTransportPaths.PATH_TELEMETRY_ACK -> {
                 runtime.handleTelemetryAckJson(payload)
@@ -45,6 +53,7 @@ class AegisWearCommandListenerService : WearableListenerService() {
 
     override fun onDataChanged(dataEvents: DataEventBuffer) {
         val runtime = WearSensorRuntime.getInstance(this)
+        val pendingItems = mutableListOf<Pair<String, String>>()
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
             val path = event.dataItem.uri.path ?: continue
@@ -54,10 +63,18 @@ class AegisWearCommandListenerService : WearableListenerService() {
                 val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
                 val payload = dataMap.getString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON)
                 if (!payload.isNullOrBlank()) {
-                    Log.i(TAG, "Received persistent command_state DataItem ($path)")
-                    runtime.handleIncomingCommandJson(payload)
+                    pendingItems.add(path to payload)
                 }
             }
+        }
+        // HR-03A (HIGH-1): Always apply `/binding_reset` BEFORE `/mode` (or other command_state
+        // paths) when Watch reconnects after an offline logout + new-patient login so the revoked
+        // patient binding clears cleanly before the new patient's monitoring directive is evaluated.
+        val bindingResetPath = "${WearTransportPaths.PATH_COMMAND_STATE}/binding_reset"
+        val ordered = pendingItems.sortedBy { (path, _) -> if (path == bindingResetPath) 0 else 1 }
+        for ((path, payload) in ordered) {
+            Log.i(TAG, "Received persistent command_state DataItem ($path)")
+            runtime.handleIncomingCommandJson(payload)
         }
     }
 

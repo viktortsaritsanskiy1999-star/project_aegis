@@ -47,6 +47,7 @@ object WearTransportPaths {
     const val PATH_ACK_DATA_PREFIX = "/aegis/s4b/ack_state/"
     const val PATH_TELEMETRY_BATCH = "/aegis/s4b/telemetry_batch"
     const val PATH_TELEMETRY_PENDING_PREFIX = "/aegis/s4b/telemetry_pending/"
+    const val PATH_LIVE_BPM = "/aegis/s4b/live_bpm"
     const val PATH_WORKOUT_REPLY_MESSAGE = "/aegis/s4b/workout_reply"
     const val PATH_WORKOUT_REPLY_DATA = "/aegis/s4b/workout_reply_state/latest"
 
@@ -79,7 +80,9 @@ enum class WearCommandType {
     RESET_PATIENT_BINDING,
     SET_MONITORING_MODE,
     SHOW_WORKOUT_CONFIRMATION,
-    DISMISS_WORKOUT_CONFIRMATION;
+    DISMISS_WORKOUT_CONFIRMATION,
+    POLL_LIVE_BPM,
+    STOP_LIVE_BPM;
 
     companion object {
         fun fromWire(raw: String?): WearCommandType? =
@@ -388,6 +391,7 @@ data class WearTelemetryRecord(
     val activeSessionId: String? = null,
     val sdkCallbackAtUtcMs: Long? = null,
     val flushCycleId: String? = null,
+    val medicalCycleId: String? = null,
 ) {
     fun toJson(
         sentAtUtcMs: Long,
@@ -429,6 +433,7 @@ data class WearTelemetryRecord(
             put("sdk_callback_at_utc_ms", sdkCallbackAtUtcMs)
         }
         sanitizeNullableField(flushCycleId)?.let { put("flush_cycle_id", it) }
+        sanitizeNullableField(medicalCycleId)?.let { put("medical_cycle_id", it) }
     }
 
     companion object {
@@ -525,6 +530,7 @@ data class WearTelemetryRecord(
                         null
                     },
                     flushCycleId = obj.optNonNullString("flush_cycle_id"),
+                    medicalCycleId = obj.optNonNullString("medical_cycle_id"),
                 )
             } catch (_: Throwable) {
                 null
@@ -539,11 +545,13 @@ enum class CommandValidationStatus {
     REJECT_EXPIRED,
     REJECT_STALE_SEQ,
     REJECT_PATIENT_MISMATCH,
+    REJECT_SUPERSEDED_BINDING,
 }
 
 /**
  * Pure, deterministic guard against duplicate commands, expired commands,
- * out-of-order stale sequence numbers, and cross-patient command pollution.
+ * out-of-order stale sequence numbers, cross-patient command pollution,
+ * and superseded delayed resets (HR-03A G-07 / §5).
  */
 object WearCommandGuard {
     fun evaluate(
@@ -552,15 +560,35 @@ object WearCommandGuard {
         boundPatientHash: String?,
         lastAppliedSeq: Long,
         processedCommandIds: Set<String>,
+        boundAtUtcMs: Long = 0L,
     ): CommandValidationStatus {
         if (command.commandId in processedCommandIds) {
             return CommandValidationStatus.REJECT_DUPLICATE
         }
+        // HR-03A (G-07 / §5): Delayed RESET_PATIENT_BINDING stays valid past its 300s TTL for
+        // the original binding when Watch reconnects offline, BUT can NEVER wipe a different
+        // or newer authorized patient binding:
+        // - `extraPayload.target_patient_hash` identifies the REVOKED binding (whereas `command.patientHash`
+        //   carries the NEW patient hash on explicit patient switch, or "" on logout).
+        // - `issuedAtUtcMs < boundAtUtcMs` rejects any delayed reset superseded by a newer authorized binding.
+        if (command.commandType == WearCommandType.RESET_PATIENT_BINDING) {
+            val revokedTargetHash = command.extraPayload?.optNonNullString("target_patient_hash")
+            if (!boundPatientHash.isNullOrBlank() &&
+                !revokedTargetHash.isNullOrBlank() &&
+                revokedTargetHash != boundPatientHash
+            ) {
+                return CommandValidationStatus.REJECT_PATIENT_MISMATCH
+            }
+            if (boundAtUtcMs > 0L &&
+                command.issuedAtUtcMs > 0L &&
+                command.issuedAtUtcMs < boundAtUtcMs
+            ) {
+                return CommandValidationStatus.REJECT_SUPERSEDED_BINDING
+            }
+            return CommandValidationStatus.ACCEPT
+        }
         if (nowUtcMs > command.expiresAtUtcMs) {
             return CommandValidationStatus.REJECT_EXPIRED
-        }
-        if (command.commandType == WearCommandType.RESET_PATIENT_BINDING) {
-            return CommandValidationStatus.ACCEPT
         }
         if (!boundPatientHash.isNullOrBlank()) {
             if (command.commandType != WearCommandType.PING_STATUS &&
@@ -611,5 +639,59 @@ class SpO2ResumeCoordinator {
     fun reset() {
         shouldResumeHrAfterSpO2 = false
         activeSpO2CommandId = null
+    }
+}
+
+/**
+ * HR-03: Ephemeral UI-only Live BPM payload sent Watch -> Phone over `MessageClient`
+ * (`/aegis/s4b/live_bpm`) strictly while the Workout Monitoring screen is actively open.
+ *
+ * NEVER written to SQLite upload queues, NEVER mirrored to DataClient, and NEVER posted to Backend.
+ */
+data class WearLiveBpmPayload(
+    val patientHash: String,
+    val bpm: Int?,
+    val measuredAtUtcMs: Long?,
+    val valid: Boolean,
+    val statusCode: Int,
+    val activeSessionId: String?,
+    val watchScreenInteractive: Boolean,
+    val emittedAtUtcMs: Long,
+    val reason: String? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", WearTransportPaths.SCHEMA_VERSION)
+        put("patient_hash", patientHash)
+        if (bpm != null) put("bpm", bpm)
+        if (measuredAtUtcMs != null) put("measured_at_utc_ms", measuredAtUtcMs)
+        put("valid", valid)
+        put("status_code", statusCode)
+        sanitizeNullableField(activeSessionId)?.let { put("active_session_id", it) }
+        put("watch_screen_interactive", watchScreenInteractive)
+        put("emitted_at_utc_ms", emittedAtUtcMs)
+        sanitizeNullableField(reason)?.let { put("reason", it) }
+    }
+
+    companion object {
+        fun fromJson(raw: String): WearLiveBpmPayload? = try {
+            val obj = JSONObject(raw)
+            WearLiveBpmPayload(
+                patientHash = obj.optNonNullString("patient_hash").orEmpty(),
+                bpm = if (obj.has("bpm") && !obj.isNull("bpm")) obj.optInt("bpm") else null,
+                measuredAtUtcMs = if (obj.has("measured_at_utc_ms") && !obj.isNull("measured_at_utc_ms")) {
+                    obj.optLong("measured_at_utc_ms")
+                } else {
+                    null
+                },
+                valid = obj.optBoolean("valid", false),
+                statusCode = obj.optInt("status_code", 0),
+                activeSessionId = obj.optNonNullString("active_session_id"),
+                watchScreenInteractive = obj.optBoolean("watch_screen_interactive", false),
+                emittedAtUtcMs = obj.optLong("emitted_at_utc_ms", 0L),
+                reason = obj.optNonNullString("reason"),
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

@@ -7,6 +7,8 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 
+import com.hai.aegis.wear.transport.WearTelemetryQueueStore
+
 /**
  * HR-02 / HR-02B AlarmManager receiver for scheduled Samsung Health Sensor SDK
  * batch flush wakeups (`300s` normal, `60s` workout, `120s/300s` recovery, `30s` mode2).
@@ -17,10 +19,19 @@ import androidx.core.content.ContextCompat
  * - Captures exact `screenInteractiveAtTrigger` and `triggerSource` (`alarm_exact` vs `alarm_inexact`)
  *   at the instant the alarm fires for truthful physical verification.
  * - Immediately releases the handoff WakeLock if `startForegroundService()` fails.
+ * HR-03A (G-14):
+ * - Strictly checks `isHrDesiredActive()` and `boundPatientHash` BEFORE acquiring WakeLock or
+ *   starting FGS so a stale alarm can NEVER start health FGS or HR monitoring while gated OFF.
  */
 class WearFlushAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_ALARM_FLUSH) return
+        val store = WearTelemetryQueueStore(context.applicationContext)
+        if (!store.isHrDesiredActive() || store.getBoundPatientHash().isNullOrBlank()) {
+            Log.i(TAG, "Ignoring scheduled flush alarm because monitoring is inactive or unbound")
+            WearSensorForegroundService.cancelScheduledFlushAlarmDirect(context.applicationContext)
+            return
+        }
         val scheduledAtUtcMs = intent.getLongExtra(EXTRA_SCHEDULED_AT_UTC_MS, 0L)
         val wasExactScheduled = intent.getBooleanExtra(EXTRA_WAS_EXACT_ALARM, false)
         val explicitTriggerSource = intent.getStringExtra(EXTRA_TRIGGER_SOURCE)?.takeIf { it.isNotBlank() }

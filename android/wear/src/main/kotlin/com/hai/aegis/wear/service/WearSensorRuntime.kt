@@ -20,6 +20,7 @@ import com.hai.aegis.wear.transport.WearCommandAck
 import com.hai.aegis.wear.transport.WearCommandGuard
 import com.hai.aegis.wear.transport.WearCommandType
 import com.hai.aegis.wear.transport.WearDataLayerTransporter
+import com.hai.aegis.wear.transport.WearLiveBpmPayload
 import com.hai.aegis.wear.transport.WearObservationThresholds
 import com.hai.aegis.wear.transport.WearPipelineCounters
 import com.hai.aegis.wear.transport.WearQueueDegradationState
@@ -121,6 +122,21 @@ class WearSensorRuntime private constructor(context: Context) :
     @Volatile
     private var latestSchedulerDiagnostics: WearSchedulerDiagnostics = WearSchedulerDiagnostics()
     private val pendingIbisSinceLastEmit = mutableListOf<Int>()
+
+    // HR-03: Ephemeral in-memory live BPM state (NEVER persisted / NEVER uploaded to Backend).
+    private data class CachedLiveHrSample(
+        val bpm: Int,
+        val measuredAtUtcMs: Long,
+        val statusCode: Int,
+    )
+    @Volatile
+    private var latestValidHrSample: CachedLiveHrSample? = null
+    @Volatile
+    private var liveBpmStreamUntilUtcMs: Long = 0L
+    @Volatile
+    private var lastLiveBpmPushedAtUtcMs: Long = 0L
+    @Volatile
+    private var liveUiHardCriticalDetected: Boolean = false
 
     private val _transportStatus = MutableStateFlow(
         buildInitialTransportStatus()
@@ -241,11 +257,15 @@ class WearSensorRuntime private constructor(context: Context) :
 
     override fun onSdkConnected() {
         scope.launch {
+            // HR-03A (G-10): Only restore continuous HR tracking when bound, authorized (`isHrDesiredActive`),
+            // AND health FGS is actually running (never run unguarded non-FGS background HR tracking on Wear OS 6).
             if (queueStore.isHrDesiredActive() &&
+                !queueStore.getBoundPatientHash().isNullOrBlank() &&
+                _transportStatus.value.foregroundServiceRunning &&
                 !sensorManager.state.value.isHeartRateTracking &&
                 !sensorManager.state.value.isSpO2Measuring
             ) {
-                Log.i(TAG, "SDK connected; restoring desired background HR monitoring")
+                Log.i(TAG, "SDK connected; restoring desired background HR monitoring under active FGS")
                 sensorManager.startHeartRateTracking()
             }
             flushOutboundQueue()
@@ -341,6 +361,17 @@ class WearSensorRuntime private constructor(context: Context) :
                         emptyList()
                     }
 
+                    // HR-03: Track latest technically valid HR reading in memory for live workout HUD.
+                    val prevLive = latestValidHrSample
+                    if (prevLive == null || reading.timestampEpochMs >= prevLive.measuredAtUtcMs) {
+                        latestValidHrSample = CachedLiveHrSample(
+                            bpm = bpm,
+                            measuredAtUtcMs = reading.timestampEpochMs,
+                            statusCode = reading.statusCode,
+                        )
+                    }
+
+                    val boundCycleId = queueStore.getBoundCycleId()
                     recordsToEnqueue.add(
                         WearTelemetryRecord(
                             recordId = WearTelemetryRecord.buildHeartRateRecordId(
@@ -365,6 +396,7 @@ class WearSensorRuntime private constructor(context: Context) :
                             activeSessionId = activeSession,
                             sdkCallbackAtUtcMs = callbackReceivedAtUtcMs,
                             flushCycleId = flushRegistration.flushCycleId,
+                            medicalCycleId = boundCycleId,
                         )
                     )
 
@@ -381,6 +413,7 @@ class WearSensorRuntime private constructor(context: Context) :
                         priorityTriggerBpm = bpm
                         if (decision.isHardCritical) {
                             priorityIsHardCritical = true
+                            liveUiHardCriticalDetected = true
                         }
                     }
                 }
@@ -427,16 +460,72 @@ class WearSensorRuntime private constructor(context: Context) :
                         scope.launch {
                             flushOutboundQueue(deliveryMode = priorityMode)
                         }
+                    } else if (callbackReceivedAtUtcMs <= liveBpmStreamUntilUtcMs &&
+                        (callbackReceivedAtUtcMs - lastLiveBpmPushedAtUtcMs) >= LIVE_BPM_PUSH_THROTTLE_MS
+                    ) {
+                        // HR-03: Natural 1 Hz SDK callback while Watch screen is interactive & Workout UI open ->
+                        // push ephemeral UI-only BPM directly Watch -> Phone without Backend upload.
+                        val fresh = latestValidHrSample
+                        if (fresh != null) {
+                            lastLiveBpmPushedAtUtcMs = callbackReceivedAtUtcMs
+                            val livePayload = WearLiveBpmPayload(
+                                patientHash = patientHash,
+                                bpm = fresh.bpm,
+                                measuredAtUtcMs = fresh.measuredAtUtcMs,
+                                valid = true,
+                                statusCode = fresh.statusCode,
+                                activeSessionId = activeSession,
+                                watchScreenInteractive = interactive,
+                                emittedAtUtcMs = callbackReceivedAtUtcMs,
+                            )
+                            scope.launch { transporter.sendLiveBpm(livePayload) }
+                        }
                     }
                 }
             }
         }
     }
 
+    // HR-03: Dedicated lightweight completion latch for ephemeral foreground UI `POLL_LIVE_BPM`
+    // flushes so they NEVER touch `sdkFlushCoordinator` (no `recentTimedOut` pollution, no
+    // off-cadence `flushOutboundQueue`, and no premature closure of a real scheduled `FLUSH_HR`).
+    private val liveUiFlushLock = Any()
+    private var liveUiFlushDeferred: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private var uncompletedLiveUiFlushes: Int = 0
+    private var lastLiveUiFlushRequestedAtMs: Long = 0L
+
     override fun onHeartRateFlushCompleted(completedAtUtcMs: Long) {
         // FIFO on hrDispatcher guarantees EVERY preceding onHeartRateBatch enqueueRecords()
         // finishes BEFORE performPeriodicFlushCycle proceeds to flushOutboundQueue().
         scope.launch(hrDispatcher) {
+            val handledAsLiveUi = synchronized(liveUiFlushLock) {
+                val d = liveUiFlushDeferred
+                if (d != null) {
+                    liveUiFlushDeferred = null
+                    if (uncompletedLiveUiFlushes > 0) {
+                        uncompletedLiveUiFlushes -= 1
+                    }
+                    d.complete(Unit)
+                    true
+                } else if (uncompletedLiveUiFlushes > 0 &&
+                    (completedAtUtcMs - lastLiveUiFlushRequestedAtMs) in 0L..15_000L
+                ) {
+                    // Late onFlushCompleted from a timed-out POLL_LIVE_BPM -> absorb cleanly so
+                    // it NEVER prematurely completes a subsequent scheduled FLUSH_HR cycle.
+                    uncompletedLiveUiFlushes -= 1
+                    true
+                } else {
+                    if (uncompletedLiveUiFlushes > 0 &&
+                        (completedAtUtcMs - lastLiveUiFlushRequestedAtMs) > 15_000L
+                    ) {
+                        uncompletedLiveUiFlushes = 0
+                    }
+                    false
+                }
+            }
+            if (handledAsLiveUi) {
+                return@launch
+            }
             val signal = sdkFlushCoordinator.onFlushCompleted(completedAtUtcMs)
             if (signal.isLateCompletionAfterTimeout && queueStore.pendingRecordCount() > 0) {
                 Log.i(
@@ -456,6 +545,12 @@ class WearSensorRuntime private constructor(context: Context) :
     }
 
     override fun onHeartRateTrackerStopped() {
+        synchronized(liveUiFlushLock) {
+            liveUiFlushDeferred?.complete(Unit)
+            liveUiFlushDeferred = null
+            uncompletedLiveUiFlushes = 0
+            lastLiveUiFlushRequestedAtMs = 0L
+        }
         sdkFlushCoordinator.onTrackerStopped()
     }
 
@@ -495,6 +590,7 @@ class WearSensorRuntime private constructor(context: Context) :
                     commandId = commandId,
                     screenInteractiveAtCapture = interactive,
                     watchModel = Build.MODEL.orEmpty(),
+                    medicalCycleId = queueStore.getBoundCycleId(),
                 )
                 queueStore.enqueueRecord(rec)
                 refreshTransportCounts()
@@ -578,7 +674,11 @@ class WearSensorRuntime private constructor(context: Context) :
         }
     }
 
-    fun handleIncomingCommandJson(rawJson: String, releaseFlushWakeLockOnFinish: Boolean = false) {
+    fun handleIncomingCommandJson(
+        rawJson: String,
+        releaseFlushWakeLockOnFinish: Boolean = false,
+        releaseLiveBpmWakeLockOnFinish: Boolean = false,
+    ) {
         scope.launch {
             try {
                 val cmd = WearCommand.fromJson(rawJson)
@@ -591,6 +691,9 @@ class WearSensorRuntime private constructor(context: Context) :
                 if (releaseFlushWakeLockOnFinish) {
                     val heldMs = WearFlushWakeLockHandoff.release()
                     recordCompletedWakeLockHold(heldMs, WearFlushWakeLockHandoff.snapshot())
+                }
+                if (releaseLiveBpmWakeLockOnFinish) {
+                    WearLiveBpmWakeLock.release()
                 }
             }
         }
@@ -623,6 +726,9 @@ class WearSensorRuntime private constructor(context: Context) :
         WearCommandType.PING_STATUS,
         WearCommandType.RESET_PATIENT_BINDING,
         -> "control"
+        WearCommandType.POLL_LIVE_BPM,
+        WearCommandType.STOP_LIVE_BPM,
+        -> "live_ui"
     }
 
     private suspend fun handleIncomingCommandLocked(cmd: WearCommand) {
@@ -635,6 +741,7 @@ class WearSensorRuntime private constructor(context: Context) :
             boundPatientHash = boundHash,
             lastAppliedSeq = queueStore.getLastAppliedCommandSeq(lane),
             processedCommandIds = queueStore.getProcessedCommandIds(),
+            boundAtUtcMs = queueStore.getBoundAtUtcMs(),
         )
 
         val interactive = isScreenInteractive()
@@ -644,14 +751,19 @@ class WearSensorRuntime private constructor(context: Context) :
                 return
             }
             CommandValidationStatus.REJECT_EXPIRED,
-            CommandValidationStatus.REJECT_STALE_SEQ -> {
-                Log.w(TAG, "Rejecting stale command ${cmd.commandId} ($validation)")
+            CommandValidationStatus.REJECT_STALE_SEQ,
+            CommandValidationStatus.REJECT_SUPERSEDED_BINDING -> {
+                Log.w(TAG, "Rejecting stale/superseded command ${cmd.commandId} ($validation)")
                 transporter.sendCommandAck(
                     WearCommandAck(
                         commandId = cmd.commandId,
                         commandType = cmd.commandType.name,
                         patientHash = cmd.patientHash,
-                        status = "rejected_stale",
+                        status = if (validation == CommandValidationStatus.REJECT_SUPERSEDED_BINDING) {
+                            "rejected_superseded_binding"
+                        } else {
+                            "rejected_stale"
+                        },
                         detail = "Command rejected ($validation)",
                         hrActive = sensorManager.state.value.isHeartRateTracking,
                         spo2Active = sensorManager.state.value.isSpO2Measuring,
@@ -694,6 +806,16 @@ class WearSensorRuntime private constructor(context: Context) :
                 lastPriorityFlushUtcMs = 0L
                 pendingIbisSinceLastEmit.clear()
             }
+            liveBpmStreamUntilUtcMs = 0L
+            latestValidHrSample = null
+            liveUiHardCriticalDetected = false
+            synchronized(liveUiFlushLock) {
+                liveUiFlushDeferred?.complete(Unit)
+                liveUiFlushDeferred = null
+                uncompletedLiveUiFlushes = 0
+                lastLiveUiFlushRequestedAtMs = 0L
+            }
+            WearLiveBpmWakeLock.forceReleaseAll()
             dataClientBatchIds.clear()
             sensorManager.stopAllTrackers()
             WearSensorForegroundService.cancelScheduledFlushAlarmDirect(appContext)
@@ -712,7 +834,7 @@ class WearSensorRuntime private constructor(context: Context) :
                 )
             }
             if (cmd.patientHash.isNotBlank()) {
-                queueStore.bindPatientHash(cmd.patientHash)
+                queueStore.bindPatientHash(cmd.patientHash, boundAtUtcMs = cmd.issuedAtUtcMs.takeIf { it > 0L } ?: nowMs)
             }
             refreshDirectiveMemoryCache()
             queueStore.recordProcessedCommand(cmd.commandId, cmd.commandSeq)
@@ -734,16 +856,20 @@ class WearSensorRuntime private constructor(context: Context) :
         }
 
         if (boundHash.isNullOrBlank() && cmd.patientHash.isNotBlank()) {
-            queueStore.bindPatientHash(cmd.patientHash)
+            queueStore.bindPatientHash(cmd.patientHash, boundAtUtcMs = cmd.issuedAtUtcMs.takeIf { it > 0L } ?: nowMs)
             cachedBoundPatientHash = cmd.patientHash.trim()
         }
         queueStore.recordProcessedCommand(cmd.commandId, cmd.commandSeq, lane)
 
-        // Ensure SDK is connected before executing sensor commands (wait briefly up to 4s)
+        // Ensure SDK is connected before executing sensor commands (wait briefly up to 4s).
+        // HR-03: POLL_LIVE_BPM is strictly non-blocking and MUST NOT trigger SDK reconnect/4s wait
+        // inside commandMutex (which would block FLUSH_HR, SET_MONITORING_MODE, or STOP_LIVE_BPM).
         val requiresSdk = cmd.commandType !in setOf(
             WearCommandType.PING_STATUS,
             WearCommandType.SHOW_WORKOUT_CONFIRMATION,
             WearCommandType.DISMISS_WORKOUT_CONFIRMATION,
+            WearCommandType.POLL_LIVE_BPM,
+            WearCommandType.STOP_LIVE_BPM,
         )
         if (requiresSdk &&
             sensorManager.state.value.connectionState != SdkConnectionState.CONNECTED
@@ -758,43 +884,25 @@ class WearSensorRuntime private constructor(context: Context) :
 
         val (ackStatus, ackDetail) = when (cmd.commandType) {
             WearCommandType.START_HR_MONITORING -> {
-                queueStore.setHrDesiredActive(true, cmd.cadenceSeconds)
-                cachedCadenceSeconds = queueStore.getFlushCadenceSeconds()
-                var fgsStartNote = ""
-                if (!_transportStatus.value.foregroundServiceRunning) {
-                    val fgsAttempt = runCatching {
-                        WearSensorForegroundService.startMonitoring(appContext, autoStartHr = true)
-                    }
-                    if (fgsAttempt.isFailure) {
-                        val reason = fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restricted"
-                        fgsStartNote = ", fgs_start_blocked=$reason"
-                        Log.w(TAG, "Unable to cold-start WearSensorForegroundService from background: $reason")
-                    }
-                } else {
-                    WearSensorForegroundService.rescheduleFlush(appContext)
-                }
-                val started = sensorManager.startHeartRateTracking()
-                val fgsNow = _transportStatus.value.foregroundServiceRunning
-                if (started) {
-                    "applied" to "HR Continuous started (cadence=${cmd.cadenceSeconds}s, fgs=$fgsNow, screen_interactive=$interactive$fgsStartNote)"
-                } else {
-                    val err = sensorManager.state.value.lastError
-                    val st = when (err?.code) {
-                        "PERMISSION_MISSING" -> "rejected_permission"
-                        "UNSUPPORTED_TRACKER" -> "rejected_unsupported"
-                        else -> "error"
-                    }
-                    st to ((err?.message ?: "Unable to start HR tracking") + " (fgs=$fgsNow$fgsStartNote)")
-                }
+                // HR-03A §3: Direct un-authorized START_HR_MONITORING is disabled; continuous HR
+                // monitoring may ONLY be started via authoritative Backend SET_MONITORING_MODE.
+                Log.w(TAG, "Rejected direct START_HR_MONITORING (${cmd.commandId}); awaiting authoritative SET_MONITORING_MODE")
+                "rejected_unauthorized" to "Direct START_HR_MONITORING is disabled; use authoritative Backend SET_MONITORING_MODE"
             }
             WearCommandType.STOP_HR_MONITORING -> {
+                liveBpmStreamUntilUtcMs = 0L
+                latestValidHrSample = null
+                WearLiveBpmWakeLock.release()
                 queueStore.setHrDesiredActive(false)
                 WearSensorForegroundService.cancelScheduledFlushAlarmDirect(appContext)
                 synchronized(resumeLock) {
                     spo2ResumeCoordinator.cancelPendingHrResume()
                 }
                 sensorManager.stopHeartRateTracking()
+                // Flush any remaining records belonging to the ending cycle BEFORE updating bound_cycle_id.
                 flushOutboundQueue()
+                val nextCycleId = cmd.extraPayload?.optNonNullString("cycle_id")
+                queueStore.setBoundCycleId(nextCycleId)
                 if (!sensorManager.state.value.isSpO2Measuring && _transportStatus.value.foregroundServiceRunning) {
                     runCatching { WearSensorForegroundService.stopMonitoring(appContext) }
                 }
@@ -910,7 +1018,18 @@ class WearSensorRuntime private constructor(context: Context) :
                 val mode = extra?.optString("monitoring_mode", "normal")?.trim()?.lowercase()
                     ?.ifBlank { "normal" } ?: "normal"
                 val activeSession = extra?.optNonNullString("active_session_id")
+                val medicalCycleId = extra?.optNonNullString("cycle_id")
                 val flushOwner = extra?.optNonNullString("flush_scheduler_owner")
+                if (cmd.patientHash.isNotBlank()) {
+                    queueStore.bindPatientHash(
+                        cmd.patientHash,
+                        boundAtUtcMs = cmd.issuedAtUtcMs.takeIf { it > 0L } ?: nowMs,
+                    )
+                    cachedBoundPatientHash = cmd.patientHash.trim()
+                }
+                if (!medicalCycleId.isNullOrBlank()) {
+                    queueStore.setBoundCycleId(medicalCycleId)
+                }
                 if (!flushOwner.isNullOrBlank()) {
                     queueStore.setFlushSchedulerOwner(flushOwner)
                 }
@@ -925,33 +1044,44 @@ class WearSensorRuntime private constructor(context: Context) :
                 )
                 queueStore.setHrDesiredActive(true, cmd.cadenceSeconds)
                 refreshDirectiveMemoryCache()
+                var fgsReady = _transportStatus.value.foregroundServiceRunning
                 var fgsStartNote = ""
-                if (!_transportStatus.value.foregroundServiceRunning) {
+                if (!fgsReady) {
                     val fgsAttempt = runCatching {
                         WearSensorForegroundService.startMonitoring(appContext, autoStartHr = true)
                     }
-                    if (fgsAttempt.isFailure) {
+                    if (fgsAttempt.isSuccess) {
+                        fgsReady = true
+                    } else {
                         val reason = fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restricted"
                         fgsStartNote = ", fgs_start_blocked=$reason"
+                        Log.w(TAG, "SET_MONITORING_MODE could not start health FGS ($reason); deferring non-FGS HR start")
                     }
                 } else {
                     // HR-02 §5: Reschedule Doze-resilient AlarmManager flush immediately on cadence change
                     runCatching { WearSensorForegroundService.rescheduleFlush(appContext) }
                 }
-                var hrReady = sensorManager.state.value.isHeartRateTracking || sensorManager.state.value.isSpO2Measuring
-                if (!hrReady) {
-                    hrReady = sensorManager.startHeartRateTracking()
-                }
-                if (hrReady) {
-                    "applied" to "Monitoring mode=$mode, cadence=${cmd.cadenceSeconds}s, hr=${sensorManager.state.value.isHeartRateTracking}$fgsStartNote"
+                if (!fgsReady) {
+                    // HR-03A (MEDIUM-1 / Android 15-16 targetSdk=36): Never start continuous Samsung HR
+                    // tracking outside an active health FGS. Preserve hr_desired_active=true with explicit
+                    // diagnostics so the next FGS-eligible launch/reconnect activates tracking cleanly.
+                    "fgs_start_blocked" to "Monitoring mode=$mode deferred (cadence=${cmd.cadenceSeconds}s$fgsStartNote)"
                 } else {
-                    val err = sensorManager.state.value.lastError
-                    val st = when (err?.code) {
-                        "PERMISSION_MISSING" -> "rejected_permission"
-                        "UNSUPPORTED_TRACKER" -> "rejected_unsupported"
-                        else -> "error"
+                    var hrReady = sensorManager.state.value.isHeartRateTracking || sensorManager.state.value.isSpO2Measuring
+                    if (!hrReady) {
+                        hrReady = sensorManager.startHeartRateTracking()
                     }
-                    st to ((err?.message ?: "Unable to start HR tracking for mode=$mode") + " (cadence=${cmd.cadenceSeconds}s$fgsStartNote)")
+                    if (hrReady) {
+                        "applied" to "Monitoring mode=$mode, cadence=${cmd.cadenceSeconds}s, hr=${sensorManager.state.value.isHeartRateTracking}$fgsStartNote"
+                    } else {
+                        val err = sensorManager.state.value.lastError
+                        val st = when (err?.code) {
+                            "PERMISSION_MISSING" -> "rejected_permission"
+                            "UNSUPPORTED_TRACKER" -> "rejected_unsupported"
+                            else -> "error"
+                        }
+                        st to ((err?.message ?: "Unable to start HR tracking for mode=$mode") + " (cadence=${cmd.cadenceSeconds}s$fgsStartNote)")
+                    }
                 }
             }
             WearCommandType.SHOW_WORKOUT_CONFIRMATION -> {
@@ -1007,6 +1137,24 @@ class WearSensorRuntime private constructor(context: Context) :
                     "exactAlarm=${sd.canScheduleExactAlarms}, ignoreBatOpt=${sd.ignoringBatteryOptimizations}, " +
                     "batPct=${sd.watchBatteryPct}, wlMs=${sd.cumulativeWakeLockHeldMs}, " +
                     "overflow=${cnt.overflowCount}, acked=${cnt.acknowledgedCount}, screen_interactive=$interactive"
+            }
+            WearCommandType.POLL_LIVE_BPM -> {
+                val pollNowMs = System.currentTimeMillis()
+                liveBpmStreamUntilUtcMs = pollNowMs + LIVE_BPM_STREAM_LEASE_MS
+                val activeSession = sanitizeNullableField(cachedActiveSessionId)
+                val patientHash = queueStore.getBoundPatientHash().orEmpty()
+                val livePayload = performLiveUiBpmSample(
+                    nowMs = pollNowMs,
+                    patientHash = patientHash,
+                    activeSessionId = activeSession,
+                    watchScreenInteractive = interactive,
+                )
+                transporter.sendLiveBpm(livePayload)
+                return
+            }
+            WearCommandType.STOP_LIVE_BPM -> {
+                liveBpmStreamUntilUtcMs = 0L
+                return
             }
             WearCommandType.RESET_PATIENT_BINDING -> "applied" to "Reset"
         }
@@ -1366,10 +1514,24 @@ class WearSensorRuntime private constructor(context: Context) :
                     "cbDelayMs=${outcome.sdkCallbackDelayMs} doneDelayMs=${outcome.sdkFlushCompletedDelayMs}",
             )
         } else if (queueStore.isHrDesiredActive() &&
+            !queueStore.getBoundPatientHash().isNullOrBlank() &&
             !sensorManager.state.value.isSpO2Measuring &&
             sensorManager.state.value.connectionState == SdkConnectionState.CONNECTED
         ) {
-            sensorManager.startHeartRateTracking()
+            if (!_transportStatus.value.foregroundServiceRunning) {
+                val fgsAttempt = runCatching {
+                    WearSensorForegroundService.startMonitoring(appContext, autoStartHr = true)
+                }
+                if (fgsAttempt.isFailure) {
+                    Log.w(
+                        TAG,
+                        "Unable to restart health FGS during flush recovery: ${fgsAttempt.exceptionOrNull()?.javaClass?.simpleName}",
+                    )
+                }
+            }
+            if (_transportStatus.value.foregroundServiceRunning) {
+                sensorManager.startHeartRateTracking()
+            }
         }
         flushOutboundQueue(
             deliveryMode = "scheduled_batch",
@@ -1383,6 +1545,165 @@ class WearSensorRuntime private constructor(context: Context) :
             schedulerDiagnosticsJson = schedulerDiagnostics?.toJson()?.toString(),
         )
         outcome
+    }
+
+    /**
+     * HR-03: Samples fresh valid BPM from the SINGLE existing Samsung Health Sensor SDK
+     * `HEART_RATE_CONTINUOUS` tracker strictly while Workout Monitoring UI is actively visible.
+     *
+     * Architectural invariants:
+     * - NEVER creates a second HR tracker or competing AlarmManager scheduler.
+     * - Serialized via [sdkFlushMutex] so it never collides with authoritative 60s `FLUSH_HR`.
+     * - When Watch screen is off (SDK hardware-batching), flushes accumulated samples into
+     *   Watch SQLite (`queueStore.enqueueRecords`) WITHOUT calling `flushOutboundQueue()`, so
+     *   the authoritative 60s Backend batch packet remains intact with ZERO Backend duplicates.
+     * - Clinical safety exception: if a hard-critical BPM (`<= 40` or `>= 140`) arrives during
+     *   the sample flush, immediately triggers `flushOutboundQueue()` so emergency escalation
+     *   is never delayed.
+     * - Does NOT overwrite `latestSchedulerDiagnostics` or reset the disconnect watchdog.
+     */
+    private suspend fun performLiveUiBpmSample(
+        nowMs: Long,
+        patientHash: String,
+        activeSessionId: String?,
+        watchScreenInteractive: Boolean,
+    ): WearLiveBpmPayload {
+        if (!sensorManager.state.value.isHeartRateTracking) {
+            return WearLiveBpmPayload(
+                patientHash = patientHash,
+                bpm = null,
+                measuredAtUtcMs = null,
+                valid = false,
+                statusCode = -1,
+                activeSessionId = activeSessionId,
+                watchScreenInteractive = watchScreenInteractive,
+                emittedAtUtcMs = nowMs,
+                reason = if (sensorManager.state.value.isSpO2Measuring) "spo2_in_progress" else "hr_tracker_inactive",
+            )
+        }
+
+        if (sensorManager.state.value.connectionState != SdkConnectionState.CONNECTED) {
+            lastLiveBpmPushedAtUtcMs = nowMs
+            return WearLiveBpmPayload(
+                patientHash = patientHash,
+                bpm = null,
+                measuredAtUtcMs = null,
+                valid = false,
+                statusCode = 0,
+                activeSessionId = activeSessionId,
+                watchScreenInteractive = watchScreenInteractive,
+                emittedAtUtcMs = nowMs,
+                reason = "sdk_disconnected",
+            )
+        }
+
+        val cached = latestValidHrSample
+        if (cached != null && (nowMs - cached.measuredAtUtcMs) in -5_000L..LIVE_BPM_CACHE_FRESH_MS) {
+            lastLiveBpmPushedAtUtcMs = nowMs
+            return WearLiveBpmPayload(
+                patientHash = patientHash,
+                bpm = cached.bpm,
+                measuredAtUtcMs = cached.measuredAtUtcMs,
+                valid = true,
+                statusCode = cached.statusCode,
+                activeSessionId = activeSessionId,
+                watchScreenInteractive = watchScreenInteractive,
+                emittedAtUtcMs = nowMs,
+            )
+        }
+
+        // HR-03: Non-blocking tryLock on sdkFlushMutex so POLL_LIVE_BPM NEVER contends with an
+        // authoritative scheduled FLUSH_HR, and uses isolated `liveUiFlushDeferred` +
+        // `uncompletedLiveUiFlushes` so it NEVER mutates `sdkFlushCoordinator` active/timed-out state.
+        var hardCriticalTriggered = false
+        if (sdkFlushMutex.tryLock()) {
+            try {
+                val hasUncompletedStale = synchronized(liveUiFlushLock) {
+                    val staleAge = System.currentTimeMillis() - lastLiveUiFlushRequestedAtMs
+                    if (uncompletedLiveUiFlushes > 0 && staleAge > 15_000L) {
+                        uncompletedLiveUiFlushes = 0
+                    }
+                    uncompletedLiveUiFlushes > 0
+                }
+                if (sensorManager.state.value.isHeartRateTracking && !hasUncompletedStale) {
+                    liveUiHardCriticalDetected = false
+                    val deferred = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    synchronized(liveUiFlushLock) {
+                        liveUiFlushDeferred?.complete(Unit)
+                        liveUiFlushDeferred = deferred
+                        // Reserve slot BEFORE invoking flushHeartRate() so an immediate
+                        // onHeartRateFlushCompleted() callback atomically decrements 1 -> 0
+                        // and can never leave uncompletedLiveUiFlushes leaked at 1.
+                        uncompletedLiveUiFlushes += 1
+                        lastLiveUiFlushRequestedAtMs = System.currentTimeMillis()
+                    }
+                    var accepted = false
+                    try {
+                        accepted = sensorManager.flushHeartRate()
+                        if (accepted) {
+                            kotlinx.coroutines.withTimeoutOrNull(LIVE_BPM_SDK_FLUSH_TIMEOUT_MS) {
+                                deferred.await()
+                            }
+                        } else {
+                            synchronized(liveUiFlushLock) {
+                                if (liveUiFlushDeferred === deferred) {
+                                    liveUiFlushDeferred = null
+                                    if (uncompletedLiveUiFlushes > 0) {
+                                        uncompletedLiveUiFlushes -= 1
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        synchronized(liveUiFlushLock) {
+                            if (liveUiFlushDeferred === deferred) {
+                                liveUiFlushDeferred = null
+                                if (!accepted && uncompletedLiveUiFlushes > 0) {
+                                    uncompletedLiveUiFlushes -= 1
+                                }
+                            }
+                        }
+                    }
+                    hardCriticalTriggered = liveUiHardCriticalDetected
+                    liveUiHardCriticalDetected = false
+                }
+            } finally {
+                sdkFlushMutex.unlock()
+            }
+        }
+
+        if (hardCriticalTriggered) {
+            Log.i(TAG, "HR-03 live UI sample observed hard-critical BPM; immediately dispatching outbound batch")
+            flushOutboundQueue(deliveryMode = "scheduled_batch")
+        }
+
+        val afterMs = System.currentTimeMillis()
+        val fresh = latestValidHrSample
+        lastLiveBpmPushedAtUtcMs = afterMs
+        return if (fresh != null && (afterMs - fresh.measuredAtUtcMs) in -5_000L..LIVE_BPM_SAMPLE_MAX_AGE_MS) {
+            WearLiveBpmPayload(
+                patientHash = patientHash,
+                bpm = fresh.bpm,
+                measuredAtUtcMs = fresh.measuredAtUtcMs,
+                valid = true,
+                statusCode = fresh.statusCode,
+                activeSessionId = activeSessionId,
+                watchScreenInteractive = watchScreenInteractive,
+                emittedAtUtcMs = afterMs,
+            )
+        } else {
+            WearLiveBpmPayload(
+                patientHash = patientHash,
+                bpm = null,
+                measuredAtUtcMs = fresh?.measuredAtUtcMs,
+                valid = false,
+                statusCode = fresh?.statusCode ?: 0,
+                activeSessionId = activeSessionId,
+                watchScreenInteractive = watchScreenInteractive,
+                emittedAtUtcMs = afterMs,
+                reason = "no_fresh_valid_bpm",
+            )
+        }
     }
 
     suspend fun flushOutboundQueue(
@@ -1580,6 +1901,11 @@ class WearSensorRuntime private constructor(context: Context) :
         private const val MAX_PER_RECORD_IBIS = 20
         private const val PRIORITY_FLUSH_MIN_INTERVAL_MS = 15_000L
         private const val SDK_FLUSH_WAIT_TIMEOUT_MS = 4_000L
+        private const val LIVE_BPM_SDK_FLUSH_TIMEOUT_MS = 3_000L
+        private const val LIVE_BPM_STREAM_LEASE_MS = 20_000L
+        private const val LIVE_BPM_PUSH_THROTTLE_MS = 1_500L
+        private const val LIVE_BPM_CACHE_FRESH_MS = 2_500L
+        private const val LIVE_BPM_SAMPLE_MAX_AGE_MS = 10_000L
         private const val SPO2_FAILSAFE_TIMEOUT_MS = 45_000L
         private const val WORKOUT_REPLY_ACK_TIMEOUT_MS = 15_000L
 

@@ -87,10 +87,10 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
     ) {
         sensorManager.refreshPermissions()
         if (sensorManager.state.value.permissions.allBackgroundGranted) {
+            // HR-03A (G-02): Granting permissions MUST NOT self-start FGS, HR tracking, or local alarms.
+            // Watch stays in Standby until Phone delivers an authoritative Backend SET_MONITORING_MODE directive.
             runtime.ensureSdkConnected()
-            if (!runtime.transportStatus.value.foregroundServiceRunning) {
-                runCatching { WearSensorForegroundService.startMonitoring(this, autoStartHr = true) }
-            }
+            runtime.refreshPhoneReachabilityAsync()
         }
     }
 
@@ -265,8 +265,6 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
                 is WearCompanionUiState.SensorsPaused -> {
                     if (state.hasSdkResolution) {
                         sensorManager.resolveConnectionError(this)
-                    } else {
-                        resumeMonitoring()
                     }
                 }
                 else -> Unit
@@ -340,29 +338,6 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
         }
     }
 
-    private fun resumeMonitoring() {
-        lifecycleScope.launch {
-            isStatusActionBusy.value = true
-            try {
-                runtime.ensureSdkConnected()
-                runtime.queueStore.setHrDesiredActive(true)
-                runCatching {
-                    WearSensorForegroundService.startMonitoring(this@MainActivity, autoStartHr = true)
-                }
-                if (sensorManager.state.value.connectionState == com.hai.aegis.wear.sensor.SdkConnectionState.CONNECTED &&
-                    !sensorManager.state.value.isHeartRateTracking &&
-                    !sensorManager.state.value.isSpO2Measuring
-                ) {
-                    sensorManager.startHeartRateTracking()
-                }
-                runtime.refreshPhoneReachability()
-                delay(650L)
-            } finally {
-                isStatusActionBusy.value = false
-            }
-        }
-    }
-
     private fun submitWorkoutAlertAnswer(
         req: WearWorkoutConfirmationRequest,
         isWorkout: Boolean,
@@ -424,16 +399,17 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
             is WearCompanionUiState.SensorsPaused -> {
                 ringView.setMode(AegisWearRingView.Mode.STATUS_WARNING)
                 ivStatusIcon.setImageResource(R.drawable.ic_wear_sensor_paused)
-                tvStatusTitle.text = "Sensors\nPaused"
-                tvStatusSubtitle.text = if (state.hasSdkResolution) {
-                    "Sensor service issue"
+                if (state.hasSdkResolution) {
+                    tvStatusTitle.text = "Sensor\nIssue"
+                    tvStatusSubtitle.text = "Sensor service issue"
+                    btnStatusAction.visibility = View.VISIBLE
+                    bindStatusActionButton(label = "Resolve", busy = actionBusy)
                 } else {
-                    "Monitoring inactive"
+                    // HR-03A §3 (G-03): Passive Standby state — no local Resume button bypass.
+                    tvStatusTitle.text = "Standby"
+                    tvStatusSubtitle.text = "Waiting for AEGIS"
+                    btnStatusAction.visibility = View.GONE
                 }
-                bindStatusActionButton(
-                    label = if (state.hasSdkResolution) "Resolve" else "Resume",
-                    busy = actionBusy,
-                )
                 targetPanel = panelStatusAction
                 transitionDurationMs = if (previousState is WearCompanionUiState.WorkoutAlert) {
                     WORKOUT_ALERT_FADE_MS
@@ -454,6 +430,7 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
     }
 
     private fun bindStatusActionButton(label: String, busy: Boolean) {
+        btnStatusAction.visibility = View.VISIBLE
         btnStatusAction.isEnabled = !busy
         btnStatusAction.alpha = if (busy) 0.85f else 1f
         tvStatusActionLabel.text = label

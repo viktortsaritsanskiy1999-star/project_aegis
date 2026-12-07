@@ -165,6 +165,22 @@ class WearDataLayerTransporter(context: Context) {
         )
     }
 
+    /**
+     * HR-03: Ephemeral UI-only live BPM push Watch -> Phone over `MessageClient`.
+     * NEVER writes to `DataClient`, NEVER touches persistent queues, and NEVER uploads to Backend.
+     */
+    suspend fun sendLiveBpm(payload: WearLiveBpmPayload): Boolean {
+        val nodeId = findReachablePhoneNodeId() ?: return false
+        return try {
+            val bytes = payload.toJson().toString().toByteArray(StandardCharsets.UTF_8)
+            messageClient.sendMessage(nodeId, WearTransportPaths.PATH_LIVE_BPM, bytes).await()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ephemeral live BPM MessageClient send failed: ${t.message}")
+            false
+        }
+    }
+
     suspend fun deletePendingBatchDataItem(batchId: String) {
         try {
             val uri = Uri.Builder()

@@ -82,6 +82,16 @@ class WearSensorForegroundService : Service() {
         }
 
         if (action == ACTION_SCHEDULED_FLUSH) {
+            if (!runtime.queueStore.isHrDesiredActive() ||
+                runtime.queueStore.getBoundPatientHash().isNullOrBlank()
+            ) {
+                cancelScheduledFlushAlarm()
+                WearFlushWakeLockHandoff.release()
+                runtime.markForegroundServiceRunning(false)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             val scheduledAtUtcMs = intent?.getLongExtra(EXTRA_SCHEDULED_AT_UTC_MS, 0L)
                 ?.takeIf { it > 0L }
             val triggerSource = intent?.getStringExtra(EXTRA_TRIGGER_SOURCE)?.takeIf { it.isNotBlank() }
@@ -100,8 +110,23 @@ class WearSensorForegroundService : Service() {
             return START_STICKY
         }
 
-        val autoStartHr = intent?.getBooleanExtra(EXTRA_AUTO_START_HR, true)
+        val autoStartHr = intent?.getBooleanExtra(EXTRA_AUTO_START_HR, false)
             ?: runtime.queueStore.isHrDesiredActive()
+        if (!autoStartHr && !runtime.queueStore.isHrDesiredActive()) {
+            cancelScheduledFlushAlarm()
+            runtime.markForegroundServiceRunning(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (runtime.queueStore.getBoundPatientHash().isNullOrBlank()) {
+            cancelScheduledFlushAlarm()
+            runtime.queueStore.setHrDesiredActive(false)
+            runtime.markForegroundServiceRunning(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent != null && autoStartHr) {
             runtime.queueStore.setHrDesiredActive(true)
         }
