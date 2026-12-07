@@ -369,17 +369,25 @@ async def test_manual_primary_triggers_one_athena_greeting_and_no_24h_timer_ques
             assert history[0]["sender"] == "user"
             assert history[1]["sender"] == "curator"
 
-        # Critical Rule 2: Advance 24h, 48h, 72h, 168h without patient reply -> 0 new questions
+        # HR-03A §2: Stage 2 (`first_planned_question`) runs once at T0 + 30s;
+        # afterwards advancing 24h, 48h, 72h, 168h without patient reply produces 0 new 24h timer questions.
+        clock.advance(seconds=30)
+        q1_jobs = await worker.run_once()
+        assert len(q1_jobs) == 1
+        assert q1_jobs[0].job_type == AutomationJobType.FIRST_PLANNED_QUESTION
+        assert q1_jobs[0].status == AutomationJobStatus.COMPLETED
+        assert len(athena_calls) == 2
+
         for hours in (24, 24, 24, 96):
             clock.advance(hours=hours)
             subsequent = await worker.run_once()
             assert subsequent == []
-            assert len(athena_calls) == 1
+            assert len(athena_calls) == 2
 
         with SessionFactory() as session:
             w_service = WeeklyConsiliumService(db=session, now_provider=clock.now)
             assert w_service.find_schedule_anchor_timestamp("cycle_manual_pri") == t0_dt
-            assert len(w_service.get_athena_chat_history("cycle_manual_pri")) == 2
+            assert len(w_service.get_athena_chat_history("cycle_manual_pri")) == 4
     finally:
         engine.dispose()
 
@@ -488,7 +496,8 @@ async def test_existing_greeting_is_not_duplicated_client_first_or_worker_first(
             assert len(athena_calls) == 1
             client_msg_id = greet_resp_a.json()["message_id"]
 
-            # Now automation worker runs: must reuse client's greeting with 0 extra Gemini calls
+            # Now automation worker runs: must reuse client's greeting with 0 extra greeting Gemini calls
+            # (HR-03A §2: because T0 + 5m >= T0 + 30s, Stage 2 `first_planned_question` also runs once inline).
             worker = ClinicalAutomationWorker(
                 session_factory=SessionFactory,
                 gateway_factory=lambda: mock_athena_gw,
@@ -501,7 +510,7 @@ async def test_existing_greeting_is_not_duplicated_client_first_or_worker_first(
             assert processed_a[0].result_metadata is not None
             assert processed_a[0].result_metadata["reused_existing"] is True
             assert processed_a[0].result_metadata["message_id"] == client_msg_id
-            assert len(athena_calls) == 1  # Zero extra Gemini calls!
+            assert len(athena_calls) == 2  # 1 initial_greeting (reused) + 1 first_planned_question
 
             # --- CASE B: Worker runs first while app is closed, then client calls initial_greeting ---
             with SessionFactory() as session:
@@ -543,7 +552,7 @@ async def test_existing_greeting_is_not_duplicated_client_first_or_worker_first(
             assert processed_b[0].cycle_id == "cycle_worker_first"
             assert processed_b[0].status == AutomationJobStatus.COMPLETED
             assert processed_b[0].result_metadata["reused_existing"] is False
-            assert len(athena_calls) == 2
+            assert len(athena_calls) == 3  # Part A (2: greeting + Q1) + Part B (1: greeting)
             worker_msg_id = processed_b[0].result_metadata["message_id"]
 
             # Later, Flutter opens and sends initial_greeting with a different client idempotency_key
@@ -558,7 +567,7 @@ async def test_existing_greeting_is_not_duplicated_client_first_or_worker_first(
             )
             assert greet_resp_b.status_code == 200
             assert greet_resp_b.json()["message_id"] == worker_msg_id
-            assert len(athena_calls) == 2  # Zero extra Gemini calls!
+            assert len(athena_calls) == 3  # Zero extra Gemini calls!
 
             with SessionFactory() as session:
                 w_service = WeeklyConsiliumService(db=session, now_provider=clock.now)
@@ -815,20 +824,20 @@ async def test_failed_gemini_request_bounded_retry_and_terminal_failure(tmp_path
         assert b_tick_1[0].status == AutomationJobStatus.RETRYABLE_FAILURE
         assert b_tick_1[0].attempts == 1
 
-        # Advance 30s -> Attempt 2 (max_attempts=2) -> terminal_failure
+        # Advance 30s -> Attempt 2 (max_attempts=2) -> terminal_failure on cycle_retry_term
         clock.advance(seconds=30)
         b_tick_2 = await worker_b.run_once()
-        assert len(b_tick_2) == 1
-        assert b_tick_2[0].status == AutomationJobStatus.TERMINAL_FAILURE
-        assert b_tick_2[0].attempts == 2
-        assert b_tick_2[0].next_attempt_at_utc is None
-        assert b_tick_2[0].last_error["retryable"] is False
+        term_jobs = [j for j in b_tick_2 if j.cycle_id == "cycle_retry_term"]
+        assert len(term_jobs) == 1
+        assert term_jobs[0].status == AutomationJobStatus.TERMINAL_FAILURE
+        assert term_jobs[0].attempts == 2
+        assert term_jobs[0].next_attempt_at_utc is None
+        assert term_jobs[0].last_error["retryable"] is False
 
-        # Further ticks never retry a terminal_failure job
+        # Further ticks never retry the terminal_failure job on cycle_retry_term
         clock.advance(hours=2)
         b_tick_3 = await worker_b.run_once()
-        assert b_tick_3 == []
-        assert len(calls_b) == 2
+        assert [j for j in b_tick_3 if j.cycle_id == "cycle_retry_term"] == []
 
         with SessionFactory() as session:
             w_service = WeeklyConsiliumService(db=session, now_provider=clock.now)

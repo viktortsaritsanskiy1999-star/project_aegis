@@ -1127,8 +1127,8 @@ def test_18_live_measurements_in_new_cycle_trigger_mode2(client: TestClient, db_
     assert resp_start.status_code == 200
     new_cycle_id = resp_start.json()["cycle_id"]
 
-    # Ingest a live normal telemetry point into the new pending_reassessment cycle
-    live_meas_dt = datetime.now(timezone.utc) - timedelta(seconds=10)
+    # Ingest a live normal telemetry point captured AFTER Neo transition into the new pending_reassessment cycle
+    live_meas_dt = datetime.now(timezone.utc) + timedelta(seconds=1)
     live_payload = HealthMeasurementCreate(
         cycle_id=new_cycle_id,
         measured_at=live_meas_dt,

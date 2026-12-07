@@ -186,6 +186,43 @@ def _seed_completed_primary(
             created_at=now_dt,
         )
     )
+    # HR-03A: Seed completed ATHENA Stage 1 + Stage 2 for active wellness cycle
+    session.add(
+        ModelReport(
+            report_id=f"rep_{cycle_id}_stage1_v1",
+            cycle_id=cycle_id,
+            model="aegis-athena-mock",
+            version=1,
+            report_type="athena_chat_turn",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "event_type": "initial_greeting",
+                "idempotency_key": f"athena_init_greeting_{cycle_id}",
+                "message_id": f"msg_s1_{cycle_id}",
+                "reply": "Здравствуйте! Это ATHENA.",
+                "created_at": now_dt.isoformat(),
+            },
+            created_at=now_dt,
+        )
+    )
+    session.add(
+        ModelReport(
+            report_id=f"rep_{cycle_id}_stage2_v1",
+            cycle_id=cycle_id,
+            model="aegis-athena-mock",
+            version=2,
+            report_type="athena_chat_turn",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "event_type": "first_planned_question",
+                "idempotency_key": f"first_planned_q_{cycle_id}",
+                "message_id": f"msg_s2_{cycle_id}",
+                "reply": "Как вы себя чувствуете сегодня?",
+                "created_at": (now_dt + timedelta(seconds=30)).isoformat(),
+            },
+            created_at=now_dt + timedelta(seconds=30),
+        )
+    )
     session.commit()
 
 

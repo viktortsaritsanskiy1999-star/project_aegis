@@ -1,4 +1,5 @@
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 from typing import Any, Callable, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
@@ -7,10 +8,12 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.repositories.cycle_repository import MedicalCycleRepository
+from app.repositories.report_repository import ModelReportRepository
 from app.repositories.measurement_repository import (
     HealthMeasurementRepository,
     IdempotencyKeyConflictError,
 )
+from app.repositories.workout_repository import WorkoutSessionRepository
 from app.schemas.health import (
     ClinicalBaselineCreateRequest,
     ClinicalBaselineResponse,
@@ -22,6 +25,8 @@ from app.schemas.health import (
     HealthMeasurementResponse,
     VitalsStreamResponse,
     WatchMonitoringDirective,
+    WorkoutSessionTelemetryPoint,
+    WorkoutSessionTelemetryResponse,
 )
 from app.schemas.mode2 import (
     Mode2EpisodeSummaryResponse,
@@ -82,6 +87,39 @@ SCHEDULED_BATCH_MAX_TAIL_AGE_SECONDS = 600
 SCHEDULED_BATCH_MAX_SPAN_SECONDS = 900
 
 
+def _resolve_previous_cycle_closed_at(db: Session, cycle_id: str) -> Optional[datetime]:
+    """
+    HR-03A NEO Strict Temporal Boundary Helper (G-04 / G-04B):
+    If `cycle_id` is a NEO reassessment cycle with a `neo_cycle_lineage` record, returns the
+    UTC closure timestamp of the immediately preceding cycle (`previous_cycle.closed_at`,
+    falling back to `transitioned_at_utc`). Returns `None` for Cycle 1 (no previous cycle),
+    preserving Cycle 1's initial 48h Health Connect `sync_backfill` and HR-01 baseline imports.
+    """
+    report_repo = ModelReportRepository(db)
+    lineage_rows = report_repo.list_server_only(
+        cycle_id=cycle_id,
+        report_type="neo_cycle_lineage",
+    )
+    if not lineage_rows:
+        return None
+    latest_lineage = lineage_rows[-1].content or {}
+    prev_cycle_id = str(latest_lineage.get("previous_cycle_id") or "").strip()
+    if prev_cycle_id:
+        prev_cycle = MedicalCycleRepository(db).get(prev_cycle_id)
+        if prev_cycle is not None:
+            closed_dt = _to_utc_datetime(prev_cycle.closed_at or prev_cycle.updated_at)
+            if closed_dt is not None:
+                return closed_dt
+    raw_transitioned = latest_lineage.get("transitioned_at_utc")
+    if isinstance(raw_transitioned, str) and raw_transitioned.strip():
+        try:
+            dt = datetime.fromisoformat(raw_transitioned.strip().replace("Z", "+00:00"))
+            return _to_utc_datetime(dt)
+        except Exception:
+            return None
+    return None
+
+
 def _is_eligible_for_live_mode2(
     *,
     cycle_status: str,
@@ -132,6 +170,126 @@ def _is_eligible_for_live_mode2(
     if age_seconds > settings.mode2_live_max_staleness_seconds:
         return False
     return True
+
+
+def _reconcile_authoritative_workout_session_binding(
+    db: Session,
+    *,
+    cycle_id: str,
+    measurements: List[HealthMeasurementCreate],
+    as_historical: Optional[bool],
+    server_now: datetime,
+    now_provider: Callable[[], datetime],
+    batch_default_session_id: Optional[str] = None,
+) -> None:
+    """
+    HR-03 Authoritative Workout Session Attribution:
+    - Tags fresh non-historical, non-simulated watch_sensor measurements captured during an active
+      WorkoutSession (`measured_at >= ws.anomaly_detected_at`) with canonical `session_id` and
+      `phase='workout'` even if the Watch had not yet received `active_session_id`.
+    - Strictly prevents pre-workout Normal samples (`measured_at < ws.anomaly_detected_at`),
+      post-workout Recovery samples (`measured_at > ws.workout_completed_at`), Health Connect
+      `sync_backfill`, historical, or simulated data from polluting any WorkoutSession.
+    - When a delayed/transition sample carries an older completed workout's `session_id` but was
+      captured after a NEW active WorkoutSession started, rebinds it to the active session instead
+      of marking it `phase='recovery'` (which could otherwise falsely complete the new session).
+    """
+    if not measurements:
+        return
+    if as_historical is True:
+        for m in measurements:
+            m.session_id = None
+            if (m.phase or "").strip().lower() == "workout":
+                m.phase = "standby"
+        return
+
+    clean_batch_sid = (
+        batch_default_session_id.strip()
+        if isinstance(batch_default_session_id, str)
+        and batch_default_session_id.strip()
+        and batch_default_session_id.strip().lower() != "null"
+        else None
+    )
+
+    mode2_svc = Mode2VitalsMonitoringService(db=db, now_provider=now_provider)
+    active_ws = mode2_svc.get_active_workout_session(cycle_id, as_of=server_now)
+    workout_repo = WorkoutSessionRepository(db)
+    ws_cache: Dict[str, Any] = {}
+    if active_ws is not None:
+        ws_cache[active_ws.session_id] = active_ws
+
+    active_start_utc = (
+        _to_utc_datetime(active_ws.anomaly_detected_at) if active_ws is not None else None
+    )
+
+    for m in measurements:
+        if m.is_historical is True:
+            m.session_id = None
+            if (m.phase or "").strip().lower() == "workout":
+                m.phase = "standby"
+            continue
+        src_str = m.source.value if hasattr(m.source, "value") else str(m.source)
+        if m.is_simulated or src_str in ("test_chip", "simulated"):
+            continue
+
+        ing_mode = _resolve_record_ingestion_mode(m)
+        if ing_mode in ("historical", "sync_backfill"):
+            m.session_id = None
+            if (m.phase or "").strip().lower() == "workout":
+                m.phase = "standby"
+            continue
+
+        meas_utc = _to_utc_datetime(m.measured_at)
+        if meas_utc is None:
+            continue
+
+        meta = m.raw_metadata if isinstance(m.raw_metadata, dict) else {}
+        if not m.session_id:
+            if clean_batch_sid:
+                m.session_id = clean_batch_sid
+            else:
+                meta_sid = meta.get("active_session_id")
+                if isinstance(meta_sid, str) and meta_sid.strip() and meta_sid.strip().lower() != "null":
+                    m.session_id = meta_sid.strip()
+
+        if m.session_id:
+            ws = ws_cache.get(m.session_id)
+            if ws is None and m.session_id not in ws_cache:
+                ws = workout_repo.get(m.session_id)
+                ws_cache[m.session_id] = ws
+            if ws is None or ws.cycle_id != cycle_id:
+                m.session_id = None
+                if (m.phase or "").strip().lower() == "workout":
+                    m.phase = "standby"
+            else:
+                ws_start = _to_utc_datetime(ws.anomaly_detected_at)
+                ws_end = _to_utc_datetime(ws.workout_completed_at)
+                if ws_start is not None and meas_utc < ws_start:
+                    # Captured before this WorkoutSession began -> Normal/standby, never workout.
+                    m.session_id = None
+                    if (m.phase or "").strip().lower() == "workout":
+                        m.phase = "standby"
+                elif ws_end is not None and meas_utc > ws_end:
+                    # Captured after a completed WorkoutSession ended:
+                    # clear stale session_id and allow rebind to a newer active_ws below if applicable.
+                    # Never stamp `phase="recovery"` while a newer active_ws is running (would falsely
+                    # complete active_ws inside Mode2VitalsMonitoringService!).
+                    m.session_id = None
+                    if (m.phase or "").strip().lower() == "workout":
+                        m.phase = "standby" if active_ws is not None else "recovery"
+                else:
+                    if src_str == "watch_sensor":
+                        m.phase = "workout"
+                    continue
+
+        if (
+            active_ws is not None
+            and active_start_utc is not None
+            and src_str == "watch_sensor"
+            and meas_utc >= active_start_utc
+        ):
+            m.session_id = active_ws.session_id
+            m.phase = "workout"
 
 
 def _extract_normalized_data_gap(
@@ -367,7 +525,30 @@ async def ingest_measurement_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Medical cycle '{payload.cycle_id}' is not active (status='{cycle.status}').",
         )
+    else:
+        # HR-03A NEO Strict Temporal Boundary (G-04 / G-04B):
+        # Strictly reject non-historical measurements at/before previous_cycle.closed_at
+        # on NEO cycles with HTTP 422 (never queue-freezing HTTP 400).
+        if not payload.is_historical:
+            prev_closed_dt = _resolve_previous_cycle_closed_at(db, payload.cycle_id)
+            if prev_closed_dt is not None and meas_dt <= prev_closed_dt:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Non-historical measurement timestamp '{meas_dt.isoformat()}' predates or equals "
+                        f"previous cycle closure '{prev_closed_dt.isoformat()}' for NEO cycle '{payload.cycle_id}'. "
+                        "Submit valid late-arriving previous-cycle records to their original archived cycle."
+                    ),
+                )
 
+    _reconcile_authoritative_workout_session_binding(
+        db=db,
+        cycle_id=payload.cycle_id,
+        measurements=[payload],
+        as_historical=bool(payload.is_historical),
+        server_now=server_now,
+        now_provider=now_provider,
+    )
     _annotate_backend_delivery_diagnostics([payload], server_now)
 
     meas_repo = HealthMeasurementRepository(db)
@@ -385,7 +566,8 @@ async def ingest_measurement_endpoint(
         )
 
     # Mode 2: Trigger operational vitals monitoring ONLY for new, fresh, live medically admissible
-    # measurements on an active cycle (never simulated, historical, sync_backfill, stale, or pending_reassessment)
+    # measurements on an active cycle that passed HR-03A Consilium + ATHENA Stage 1+2 gate
+    # (never simulated, historical, sync_backfill, stale, pending_reassessment, or pre-ATHENA).
     if (
         is_new
         and settings.enable_mode2_monitoring
@@ -397,21 +579,22 @@ async def ingest_measurement_endpoint(
         )
     ):
         mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
-        await mode2_svc.process_measurement(
-            cycle_id=rec.cycle_id or payload.cycle_id,
-            pulse=rec.pulse,
-            spo2=rec.spo2,
-            systolic=rec.systolic,
-            diastolic=rec.diastolic,
-            source=rec.source,
-            is_simulated=rec.is_simulated,
-            measured_at=rec.measured_at,
-            note=rec.note,
-            phase=rec.phase,
-            session_id=rec.session_id,
-            ingestion_mode=_resolve_record_ingestion_mode(rec),
-            enforce_live_freshness=True,
-        )
+        if mode2_svc.is_monitoring_activation_permitted(rec.cycle_id or payload.cycle_id):
+            await mode2_svc.process_measurement(
+                cycle_id=rec.cycle_id or payload.cycle_id,
+                pulse=rec.pulse,
+                spo2=rec.spo2,
+                systolic=rec.systolic,
+                diastolic=rec.diastolic,
+                source=rec.source,
+                is_simulated=rec.is_simulated,
+                measured_at=rec.measured_at,
+                note=rec.note,
+                phase=rec.phase,
+                session_id=rec.session_id,
+                ingestion_mode=_resolve_record_ingestion_mode(rec),
+                enforce_live_freshness=True,
+            )
 
     response.status_code = status.HTTP_201_CREATED if is_new else status.HTTP_200_OK
 
@@ -505,6 +688,27 @@ async def ingest_batch_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Medical cycle '{payload.cycle_id}' is not active (status='{cycle.status}').",
         )
+    else:
+        # HR-03A NEO Strict Temporal Boundary (G-04 / G-04B):
+        # Strictly reject non-historical samples with measured_at <= previous_cycle.closed_at
+        # on NEO cycles using HTTP 422 (so VitalsSyncQueue isolates per-item without pausing,
+        # and Cycle 1 initial 48h Health Connect sync_backfill + HR-01 historical imports remain valid).
+        prev_closed_dt = _resolve_previous_cycle_closed_at(db, payload.cycle_id)
+        if prev_closed_dt is not None:
+            for idx, m in enumerate(payload.measurements):
+                is_hist = bool(m.is_historical or payload.as_historical)
+                if not is_hist:
+                    meas_dt = _to_utc_datetime(m.measured_at)
+                    if meas_dt is not None and meas_dt <= prev_closed_dt:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"Non-historical batch item at index {idx} with timestamp '{meas_dt.isoformat()}' "
+                                f"predates or equals previous cycle closure '{prev_closed_dt.isoformat()}' "
+                                f"for NEO cycle '{payload.cycle_id}'. Submit valid late-arriving previous-cycle "
+                                "records to their original archived cycle."
+                            ),
+                        )
 
     # Enforce cycle isolation and historical envelope consistency
     for idx, m in enumerate(payload.measurements):
@@ -536,13 +740,25 @@ async def ingest_batch_endpoint(
         server_now,
         data_gap_summary=data_gap_summary,
     )
+    reconciled_active_batch = False
+    if cycle.status == "active" and not is_archival_delayed:
+        _reconcile_authoritative_workout_session_binding(
+            db,
+            cycle_id=payload.cycle_id,
+            measurements=payload.measurements,
+            as_historical=payload.as_historical,
+            server_now=server_now,
+            now_provider=now_provider,
+            batch_default_session_id=payload.session_id,
+        )
+        reconciled_active_batch = True
 
     meas_repo = HealthMeasurementRepository(db)
     try:
         records, is_new_flags = meas_repo.ingest_batch(
             measurements=payload.measurements,
             cycle_id=payload.cycle_id,
-            default_session_id=payload.session_id,
+            default_session_id=None if reconciled_active_batch else payload.session_id,
             as_historical=payload.as_historical,
         )
     except IdempotencyKeyConflictError as ice:
@@ -596,6 +812,7 @@ async def ingest_batch_endpoint(
     monitoring_directive: Optional[WatchMonitoringDirective] = None
     if cycle.status == "active" and not is_archival_delayed and settings.enable_mode2_monitoring:
         mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=now_provider)
+        gate_allowed, _ = mode2_svc.evaluate_monitoring_activation_gate(payload.cycle_id)
 
         # HR-02 §6: Determine whether incoming `scheduled_batch` items form a fresh routine
         # active-monitoring packet (tail sample within SCHEDULED_BATCH_MAX_TAIL_AGE_SECONDS
@@ -621,18 +838,22 @@ async def ingest_batch_endpoint(
                 and span_sec <= SCHEDULED_BATCH_MAX_SPAN_SECONDS
             )
 
-        eligible_live = [
-            rec
-            for rec, is_new in zip(records, is_new_flags)
-            if is_new
-            and _is_eligible_for_live_mode2(
-                cycle_status=cycle.status,
-                rec=rec,
-                server_now=server_now,
-                is_archival_delayed=is_archival_delayed,
-                allow_scheduled_batch_age=allow_scheduled_batch_packet,
-            )
-        ]
+        eligible_live = (
+            [
+                rec
+                for rec, is_new in zip(records, is_new_flags)
+                if is_new
+                and _is_eligible_for_live_mode2(
+                    cycle_status=cycle.status,
+                    rec=rec,
+                    server_now=server_now,
+                    is_archival_delayed=is_archival_delayed,
+                    allow_scheduled_batch_age=allow_scheduled_batch_packet,
+                )
+            ]
+            if gate_allowed
+            else []
+        )
         if eligible_live:
             has_scheduled_batch = any(
                 _resolve_record_ingestion_mode(r) == "scheduled_batch" for r in eligible_live
@@ -1099,6 +1320,7 @@ def get_watch_monitoring_directive_endpoint(
                 "mode": "normal",
                 "hr_upload_cadence_seconds": 300,
                 "hr_observation_enabled": False,
+                "activation_gate_status": "cycle_not_active",
                 "observation_thresholds": {
                     "min_bpm": int(thresholds["min_pessimum_bpm"]),
                     "max_bpm": int(thresholds["max_pessimum_bpm"]),
@@ -1221,4 +1443,131 @@ def finish_mode2_workout_endpoint(
         "session_id": ws.session_id if ws else resolved_session_id,
         "workout_status": ws.status if ws else "recovering",
     }
+
+
+@router.get(
+    "/workout/session/{session_id}/telemetry",
+    response_model=WorkoutSessionTelemetryResponse,
+    summary="Get authoritative full-session telemetry and statistics for a WorkoutSession (HR-03)",
+    description=(
+        "Returns the complete, session-isolated, deduplicated valid HR telemetry series and "
+        "full-session MIN / AVG / MAX statistics for the requested WorkoutSession. "
+        "Strictly excludes previous workouts, Normal, Recovery, historical Health Connect, "
+        "simulated, and invalid/0 BPM measurements, with no rolling window truncation."
+    ),
+)
+def get_workout_session_telemetry_endpoint(
+    session_id: str,
+    cycle_id: str = Query(..., min_length=3, max_length=64),
+    db: Session = Depends(get_db),
+    session: AuthSession = Depends(require_scopes("vitals:read")),
+    now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
+) -> WorkoutSessionTelemetryResponse:
+    verify_cycle_access_for_session(db, session, cycle_id)
+    server_now = _to_utc_datetime(now_provider()) or datetime.now(timezone.utc)
+
+    # Refresh workout timeout state cleanly via existing authoritative service.
+    mode2_svc = Mode2VitalsMonitoringService(db=db, now_provider=now_provider)
+    mode2_svc.get_active_workout_session(cycle_id, as_of=server_now)
+
+    ws = WorkoutSessionRepository(db).get(session_id)
+    if ws is None or ws.cycle_id != cycle_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"WorkoutSession '{session_id}' not found in medical cycle '{cycle_id}'.",
+        )
+
+    ws_start_utc = _to_utc_datetime(ws.anomaly_detected_at) or _to_utc_datetime(ws.created_at) or server_now
+    ws_confirmed_utc = _to_utc_datetime(ws.activity_confirmed_at)
+    ws_end_utc = _to_utc_datetime(ws.workout_completed_at)
+
+    meas_repo = HealthMeasurementRepository(db)
+    raw_rows = meas_repo.list_by_session(session_id, include_deleted=False)
+
+    seen_external_ids: set[str] = set()
+    seen_time_pulse_keys: set[tuple[int, int]] = set()
+    points: List[WorkoutSessionTelemetryPoint] = []
+
+    for rec in raw_rows:
+        if rec.cycle_id != cycle_id or rec.session_id != session_id:
+            continue
+        if rec.is_historical or rec.is_simulated:
+            continue
+        src_str = (rec.source or "").strip().lower()
+        if src_str in ("test_chip", "simulated"):
+            continue
+        if (rec.phase or "").strip().lower() != "workout":
+            continue
+        if rec.pulse is None or rec.pulse < 20 or rec.pulse > 300:
+            continue
+
+        ing_mode = _resolve_record_ingestion_mode(rec)
+        if ing_mode in ("historical", "sync_backfill"):
+            continue
+
+        meas_utc = _to_utc_datetime(rec.measured_at)
+        if meas_utc is None:
+            continue
+        if meas_utc < ws_start_utc:
+            continue
+        if ws_end_utc is not None and meas_utc > ws_end_utc:
+            continue
+
+        meta = rec.raw_metadata if isinstance(rec.raw_metadata, dict) else {}
+        ext_id_raw = meta.get("external_record_id") or meta.get("idempotency_key") or meta.get("hc_record_id")
+        ext_id = str(ext_id_raw).strip() if ext_id_raw is not None and str(ext_id_raw).strip() else None
+        if ext_id is not None:
+            if ext_id in seen_external_ids:
+                continue
+            seen_external_ids.add(ext_id)
+
+        ts_ms = int(round(meas_utc.timestamp() * 1000))
+        tp_key = (ts_ms, int(rec.pulse))
+        if tp_key in seen_time_pulse_keys:
+            continue
+        seen_time_pulse_keys.add(tp_key)
+
+        points.append(
+            WorkoutSessionTelemetryPoint(
+                measured_at_utc=meas_utc,
+                pulse=int(rec.pulse),
+                external_record_id=ext_id,
+                source=rec.source or "watch_sensor",
+            )
+        )
+
+    points.sort(key=lambda p: p.measured_at_utc)
+
+    total_valid = len(points)
+    min_bpm: Optional[int] = None
+    avg_bpm: Optional[int] = None
+    avg_bpm_exact: Optional[float] = None
+    max_bpm: Optional[int] = None
+    last_measured_at_utc: Optional[datetime] = None
+
+    if total_valid > 0:
+        pulses = [p.pulse for p in points]
+        min_bpm = min(pulses)
+        max_bpm = max(pulses)
+        exact_mean = Decimal(sum(pulses)) / Decimal(total_valid)
+        avg_bpm = int(exact_mean.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        avg_bpm_exact = float(exact_mean.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        last_measured_at_utc = points[-1].measured_at_utc
+
+    return WorkoutSessionTelemetryResponse(
+        session_id=ws.session_id,
+        cycle_id=ws.cycle_id,
+        status=ws.status,
+        started_at_utc=ws_start_utc,
+        activity_confirmed_at_utc=ws_confirmed_utc,
+        workout_completed_at_utc=ws_end_utc,
+        total_valid_count=total_valid,
+        min_bpm=min_bpm,
+        avg_bpm=avg_bpm,
+        avg_bpm_exact=avg_bpm_exact,
+        max_bpm=max_bpm,
+        last_measured_at_utc=last_measured_at_utc,
+        generated_at_utc=server_now,
+        points=points,
+    )
 

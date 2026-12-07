@@ -738,16 +738,17 @@ async def test_11_config_flag_disabled_by_default(tmp_path: Path):
     assert init_job.status == AutomationJobStatus.COMPLETED
 
     with SessionFactory() as session:
-        # Weekly plan report was NOT created
+        # Weekly plan report was NOT created when enable_weekly_plan=False
         rep_repo = ModelReportRepository(session)
         plans = rep_repo.list_server_only(cycle_id="cyc_11", report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE)
         assert len(plans) == 0
 
-        # first_planned_question job was NOT enqueued
+        # HR-03A Section 2: Stage 2 (first_planned_question) IS mandatorily scheduled
+        # after Stage 1 even when enable_weekly_plan=False (explicitly disabled fallback path)
         auto_svc = ClinicalAutomationService(db=session, gateway=gw, now_provider=clock.now)
         jobs = auto_svc.list_jobs(cycle_id="cyc_11")
         q1_jobs = [j for j in jobs if j.job_type == AutomationJobType.FIRST_PLANNED_QUESTION]
-        assert len(q1_jobs) == 0
+        assert len(q1_jobs) == 1
     engine.dispose()
 
 

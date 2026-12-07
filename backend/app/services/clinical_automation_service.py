@@ -1620,26 +1620,25 @@ class ClinicalAutomationService:
                 discovered.append(job)
 
             # Discover first_planned_question if anchor T0 established and initial greeting exists
-            is_neo = self.athena_service._is_neo_cycle(cycle.cycle_id)
-            if self.enable_weekly_plan or is_neo:
-                anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
-                existing_greeting = self.athena_service.find_existing_post_primary_initial_greeting(cycle.cycle_id)
-                if anchor_dt is not None and existing_greeting is not None:
-                    has_unanswered = self.athena_service.has_unanswered_routine_question(cycle.cycle_id)
-                    q1_key = f"first_planned_q_{cycle.cycle_id}"
-                    existing_q1_job = self.get_job(
+            # HR-03A §2: Stage 2 scheduling is mandatory after Stage 1 in BOTH Primary and NEO.
+            anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
+            existing_greeting = self.athena_service.find_existing_post_primary_initial_greeting(cycle.cycle_id)
+            if anchor_dt is not None and existing_greeting is not None:
+                has_unanswered = self.athena_service.has_unanswered_routine_question(cycle.cycle_id)
+                q1_key = f"first_planned_q_{cycle.cycle_id}"
+                existing_q1_job = self.get_job(
+                    cycle_id=cycle.cycle_id,
+                    job_type=AutomationJobType.FIRST_PLANNED_QUESTION,
+                    idempotency_key=q1_key,
+                )
+                if not has_unanswered and existing_q1_job is None:
+                    q1_job = self.enqueue_first_planned_question(
                         cycle_id=cycle.cycle_id,
-                        job_type=AutomationJobType.FIRST_PLANNED_QUESTION,
-                        idempotency_key=q1_key,
+                        patient_id=cycle.patient_id,
+                        available_at_utc=anchor_dt + timedelta(seconds=30),
                     )
-                    if not has_unanswered and existing_q1_job is None:
-                        q1_job = self.enqueue_first_planned_question(
-                            cycle_id=cycle.cycle_id,
-                            patient_id=cycle.patient_id,
-                            available_at_utc=anchor_dt + timedelta(seconds=30),
-                        )
-                        if q1_job is not None:
-                            discovered.append(q1_job)
+                    if q1_job is not None:
+                        discovered.append(q1_job)
 
             # Discover automatic weekly consilium (Steps A, B, C) if enabled
             # Runs before daily question discovery so due weekly boundary jobs (A -> B -> C)
@@ -1751,8 +1750,13 @@ class ClinicalAutomationService:
                                     if n > 52:
                                         break
 
+            # HR-03A §6 (G-11): Daily / Wellness automations MUST wait until ATHENA Stage 1 + Stage 2
+            # initialization completes in the current cycle_id (prevents NEO `neo_activation_t0` from
+            # triggering DAILY_PLANNED_QUESTION, DAILY_JOURNAL_CLOSURE, or WELLNESS_DAILY prematurely).
+            athena_two_stage_ready = self._is_athena_two_stage_init_completed(cycle.cycle_id)
+
             # Discover server-scheduled daily question session for Days 2-7 and Week 2+ (C3-C3.B / C3-E.H)
-            if self.enable_server_daily_questions and self.enable_weekly_plan:
+            if athena_two_stage_ready and self.enable_server_daily_questions and self.enable_weekly_plan:
                 now_for_daily = self._now_utc()
                 if not self._has_due_weekly_consilium_job(cycle.cycle_id, now_for_daily):
                     sched = self.evaluate_daily_session_schedule(
@@ -1771,7 +1775,7 @@ class ClinicalAutomationService:
                             discovered.append(dq_job)
 
             # Discover completed observation days requiring daily journal closure
-            if should_discover_dj:
+            if athena_two_stage_ready and should_discover_dj:
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
                 if anchor_dt is not None:
                     candidate_pairs: Set[Tuple[int, int]] = set()
@@ -1806,7 +1810,7 @@ class ClinicalAutomationService:
                                 discovered.append(dj_job)
 
             # Discover pending daily wellness analysis if enabled
-            if self.enable_wellness_daily:
+            if athena_two_stage_ready and self.enable_wellness_daily:
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
                 if anchor_dt is not None:
                     pending_wellness = self.wellness_service.get_pending_wellness_windows(
@@ -1828,7 +1832,7 @@ class ClinicalAutomationService:
                                 discovered.append(w_job)
 
             # Discover completed-day User Wellness Report finalizations ONLY when explicitly enabled
-            if self.enable_wellness_user_finalization:
+            if athena_two_stage_ready and self.enable_wellness_user_finalization:
                 anchor_dt = self.weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id)
                 if anchor_dt is not None:
                     completed_user_days = self.wellness_service.get_completed_pending_user_wellness_windows(
@@ -2303,6 +2307,22 @@ class ClinicalAutomationService:
             return exc.status_code in (408, 409, 429, 500, 502, 503, 504)
         return False
 
+    def _is_athena_two_stage_init_completed(self, cycle_id: str) -> bool:
+        """
+        HR-03A Shared Server-Side Gate Check (G-01 / G-11):
+        Delegates to Mode2VitalsMonitoringService.evaluate_monitoring_activation_gate so
+        monitoring directives, Mode 2, and daily/wellness automations share one single
+        authoritative definition of ATHENA Stage 1 + Stage 2 completion in `cycle_id`.
+        """
+        from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
+
+        mode2_svc = Mode2VitalsMonitoringService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        return mode2_svc.is_monitoring_activation_permitted(cycle_id)
+
     async def _execute_post_primary_init(
         self, job: AutomationJobRecord
     ) -> Dict[str, Any]:
@@ -2384,23 +2404,24 @@ class ClinicalAutomationService:
                 "reason": "cycle_not_active",
             }
 
-        # 3. Schedule first planned question at T0 + 30 seconds (independent of enable_weekly_plan for Neo)
-        is_neo = self.athena_service._is_neo_cycle(job.cycle_id)
-        if self.enable_weekly_plan or is_neo:
-            q1_available_at = effective_anchor + timedelta(seconds=30)
-            q1_job = self.enqueue_first_planned_question(
-                cycle_id=job.cycle_id,
-                patient_id=job.patient_id,
-                available_at_utc=q1_available_at,
-            )
+        # 3. HR-03A §2: Schedule first planned question at T0 + 30 seconds in BOTH Primary AND NEO.
+        #    When `self.enable_weekly_plan` is True (standard config), step 1 above already required
+        #    a valid Weekly Plan and propagated any error cleanly. When explicitly disabled in isolated
+        #    configs, `first_planned_question` still runs using its existing fallback goal.
+        q1_available_at = effective_anchor + timedelta(seconds=30)
+        q1_job = self.enqueue_first_planned_question(
+            cycle_id=job.cycle_id,
+            patient_id=job.patient_id,
+            available_at_utc=q1_available_at,
+        )
 
-            # If T0 + 30 seconds has already arrived by the time greeting completes,
-            # safely execute the overdue first planned question immediately, preserving message order.
-            now_dt = self._now_utc()
-            if q1_job is not None and now_dt >= q1_available_at:
-                claimed_q1 = self.claim_job(q1_job.job_id)
-                if claimed_q1 is not None:
-                    await self.execute_claimed_job(claimed_q1)
+        # If T0 + 30 seconds has already arrived by the time greeting completes,
+        # safely execute the overdue first planned question immediately, preserving message order.
+        now_dt = self._now_utc()
+        if q1_job is not None and now_dt >= q1_available_at:
+            claimed_q1 = self.claim_job(q1_job.job_id)
+            if claimed_q1 is not None:
+                await self.execute_claimed_job(claimed_q1)
 
         res_meta: Dict[str, Any] = {
             "reused_existing": reused,
@@ -2515,6 +2536,12 @@ class ClinicalAutomationService:
             raise ConsiliumContextMissingError(
                 f"Cannot execute daily planned question for cycle '{job.cycle_id}': "
                 "schedule anchor T0 has not been established yet."
+            )
+
+        if not self._is_athena_two_stage_init_completed(job.cycle_id):
+            raise ConsiliumConcurrencyConflictError(
+                f"Deferring daily planned question for cycle '{job.cycle_id}': "
+                "ATHENA two-stage initialization (initial_greeting + first_planned_question) not completed yet."
             )
 
         active_consilium_lock = self.weekly_service._get_active_in_flight_lock(job.cycle_id)
@@ -2667,6 +2694,12 @@ class ClinicalAutomationService:
                 "schedule anchor T0 has not been established yet."
             )
 
+        if not self._is_athena_two_stage_init_completed(job.cycle_id):
+            raise ConsiliumConcurrencyConflictError(
+                f"Deferring daily journal closure for cycle '{job.cycle_id}': "
+                "ATHENA two-stage initialization (initial_greeting + first_planned_question) not completed yet."
+            )
+
         m = re.search(r'_w(\d+)_d(\d+)$', job.idempotency_key)
         if not m:
             raise ValueError(
@@ -2730,6 +2763,12 @@ class ClinicalAutomationService:
             raise ConsiliumContextMissingError(
                 f"Cannot execute daily wellness processing for cycle '{job.cycle_id}': "
                 "schedule anchor T0 has not been established yet."
+            )
+
+        if not self._is_athena_two_stage_init_completed(job.cycle_id):
+            raise ConsiliumConcurrencyConflictError(
+                f"Deferring daily wellness processing for cycle '{job.cycle_id}': "
+                "ATHENA two-stage initialization (initial_greeting + first_planned_question) not completed yet."
             )
 
         m = re.search(r'_w(\d+)_d(\d+)$', job.idempotency_key)
@@ -2806,6 +2845,12 @@ class ClinicalAutomationService:
             raise ConsiliumContextMissingError(
                 f"Cannot execute user wellness finalization for cycle '{job.cycle_id}': "
                 "schedule anchor T0 has not been established yet."
+            )
+
+        if not self._is_athena_two_stage_init_completed(job.cycle_id):
+            raise ConsiliumConcurrencyConflictError(
+                f"Deferring user wellness finalization for cycle '{job.cycle_id}': "
+                "ATHENA two-stage initialization (initial_greeting + first_planned_question) not completed yet."
             )
 
         m = re.search(r'_w(\d+)_d(\d+)$', job.idempotency_key)

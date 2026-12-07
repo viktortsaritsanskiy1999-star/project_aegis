@@ -156,6 +156,43 @@ def s4c_env(tmp_path: Path, monkeypatch):
                 created_at=t_seed,
             )
         )
+        # HR-03A: Seed completed ATHENA Stage 1 + Stage 2 for active monitoring cycle
+        db.add(
+            ModelReport(
+                report_id="rep_s4c_athena_stage1",
+                cycle_id="cyc_s4c_01",
+                model="aegis-athena-mock",
+                version=1,
+                report_type="athena_chat_turn",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "initial_greeting",
+                    "idempotency_key": "athena_init_greeting_cyc_s4c_01",
+                    "message_id": "msg_s1_cyc_s4c_01",
+                    "reply": "Здравствуйте! Это ATHENA.",
+                    "created_at": (t_seed + timedelta(minutes=1)).isoformat(),
+                },
+                created_at=t_seed + timedelta(minutes=1),
+            )
+        )
+        db.add(
+            ModelReport(
+                report_id="rep_s4c_athena_stage2",
+                cycle_id="cyc_s4c_01",
+                model="aegis-athena-mock",
+                version=2,
+                report_type="athena_chat_turn",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "first_planned_question",
+                    "idempotency_key": "first_planned_q_cyc_s4c_01",
+                    "message_id": "msg_s2_cyc_s4c_01",
+                    "reply": "Как вы себя чувствуете сегодня?",
+                    "created_at": (t_seed + timedelta(minutes=2)).isoformat(),
+                },
+                created_at=t_seed + timedelta(minutes=2),
+            )
+        )
         db.commit()
         PairingRepository(db, secret=settings.pairing_secret).create_code(
             patient_id="pat_s4c_01",

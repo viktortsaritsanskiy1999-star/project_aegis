@@ -132,6 +132,60 @@ def s2_env(monkeypatch):
     db.add(cycle)
     db.commit()
 
+    # HR-03A: Seed completed Primary Consilium + ATHENA Stage 1 & Stage 2 for active monitoring
+    from app.models.model_report import ModelReport
+    from app.schemas.privacy import PrivacyLevel
+    t_seed = fixed_now - timedelta(hours=12)
+    db.add(
+        ModelReport(
+            report_id="rep_s2_chief_v1",
+            cycle_id=cycle_id,
+            model="aegis-pro-mock",
+            version=1,
+            report_type="chief_physician_internal",
+            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+            content={"vitals_thresholds": {"min_pessimum_bpm": 48, "max_pessimum_bpm": 115, "max_spike_delta_bpm": 25}},
+            created_at=t_seed,
+        )
+    )
+    db.add(
+        ModelReport(
+            report_id="rep_s2_stage1_v1",
+            cycle_id=cycle_id,
+            model="aegis-athena-mock",
+            version=1,
+            report_type="athena_chat_turn",
+            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+            content={
+                "event_type": "initial_greeting",
+                "idempotency_key": f"athena_init_greeting_{cycle_id}",
+                "message_id": f"msg_s1_{cycle_id}",
+                "reply": "Здравствуйте! Это ATHENA.",
+                "created_at": (t_seed + timedelta(minutes=1)).isoformat(),
+            },
+            created_at=t_seed + timedelta(minutes=1),
+        )
+    )
+    db.add(
+        ModelReport(
+            report_id="rep_s2_stage2_v1",
+            cycle_id=cycle_id,
+            model="aegis-athena-mock",
+            version=2,
+            report_type="athena_chat_turn",
+            privacy_level=PrivacyLevel.SERVER_ONLY.value,
+            content={
+                "event_type": "first_planned_question",
+                "idempotency_key": f"first_planned_q_{cycle_id}",
+                "message_id": f"msg_s2_{cycle_id}",
+                "reply": "Как вы себя чувствуете сегодня?",
+                "created_at": (t_seed + timedelta(minutes=2)).isoformat(),
+            },
+            created_at=t_seed + timedelta(minutes=2),
+        )
+    )
+    db.commit()
+
     pair_resp = client.post(
         "/api/v1/auth/pair",
         json={

@@ -290,6 +290,22 @@ class NeoCycleService:
                     commit=False,
                 )
 
+                # C2. HR-03A (G-08): Atomically close any open WorkoutSession (`active`/`recovering`)
+                #     and open Mode2Episode (`PENDING_CONFIRMATION`/`ACTIVE`) on old cycle inside this
+                #     BEGIN IMMEDIATE transaction (`commit=False`) without deleting medical records.
+                from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
+
+                Mode2VitalsMonitoringService(
+                    db=self.db,
+                    gateway=self.gateway,
+                    now_provider=self.now_provider,
+                ).close_open_monitoring_state_for_cycle_transition(
+                    cycle_id=old_cycle_id,
+                    closed_at=now,
+                    reason="neo_cycle_transition",
+                    commit=False,
+                )
+
                 # D. Provision new cycle in pending_reassessment status
                 if cycle_id_factory is not None:
                     new_cycle_id = cycle_id_factory()

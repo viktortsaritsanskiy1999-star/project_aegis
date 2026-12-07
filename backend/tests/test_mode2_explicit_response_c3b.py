@@ -109,6 +109,36 @@ def _seed_patient_cycle(
         },
         commit=True,
     )
+    # HR-03A: Seed completed ATHENA Stage 1 + Stage 2 for active monitoring cycle
+    t_init = datetime(2026, 11, 19, 9, 0, tzinfo=timezone.utc)
+    report_repo.create_next_version(
+        cycle_id=cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "initial_greeting",
+            "idempotency_key": f"athena_init_greeting_{cycle_id}",
+            "message_id": f"msg_s1_{cycle_id}",
+            "reply": "Здравствуйте! Это ATHENA.",
+            "created_at": t_init.isoformat(),
+        },
+        commit=True,
+    )
+    report_repo.create_next_version(
+        cycle_id=cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "first_planned_question",
+            "idempotency_key": f"first_planned_q_{cycle_id}",
+            "message_id": f"msg_s2_{cycle_id}",
+            "reply": "Как вы себя чувствуете сегодня?",
+            "created_at": (t_init + timedelta(minutes=1)).isoformat(),
+        },
+        commit=True,
+    )
 
 
 def _make_device_session(patient_id: str, device_id: str = "dev_c3b_01") -> DeviceSession:

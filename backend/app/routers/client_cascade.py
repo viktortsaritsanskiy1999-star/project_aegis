@@ -17,6 +17,7 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models.medical_cycle import MedicalCycle
 from app.repositories.anamnesis_draft_repository import AnamnesisDraftRepository
@@ -1085,6 +1086,13 @@ async def run_client_primary_consilium(
         db=db,
         gateway=gateway,
         now_provider=now_provider,
+        enable_daily_journal=settings.enable_daily_journal,
+        enable_weekly_plan=settings.enable_weekly_plan,
+        enable_server_daily_questions=settings.enable_server_daily_questions,
+        enable_wellness_daily=settings.enable_wellness_daily,
+        enable_wellness_user_finalization=settings.enable_wellness_user_finalization,
+        enable_automatic_weekly=settings.enable_automatic_weekly,
+        enable_lab_revision=settings.enable_lab_revision,
     )
     target_cycle_id = cycle.cycle_id
     target_patient_id = cycle.patient_id
@@ -1104,6 +1112,13 @@ async def run_client_primary_consilium(
                     db=target_db,
                     gateway=gateway,
                     now_provider=now_provider,
+                    enable_daily_journal=settings.enable_daily_journal,
+                    enable_weekly_plan=settings.enable_weekly_plan,
+                    enable_server_daily_questions=settings.enable_server_daily_questions,
+                    enable_wellness_daily=settings.enable_wellness_daily,
+                    enable_wellness_user_finalization=settings.enable_wellness_user_finalization,
+                    enable_automatic_weekly=settings.enable_automatic_weekly,
+                    enable_lab_revision=settings.enable_lab_revision,
                 )
             )
             auto_svc.enqueue_post_primary_init(

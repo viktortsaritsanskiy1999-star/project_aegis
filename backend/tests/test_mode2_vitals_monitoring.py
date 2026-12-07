@@ -132,6 +132,36 @@ def _seed_cycle_with_pro_thresholds(
         },
         commit=True,
     )
+    # HR-03A: Seed completed ATHENA Stage 1 + Stage 2 for active monitoring cycle
+    t_init = datetime(2026, 11, 5, 9, 0, tzinfo=timezone.utc)
+    report_repo.create_next_version(
+        cycle_id=cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "initial_greeting",
+            "idempotency_key": f"athena_init_greeting_{cycle_id}",
+            "message_id": f"msg_s1_{cycle_id}",
+            "reply": "Здравствуйте! Это ATHENA.",
+            "created_at": t_init.isoformat(),
+        },
+        commit=True,
+    )
+    report_repo.create_next_version(
+        cycle_id=cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "first_planned_question",
+            "idempotency_key": f"first_planned_q_{cycle_id}",
+            "message_id": f"msg_s2_{cycle_id}",
+            "reply": "Как вы себя чувствуете сегодня?",
+            "created_at": (t_init + timedelta(minutes=1)).isoformat(),
+        },
+        commit=True,
+    )
     return cycle
 
 
@@ -664,13 +694,58 @@ async def test_14_safe_fallback_bounds_when_pro_thresholds_absent(isolated_db: S
     gw = _make_gemini_gateway(_standard_chat_response_handler)
     service = Mode2VitalsMonitoringService(db=isolated_db, gateway=gw, now_provider=clock.now)
 
-    # Thresholds should safely resolve to fallback
+    # Thresholds should safely resolve to fallback even before Consilium
     thresholds = service.resolve_thresholds(cycle.cycle_id)
     assert thresholds["source"] == "fallback"
     assert thresholds["min_pessimum_bpm"] == 45
     assert thresholds["max_pessimum_bpm"] == 115
 
-    # Dangerous pulse 145 bpm MUST NOT be ignored!
+    # HR-03A: Before Consilium + ATHENA Stage 1+2, automatic Mode 2 MUST stay gated
+    ep_before_gate = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=145, measured_at=clock.now())
+    assert ep_before_gate is None
+
+    # Once Consilium (without explicit vitals_thresholds metrics) + ATHENA Stage 1+2 complete,
+    # fallback bounds STILL protect the patient and pulse=145 triggers Mode 2.
+    report_repo = ModelReportRepository(isolated_db)
+    report_repo.create_next_version(
+        cycle_id=cycle.cycle_id,
+        model="gemini-3.1-pro-preview",
+        report_type="user_overall_report",
+        privacy_level=PrivacyLevel.CLIENT_FACING,
+        content={"title": "Aegis Strategy", "summary": "Completed without custom HR metrics"},
+        commit=True,
+    )
+    t_init = clock.now() - timedelta(minutes=5)
+    report_repo.create_next_version(
+        cycle_id=cycle.cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "initial_greeting",
+            "idempotency_key": f"athena_init_greeting_{cycle.cycle_id}",
+            "message_id": f"msg_s1_{cycle.cycle_id}",
+            "reply": "Здравствуйте! Это ATHENA.",
+            "created_at": t_init.isoformat(),
+        },
+        commit=True,
+    )
+    report_repo.create_next_version(
+        cycle_id=cycle.cycle_id,
+        model="gemini-athena-mock",
+        report_type="athena_chat_turn",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "event_type": "first_planned_question",
+            "idempotency_key": f"first_planned_q_{cycle.cycle_id}",
+            "message_id": f"msg_s2_{cycle.cycle_id}",
+            "reply": "Как вы себя чувствуете сегодня?",
+            "created_at": (t_init + timedelta(minutes=1)).isoformat(),
+        },
+        commit=True,
+    )
+    thresholds_after = service.resolve_thresholds(cycle.cycle_id)
+    assert thresholds_after["source"] == "fallback"
     ep = await service.process_measurement(cycle_id=cycle.cycle_id, pulse=145, measured_at=clock.now())
     assert ep is not None
     assert ep.status == Mode2EpisodeStatus.ACTIVE

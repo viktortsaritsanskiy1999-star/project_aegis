@@ -231,6 +231,43 @@ def hr02_env(tmp_path: Path, monkeypatch):
                 created_at=t_seed + timedelta(hours=1),
             )
         )
+        # HR-03A: Seed completed ATHENA two-stage initialization (Stage 1 + Stage 2) for post-activation HR-02 tests
+        db.add(
+            ModelReport(
+                report_id="rep_s1_hr02_1",
+                cycle_id="cyc_hr02_01",
+                report_type="athena_chat_turn",
+                model="gemini-2.5-flash",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "initial_greeting",
+                    "idempotency_key": "athena_init_greeting_cyc_hr02_01",
+                    "message_id": "msg_s1_hr02_1",
+                    "reply": "Welcome to AEGIS.",
+                    "created_at": (t_seed + timedelta(hours=1)).isoformat(),
+                },
+                version=1,
+                created_at=t_seed + timedelta(hours=1),
+            )
+        )
+        db.add(
+            ModelReport(
+                report_id="rep_s2_hr02_1",
+                cycle_id="cyc_hr02_01",
+                report_type="athena_chat_turn",
+                model="gemini-2.5-flash",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "first_planned_question",
+                    "idempotency_key": "first_planned_q_cyc_hr02_01",
+                    "message_id": "msg_s2_hr02_1",
+                    "reply": "How did you sleep last night?",
+                    "created_at": (t_seed + timedelta(hours=1, seconds=30)).isoformat(),
+                },
+                version=2,
+                created_at=t_seed + timedelta(hours=1, seconds=30),
+            )
+        )
         db.commit()
 
         # Seed HR-01 Authoritative Clinical Baseline = 70.0 bpm
@@ -934,6 +971,56 @@ def test_hr02_high1_high2_severe_bradycardia_25bpm_and_no_hidden_baseline_when_u
                 content={"anchor_utc": t_seed.isoformat()},
                 version=1,
                 created_at=t_seed,
+            )
+        )
+        # HR-03A: Seed completed Primary Consilium (user_overall_report without Pro vitals_thresholds so
+        # fallback thresholds + unavailable baseline are still tested!) + ATHENA Stage 1 & Stage 2.
+        db.add(
+            ModelReport(
+                report_id="rep_user_overall_brady_1",
+                cycle_id="cyc_nobase_brady",
+                report_type="user_overall_report",
+                model="gemini-2.5-pro",
+                privacy_level=PrivacyLevel.CLIENT_FACING.value,
+                content={"summary": "HR-02 bradycardia test overall report"},
+                version=1,
+                created_at=t_seed,
+            )
+        )
+        db.add(
+            ModelReport(
+                report_id="rep_s1_brady_1",
+                cycle_id="cyc_nobase_brady",
+                report_type="athena_chat_turn",
+                model="gemini-2.5-flash",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "initial_greeting",
+                    "idempotency_key": "athena_init_greeting_cyc_nobase_brady",
+                    "message_id": "msg_s1_brady_1",
+                    "reply": "Welcome.",
+                    "created_at": t_seed.isoformat(),
+                },
+                version=1,
+                created_at=t_seed,
+            )
+        )
+        db.add(
+            ModelReport(
+                report_id="rep_s2_brady_1",
+                cycle_id="cyc_nobase_brady",
+                report_type="athena_chat_turn",
+                model="gemini-2.5-flash",
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                content={
+                    "event_type": "first_planned_question",
+                    "idempotency_key": "first_planned_q_cyc_nobase_brady",
+                    "message_id": "msg_s2_brady_1",
+                    "reply": "How are you feeling?",
+                    "created_at": (t_seed + timedelta(seconds=30)).isoformat(),
+                },
+                version=2,
+                created_at=t_seed + timedelta(seconds=30),
             )
         )
         db.commit()

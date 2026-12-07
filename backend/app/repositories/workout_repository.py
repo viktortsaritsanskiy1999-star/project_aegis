@@ -46,6 +46,7 @@ class WorkoutSessionRepository:
         session_id: str,
         workout_completed_at: Optional[datetime] = None,
         physiological_end_time: Optional[datetime] = None,
+        commit: bool = True,
     ) -> Optional[WorkoutSession]:
         session = self.get(session_id)
         if not session:
@@ -58,21 +59,28 @@ class WorkoutSessionRepository:
             # Session is already recovering; do not overwrite workout_completed_at on retried delivery
             if physiological_end_time and not session.physiological_end_time:
                 session.physiological_end_time = physiological_end_time
-                self.db.commit()
-                self.db.refresh(session)
+                if commit:
+                    self.db.commit()
+                    self.db.refresh(session)
+                else:
+                    self.db.flush()
             return session
 
         session.workout_completed_at = workout_completed_at or datetime.now(timezone.utc)
         if physiological_end_time:
             session.physiological_end_time = physiological_end_time
         session.status = "recovering"
-        self.db.commit()
-        self.db.refresh(session)
+        if commit:
+            self.db.commit()
+            self.db.refresh(session)
+        else:
+            self.db.flush()
         return session
 
     def finish_data_collection(
         self,
         session_id: str,
+        commit: bool = True,
     ) -> Optional[WorkoutSession]:
         session = self.get(session_id)
         if not session:
@@ -80,8 +88,11 @@ class WorkoutSessionRepository:
 
         session.is_data_collection_finished = True
         session.status = "completed"
-        self.db.commit()
-        self.db.refresh(session)
+        if commit:
+            self.db.commit()
+            self.db.refresh(session)
+        else:
+            self.db.flush()
         return session
 
     def list_by_cycle(self, cycle_id: str) -> List[WorkoutSession]:

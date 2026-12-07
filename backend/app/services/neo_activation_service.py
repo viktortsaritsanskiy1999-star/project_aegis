@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import select
 
+from app.config import settings
 from app.models.medical_cycle import MedicalCycle
 from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
@@ -116,7 +117,16 @@ class NeoConsiliumActivationService:
             db=db, gateway=self.gateway, now_provider=self.now_provider
         )
         self.automation_service = ClinicalAutomationService(
-            db=db, gateway=self.gateway, now_provider=self.now_provider
+            db=db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+            enable_daily_journal=settings.enable_daily_journal,
+            enable_weekly_plan=settings.enable_weekly_plan,
+            enable_server_daily_questions=settings.enable_server_daily_questions,
+            enable_wellness_daily=settings.enable_wellness_daily,
+            enable_wellness_user_finalization=settings.enable_wellness_user_finalization,
+            enable_automatic_weekly=settings.enable_automatic_weekly,
+            enable_lab_revision=settings.enable_lab_revision,
         )
 
     def _now_utc(self) -> datetime:

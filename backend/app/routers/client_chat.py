@@ -61,6 +61,49 @@ async def athena_chat_turn_endpoint(
     gateway: GeminiGateway = Depends(get_gemini_gateway),
     now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> AthenaChatResponse:
+    # HR-03A Hardening (G-01 / M-04):
+    # `first_planned_question` is strictly server-owned via ClinicalAutomationService, and
+    # client-originated `daily_pulse` must NOT run before Consilium + ATHENA Stage 1+2 complete.
+    raw_event_type = (payload.event_type or "").strip().lower()
+    if raw_event_type == "first_planned_question":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "server_owned_event_type_forbidden",
+                "message": "event_type='first_planned_question' is server-managed and cannot be triggered by clients.",
+            },
+        )
+    if raw_event_type == "daily_pulse":
+        from app.repositories.cycle_repository import MedicalCycleRepository
+        from app.services.mode2_vitals_service import Mode2VitalsMonitoringService
+
+        active_cycle = MedicalCycleRepository(db).get_active_for_patient(
+            session.patient_id, include_pending_reassessment=True
+        )
+        if active_cycle is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "athena_init_incomplete",
+                    "message": "Cannot execute daily_pulse without an active initialized cycle.",
+                },
+            )
+        gate_allowed, gate_status = Mode2VitalsMonitoringService(
+            db=db, gateway=gateway, now_provider=now_provider
+        ).evaluate_monitoring_activation_gate(active_cycle.cycle_id)
+        if not gate_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "athena_init_incomplete",
+                    "activation_gate_status": gate_status,
+                    "message": (
+                        "Cannot execute daily_pulse before Primary/NEO Consilium and "
+                        "ATHENA two-stage initialization complete."
+                    ),
+                },
+            )
+
     service = AthenaChatService(db=db, gateway=gateway, now_provider=now_provider)
     try:
         return await service.handle_turn(

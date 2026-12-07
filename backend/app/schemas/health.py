@@ -407,6 +407,14 @@ class WatchMonitoringDirective(BaseModel):
         default=True,
         description="Continuous watch-side observation for immediate priority critical flush",
     )
+    activation_gate_status: Optional[str] = Field(
+        default=None,
+        description=(
+            "HR-03A authoritative monitoring activation gate status for cycle_id: "
+            "active | awaiting_athena_stage1 | awaiting_athena_stage2 | "
+            "consilium_not_completed | cycle_not_active | cycle_not_found"
+        ),
+    )
     observation_thresholds: WatchObservationThresholds
     authoritative_baseline_bpm: Optional[int] = None
     authoritative_baseline_source: str = "unavailable"
@@ -692,3 +700,37 @@ class ClinicalBaselineResponse(BaseModel):
     completeness_note: str = ""
     computed_at_utc: Optional[datetime] = None
     provenance: Optional[ClinicalBaselineProvenance] = None
+
+
+class WorkoutSessionTelemetryPoint(BaseModel):
+    """Single authoritative valid HR sample belonging strictly to one WorkoutSession (HR-03)."""
+    measured_at_utc: datetime
+    pulse: int = Field(..., ge=20, le=300)
+    external_record_id: Optional[str] = None
+    source: str = "watch_sensor"
+
+
+class WorkoutSessionTelemetryResponse(BaseModel):
+    """
+    Authoritative Backend full-session telemetry and statistics for a single WorkoutSession (HR-03).
+
+    Guarantees:
+    - Single source of truth for WorkoutSession chart and MIN / AVG / MAX.
+    - Full session (never a rolling window).
+    - Strictly isolated to `(cycle_id, session_id)` and `phase == 'workout'`.
+    - Excludes previous workouts, Normal, Recovery, historical Health Connect, simulated, and invalid/0 BPM rows.
+    """
+    session_id: str
+    cycle_id: str
+    status: str = Field(description="active | recovering | completed")
+    started_at_utc: datetime
+    activity_confirmed_at_utc: Optional[datetime] = None
+    workout_completed_at_utc: Optional[datetime] = None
+    total_valid_count: int = 0
+    min_bpm: Optional[int] = None
+    avg_bpm: Optional[int] = None
+    avg_bpm_exact: Optional[float] = None
+    max_bpm: Optional[int] = None
+    last_measured_at_utc: Optional[datetime] = None
+    generated_at_utc: datetime
+    points: List[WorkoutSessionTelemetryPoint] = Field(default_factory=list)

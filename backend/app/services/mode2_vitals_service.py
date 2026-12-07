@@ -637,9 +637,10 @@ class Mode2VitalsMonitoringService:
         reason: str,
         completed_at: datetime,
         is_activity_end_time_verified: bool,
+        commit: bool = True,
     ) -> None:
         """
-        Records workout completion metadata ('manual' | 'timeout' | 'emergency_escalation')
+        Records workout completion metadata ('manual' | 'timeout' | 'emergency_escalation' | 'neo_cycle_transition')
         in existing server-only `model_reports` without altering SQLite table schemas and
         without misrepresenting automated closure times as verified exercise end times.
         """
@@ -665,7 +666,10 @@ class Mode2VitalsMonitoringService:
         if existing is not None:
             existing.content = payload
             existing.session_id = clean_sid
-            self.db.commit()
+            if commit:
+                self.db.commit()
+            else:
+                self.db.flush()
             return
         prior_versions = (
             self.db.execute(
@@ -691,7 +695,10 @@ class Mode2VitalsMonitoringService:
             created_at=clean_dt,
         )
         self.db.add(meta_report)
-        self.db.commit()
+        if commit:
+            self.db.commit()
+        else:
+            self.db.flush()
 
     def _get_workout_completion_meta(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
         clean_sid = (session_id or "").strip()
@@ -1063,6 +1070,224 @@ class Mode2VitalsMonitoringService:
             "warning_spo2": WARNING_SPO2,
         }
 
+    def evaluate_monitoring_activation_gate(
+        self,
+        cycle_id: str,
+    ) -> Tuple[bool, str]:
+        """
+        HR-03A Authoritative Server-Side Monitoring Activation Gate.
+
+        Active background smartwatch monitoring (and automatic Mode 2 / Workout / Recovery /
+        daily automation) is permitted for `cycle_id` IF AND ONLY IF all four conditions
+        hold strictly within `cycle_id`:
+        1. `cycle.status == "active"` (blocks pending_reassessment, completed, archived).
+        2. Primary / NEO Consilium is completed/activated for `cycle_id`.
+        3. Stage 1 (`initial_greeting`) is actually generated & persisted in `cycle_id`
+           (never satisfied by `athena_schedule_anchor` alone).
+        4. Stage 2 (`first_planned_question`) is actually generated & persisted in `cycle_id`
+           in valid chronological order after Stage 1 (no user reply required; survives
+           user reply `status == "answered"`; rejects skipped/failed/pending/retry jobs,
+           unverified `daily_pulse` rows, and previous-cycle messages).
+        """
+        clean_cycle_id = (cycle_id or "").strip()
+        if not clean_cycle_id:
+            return False, "cycle_not_found"
+
+        cycle = self.cycle_repo.get(clean_cycle_id)
+        if cycle is None:
+            return False, "cycle_not_found"
+        if cycle.status != "active":
+            return False, "cycle_not_active"
+
+        from app.services.primary_consilium_service import PrimaryConsiliumService
+        from app.services.weekly_consilium_service import WeeklyConsiliumService
+        from app.services.athena_chat_service import (
+            ATHENA_CHAT_TURN_REPORT_TYPE,
+            ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
+            POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX,
+        )
+
+        primary_service = PrimaryConsiliumService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        if not primary_service.is_primary_consilium_completed(clean_cycle_id):
+            return False, "consilium_not_completed"
+
+        turn_reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle_id,
+            report_type=ATHENA_CHAT_TURN_REPORT_TYPE,
+        )
+
+        # Stage 1: Verify persisted `initial_greeting` in CURRENT `cycle_id`
+        stage1_found = False
+        stage1_dt: Optional[datetime] = None
+        expected_s1_idem = f"{POST_PRIMARY_INIT_IDEMPOTENCY_PREFIX}{clean_cycle_id}"
+
+        for row in turn_reports:
+            content = row.content if isinstance(row.content, dict) else {}
+            ev_type = str(content.get("event_type") or "").strip()
+            idem_key = str(content.get("idempotency_key") or "").strip()
+            msg_id = str(content.get("message_id") or "").strip()
+            reply_text = str(content.get("reply") or "").strip()
+            if (
+                (ev_type == "initial_greeting" or idem_key == expected_s1_idem)
+                and msg_id
+                and reply_text
+            ):
+                stage1_found = True
+                parsed_dt = (
+                    self._parse_iso_utc(content.get("created_at"))
+                    or self._parse_iso_utc(
+                        row.created_at.isoformat() if row.created_at is not None else None
+                    )
+                )
+                if parsed_dt is not None and (stage1_dt is None or parsed_dt < stage1_dt):
+                    stage1_dt = parsed_dt
+
+        if not stage1_found:
+            weekly_service = WeeklyConsiliumService(
+                db=self.db,
+                gateway=self.gateway,
+                now_provider=self.now_provider,
+            )
+            history = weekly_service.get_athena_chat_history(clean_cycle_id)
+            for idx, msg in enumerate(history):
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("sender") == "user"
+                    and msg.get("text")
+                    in (
+                        "[Initialization]: First introduction",
+                        "[Initialization]: Neo reassessment introduction",
+                    )
+                    and idx + 1 < len(history)
+                ):
+                    reply_msg = history[idx + 1]
+                    if (
+                        isinstance(reply_msg, dict)
+                        and reply_msg.get("sender") == "curator"
+                        and str(reply_msg.get("text") or "").strip()
+                    ):
+                        stage1_found = True
+                        stage1_dt = self._parse_iso_utc(reply_msg.get("timestamp"))
+                        break
+                elif (
+                    isinstance(msg, dict)
+                    and msg.get("sender") == "curator"
+                    and msg.get("event_type") == "initial_greeting"
+                    and str(msg.get("text") or "").strip()
+                ):
+                    stage1_found = True
+                    stage1_dt = self._parse_iso_utc(msg.get("timestamp"))
+                    break
+
+        if not stage1_found:
+            return False, "awaiting_athena_stage1"
+
+        # Stage 2: Verify persisted `first_planned_question` in CURRENT `cycle_id`
+        # strictly ordered at/after Stage 1 (1s clock tolerance for same-second writes).
+        stage2_found = False
+        expected_s2_idem = f"first_planned_q_{clean_cycle_id}"
+
+        def _is_valid_stage2_order(candidate_dt: Optional[datetime]) -> bool:
+            if stage1_dt is None or candidate_dt is None:
+                return True
+            return candidate_dt >= (stage1_dt - timedelta(seconds=1))
+
+        # Path A: Direct persisted `first_planned_question` turn (covers normal Stage 2 + no_available_goals)
+        for row in turn_reports:
+            content = row.content if isinstance(row.content, dict) else {}
+            ev_type = str(content.get("event_type") or "").strip()
+            idem_key = str(content.get("idempotency_key") or "").strip()
+            msg_id = str(content.get("message_id") or "").strip()
+            reply_text = str(content.get("reply") or "").strip()
+            if (
+                (ev_type == "first_planned_question" or idem_key == expected_s2_idem)
+                and msg_id
+                and reply_text
+            ):
+                s2_dt = (
+                    self._parse_iso_utc(content.get("created_at"))
+                    or self._parse_iso_utc(
+                        row.created_at.isoformat() if row.created_at is not None else None
+                    )
+                )
+                if _is_valid_stage2_order(s2_dt):
+                    stage2_found = True
+                    break
+
+        # Path B: Persisted `athena_routine_question` (survives post-reply `status="answered"` AND
+        # verifies ownership for the `reused_existing` branch without accepting spoofed `daily_pulse`).
+        if not stage2_found:
+            routine_rows = self.report_repo.list_server_only(
+                cycle_id=clean_cycle_id,
+                report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
+            )
+            reused_q_id: Optional[str] = None
+            if routine_rows:
+                # Inspect `first_planned_question` automation job ONLY to verify legitimate reuse
+                from app.services.clinical_automation_service import (
+                    AutomationJobStatus,
+                    AutomationJobType,
+                    ClinicalAutomationService,
+                )
+
+                job_id, _ = ClinicalAutomationService.compute_job_identifiers(
+                    clean_cycle_id,
+                    AutomationJobType.FIRST_PLANNED_QUESTION,
+                    expected_s2_idem,
+                )
+                job_row = self.db.execute(
+                    select(ModelReport).where(
+                        ModelReport.report_id == job_id,
+                        ModelReport.cycle_id == clean_cycle_id,
+                        ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+                    )
+                ).scalar_one_or_none()
+                if job_row is not None and isinstance(job_row.content, dict):
+                    j_status = str(job_row.content.get("status") or "").strip()
+                    j_meta = job_row.content.get("result_metadata")
+                    if (
+                        j_status == AutomationJobStatus.COMPLETED.value
+                        and isinstance(j_meta, dict)
+                        and j_meta.get("reused_existing") is True
+                        and not j_meta.get("skipped")
+                    ):
+                        candidate_qid = str(j_meta.get("question_id") or "").strip()
+                        if candidate_qid:
+                            reused_q_id = candidate_qid
+
+            for r_row in routine_rows:
+                r_content = r_row.content if isinstance(r_row.content, dict) else {}
+                q_id = str(r_content.get("question_id") or "").strip()
+                q_msg_id = str(r_content.get("message_id") or "").strip()
+                if not q_id or not q_msg_id:
+                    continue
+                src_ev = str(r_content.get("source_event_type") or "").strip()
+                asked_dt = self._parse_iso_utc(r_content.get("asked_at_utc"))
+                if src_ev == "first_planned_question" and _is_valid_stage2_order(asked_dt):
+                    stage2_found = True
+                    break
+                if (
+                    reused_q_id is not None
+                    and q_id == reused_q_id
+                    and r_content.get("is_session_first_question") is True
+                    and _is_valid_stage2_order(asked_dt)
+                ):
+                    stage2_found = True
+                    break
+
+        if not stage2_found:
+            return False, "awaiting_athena_stage2"
+
+        return True, "active"
+
+    def is_monitoring_activation_permitted(self, cycle_id: str) -> bool:
+        allowed, _ = self.evaluate_monitoring_activation_gate(cycle_id)
+        return allowed
+
     def build_watch_monitoring_directive(
         self,
         cycle_id: str,
@@ -1073,6 +1298,10 @@ class Mode2VitalsMonitoringService:
         Backend clinical state (Mode 2 episode, WorkoutSession, Argon thresholds, and
         HR-01 authoritative_clinical_baseline).
         Does NOT create a parallel state machine and does NOT mutate clinical thresholds.
+
+        HR-03A Gate: Returns `hr_observation_enabled = False` until Primary/NEO Consilium
+        AND ATHENA two-stage initialization (`initial_greeting` + `first_planned_question`)
+        are durably persisted in the current `cycle_id`.
 
         HR-02 target batch delivery schedule:
         - Normal monitoring: 300s (5 min)
@@ -1088,6 +1317,45 @@ class Mode2VitalsMonitoringService:
 
         thresholds = self.resolve_thresholds(cycle_id)
         auth_baseline_info = self.resolve_authoritative_baseline(cycle_id)
+        authoritative_params_available = bool(
+            thresholds.get("source") == "pro" and auth_baseline_info["available"]
+        )
+
+        gate_allowed, gate_status = self.evaluate_monitoring_activation_gate(cycle_id)
+        if not gate_allowed:
+            return {
+                "cycle_id": cycle_id,
+                "mode": "normal",
+                "hr_upload_cadence_seconds": 300,
+                "hr_observation_enabled": False,
+                "activation_gate_status": gate_status,
+                "observation_thresholds": {
+                    "min_bpm": int(thresholds["min_pessimum_bpm"]),
+                    "max_bpm": int(thresholds["max_pessimum_bpm"]),
+                    "spike_delta_bpm": int(thresholds["max_spike_delta_bpm"]),
+                    "critical_low_bpm": int(thresholds["critical_bradycardia_bpm"]),
+                    "critical_high_bpm": int(thresholds["critical_tachycardia_bpm"]),
+                    "source": str(thresholds.get("source") or "fallback"),
+                    "reference_baseline_bpm": auth_baseline_info["baseline_bpm"],
+                    "reference_baseline_source": auth_baseline_info["source"],
+                    "reference_baseline_origin": auth_baseline_info["origin"],
+                    "authoritative_parameters_available": authoritative_params_available,
+                },
+                "authoritative_baseline_bpm": auth_baseline_info["baseline_bpm"],
+                "authoritative_baseline_source": auth_baseline_info["source"],
+                "authoritative_parameters_available": authoritative_params_available,
+                "request_spo2": False,
+                "spo2_request_id": None,
+                "active_episode_id": None,
+                "active_session_id": None,
+                "active_emergency_chat_id": None,
+                "emergency_trigger": False,
+                "workout_completion_reason": None,
+                "workout_completed_at_utc": None,
+                "workout_confirmation": None,
+                "generated_at_utc": now_dt.isoformat(),
+            }
+
         active_ep = self.get_active_episode(cycle_id)
         active_workout = self.get_active_workout_session(cycle_id, as_of=now_dt)
 
@@ -1258,15 +1526,12 @@ class Mode2VitalsMonitoringService:
                     comp_dt = comp_dt.astimezone(timezone.utc)
                 workout_completed_at_utc = comp_dt.isoformat()
 
-        authoritative_params_available = bool(
-            thresholds.get("source") == "pro" and auth_baseline_info["available"]
-        )
-
         return {
             "cycle_id": cycle_id,
             "mode": mode,
             "hr_upload_cadence_seconds": cadence_sec,
             "hr_observation_enabled": True,
+            "activation_gate_status": "active",
             "observation_thresholds": {
                 "min_bpm": int(thresholds["min_pessimum_bpm"]),
                 "max_bpm": int(thresholds["max_pessimum_bpm"]),
@@ -1837,6 +2102,10 @@ class Mode2VitalsMonitoringService:
         """
         if not measurements:
             return self.get_active_episode(cycle_id)
+
+        # HR-03A Gate (defense-in-depth): Never evaluate automatic Mode 2 before Consilium + ATHENA Stage 1+2
+        if not self.is_monitoring_activation_permitted(cycle_id):
+            return None
 
         def _norm_dt(raw_dt: Any) -> datetime:
             if isinstance(raw_dt, datetime):
@@ -2555,6 +2824,10 @@ class Mode2VitalsMonitoringService:
         # MUST NEVER trigger or mutate live operational Mode 2 episodes.
         norm_ingestion_mode = (ingestion_mode or "").strip().lower()
         if norm_ingestion_mode in ("sync_backfill", "historical"):
+            return None
+
+        # HR-03A Gate (defense-in-depth): Never evaluate automatic Mode 2 before Consilium + ATHENA Stage 1+2
+        if not self.is_monitoring_activation_permitted(cycle_id):
             return None
 
         if enforce_live_freshness:
@@ -4077,6 +4350,7 @@ class Mode2VitalsMonitoringService:
         self,
         cycle_id: str,
         reason: str = "manual_closure",
+        commit: bool = True,
     ) -> Optional[Mode2EpisodeRecord]:
         """Manually closes the active Mode 2 episode if one exists."""
         active_ep = self.get_active_episode(cycle_id)
@@ -4095,8 +4369,51 @@ class Mode2VitalsMonitoringService:
                 if active_ep.closure_initiator == "patient"
                 else "uncertain_requires_followup"
             )
-        self.save_episode(active_ep, commit=True)
+        self.save_episode(active_ep, commit=commit)
         return active_ep
+
+    def close_open_monitoring_state_for_cycle_transition(
+        self,
+        *,
+        cycle_id: str,
+        closed_at: Optional[datetime] = None,
+        reason: str = "neo_cycle_transition",
+        commit: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        HR-03A Atomic Cycle-Transition Closure (G-08):
+        Cleanly closes any open WorkoutSession (`active` or `recovering`) and any open
+        Mode2Episode (`PENDING_CONFIRMATION` or `ACTIVE`) belonging to `cycle_id` inside
+        the caller's transaction (`commit=False` for `NeoCycleService.start_neo_reassessment`).
+        Never deletes historical medical rows.
+        """
+        now_dt = closed_at or self._now_utc()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+
+        closed_workout_ids: List[str] = []
+        for ws in self.workout_repo.list_by_cycle(cycle_id):
+            if ws.status in ("active", "recovering"):
+                if ws.workout_completed_at is None:
+                    ws.workout_completed_at = now_dt
+                self.workout_repo.finish_data_collection(ws.session_id, commit=commit)
+                self._record_workout_completion_meta(
+                    cycle_id=cycle_id,
+                    session_id=ws.session_id,
+                    reason=reason,
+                    completed_at=now_dt,
+                    is_activity_end_time_verified=False,
+                    commit=commit,
+                )
+                closed_workout_ids.append(ws.session_id)
+
+        closed_ep = self.close_episode(cycle_id, reason=reason, commit=commit)
+        return {
+            "closed_workout_session_ids": closed_workout_ids,
+            "closed_episode_id": closed_ep.episode_id if closed_ep is not None else None,
+        }
 
     def build_wellness_summary(self, episode: Mode2EpisodeRecord) -> Any:
         """
