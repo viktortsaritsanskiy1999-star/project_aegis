@@ -1,8 +1,36 @@
 plugins {
     id("com.android.application")
     id("kotlin-android")
+    id("kotlin-parcelize")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// HR-04 Phase 3: Phone-only Samsung Health Data SDK 1.1.0 production archive (excluded from Git via .gitignore).
+// Runtime API >= 29 + ERR_ACCESS_CONTROL (2003) graceful fallback to Health Connect is enforced in Kotlin.
+val samsungDataSdkDir = file("libs")
+val samsungDataSdkAars = fileTree(samsungDataSdkDir) {
+    include("samsung-health-data-api*.aar")
+}
+
+val verifySamsungDataSdkPresent by tasks.registering {
+    group = "verification"
+    description = "Verifies that the Samsung Health Data SDK .aar is present locally in android/app/libs/."
+    doLast {
+        if (samsungDataSdkAars.files.isEmpty()) {
+            throw GradleException(
+                "Missing Samsung Health Data SDK AAR in ${samsungDataSdkDir.absolutePath}. " +
+                    "Copy samsung-health-data-api-1.1.0.aar into android/app/libs/ " +
+                    "(excluded from Git via .gitignore)."
+            )
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "preBuild" || name == "compileDebugKotlin" || name == "compileReleaseKotlin") {
+        dependsOn(verifySamsungDataSdkPresent)
+    }
 }
 
 android {
@@ -49,4 +77,12 @@ dependencies {
     implementation("com.google.android.gms:play-services-wearable:19.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+
+    // HR-04 Phase 3: Phone-only Samsung Health Data SDK 1.1.0 (strictly READ-ONLY; automatic HC fallback on 2003/unavailable)
+    implementation(samsungDataSdkAars)
+    implementation("com.google.code.gson:gson:2.13.2")
+
+    // JVM unit test dependencies
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
