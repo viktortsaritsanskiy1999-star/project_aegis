@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import '../services/api/vitals_api_models.dart';
 import '../services/vitals_monitor_service.dart';
 
 /// Live connectivity & freshness status for the Workout Monitoring header pill.
@@ -208,6 +209,93 @@ class WorkoutTelemetrySeries {
     );
   }
 
+  /// HR-03: Builds the authoritative WorkoutSession chart series directly from Backend's
+  /// `GET /api/v1/vitals/workout/session/{session_id}/telemetry` full-session snapshot.
+  ///
+  /// Enforces:
+  /// - Zero rolling-window truncation (uses full authoritative server session).
+  /// - Preserves Backend-computed full-session MIN / AVG / MAX when present.
+  /// - Never bridges telemetry gaps > 180 seconds ([gapThreshold]).
+  /// - Never fabricates chart points.
+  factory WorkoutTelemetrySeries.fromServerSnapshot(
+    WorkoutSessionTelemetryResponseDto snapshot, {
+    Duration gapThreshold = defaultGapThreshold,
+    int maxPlottedPointsPerSegment = defaultMaxPlottedPointsPerSegment,
+  }) {
+    final seenExternalIds = <String>{};
+    final seenTimePulseKeys = <String>{};
+    final validPoints = <WorkoutTelemetryPoint>[];
+
+    for (final pt in snapshot.points) {
+      if (pt.pulse < minValidPulseBpm || pt.pulse > maxValidPulseBpm) continue;
+      final utcTs = pt.measuredAtUtc.toUtc();
+      final extId = pt.externalRecordId?.trim();
+      if (extId != null && extId.isNotEmpty) {
+        if (!seenExternalIds.add(extId)) continue;
+      }
+      final tpKey = '${utcTs.millisecondsSinceEpoch}|${pt.pulse}';
+      if (!seenTimePulseKeys.add(tpKey)) continue;
+      validPoints.add(
+        WorkoutTelemetryPoint(
+          timestampUtc: utcTs,
+          pulse: pt.pulse,
+          externalRecordId: (extId != null && extId.isNotEmpty) ? extId : null,
+          source: pt.source,
+        ),
+      );
+    }
+
+    if (validPoints.isEmpty) {
+      return WorkoutTelemetrySeries(
+        points: const <WorkoutTelemetryPoint>[],
+        segments: const <List<WorkoutTelemetryPoint>>[],
+        plottedSegments: const <List<WorkoutTelemetryPoint>>[],
+        minBpm: snapshot.minBpm,
+        avgBpm: snapshot.avgBpm,
+        maxBpm: snapshot.maxBpm,
+      );
+    }
+
+    validPoints.sort((a, b) => a.timestampUtc.compareTo(b.timestampUtc));
+
+    int minVal = validPoints.first.pulse;
+    int maxVal = validPoints.first.pulse;
+    int sumVal = 0;
+    for (final p in validPoints) {
+      if (p.pulse < minVal) minVal = p.pulse;
+      if (p.pulse > maxVal) maxVal = p.pulse;
+      sumVal += p.pulse;
+    }
+    final int avgVal = (sumVal / validPoints.length).round();
+
+    final segments = <List<WorkoutTelemetryPoint>>[];
+    var currentSegment = <WorkoutTelemetryPoint>[validPoints.first];
+    for (int i = 1; i < validPoints.length; i++) {
+      final prev = validPoints[i - 1];
+      final cur = validPoints[i];
+      if (cur.timestampUtc.difference(prev.timestampUtc) > gapThreshold) {
+        segments.add(List<WorkoutTelemetryPoint>.unmodifiable(currentSegment));
+        currentSegment = <WorkoutTelemetryPoint>[cur];
+      } else {
+        currentSegment.add(cur);
+      }
+    }
+    segments.add(List<WorkoutTelemetryPoint>.unmodifiable(currentSegment));
+
+    final plotted = segments
+        .map((seg) => downsamplePreservingExtrema(seg, maxPoints: maxPlottedPointsPerSegment))
+        .toList(growable: false);
+
+    return WorkoutTelemetrySeries(
+      points: List<WorkoutTelemetryPoint>.unmodifiable(validPoints),
+      segments: List<List<WorkoutTelemetryPoint>>.unmodifiable(segments),
+      plottedSegments: List<List<WorkoutTelemetryPoint>>.unmodifiable(plotted),
+      minBpm: snapshot.minBpm ?? minVal,
+      avgBpm: snapshot.avgBpm ?? avgVal,
+      maxBpm: snapshot.maxBpm ?? maxVal,
+    );
+  }
+
   /// Extrema-preserving downsampling (min/max bucket preservation).
   /// Guarantees that the first point, last point, and the exact local minimum & maximum
   /// of every bucket are preserved in strict chronological order without averaging.
@@ -256,6 +344,10 @@ class WorkoutTelemetrySeries {
 
 /// Resolves honest watch connectivity & HR freshness state for the Workout Monitoring HUD.
 /// Never presents stale HR as live current HR and never fabricates `WATCH • LIVE`.
+///
+/// HR-03: When [directLiveStreamEnabled] is true (live Watch -> Phone `/aegis/s4b/live_bpm`
+/// stream active), LIVE status requires a genuinely fresh direct BPM (`<= liveFreshnessWindow`,
+/// default 15s) rather than treating a 60s–150s old batch tail as live.
 WorkoutWatchStatusSnapshot resolveWorkoutWatchStatus({
   required bool isWatchLiveConnected,
   required bool isSignalLostZeroPulse,
@@ -263,13 +355,17 @@ WorkoutWatchStatusSnapshot resolveWorkoutWatchStatus({
   required DateTime nowUtc,
   DateTime? workoutStartUtc,
   Duration freshnessWindow = const Duration(seconds: 150),
+  int? directLiveBpm,
+  DateTime? directLiveBpmMeasuredAtUtc,
+  bool directLiveStreamEnabled = false,
+  Duration liveFreshnessWindow = const Duration(seconds: 15),
 }) {
   if (isSignalLostZeroPulse) {
     return WorkoutWatchStatusSnapshot(
       status: WorkoutWatchLinkStatus.signalLost,
       label: 'SIGNAL LOST',
       isCurrentHrFresh: false,
-      lastValidMeasuredAtUtc: latestValidPoint?.timestampUtc,
+      lastValidMeasuredAtUtc: directLiveBpmMeasuredAtUtc ?? latestValidPoint?.timestampUtc,
     );
   }
 
@@ -278,7 +374,33 @@ WorkoutWatchStatusSnapshot resolveWorkoutWatchStatus({
       status: WorkoutWatchLinkStatus.offline,
       label: 'WATCH • OFFLINE',
       isCurrentHrFresh: false,
-      lastValidMeasuredAtUtc: latestValidPoint?.timestampUtc,
+      lastValidMeasuredAtUtc: directLiveBpmMeasuredAtUtc ?? latestValidPoint?.timestampUtc,
+    );
+  }
+
+  if (directLiveStreamEnabled) {
+    final bool validDirectValue = directLiveBpm != null &&
+        directLiveBpm >= WorkoutTelemetrySeries.minValidPulseBpm &&
+        directLiveBpm <= WorkoutTelemetrySeries.maxValidPulseBpm &&
+        directLiveBpmMeasuredAtUtc != null;
+    if (validDirectValue) {
+      final Duration liveAge = nowUtc.difference(directLiveBpmMeasuredAtUtc.toUtc());
+      final bool liveFresh =
+          liveAge <= liveFreshnessWindow && liveAge >= const Duration(seconds: -10);
+      if (liveFresh) {
+        return WorkoutWatchStatusSnapshot(
+          status: WorkoutWatchLinkStatus.live,
+          label: 'WATCH • LIVE',
+          isCurrentHrFresh: true,
+          lastValidMeasuredAtUtc: directLiveBpmMeasuredAtUtc.toUtc(),
+        );
+      }
+    }
+    return WorkoutWatchStatusSnapshot(
+      status: WorkoutWatchLinkStatus.signalLost,
+      label: 'SIGNAL LOST',
+      isCurrentHrFresh: false,
+      lastValidMeasuredAtUtc: directLiveBpmMeasuredAtUtc ?? latestValidPoint?.timestampUtc,
     );
   }
 
@@ -717,13 +839,22 @@ class _WorkoutTelemetryChartPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WorkoutTelemetryChartPainter oldDelegate) {
-    return oldDelegate.series.points.length != series.points.length ||
+    if (oldDelegate.highlightLatestAsLive != highlightLatestAsLive ||
+        oldDelegate.fallbackStartLocal != fallbackStartLocal ||
         oldDelegate.series.minBpm != series.minBpm ||
         oldDelegate.series.maxBpm != series.maxBpm ||
         oldDelegate.series.avgBpm != series.avgBpm ||
-        oldDelegate.series.latestPoint?.timestampUtc != series.latestPoint?.timestampUtc ||
-        oldDelegate.series.latestPoint?.pulse != series.latestPoint?.pulse ||
-        oldDelegate.highlightLatestAsLive != highlightLatestAsLive;
+        oldDelegate.series.points.length != series.points.length) {
+      return true;
+    }
+    for (int i = 0; i < series.points.length; i++) {
+      final a = oldDelegate.series.points[i];
+      final b = series.points[i];
+      if (a.pulse != b.pulse || a.timestampUtc != b.timestampUtc) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 

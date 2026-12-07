@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../screens/curator_chat_screen.dart';
 import '../services/api/aegis_api_client.dart';
+import '../services/api/vitals_api_models.dart';
 import '../services/health_data_provider.dart';
 import '../services/sync/vitals_sync_queue.dart';
 import '../services/time_service.dart';
@@ -51,6 +52,7 @@ class WorkoutSessionModal extends StatefulWidget {
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       isDismissible: false,
       enableDrag: false,
       backgroundColor: _WorkoutHudTokens.background,
@@ -65,15 +67,29 @@ class WorkoutSessionModal extends StatefulWidget {
   State<WorkoutSessionModal> createState() => _WorkoutSessionModalState();
 }
 
-class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
+class _WorkoutSessionModalState extends State<WorkoutSessionModal>
+    with WidgetsBindingObserver {
   final TextEditingController _customPulseController = TextEditingController();
   VitalsMonitorService? _vitalsService;
+  WearSensorSyncService? _wearSyncService;
+  AegisApiClient? _apiClient;
+  VitalsSyncQueue? _syncQueue;
+  HealthDataProvider? _healthProvider;
   Timer? _elapsedDisplayTicker;
   int? _boundEpoch;
   String? _boundPatientId;
   bool _isClosing = false;
   bool _isEmergencyShown = false;
   bool _isReconfirmModalOpen = false;
+  bool _isAppForeground = true;
+
+  // HR-03: Authoritative full-session Backend telemetry snapshot (never rolling window).
+  WorkoutSessionTelemetryResponseDto? _serverSessionTelemetry;
+  String? _serverTelemetrySessionId;
+  String? _attemptedServerTelemetrySessionId;
+  int _lastFetchedTelemetryRevision = -1;
+  bool _isFetchingServerTelemetry = false;
+  bool _pendingForcedServerTelemetryRefresh = false;
 
   bool get _isDebugToolsEnabled =>
       kDebugMode && (widget.debugToolsEnabledOverride ?? true);
@@ -81,6 +97,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // Lightweight UI refresh ticker for HH:MM:SS display backed by existing TimeService
     // (does NOT create a separate medical timer).
     _elapsedDisplayTicker = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -91,9 +108,40 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool nowForeground = state == AppLifecycleState.resumed;
+    if (nowForeground == _isAppForeground) return;
+    _isAppForeground = nowForeground;
+    if (nowForeground && !_isClosing) {
+      _startLiveBpmStreamIfActive();
+      unawaited(_fetchAuthoritativeSessionTelemetry(force: true));
+    } else {
+      // HR-03: Immediately stop additional UI live-BPM stream when user leaves/backgrounds screen.
+      // Main HR-02 / HR-02B background monitoring continues unaffected.
+      _wearSyncService?.stopWorkoutLiveBpmStream();
+    }
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final service = Provider.of<VitalsMonitorService>(context, listen: false);
+    final wearSync = Provider.of<WearSensorSyncService?>(context, listen: false);
+    final apiClient = Provider.of<AegisApiClient?>(context, listen: false);
+    final healthProvider = Provider.of<HealthDataProvider?>(context, listen: false);
+    final syncQueue =
+        Provider.of<VitalsSyncQueue?>(context, listen: false) ?? healthProvider?.syncQueue;
+    _apiClient = apiClient;
+    _healthProvider = healthProvider;
+    _syncQueue = syncQueue;
+
+    if (!identical(_wearSyncService, wearSync)) {
+      _wearSyncService?.removeListener(_onWearSyncChanged);
+      _wearSyncService?.stopWorkoutLiveBpmStream(notify: false);
+      _wearSyncService = wearSync;
+      _wearSyncService?.addListener(_onWearSyncChanged);
+    }
+
     if (!identical(_vitalsService, service)) {
       _vitalsService?.removeListener(_onVitalsChanged);
       _vitalsService = service;
@@ -106,6 +154,90 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
           service.pendingWorkoutEmergencyEscalation != null ||
           service.hasPendingWorkoutReconfirmation) {
         _onVitalsChanged();
+      }
+    }
+
+    if (!_isClosing && _isAppForeground && service.currentState == AlertState.workoutActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isClosing) return;
+        _startLiveBpmStreamIfActive();
+        unawaited(_fetchAuthoritativeSessionTelemetry(force: false));
+      });
+    }
+  }
+
+  void _startLiveBpmStreamIfActive() {
+    final service = _vitalsService;
+    final wearSync = _wearSyncService;
+    if (_isClosing || !_isAppForeground || service == null || wearSync == null) return;
+    if (service.currentState != AlertState.workoutActive || service.isCurrentWorkoutSimulated) {
+      return;
+    }
+    wearSync.startWorkoutLiveBpmStream(sessionId: service.currentSessionId);
+  }
+
+  void _onWearSyncChanged() {
+    if (!mounted || _isClosing) return;
+    final wearSync = _wearSyncService;
+    if (wearSync == null) return;
+    final rev = wearSync.telemetryAvailableRevision;
+    if (rev != _lastFetchedTelemetryRevision) {
+      _lastFetchedTelemetryRevision = rev;
+      // Refresh authoritative Backend full-session chart immediately after a new 60s server packet arrives.
+      unawaited(_fetchAuthoritativeSessionTelemetry(force: true));
+    }
+  }
+
+  Future<void> _fetchAuthoritativeSessionTelemetry({required bool force}) async {
+    if (!mounted || _isClosing) return;
+    if (_isFetchingServerTelemetry) {
+      if (force) {
+        _pendingForcedServerTelemetryRefresh = true;
+      }
+      return;
+    }
+    final service = _vitalsService;
+    final apiClient = _apiClient;
+    if (service == null || apiClient == null) return;
+    if (service.isCurrentWorkoutSimulated) return;
+    final sessionId = service.currentSessionId?.trim();
+    final String? rawCycleId = service.activeCycleId?.trim();
+    final String? cycleId = (rawCycleId != null && rawCycleId.isNotEmpty)
+        ? rawCycleId
+        : (_syncQueue?.activeCycleId?.trim() ??
+            _healthProvider?.syncQueue?.activeCycleId?.trim());
+    if (sessionId == null || sessionId.isEmpty || cycleId == null || cycleId.isEmpty) {
+      return;
+    }
+    if (!force && _attemptedServerTelemetrySessionId == sessionId) {
+      return;
+    }
+
+    _attemptedServerTelemetrySessionId = sessionId;
+    _isFetchingServerTelemetry = true;
+    final int capturedEpoch = _boundEpoch ?? service.sessionEpoch;
+    try {
+      final dto = await apiClient.getWorkoutSessionTelemetry(
+        cycleId: cycleId,
+        sessionId: sessionId,
+      );
+      if (!mounted || _isClosing) return;
+      if (service.sessionEpoch != capturedEpoch || service.currentSessionId != sessionId) {
+        return;
+      }
+      if (dto != null && dto.sessionId == sessionId) {
+        setState(() {
+          _serverSessionTelemetry = dto;
+          _serverTelemetrySessionId = sessionId;
+        });
+      }
+    } catch (_) {
+      // Keep last authoritative snapshot on transient network hiccup.
+    } finally {
+      _isFetchingServerTelemetry = false;
+      if (_pendingForcedServerTelemetryRefresh && mounted && !_isClosing) {
+        _pendingForcedServerTelemetryRefresh = false;
+        unawaited(_fetchAuthoritativeSessionTelemetry(force: true));
       }
     }
   }
@@ -146,6 +278,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
           service.consumePendingWorkoutEmergencyEscalation();
       if (escalation != null) {
         _isClosing = true;
+        _wearSyncService?.stopWorkoutLiveBpmStream(clearSample: true);
         _isEmergencyShown = true;
         final int capturedEpoch = _boundEpoch ?? service.sessionEpoch;
         final String? capturedPatientId = _boundPatientId ?? service.activePatientId;
@@ -184,6 +317,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
     // WITHOUT sending a duplicate POST /workout-finish!
     if (service.currentState != AlertState.workoutActive) {
       _isClosing = true;
+      _wearSyncService?.stopWorkoutLiveBpmStream(clearSample: true);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _safelyCloseSheet(parentNavigator, modalRoute);
       });
@@ -218,12 +352,25 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
         }
       });
     }
+
+    // If canonical server session_id arrived/updated while modal is open (e.g. pending confirmation -> confirmed),
+    // fetch the authoritative full-session telemetry once and refresh live stream session binding.
+    final currentSessionId = service.currentSessionId?.trim();
+    if (currentSessionId != null &&
+        currentSessionId.isNotEmpty &&
+        currentSessionId != _attemptedServerTelemetrySessionId) {
+      _startLiveBpmStreamIfActive();
+      unawaited(_fetchAuthoritativeSessionTelemetry(force: false));
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _elapsedDisplayTicker?.cancel();
     _elapsedDisplayTicker = null;
+    _wearSyncService?.removeListener(_onWearSyncChanged);
+    _wearSyncService?.stopWorkoutLiveBpmStream(notify: false);
     _vitalsService?.removeListener(_onVitalsChanged);
     _customPulseController.dispose();
     super.dispose();
@@ -302,18 +449,31 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
     final bool wasSimulatedWorkout = vitalsService.isCurrentWorkoutSimulated ||
         (sessionId != null && (vaultService?.isWorkoutSessionSimulated(sessionId) ?? false));
 
+    final wearSync = _wearSyncService;
     _isClosing = true;
+    wearSync?.stopWorkoutLiveBpmStream(clearSample: true);
+    // HR-03: Avoid racing GET /monitoring/directive before POST /mode2/workout-finish completes;
+    // sync the authoritative recovery directive right after the finish POST completes.
+    if (!wasSimulatedWorkout && (syncQueue != null || apiClient != null)) {
+      wearSync?.suppressNextWorkoutCompletedDirectiveSync();
+    }
     vitalsService.finishWorkout();
 
     // C3-C1.2: Simulated / test local workouts MUST NOT dispatch clinical server workout-finish
     if (!wasSimulatedWorkout) {
       if (syncQueue != null) {
-        unawaited(syncQueue.notifyWorkoutFinished(
-          cycleId: syncQueue.activeCycleId ?? ownerCycleId,
-          sessionId: sessionId,
-          patientId: syncQueue.activePatientId ?? ownerPatientId,
-          apiClient: apiClient,
-        ));
+        unawaited(
+          syncQueue
+              .notifyWorkoutFinished(
+                cycleId: syncQueue.activeCycleId ?? ownerCycleId,
+                sessionId: sessionId,
+                patientId: syncQueue.activePatientId ?? ownerPatientId,
+                apiClient: apiClient,
+              )
+              .whenComplete(() {
+                unawaited(wearSync?.syncMonitoringDirectiveFromBackend());
+              }),
+        );
       } else if (apiClient != null) {
         final cycleId = healthProvider?.syncQueue?.activeCycleId ?? ownerCycleId;
         if (cycleId != null) {
@@ -323,8 +483,13 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                   cycleId: cycleId,
                   sessionId: sessionId,
                 )
-                .catchError((_) => <String, dynamic>{}),
+                .catchError((_) => <String, dynamic>{})
+                .whenComplete(() {
+                  unawaited(wearSync?.syncMonitoringDirectiveFromBackend());
+                }),
           );
+        } else {
+          unawaited(wearSync?.syncMonitoringDirectiveFromBackend());
         }
       }
     }
@@ -342,24 +507,40 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
 
     final DateTime nowLocal = timeService.now;
     final DateTime nowUtc = nowLocal.toUtc();
-    final DateTime workoutStart = vitalsService.workoutStartTime ?? nowLocal;
-    final Duration elapsed = nowLocal.difference(workoutStart);
-    final pendingMode2 = vitalsService.pendingMode2ResponseOperation;
     final bool isServerConfirmed = vitalsService.isWorkoutServerConfirmed;
     final bool isSimulatedWorkout = vitalsService.isCurrentWorkoutSimulated;
+    final pendingMode2 = vitalsService.pendingMode2ResponseOperation;
 
-    final rawRecords = _collectAuthoritativeSessionRecords(vitalsService, vaultService);
-    final series = WorkoutTelemetrySeries.fromRecords(
-      records: rawRecords,
-      activeSessionId: vitalsService.currentSessionId,
-      activeCycleId: vitalsService.activeCycleId,
-      allowSimulated: isSimulatedWorkout,
-    );
+    final WorkoutSessionTelemetryResponseDto? activeServerSnapshot =
+        (!isSimulatedWorkout &&
+                _serverSessionTelemetry != null &&
+                _serverTelemetrySessionId == vitalsService.currentSessionId)
+            ? _serverSessionTelemetry
+            : null;
+
+    final DateTime workoutStart =
+        activeServerSnapshot?.startedAtUtc.toLocal() ?? vitalsService.workoutStartTime ?? nowLocal;
+    final Duration elapsed = nowLocal.difference(workoutStart);
+
+    // HR-03: Backend is the single source of truth for full-session chart & MIN/AVG/MAX.
+    // Falls back to local session-isolated records only for simulated debug workouts or offline tests.
+    final WorkoutTelemetrySeries series = activeServerSnapshot != null
+        ? WorkoutTelemetrySeries.fromServerSnapshot(activeServerSnapshot)
+        : WorkoutTelemetrySeries.fromRecords(
+            records: _collectAuthoritativeSessionRecords(vitalsService, vaultService),
+            activeSessionId: vitalsService.currentSessionId,
+            activeCycleId: vitalsService.activeCycleId,
+            allowSimulated: isSimulatedWorkout,
+          );
 
     final bool watchLiveConnected = (wearSync?.isWatchLiveConnected == true) ||
         (healthProvider?.watchConnectionState.status == WatchConnectionStatus.watchLiveConnected);
     final bool isSignalLostZeroPulse =
         vitalsService.currentPulse == 0 || vitalsService.currentState == AlertState.criticalAnomaly;
+
+    final bool useDirectLiveStream = wearSync != null && !isSimulatedWorkout;
+    final WatchLiveBpmSample? freshDirectLive =
+        useDirectLiveStream ? wearSync.getFreshLiveBpm(nowUtc: nowUtc) : null;
 
     final watchStatus = resolveWorkoutWatchStatus(
       isWatchLiveConnected: watchLiveConnected,
@@ -367,16 +548,24 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
       latestValidPoint: series.latestPoint,
       nowUtc: nowUtc,
       workoutStartUtc: workoutStart.toUtc(),
+      directLiveBpm: freshDirectLive?.bpm,
+      directLiveBpmMeasuredAtUtc: freshDirectLive?.measuredAtUtc ?? wearSync?.latestLiveBpm?.measuredAtUtc,
+      directLiveStreamEnabled: useDirectLiveStream,
     );
 
-    final bool showAsLiveCurrent = watchStatus.isCurrentHrFresh && series.latestPoint != null;
+    // HR-03: Honest LIVE display — NEVER substitute baseline, stale values, or artificial BPM
+    // into CURRENT HEART RATE when live signal is absent or stale.
+    final int? liveBpmToDisplay = useDirectLiveStream
+        ? (watchStatus.isCurrentHrFresh ? freshDirectLive?.bpm : null)
+        : (watchStatus.isCurrentHrFresh ? series.latestPoint?.pulse : null);
+    final bool showAsLiveCurrent = watchStatus.isCurrentHrFresh && liveBpmToDisplay != null;
     final String hrHeaderLabel = showAsLiveCurrent
         ? 'CURRENT HEART RATE'
-        : (series.latestPoint != null
-            ? 'LAST RECORDED • ${_formatHm(series.latestPoint!.timestampUtc)}'
-            : 'CURRENT HEART RATE');
+        : (watchStatus.status == WorkoutWatchLinkStatus.offline
+            ? 'WATCH OFFLINE'
+            : 'NO LIVE SIGNAL');
     final String displayedHrText =
-        series.latestPoint != null ? '${series.latestPoint!.pulse}' : '--';
+        showAsLiveCurrent ? '$liveBpmToDisplay' : '--';
 
     final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
 
@@ -437,7 +626,19 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                                 letterSpacing: -0.2,
                               ),
                             ),
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Workout in progress',
+                              key: Key('workout_in_progress_label'),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: _WorkoutHudTokens.secondaryText,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.3,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
                             _buildTimerSection(elapsed, workoutStart),
                             const SizedBox(height: 16),
                             if (isSimulatedWorkout) _buildSimulatedBanners(),
@@ -480,7 +681,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                     _buildTopBar(watchStatus),
                     const SizedBox(height: 18),
 
-                    // 2. Title
+                    // 2. Title + Workout in progress indicator
                     const Text(
                       'Workout Monitoring',
                       textAlign: TextAlign.center,
@@ -491,7 +692,19 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                         letterSpacing: -0.2,
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Workout in progress',
+                      key: Key('workout_in_progress_label'),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _WorkoutHudTokens.secondaryText,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
 
                     // 3. Elapsed Timer with soft radial cyan glow
                     _buildTimerSection(elapsed, workoutStart),
@@ -671,9 +884,10 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
     required WorkoutWatchStatusSnapshot watchStatus,
     required DateTime workoutStart,
   }) {
-    final bool isLive = watchStatus.isCurrentHrFresh && series.latestPoint != null;
+    final bool isLive = watchStatus.isCurrentHrFresh && displayedHr != '--';
+    final bool hasDisplayedHr = displayedHr != '--';
     final Color hrAccent =
-        isLive ? _WorkoutHudTokens.primaryAccent : _WorkoutHudTokens.secondaryCyan;
+        isLive ? _WorkoutHudTokens.primaryAccent : _WorkoutHudTokens.secondaryText;
 
     return Container(
       key: const Key('workout_heart_rate_card'),
@@ -755,9 +969,9 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                           displayedHr,
                           key: const Key('workout_current_hr_value'),
                           style: TextStyle(
-                            color: series.isEmpty
-                                ? _WorkoutHudTokens.secondaryText
-                                : hrAccent,
+                            color: hasDisplayedHr
+                                ? hrAccent
+                                : _WorkoutHudTokens.secondaryText,
                             fontSize: 38,
                             fontWeight: FontWeight.bold,
                             height: 1.0,
@@ -768,9 +982,9 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal> {
                         Text(
                           'BPM',
                           style: TextStyle(
-                            color: series.isEmpty
-                                ? _WorkoutHudTokens.secondaryText
-                                : _WorkoutHudTokens.secondaryCyan,
+                            color: hasDisplayedHr
+                                ? _WorkoutHudTokens.secondaryCyan
+                                : _WorkoutHudTokens.secondaryText,
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
                             letterSpacing: 0.6,
