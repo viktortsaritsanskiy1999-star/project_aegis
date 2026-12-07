@@ -28,6 +28,7 @@ from app.models.medical_cycle import MedicalCycle
 from app.models.model_report import ModelReport
 from app.models.patient import Patient
 from app.models.workout_session import WorkoutSession
+from app.repositories.measurement_repository import HealthMeasurementRepository
 from app.routers.vitals import get_gemini_gateway, get_server_now_provider
 from app.schemas.health import ClinicalBaselineHrSample
 from app.schemas.privacy import PrivacyLevel
@@ -659,12 +660,10 @@ def test_hr03_stale_completed_session_id_does_not_close_new_workout_and_batch_de
         assert directive["mode"] == "workout"
         assert directive["active_session_id"] == ws2_id
 
-        # Inspect SQLite rows directly to verify DB attribution invariants!
+        # Inspect persisted records via repository (single source of truth across chunks + legacy)
         with SessionLocal() as db:
-            rows = (
-                db.query(HealthMeasurement)
-                .filter(HealthMeasurement.cycle_id == "cyc_hr03_rebind")
-                .all()
+            rows = HealthMeasurementRepository(db).list_by_cycle(
+                "cyc_hr03_rebind", limit=0
             )
             by_pulse = {r.pulse: r for r in rows}
             # Stale ws_prev_completed packet rebound to ws2_id & workout!

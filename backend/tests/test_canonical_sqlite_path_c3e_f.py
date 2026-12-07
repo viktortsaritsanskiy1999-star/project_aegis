@@ -254,7 +254,7 @@ def test_c3e_f_e_and_f_explicit_absolute_temp_sqlite_and_in_memory_sqlite_preser
             conn = sqlite3.connect(f"file:{tmp_db.as_posix()}?mode=ro", uri=True)
             try:
                 rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-                assert rev == "0009_measurement_dedup_and_deletion"
+                assert rev == "0010_telemetry_hr_chunks_and_indexes"
             finally:
                 conn.close()
         finally:

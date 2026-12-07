@@ -28,6 +28,7 @@ from app.main import app  # noqa: E402
 from app.models.health_measurement import HealthMeasurement  # noqa: E402
 from app.models.medical_cycle import MedicalCycle  # noqa: E402
 from app.models.patient import Patient  # noqa: E402
+from app.repositories.measurement_repository import HealthMeasurementRepository  # noqa: E402
 from app.routers.vitals import get_server_now_provider  # noqa: E402
 from app.security.auth import DeviceSession, verify_client_token  # noqa: E402
 
@@ -147,13 +148,16 @@ def test_hr02a_sanitizes_literal_null_active_session_id_and_preserves_valid_sess
     assert body["data_gap_summary"] is None
 
     with SessionLocal() as db:
-        rows = (
-            db.query(HealthMeasurement)
-            .filter(HealthMeasurement.cycle_id == "cyc_hr02a_be")
-            .order_by(HealthMeasurement.measured_at.asc())
-            .all()
+        rows = HealthMeasurementRepository(db).list_by_cycle(
+            "cyc_hr02a_be", limit=0
         )
         assert len(rows) == 2
+        assert (
+            db.query(HealthMeasurement)
+            .filter(HealthMeasurement.cycle_id == "cyc_hr02a_be")
+            .count()
+            == 0
+        )
         assert "active_session_id" not in (rows[0].raw_metadata or {})
         assert "command_id" not in (rows[0].raw_metadata or {})
         assert rows[0].raw_metadata["flush_cycle_id"] == "fc_1_1796568387398"
@@ -210,7 +214,11 @@ def test_hr02a_surfaces_and_persists_explicit_queue_degradation_and_data_gap(hr0
     assert body["monitoring_directive"]["data_gap_summary"]["overflow_count"] == 125
 
     with SessionLocal() as db:
-        row = db.query(HealthMeasurement).filter(HealthMeasurement.cycle_id == "cyc_hr02a_be").one()
+        rows = HealthMeasurementRepository(db).list_by_cycle(
+            "cyc_hr02a_be", limit=0
+        )
+        assert len(rows) == 1
+        row = rows[0]
         assert row.raw_metadata["queue_degradation"]["monitoring_degraded"] is True
         assert row.raw_metadata["queue_degradation"]["overflow_count"] == 125
         assert row.raw_metadata["queue_degradation"]["gap_from_utc_ms"] == gap_from_ms
@@ -257,5 +265,13 @@ def test_hr02a_1210_record_idempotent_batch_persisted_count_zero_duplicates(hr02
     assert b2["persisted_count"] == 1210
 
     with SessionLocal() as db:
-        total = db.query(HealthMeasurement).filter(HealthMeasurement.cycle_id == "cyc_hr02a_be").count()
+        total = len(
+            HealthMeasurementRepository(db).list_by_cycle("cyc_hr02a_be", limit=0)
+        )
         assert total == 1210
+        assert (
+            db.query(HealthMeasurement)
+            .filter(HealthMeasurement.cycle_id == "cyc_hr02a_be")
+            .count()
+            == 0
+        )

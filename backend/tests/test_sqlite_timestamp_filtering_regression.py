@@ -532,10 +532,14 @@ def test_07_non_sqlite_postgresql_branch_preserves_native_sql_predicates(sqlite_
     )
 
     assert result == []
-    assert len(captured_sql) == 1
-    sql = captured_sql[0].lower()
-    assert "julianday" not in sql
-    assert "health_measurements.measured_at >=" in sql
-    assert "health_measurements.measured_at <" in sql
-    assert "order by health_measurements.measured_at desc, health_measurements.id desc" in sql
-    assert "limit" in sql
+    assert len(captured_sql) == 2
+    chunk_sql = next(s.lower() for s in captured_sql if "from telemetry_hr_chunks" in s.lower())
+    hm_sql = next(s.lower() for s in captured_sql if "from health_measurements" in s.lower())
+    assert "julianday" not in chunk_sql
+    assert "telemetry_hr_chunks.end_measured_at >=" in chunk_sql
+    assert "telemetry_hr_chunks.start_measured_at <" in chunk_sql
+    assert "julianday" not in hm_sql
+    assert "health_measurements.measured_at >=" in hm_sql
+    assert "health_measurements.measured_at <" in hm_sql
+    assert "order by health_measurements.measured_at desc, health_measurements.id desc" in hm_sql
+    assert "limit" in hm_sql

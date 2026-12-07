@@ -137,21 +137,16 @@ def test_s4b_cross_source_dedup_sensor_sdk_and_health_connect_zero_double_count(
     _, is_new_distinct = repo.ingest_single(sdk_hr_2, cycle_id="cyc_s4b_dedup")
     assert is_new_distinct is True
 
-    # Verify exact row count = 3 (no double-counting!)
-    total_rows = (
+    # Verify exact unified measurement count = 3 (no double-counting!
+    # Operational HR rows live compactly in telemetry_hr_chunks; SpO2 stays in health_measurements)
+    rows = repo.list_by_cycle("cyc_s4b_dedup", limit=0)
+    assert len(rows) == 3
+    legacy_hm_rows = (
         db_session.query(HealthMeasurement)
         .filter(HealthMeasurement.cycle_id == "cyc_s4b_dedup")
         .count()
     )
-    assert total_rows == 3
-
-    # Verify Wellness Daily consumes all 3 unique rows without promoting diagnostic RMSSD to clinical hrv_rmssd_ms
-    rows = (
-        db_session.query(HealthMeasurement)
-        .filter(HealthMeasurement.cycle_id == "cyc_s4b_dedup")
-        .all()
-    )
-    assert len(rows) == 3
+    assert legacy_hm_rows == 1  # Only SpO2 in health_measurements; 2 HR samples in telemetry_hr_chunks
     wellness_svc = WellnessDailyService(db=db_session)
     summary = wellness_svc.build_factual_biometrics_summary(
         rows,

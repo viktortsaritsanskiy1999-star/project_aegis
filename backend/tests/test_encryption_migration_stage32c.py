@@ -427,7 +427,7 @@ async def test_01_full_migration_from_0007_plaintext_to_0008_encrypted_and_vacuu
 
     assert result.pre_inventory.alembic_revision == "0007_anamnesis_drafts"
     assert result.pre_inventory.is_fully_encrypted is False
-    assert result.post_inventory.alembic_revision == "0009_measurement_dedup_and_deletion"
+    assert result.post_inventory.alembic_revision == "0010_telemetry_hr_chunks_and_indexes"
     assert result.post_inventory.is_fully_encrypted is True
     assert result.post_inventory.sqlite_integrity_ok is True
     assert result.vacuum_completed is True
@@ -583,7 +583,7 @@ def test_02_interrupted_migration_rollback_encrypted_backup_recovery_and_idempot
         run_encryption_migration(db_path, backup_dir, failure_injection_hook=_boom_hook)
 
     after_abort = inspect_database_encryption_state(db_path)
-    assert after_abort.alembic_revision == "0009_measurement_dedup_and_deletion"
+    assert after_abort.alembic_revision == "0010_telemetry_hr_chunks_and_indexes"
     assert after_abort.is_fully_encrypted is False
     # All tables must remain consistently plaintext (no partial commit across committed tx)
     assert after_abort.tables["anamnesis_drafts"].encrypted == 0

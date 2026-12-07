@@ -27,6 +27,7 @@ from app.main import app  # noqa: E402
 from app.models.health_measurement import HealthMeasurement  # noqa: E402
 from app.models.medical_cycle import MedicalCycle  # noqa: E402
 from app.models.patient import Patient  # noqa: E402
+from app.repositories.measurement_repository import HealthMeasurementRepository  # noqa: E402
 from app.routers.vitals import get_server_now_provider  # noqa: E402
 from app.security.auth import DeviceSession, verify_client_token  # noqa: E402
 
@@ -141,7 +142,11 @@ def test_hr02b_surfaces_scheduler_degradation_and_preserves_screen_off_and_batte
     assert body["monitoring_directive"]["monitoring_degraded"] is True
 
     with SessionLocal() as db:
-        row = db.query(HealthMeasurement).filter(HealthMeasurement.cycle_id == "cyc_hr02b_be").one()
+        rows = HealthMeasurementRepository(db).list_by_cycle(
+            "cyc_hr02b_be", limit=0
+        )
+        assert len(rows) == 1
+        row = rows[0]
         assert row.raw_metadata["screen_interactive_at_flush_trigger"] is False
         assert row.raw_metadata["watch_battery_pct"] == 85
         assert row.raw_metadata["flush_wakelock_held_ms"] == 640
