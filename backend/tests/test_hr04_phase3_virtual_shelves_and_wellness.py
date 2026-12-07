@@ -941,19 +941,29 @@ def test_unbounded_period_fetch_no_200_1000_2000_truncation(tmp_path: Path):
         assert summary.sleep.sleep_score == pytest.approx(86.0)
         assert summary.other_metrics.additional_metrics["energy_score"].avg_value == pytest.approx(82.0)
 
-        # Verify prior baseline threshold context queries with limit=0 (unbounded, not capped at 200!)
-        observed_limits: List[int] = []
+        # Verify prior baseline threshold context streams unbounded prior history (never capped at 200/1000/2000!)
+        observed_list_limits: List[int] = []
+        streamed_legacy_batches = 0
         orig_list_by_cycle = svc.measurement_repo.list_by_cycle
+        orig_iter_legacy = svc.measurement_repo.iter_legacy_batches
 
         def _spy_list_by_cycle(*args, **kwargs):
-            observed_limits.append(kwargs.get("limit", -1))
+            observed_list_limits.append(kwargs.get("limit", -1))
             return orig_list_by_cycle(*args, **kwargs)
 
+        def _spy_iter_legacy(*args, **kwargs):
+            nonlocal streamed_legacy_batches
+            for batch in orig_iter_legacy(*args, **kwargs):
+                streamed_legacy_batches += 1
+                yield batch
+
         with patch.object(svc.measurement_repo, "list_by_cycle", side_effect=_spy_list_by_cycle):
-            threshold_ctx = svc._resolve_threshold_context("cyc_ub", before_dt=win_start)
+            with patch.object(svc.measurement_repo, "iter_legacy_batches", side_effect=_spy_iter_legacy):
+                threshold_ctx = svc._resolve_threshold_context("cyc_ub", before_dt=win_start)
         assert threshold_ctx is not None
-        assert 0 in observed_limits
-        assert threshold_ctx.baseline_pulse_bpm is not None
+        assert all(lim == 0 for lim in observed_list_limits)
+        assert streamed_legacy_batches >= 1
+        assert threshold_ctx.baseline_pulse_bpm == 64
     finally:
         session.close()
         engine.dispose()
