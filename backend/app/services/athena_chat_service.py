@@ -3916,6 +3916,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     resolved_cycle_id,
                     as_of=turn_dt,
                     commit=False,
+                    create_if_missing=False,
                 )
             except Exception:
                 pre_audit_sprint_id = None

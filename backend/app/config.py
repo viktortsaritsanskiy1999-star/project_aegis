@@ -115,7 +115,11 @@ class Settings(BaseSettings):
     Does NOT contain working secret values by default.
     """
     model_config = SettingsConfigDict(
-        env_file=(str(BACKEND_ROOT / ".env"), ".env", "backend/.env"),
+        env_file=(
+            None
+            if os.environ.get("AEGIS_ENV", "").strip().lower() in ISOLATED_ENV_LABELS
+            else (str(BACKEND_ROOT / ".env"), ".env", "backend/.env")
+        ),
         env_file_encoding="utf-8",
         extra="ignore",
     )

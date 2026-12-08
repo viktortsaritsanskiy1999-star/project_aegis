@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+from typing import Callable
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.database import get_db
@@ -22,6 +24,11 @@ from app.services.neo_cycle_service import (
 
 router = APIRouter(prefix="/api/v1/cycle", tags=["Medical Cycles"])
 plural_router = APIRouter(prefix="/api/v1/cycles", tags=["Medical Cycles"])
+
+
+def get_server_now_provider() -> Callable[[], datetime]:
+    """Dependency providing authoritative UTC server time (overridable in tests)."""
+    return lambda: datetime.now(timezone.utc)
 
 
 @router.post(
@@ -132,8 +139,9 @@ def archive_cycle(
 def start_neo_reassessment_endpoint(
     db: Session = Depends(get_db),
     session: DeviceSession = Depends(require_device_session),
+    now_provider: Callable[[], datetime] = Depends(get_server_now_provider),
 ) -> StartNeoReassessmentResponse:
-    service = NeoCycleService(db=db)
+    service = NeoCycleService(db=db, now_provider=now_provider)
     try:
         return service.start_neo_reassessment(session.patient_id)
     except NeoReassessmentNotAllowedError as exc:
