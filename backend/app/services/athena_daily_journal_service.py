@@ -1104,7 +1104,11 @@ class AthenaDailyJournalService:
     ) -> bool:
         logs = self._get_clinical_logs_in_window(cycle_id, window_start, window_end)
         for _, c in logs:
-            if c.get("event_type") not in ("initial_greeting", "daily_pulse"):
+            if c.get("event_type") not in (
+                "initial_greeting",
+                "daily_pulse",
+                "first_planned_question",
+            ):
                 return True
         return False
 

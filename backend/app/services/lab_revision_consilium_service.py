@@ -2171,6 +2171,7 @@ class LabRevisionConsiliumService:
             )
         latest_content = dict(reports[0].content or {})
         stored_role = latest_content.pop("agent_role", None)
+        latest_content.pop("audit_call_id", None)
         if stored_role != AegisAgentRole.ANAMNESIS_M1.value:
             raise ConsiliumContextMissingError(
                 f"Invalid agent_role '{stored_role}' on preparatory Anamnesis M1 report."

@@ -276,6 +276,7 @@ def init_db(
         from alembic import command
 
         alembic_cfg = Config(str(resolved_ini))
+        alembic_cfg.attributes["configure_logger"] = False
         alembic_cfg.set_main_option("script_location", str(resolved_ini.parent / "alembic"))
         alembic_cfg.set_main_option("sqlalchemy.url", alembic_url)
         command.upgrade(alembic_cfg, "head")

@@ -29,9 +29,11 @@ _resolved_alembic_url = resolve_alembic_database_url(
 )
 config.set_main_option("sqlalchemy.url", _resolved_alembic_url.replace("%", "%%"))
 
-# Interpret the config file for Python logging.
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# Interpret the config file for Python logging only when invoked via Alembic CLI
+# (skip clobbering host root handlers when run programmatically inside FastAPI/pytest,
+# and never disable pre-existing application/audit/security loggers).
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
