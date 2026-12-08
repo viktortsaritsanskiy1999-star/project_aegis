@@ -154,6 +154,44 @@ def _seed_completed_cycle(
     )
 
 
+async def _complete_athena_two_stage_init(
+    session: Session,
+    patient_id: str,
+    cycle_id: str,
+    t0: datetime,
+    clock: ControlledClock,
+) -> None:
+    """
+    Completes the authoritative HR-03A two-stage ATHENA activation gate
+    (Stage 1 `initial_greeting` at T0 + Stage 2 `first_planned_question` at T0 + 30s)
+    so Daily Journal automation tests operate under the current production contract.
+    """
+    init_calls: List[Dict[str, Any]] = []
+    athena_service = AthenaChatService(
+        db=session, gateway=_build_mock_gateway(init_calls), now_provider=clock.now
+    )
+    clock.set(t0)
+    await athena_service.handle_turn(
+        patient_id=patient_id,
+        cycle_id=cycle_id,
+        request=AthenaChatRequest(
+            message="Start accompaniment",
+            event_type="initial_greeting",
+            idempotency_key=f"post_primary_init_{cycle_id}",
+        ),
+    )
+    clock.set(t0 + timedelta(seconds=30))
+    await athena_service.handle_turn(
+        patient_id=patient_id,
+        cycle_id=cycle_id,
+        request=AthenaChatRequest(
+            message="First question",
+            event_type="first_planned_question",
+            idempotency_key=f"first_planned_q_{cycle_id}",
+        ),
+    )
+
+
 def _build_mock_gateway(call_log: List[Dict[str, Any]]) -> GeminiGateway:
     class MockGateway(GeminiGateway):
         def __init__(self):
@@ -826,7 +864,8 @@ async def test_12_missed_days_reconstructed_after_worker_restart(tmp_path: Path)
     t0 = datetime(2026, 11, 3, 8, 0, 0, tzinfo=timezone.utc)
     clock = ControlledClock(t0)
 
-    # 1. Pre-outage: post_primary_init runs at T0
+    # 1. Pre-outage: post_primary_init (Stage 1 at T0) + first_planned_question (Stage 2 at T0+35s)
+    #    complete the HR-03A two-stage activation gate before server downtime.
     with SessionFactory() as session:
         _seed_completed_cycle(session, "pat_12", "cyc_12", t0)
         athena_calls: List[Dict[str, Any]] = []
@@ -836,6 +875,8 @@ async def test_12_missed_days_reconstructed_after_worker_restart(tmp_path: Path)
             now_provider=clock.now,
             enable_daily_journal=True,
         )
+        await worker.run_once()
+        clock.advance(seconds=35)
         await worker.run_once()
 
     # 2. Simulate 3-day server downtime (75 hours elapsed)
@@ -886,9 +927,10 @@ async def test_13_concurrent_worker_execution_and_idempotency(tmp_path: Path):
 
     with SessionFactory() as session:
         _seed_completed_cycle(session, "pat_13", "cyc_13", t0)
+        await _complete_athena_two_stage_init(session, "pat_13", "cyc_13", t0, clock)
 
     # Advance 25 hours (Day 1 completed)
-    clock.advance(hours=25)
+    clock.set(t0 + timedelta(hours=25))
 
     worker1 = ClinicalAutomationWorker(
         session_factory=SessionFactory,
@@ -1024,6 +1066,7 @@ async def test_16_zero_gemini_calls_for_daily_journal_aggregation(tmp_path: Path
 
     with SessionFactory() as session:
         _seed_completed_cycle(session, "pat_16", "cyc_16", t0)
+        await _complete_athena_two_stage_init(session, "pat_16", "cyc_16", t0, clock)
         clock.set(t0 + timedelta(hours=24, minutes=5))
 
         auto_service = ClinicalAutomationService(
@@ -1206,18 +1249,7 @@ async def test_18_empty_day_with_unanswered_greeting_makes_no_gemini_call(tmp_pa
 
     with SessionFactory() as session:
         _seed_completed_cycle(session, "pat_18", "cyc_18", t0)
-        athena_service = AthenaChatService(
-            db=session, gateway=_build_mock_gateway([]), now_provider=clock.now
-        )
-        await athena_service.handle_turn(
-            patient_id="pat_18",
-            cycle_id="cyc_18",
-            request=AthenaChatRequest(
-                message="Start accompaniment",
-                event_type="initial_greeting",
-                idempotency_key="init_cyc_18",
-            ),
-        )
+        await _complete_athena_two_stage_init(session, "pat_18", "cyc_18", t0, clock)
 
         # Advance 25 hours with no reply and no biometrics
         clock.set(t0 + timedelta(hours=25))
@@ -1399,6 +1431,7 @@ async def test_20_transient_gemini_failure_preserves_layer1_and_retry_succeeds(t
 
     with SessionFactory() as session:
         _seed_completed_cycle(session, "pat_20", "cyc_20", t0)
+        await _complete_athena_two_stage_init(session, "pat_20", "cyc_20", t0, clock)
         m_repo = HealthMeasurementRepository(session)
         m_repo.create_batch(
             measurements=[

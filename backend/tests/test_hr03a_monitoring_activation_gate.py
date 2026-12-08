@@ -66,6 +66,15 @@ class _ZeroNetworkTransport:
         raise AssertionError("Zero live network / Gemini calls allowed in HR-03A tests")
 
 
+@pytest.fixture(autouse=True)
+def _restore_mode2_flag_after_test():
+    prev = settings.enable_mode2_monitoring
+    try:
+        yield
+    finally:
+        settings.enable_mode2_monitoring = prev
+
+
 def _build_env(tmp_path: Path, clock_box: List[datetime], patient_box: List[str]):
     settings.enable_mode2_monitoring = True
     db_path = tmp_path / "hr03a_gate_test.db"

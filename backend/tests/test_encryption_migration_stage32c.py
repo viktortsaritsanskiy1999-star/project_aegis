@@ -501,6 +501,36 @@ async def test_01_full_migration_from_0007_plaintext_to_0008_encrypted_and_vacuu
                 transport=httpx.MockTransport(_m2_handler),
                 sleep_func=lambda _: asyncio.sleep(0),
             )
+            # Satisfy HR-03A two-stage ATHENA activation gate (Stage 1 initial_greeting +
+            # Stage 2 first_planned_question) on the migrated encrypted cycle before Mode 2.
+            from app.schemas.chat import AthenaChatRequest
+
+            athena_init = AthenaChatService(
+                db=s, gateway=mock_gw, now_provider=lambda: seed_meta["now"]
+            )
+            await athena_init.handle_turn(
+                patient_id="pat_32c_A",
+                cycle_id="cycle_32c_A",
+                request=AthenaChatRequest(
+                    message="Start accompaniment",
+                    event_type="initial_greeting",
+                    idempotency_key="post_primary_init_cycle_32c_A",
+                ),
+            )
+            athena_q1 = AthenaChatService(
+                db=s,
+                gateway=mock_gw,
+                now_provider=lambda: seed_meta["now"] + timedelta(seconds=30),
+            )
+            await athena_q1.handle_turn(
+                patient_id="pat_32c_A",
+                cycle_id="cycle_32c_A",
+                request=AthenaChatRequest(
+                    message="First question",
+                    event_type="first_planned_question",
+                    idempotency_key="first_planned_q_cycle_32c_A",
+                ),
+            )
             mode2_ev = await Mode2VitalsMonitoringService(db=s, gateway=mock_gw).process_measurement(
                 cycle_id="cycle_32c_A",
                 pulse=145,

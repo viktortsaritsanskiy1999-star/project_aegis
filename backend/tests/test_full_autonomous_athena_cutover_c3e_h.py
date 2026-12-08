@@ -208,6 +208,28 @@ def _build_autonomous_mock_gateway(
             ((body.get("contents") or [{}])[-1].get("parts") or [{}])[0].get("text") or ""
         )
 
+        # 0. HR-05 Phase 4B — Weekly ATHENA Archivist (runs inline alongside Weekly Consilium Step A)
+        if (
+            "standard_chat_messages" in last_turn_prompt
+            and "previous_consolidated_memory" in last_turn_prompt
+        ):
+            call_log.append({"step": "athena_archivist"})
+            return httpx.Response(
+                status_code=200,
+                json=_gemini_envelope(
+                    {
+                        "patient_reported_significant_facts": [],
+                        "preferences_and_communication_patterns": [],
+                        "reported_symptoms_and_concerns": [],
+                        "significant_changes": [],
+                        "commitments_and_agreements": [],
+                        "unresolved_discussions": [],
+                        "relevant_emergency_conversations": [],
+                        "contradictions_and_uncertainty": [],
+                    }
+                ),
+            )
+
         # 1a. Weekly Consilium Step A — Chief Physician Pro
         if "You are the Chief Physician" in last_turn_prompt:
             if fail_weekly_step_a_once and not state["failed_step_a"]:

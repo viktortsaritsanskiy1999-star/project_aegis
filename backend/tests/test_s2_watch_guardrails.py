@@ -33,6 +33,7 @@ from app.main import app
 from app.models.base import Base
 from app.models.health_measurement import HealthMeasurement
 from app.models.medical_cycle import MedicalCycle
+from app.repositories.measurement_repository import HealthMeasurementRepository
 from app.repositories.pairing_repository import PairingRepository
 from app.repositories.patient_repository import PatientRepository
 from app.routers.vitals import get_gemini_gateway, get_server_now_provider
@@ -242,8 +243,15 @@ def test_stale_measurement_over_180s_persists_without_triggering_mode2(s2_env):
     assert body["pulse"] == 158
     assert body["is_historical"] is False
 
-    rec = db.query(HealthMeasurement).filter_by(id=body["id"]).one()
-    assert rec.is_medically_admissible is True
+    # HR-05 Phase 2: Pulse-only watch_sensor readings are persisted losslessly in
+    # telemetry_hr_chunks (synthetic negative id) and read back via HealthMeasurementRepository.
+    persisted = [
+        m for m in HealthMeasurementRepository(db).list_by_cycle(cycle_id=cycle_id)
+        if m.id == body["id"]
+    ]
+    assert len(persisted) == 1
+    assert persisted[0].pulse == 158
+    assert persisted[0].is_medically_admissible is True
 
     # Strictly ZERO Mode 2 episodes and ZERO Gemini calls for delayed watch readings
     active_ep = Mode2VitalsMonitoringService(db=db).get_active_episode(cycle_id)

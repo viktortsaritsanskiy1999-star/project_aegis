@@ -380,6 +380,9 @@ def _build_prompt_aware_mock_gateway(
         elif (
             "Service pulse: INITIAL INTRODUCTION" in prompt_text
             or "Service pulse: FIRST PLANNED QUESTION" in prompt_text
+            or "[System event — initial introduction]" in prompt_text
+            or "[System event — first planned question]" in prompt_text
+            or "First introduction" in prompt_text
             or "[CLINICAL_REPORT]" in prompt_text
         ):
             scenario = "athena_chat"
