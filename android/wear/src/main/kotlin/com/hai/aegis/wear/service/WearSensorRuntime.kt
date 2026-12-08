@@ -62,6 +62,8 @@ data class WearTransportRuntimeStatus(
     val gapToUtcMs: Long? = null,
     val pipelineCounters: WearPipelineCounters = WearPipelineCounters(),
     val schedulerDiagnostics: WearSchedulerDiagnostics = WearSchedulerDiagnostics(),
+    val hrDesiredActive: Boolean = false,
+    val fgsRecoveryNeeded: Boolean = false,
 )
 
 /**
@@ -93,6 +95,7 @@ class WearSensorRuntime private constructor(context: Context) :
     private val commandMutex = Mutex()
     private val sdkFlushMutex = Mutex()
     private val flushMutex = Mutex()
+    private val fgsReadiness = WearFgsReadinessCoordinator()
     private val resumeLock = Any()
     private val workoutAckLock = Any()
     private val spo2ResumeCoordinator = SpO2ResumeCoordinator()
@@ -154,6 +157,8 @@ class WearSensorRuntime private constructor(context: Context) :
             gapFromUtcMs = deg.gapFromUtcMs,
             gapToUtcMs = deg.gapToUtcMs,
             pipelineCounters = queueStore.getPipelineCounters(),
+            hrDesiredActive = queueStore.isHrDesiredActive(),
+            fgsRecoveryNeeded = queueStore.isFgsRecoveryNeeded(),
         )
     }
 
@@ -163,8 +168,192 @@ class WearSensorRuntime private constructor(context: Context) :
 
     fun isScreenInteractive(): Boolean = powerManager?.isInteractive ?: true
 
-    fun markForegroundServiceRunning(running: Boolean) {
-        _transportStatus.update { it.copy(foregroundServiceRunning = running) }
+    fun currentFgsLaunchGeneration(): Long = fgsReadiness.currentGeneration()
+
+    fun isFgsCurrentlyRunning(): Boolean = fgsReadiness.isServiceRunning()
+
+    fun markForegroundServiceRunning(running: Boolean, launchGeneration: Long? = null): Boolean {
+        if (running) {
+            val accepted = fgsReadiness.onServiceEnteredForeground(launchGeneration)
+            if (!accepted) return false
+            queueStore.setFgsRecoveryNeeded(false)
+        } else {
+            val applied = fgsReadiness.onServiceStoppedOrDestroyed(launchGeneration)
+            if (!applied) return false
+        }
+        _transportStatus.update {
+            it.copy(
+                foregroundServiceRunning = running,
+                hrDesiredActive = queueStore.isHrDesiredActive(),
+                fgsRecoveryNeeded = if (running) false else queueStore.isFgsRecoveryNeeded(),
+            )
+        }
+        return true
+    }
+
+    /**
+     * TECH-01A Task B (Gap #5 / B-5 / R-B5c): Persists explicit `fgsRecoveryNeeded` and fails any pending
+     * FGS readiness await when OS blocks `FOREGROUND_SERVICE_TYPE_HEALTH` start without leaving
+     * Watch in a dead-end Standby state or leaking non-FGS HR tracking.
+     *
+     * Returns `false` if [launchGeneration] is stale/superseded (late failure from an older attempt
+     * must NEVER clobber a newer active FGS!).
+     */
+    fun recordFgsStartBlocked(reason: String, launchGeneration: Long? = null): Boolean {
+        val applied = fgsReadiness.onServiceStartFailed(reason, expectedGeneration = launchGeneration)
+        if (!applied) return false
+        if (queueStore.isHrDesiredActive() && !queueStore.getBoundPatientHash().isNullOrBlank()) {
+            queueStore.setFgsRecoveryNeeded(true, reason)
+            _transportStatus.update {
+                it.copy(
+                    foregroundServiceRunning = false,
+                    hrDesiredActive = true,
+                    fgsRecoveryNeeded = true,
+                )
+            }
+        }
+        return true
+    }
+
+    /**
+     * TECH-01A Task B (Gap #1): Invoked by `WearBootReceiver` on `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`.
+     * Strictly honors authoritative persisted state (`hrDesiredActive && boundPatientHash`) and
+     * never bypasses HR-03A Standby or FGS restrictions.
+     */
+    fun handleBootOrPackageReplaced(action: String): String {
+        sensorManager.refreshPermissions()
+        val permissions = sensorManager.state.value.permissions
+        val hrDesired = queueStore.isHrDesiredActive()
+        val boundHash = queueStore.getBoundPatientHash()
+        val decision = WearBootRecoveryPolicy.evaluateBootRecovery(
+            hrDesiredActive = hrDesired,
+            boundPatientHash = boundHash,
+            allBackgroundPermissionsGranted = permissions.allBackgroundGranted,
+        )
+        return when (decision) {
+            WearBootRecoveryAction.STAY_STANDBY_UNBOUND,
+            WearBootRecoveryAction.STAY_STANDBY_UNAUTHORIZED -> {
+                queueStore.setFgsRecoveryNeeded(false)
+                WearSensorForegroundService.cancelScheduledFlushAlarmDirect(appContext)
+                _transportStatus.update {
+                    it.copy(
+                        boundPatientHash = boundHash,
+                        hrDesiredActive = false,
+                        fgsRecoveryNeeded = false,
+                    )
+                }
+                decision.name
+            }
+            WearBootRecoveryAction.DEFER_PENDING_PERMISSIONS -> {
+                queueStore.setFgsRecoveryNeeded(true, "missing_permissions_after_boot")
+                _transportStatus.update {
+                    it.copy(
+                        boundPatientHash = boundHash,
+                        hrDesiredActive = true,
+                        fgsRecoveryNeeded = true,
+                    )
+                }
+                decision.name
+            }
+            WearBootRecoveryAction.RESTORE_ACTIVE_MONITORING -> {
+                val launchAttempt = fgsReadiness.beginLaunchAttempt()
+                val fgsAttempt = runCatching {
+                    WearSensorForegroundService.startMonitoring(
+                        context = appContext,
+                        autoStartHr = true,
+                        launchGeneration = launchAttempt.first,
+                        expectedCycleId = queueStore.getBoundCycleId(),
+                    )
+                }
+                if (fgsAttempt.isSuccess) {
+                    // Actual fgsRecoveryNeeded=false is cleared by onStartCommand() -> markForegroundServiceRunning(true)
+                    // once startForeground(HEALTH) is confirmed; async failure marks fgsRecoveryNeeded=true.
+                    ensureSdkConnected()
+                    refreshPhoneReachabilityAsync()
+                    triggerReconnectFlush()
+                    "RESTORED_FGS ($action)"
+                } else {
+                    val reason = fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restricted_after_boot"
+                    recordFgsStartBlocked(reason, launchGeneration = launchAttempt.first)
+                    Log.w(TAG, "Wear boot FGS restore blocked ($reason); marked fgsRecoveryNeeded=true")
+                    "DEFERRED_FGS_BLOCKED ($reason)"
+                }
+            }
+        }
+    }
+
+    /**
+     * TECH-01A Task B (Gap #6 / R-B5a / R-B5c): Foreground Activity recovery when Backend previously
+     * authorized monitoring (`hrDesiredActive == true` and valid patient binding) and background FGS
+     * start was blocked or stopped after reboot. Strictly NO-OP in HR-03A Standby (`hrDesiredActive == false`).
+     *
+     * NEVER clears `fgsRecoveryNeeded` or starts HR tracking before actual `startForeground(HEALTH)`
+     * confirmation via `WearFgsReadinessCoordinator`!
+     */
+    fun resumePendingAuthorizedMonitoringFromForeground(): Boolean {
+        sensorManager.refreshPermissions()
+        val sensorSnap = sensorManager.state.value
+        val boundHash = queueStore.getBoundPatientHash()
+        val hrDesired = queueStore.isHrDesiredActive()
+        val fgsRunning = fgsReadiness.isServiceRunning() && _transportStatus.value.foregroundServiceRunning
+        val decision = WearBootRecoveryPolicy.evaluateForegroundActivityResume(
+            hrDesiredActive = hrDesired,
+            boundPatientHash = boundHash,
+            foregroundServiceRunning = fgsRunning,
+            isHeartRateTracking = sensorSnap.isHeartRateTracking,
+            isSpO2Measuring = sensorSnap.isSpO2Measuring,
+            allBackgroundPermissionsGranted = sensorSnap.permissions.allBackgroundGranted,
+            fgsRecoveryNeeded = queueStore.isFgsRecoveryNeeded(),
+        )
+        if (decision != WearForegroundResumeAction.RESUME_PENDING_MONITORING) {
+            return false
+        }
+        val launchAttempt = fgsReadiness.beginLaunchAttempt()
+        val fgsAttempt = runCatching {
+            WearSensorForegroundService.startMonitoring(
+                context = appContext,
+                autoStartHr = true,
+                launchGeneration = launchAttempt.first,
+                expectedCycleId = queueStore.getBoundCycleId(),
+            )
+        }
+        if (fgsAttempt.isFailure) {
+            val reason = fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_start_failed"
+            recordFgsStartBlocked(reason, launchGeneration = launchAttempt.first)
+            Log.w(TAG, "Foreground FGS recovery sync launch failed ($reason)")
+            return false
+        }
+        // R-B5a: Do NOT clear fgsRecoveryNeeded or start HR tracking here!
+        // Await actual startForeground(HEALTH) confirmation via WearFgsReadinessCoordinator.
+        // On Ready, WearSensorForegroundService.onStartCommand() (or onSdkConnected() once SDK connects)
+        // starts HR tracking strictly inside the confirmed health FGS, and markForegroundServiceRunning(true)
+        // clears fgsRecoveryNeeded=false.
+        scope.launch {
+            when (val readiness = fgsReadiness.awaitReadiness(launchAttempt)) {
+                WearFgsStartResult.Ready -> {
+                    ensureSdkConnected()
+                    triggerReconnectFlush()
+                }
+                is WearFgsStartResult.Failed -> {
+                    if (recordFgsStartBlocked(readiness.reason, launchGeneration = launchAttempt.first)) {
+                        sensorManager.stopAllTrackers()
+                    }
+                    Log.w(TAG, "Foreground FGS recovery async startForeground failed (${readiness.reason})")
+                }
+                WearFgsStartResult.TimedOut -> {
+                    if (recordFgsStartBlocked("fgs_readiness_timeout", launchGeneration = launchAttempt.first)) {
+                        sensorManager.stopAllTrackers()
+                    }
+                    Log.w(TAG, "Foreground FGS recovery timed out awaiting startForeground(HEALTH)")
+                }
+                WearFgsStartResult.CancelledByStopOrReset,
+                WearFgsStartResult.SupersededByNewLaunch,
+                WearFgsStartResult.ServiceStopped -> {
+                    Log.i(TAG, "Foreground FGS recovery superseded/cancelled ($readiness) during readiness wait")
+                }
+            }
+        }
+        return true
     }
 
     internal fun updateSchedulerCapabilities(
@@ -676,8 +865,8 @@ class WearSensorRuntime private constructor(context: Context) :
 
     fun handleIncomingCommandJson(
         rawJson: String,
-        releaseFlushWakeLockOnFinish: Boolean = false,
-        releaseLiveBpmWakeLockOnFinish: Boolean = false,
+        flushWakeLockLeaseId: Long = 0L,
+        liveBpmWakeLockLeaseId: Long = 0L,
     ) {
         scope.launch {
             try {
@@ -688,12 +877,12 @@ class WearSensorRuntime private constructor(context: Context) :
                 }
                 handleIncomingCommand(cmd)
             } finally {
-                if (releaseFlushWakeLockOnFinish) {
-                    val heldMs = WearFlushWakeLockHandoff.release()
+                if (flushWakeLockLeaseId > 0L) {
+                    val heldMs = WearFlushWakeLockHandoff.releaseCommandLease(flushWakeLockLeaseId)
                     recordCompletedWakeLockHold(heldMs, WearFlushWakeLockHandoff.snapshot())
                 }
-                if (releaseLiveBpmWakeLockOnFinish) {
-                    WearLiveBpmWakeLock.release()
+                if (liveBpmWakeLockLeaseId > 0L) {
+                    WearLiveBpmWakeLock.releaseLease(liveBpmWakeLockLeaseId)
                 }
             }
         }
@@ -705,9 +894,26 @@ class WearSensorRuntime private constructor(context: Context) :
         return pct.takeIf { it in 0..100 }
     }
 
+    private data class DeferredFgsMonitoringStart(
+        val cmd: WearCommand,
+        val mode: String,
+        val launchAttempt: Pair<Long, kotlinx.coroutines.CompletableDeferred<WearFgsStartResult>>,
+        val interactive: Boolean,
+    )
+
     suspend fun handleIncomingCommand(cmd: WearCommand) {
-        commandMutex.withLock {
+        // TECH-01A (R-B5b #3): Zero pre-mutex state mutations! Every command is validated strictly
+        // inside commandMutex before touching fgsReadiness. SET_MONITORING_MODE awaits FGS readiness
+        // OUTSIDE commandMutex so a valid STOP/RESET cancels it immediately without TOCTOU or 3s block,
+        // while rejected/stale/expired STOP/RESET never mutates FGS readiness!
+        val deferredStart = commandMutex.withLock {
             handleIncomingCommandLocked(cmd)
+        }
+        if (deferredStart != null) {
+            val readiness = fgsReadiness.awaitReadiness(deferredStart.launchAttempt)
+            commandMutex.withLock {
+                finalizeDeferredMonitoringStartLocked(deferredStart, readiness)
+            }
         }
     }
 
@@ -731,7 +937,7 @@ class WearSensorRuntime private constructor(context: Context) :
         -> "live_ui"
     }
 
-    private suspend fun handleIncomingCommandLocked(cmd: WearCommand) {
+    private suspend fun handleIncomingCommandLocked(cmd: WearCommand): DeferredFgsMonitoringStart? {
         val nowMs = System.currentTimeMillis()
         val boundHash = queueStore.getBoundPatientHash()
         val lane = commandLaneFor(cmd.commandType)
@@ -748,7 +954,7 @@ class WearSensorRuntime private constructor(context: Context) :
         when (validation) {
             CommandValidationStatus.REJECT_DUPLICATE -> {
                 Log.i(TAG, "Ignoring duplicate command ${cmd.commandId}")
-                return
+                return null
             }
             CommandValidationStatus.REJECT_EXPIRED,
             CommandValidationStatus.REJECT_STALE_SEQ,
@@ -771,7 +977,7 @@ class WearSensorRuntime private constructor(context: Context) :
                         timestampUtcMs = nowMs,
                     )
                 )
-                return
+                return null
             }
             CommandValidationStatus.REJECT_PATIENT_MISMATCH -> {
                 Log.w(TAG, "Rejecting cross-patient command ${cmd.commandId}")
@@ -788,7 +994,7 @@ class WearSensorRuntime private constructor(context: Context) :
                         timestampUtcMs = nowMs,
                     )
                 )
-                return
+                return null
             }
             CommandValidationStatus.ACCEPT -> Unit
         }
@@ -816,21 +1022,26 @@ class WearSensorRuntime private constructor(context: Context) :
                 lastLiveUiFlushRequestedAtMs = 0L
             }
             WearLiveBpmWakeLock.forceReleaseAll()
+            val wasFgsRunning = fgsReadiness.isServiceRunning() || _transportStatus.value.foregroundServiceRunning
+            val stopGen = fgsReadiness.onExplicitStopOrReset()
             dataClientBatchIds.clear()
             sensorManager.stopAllTrackers()
             WearSensorForegroundService.cancelScheduledFlushAlarmDirect(appContext)
-            if (_transportStatus.value.foregroundServiceRunning) {
-                runCatching { WearSensorForegroundService.stopMonitoring(appContext) }
+            if (wasFgsRunning) {
+                runCatching { WearSensorForegroundService.stopMonitoring(appContext, stopGeneration = stopGen) }
             }
             queueStore.clearAllPatientScopedState()
             latestSchedulerDiagnostics = WearSchedulerDiagnostics()
             _transportStatus.update {
                 it.copy(
+                    foregroundServiceRunning = false,
                     monitoringDegraded = false,
                     overflowCount = 0L,
                     gapFromUtcMs = null,
                     gapToUtcMs = null,
                     schedulerDiagnostics = latestSchedulerDiagnostics,
+                    hrDesiredActive = false,
+                    fgsRecoveryNeeded = false,
                 )
             }
             if (cmd.patientHash.isNotBlank()) {
@@ -852,7 +1063,7 @@ class WearSensorRuntime private constructor(context: Context) :
                     timestampUtcMs = System.currentTimeMillis(),
                 )
             )
-            return
+            return null
         }
 
         if (boundHash.isNullOrBlank() && cmd.patientHash.isNotBlank()) {
@@ -892,8 +1103,20 @@ class WearSensorRuntime private constructor(context: Context) :
             WearCommandType.STOP_HR_MONITORING -> {
                 liveBpmStreamUntilUtcMs = 0L
                 latestValidHrSample = null
-                WearLiveBpmWakeLock.release()
+                // TASK C (#3): Removed unmatched WearLiveBpmWakeLock.release() — every POLL_LIVE_BPM
+                // already releases strictly its own tokenized lease in handleIncomingCommandJson's finally.
+                // R-B5c (#4): Capture wasFgsRunning before onExplicitStopOrReset() clears serviceRunning=false,
+                // and pass stopGeneration to fence the async ACTION_STOP_MONITORING Intent.
+                val wasFgsRunning = fgsReadiness.isServiceRunning() || _transportStatus.value.foregroundServiceRunning
+                val stopGen = fgsReadiness.onExplicitStopOrReset()
                 queueStore.setHrDesiredActive(false)
+                _transportStatus.update {
+                    it.copy(
+                        foregroundServiceRunning = if (!sensorManager.state.value.isSpO2Measuring) false else it.foregroundServiceRunning,
+                        hrDesiredActive = false,
+                        fgsRecoveryNeeded = false,
+                    )
+                }
                 WearSensorForegroundService.cancelScheduledFlushAlarmDirect(appContext)
                 synchronized(resumeLock) {
                     spo2ResumeCoordinator.cancelPendingHrResume()
@@ -903,8 +1126,8 @@ class WearSensorRuntime private constructor(context: Context) :
                 flushOutboundQueue()
                 val nextCycleId = cmd.extraPayload?.optNonNullString("cycle_id")
                 queueStore.setBoundCycleId(nextCycleId)
-                if (!sensorManager.state.value.isSpO2Measuring && _transportStatus.value.foregroundServiceRunning) {
-                    runCatching { WearSensorForegroundService.stopMonitoring(appContext) }
+                if (!sensorManager.state.value.isSpO2Measuring && wasFgsRunning) {
+                    runCatching { WearSensorForegroundService.stopMonitoring(appContext, stopGeneration = stopGen) }
                 }
                 "applied" to "HR Continuous stopped"
             }
@@ -1007,9 +1230,11 @@ class WearSensorRuntime private constructor(context: Context) :
                     sensorManager.startHeartRateTracking()
                 } else if (!queueStore.isHrDesiredActive() &&
                     !sensorManager.state.value.isHeartRateTracking &&
-                    _transportStatus.value.foregroundServiceRunning
+                    (fgsReadiness.isServiceRunning() || _transportStatus.value.foregroundServiceRunning)
                 ) {
-                    runCatching { WearSensorForegroundService.stopMonitoring(appContext) }
+                    val stopGen = fgsReadiness.onExplicitStopOrReset()
+                    _transportStatus.update { it.copy(foregroundServiceRunning = false) }
+                    runCatching { WearSensorForegroundService.stopMonitoring(appContext, stopGeneration = stopGen) }
                 }
                 "cancelled" to "SpO2 cancelled; HR resumed=${sensorManager.state.value.isHeartRateTracking}"
             }
@@ -1044,18 +1269,34 @@ class WearSensorRuntime private constructor(context: Context) :
                 )
                 queueStore.setHrDesiredActive(true, cmd.cadenceSeconds)
                 refreshDirectiveMemoryCache()
-                var fgsReady = _transportStatus.value.foregroundServiceRunning
+                var fgsReady = fgsReadiness.isServiceRunning() && _transportStatus.value.foregroundServiceRunning
                 var fgsStartNote = ""
                 if (!fgsReady) {
-                    val fgsAttempt = runCatching {
-                        WearSensorForegroundService.startMonitoring(appContext, autoStartHr = true)
+                    // B-5 / R-B5b (#3) / R-B5c: Never treat async startForegroundService() return as proof
+                    // of FGS readiness! Pass launchGeneration & expectedCycleId and await actual
+                    // startForeground(HEALTH) confirmation OUTSIDE commandMutex so valid STOP/RESET cancels
+                    // immediately while rejected/stale commands never touch fgsReadiness!
+                    val launchAttempt = fgsReadiness.beginLaunchAttempt()
+                    val syncStart = runCatching {
+                        WearSensorForegroundService.startMonitoring(
+                            context = appContext,
+                            autoStartHr = true,
+                            launchGeneration = launchAttempt.first,
+                            expectedCycleId = queueStore.getBoundCycleId(),
+                        )
                     }
-                    if (fgsAttempt.isSuccess) {
-                        fgsReady = true
-                    } else {
-                        val reason = fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restricted"
+                    if (syncStart.isFailure) {
+                        val reason = syncStart.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restricted"
+                        fgsReadiness.onServiceStartFailed(reason, expectedGeneration = launchAttempt.first)
                         fgsStartNote = ", fgs_start_blocked=$reason"
-                        Log.w(TAG, "SET_MONITORING_MODE could not start health FGS ($reason); deferring non-FGS HR start")
+                        Log.w(TAG, "SET_MONITORING_MODE sync startForegroundService blocked ($reason); deferring non-FGS HR start")
+                    } else {
+                        return DeferredFgsMonitoringStart(
+                            cmd = cmd,
+                            mode = mode,
+                            launchAttempt = launchAttempt,
+                            interactive = interactive,
+                        )
                     }
                 } else {
                     // HR-02 §5: Reschedule Doze-resilient AlarmManager flush immediately on cadence change
@@ -1063,10 +1304,27 @@ class WearSensorRuntime private constructor(context: Context) :
                 }
                 if (!fgsReady) {
                     // HR-03A (MEDIUM-1 / Android 15-16 targetSdk=36): Never start continuous Samsung HR
-                    // tracking outside an active health FGS. Preserve hr_desired_active=true with explicit
-                    // diagnostics so the next FGS-eligible launch/reconnect activates tracking cleanly.
+                    // tracking outside an active health FGS. Preserve hr_desired_active=true AND persist
+                    // fgsRecoveryNeeded=true so MainActivity or next eligible launch recovers without deadlock.
+                    val blockedReason = fgsStartNote.removePrefix(", fgs_start_blocked=").ifBlank { "fgs_restricted" }
+                    queueStore.setFgsRecoveryNeeded(true, blockedReason)
+                    _transportStatus.update {
+                        it.copy(
+                            boundPatientHash = queueStore.getBoundPatientHash(),
+                            hrDesiredActive = true,
+                            fgsRecoveryNeeded = true,
+                        )
+                    }
                     "fgs_start_blocked" to "Monitoring mode=$mode deferred (cadence=${cmd.cadenceSeconds}s$fgsStartNote)"
                 } else {
+                    queueStore.setFgsRecoveryNeeded(false)
+                    _transportStatus.update {
+                        it.copy(
+                            boundPatientHash = queueStore.getBoundPatientHash(),
+                            hrDesiredActive = true,
+                            fgsRecoveryNeeded = false,
+                        )
+                    }
                     var hrReady = sensorManager.state.value.isHeartRateTracking || sensorManager.state.value.isSpO2Measuring
                     if (!hrReady) {
                         hrReady = sensorManager.startHeartRateTracking()
@@ -1150,11 +1408,11 @@ class WearSensorRuntime private constructor(context: Context) :
                     watchScreenInteractive = interactive,
                 )
                 transporter.sendLiveBpm(livePayload)
-                return
+                return null
             }
             WearCommandType.STOP_LIVE_BPM -> {
                 liveBpmStreamUntilUtcMs = 0L
-                return
+                return null
             }
             WearCommandType.RESET_PATIENT_BINDING -> "applied" to "Reset"
         }
@@ -1170,6 +1428,101 @@ class WearSensorRuntime private constructor(context: Context) :
                 hrActive = sensorManager.state.value.isHeartRateTracking,
                 spo2Active = sensorManager.state.value.isSpO2Measuring,
                 screenInteractive = interactive,
+                timestampUtcMs = System.currentTimeMillis(),
+            )
+        )
+        return null
+    }
+
+    private suspend fun finalizeDeferredMonitoringStartLocked(
+        deferred: DeferredFgsMonitoringStart,
+        readiness: WearFgsStartResult,
+    ) {
+        val cmd = deferred.cmd
+        val mode = deferred.mode
+        val launchGen = deferred.launchAttempt.first
+        val stillDesired = queueStore.isHrDesiredActive() && !queueStore.getBoundPatientHash().isNullOrBlank()
+        val fgsRunningNow = fgsReadiness.isServiceRunning() && _transportStatus.value.foregroundServiceRunning
+
+        val (ackStatus, ackDetail) = when {
+            readiness == WearFgsStartResult.CancelledByStopOrReset || !stillDesired -> {
+                // R-B5b (#3): Valid STOP/RESET superseded this launch — NEVER arm fgsRecoveryNeeded or start HR!
+                "fgs_start_blocked" to "Monitoring mode=$mode cancelled by stop/reset (cadence=${cmd.cadenceSeconds}s, fgs_start_blocked=fgs_launch_cancelled)"
+            }
+            (readiness == WearFgsStartResult.Ready && fgsRunningNow && fgsReadiness.currentGeneration() == launchGen) ||
+                (readiness == WearFgsStartResult.SupersededByNewLaunch && fgsRunningNow) -> {
+                queueStore.setFgsRecoveryNeeded(false)
+                _transportStatus.update {
+                    it.copy(
+                        boundPatientHash = queueStore.getBoundPatientHash(),
+                        hrDesiredActive = true,
+                        fgsRecoveryNeeded = false,
+                    )
+                }
+                var hrReady = sensorManager.state.value.isHeartRateTracking || sensorManager.state.value.isSpO2Measuring
+                if (!hrReady) {
+                    hrReady = sensorManager.startHeartRateTracking()
+                }
+                if (hrReady) {
+                    "applied" to "Monitoring mode=$mode, cadence=${cmd.cadenceSeconds}s, hr=${sensorManager.state.value.isHeartRateTracking}"
+                } else {
+                    val err = sensorManager.state.value.lastError
+                    val st = when (err?.code) {
+                        "PERMISSION_MISSING" -> "rejected_permission"
+                        "UNSUPPORTED_TRACKER" -> "rejected_unsupported"
+                        else -> "error"
+                    }
+                    st to ((err?.message ?: "Unable to start HR tracking for mode=$mode") + " (cadence=${cmd.cadenceSeconds}s)")
+                }
+            }
+            readiness == WearFgsStartResult.SupersededByNewLaunch -> {
+                // R-B5b (#3): Superseded by another valid launch (e.g. MainActivity.onResume()).
+                // If that superseding launch is no longer pending and FGS is still not running, arm recovery!
+                if (!fgsReadiness.hasPendingLaunch()) {
+                    queueStore.setFgsRecoveryNeeded(true, "fgs_launch_superseded")
+                    _transportStatus.update {
+                        it.copy(
+                            boundPatientHash = queueStore.getBoundPatientHash(),
+                            hrDesiredActive = true,
+                            fgsRecoveryNeeded = true,
+                        )
+                    }
+                }
+                "fgs_start_blocked" to "Monitoring mode=$mode deferred (cadence=${cmd.cadenceSeconds}s, fgs_start_blocked=fgs_launch_superseded)"
+            }
+            else -> {
+                val blockedReason = when (readiness) {
+                    is WearFgsStartResult.Failed -> readiness.reason
+                    WearFgsStartResult.TimedOut -> "fgs_readiness_timeout"
+                    WearFgsStartResult.ServiceStopped -> "fgs_service_stopped"
+                    else -> "fgs_restricted"
+                }
+                if (!fgsRunningNow && !fgsReadiness.hasPendingLaunch()) {
+                    queueStore.setFgsRecoveryNeeded(true, blockedReason)
+                    _transportStatus.update {
+                        it.copy(
+                            boundPatientHash = queueStore.getBoundPatientHash(),
+                            hrDesiredActive = true,
+                            fgsRecoveryNeeded = true,
+                        )
+                    }
+                }
+                Log.w(TAG, "SET_MONITORING_MODE deferred after FGS readiness wait ($blockedReason)")
+                "fgs_start_blocked" to "Monitoring mode=$mode deferred (cadence=${cmd.cadenceSeconds}s, fgs_start_blocked=$blockedReason)"
+            }
+        }
+
+        updateCommandSummary("${cmd.commandType.name} -> $ackStatus")
+        transporter.sendCommandAck(
+            WearCommandAck(
+                commandId = cmd.commandId,
+                commandType = cmd.commandType.name,
+                patientHash = queueStore.getBoundPatientHash().orEmpty(),
+                status = ackStatus,
+                detail = ackDetail,
+                hrActive = sensorManager.state.value.isHeartRateTracking,
+                spo2Active = sensorManager.state.value.isSpO2Measuring,
+                screenInteractive = deferred.interactive,
                 timestampUtcMs = System.currentTimeMillis(),
             )
         )
@@ -1518,18 +1871,28 @@ class WearSensorRuntime private constructor(context: Context) :
             !sensorManager.state.value.isSpO2Measuring &&
             sensorManager.state.value.connectionState == SdkConnectionState.CONNECTED
         ) {
-            if (!_transportStatus.value.foregroundServiceRunning) {
+            if (!fgsReadiness.isServiceRunning() || !_transportStatus.value.foregroundServiceRunning) {
+                val launchAttempt = fgsReadiness.beginLaunchAttempt()
                 val fgsAttempt = runCatching {
-                    WearSensorForegroundService.startMonitoring(appContext, autoStartHr = true)
+                    WearSensorForegroundService.startMonitoring(
+                        context = appContext,
+                        autoStartHr = true,
+                        launchGeneration = launchAttempt.first,
+                        expectedCycleId = queueStore.getBoundCycleId(),
+                    )
                 }
                 if (fgsAttempt.isFailure) {
+                    fgsReadiness.onServiceStartFailed(
+                        fgsAttempt.exceptionOrNull()?.javaClass?.simpleName ?: "fgs_restart_failed",
+                        expectedGeneration = launchAttempt.first,
+                    )
                     Log.w(
                         TAG,
                         "Unable to restart health FGS during flush recovery: ${fgsAttempt.exceptionOrNull()?.javaClass?.simpleName}",
                     )
                 }
             }
-            if (_transportStatus.value.foregroundServiceRunning) {
+            if (fgsReadiness.isServiceRunning() && _transportStatus.value.foregroundServiceRunning) {
                 sensorManager.startHeartRateTracking()
             }
         }

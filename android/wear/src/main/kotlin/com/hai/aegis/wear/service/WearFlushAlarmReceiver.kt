@@ -40,7 +40,7 @@ class WearFlushAlarmReceiver : BroadcastReceiver() {
         val screenInteractiveAtTrigger = pm?.isInteractive ?: false
 
         // Acquire bounded handoff WakeLock BEFORE starting FGS so CPU stays awake through handoff.
-        WearFlushWakeLockHandoff.acquireBounded(context)
+        val alarmGen = WearFlushWakeLockHandoff.acquireAlarmFgsBounded(context)
 
         val serviceIntent = Intent(context, WearSensorForegroundService::class.java).apply {
             action = WearSensorForegroundService.ACTION_SCHEDULED_FLUSH
@@ -51,7 +51,7 @@ class WearFlushAlarmReceiver : BroadcastReceiver() {
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
         } catch (t: Throwable) {
-            WearFlushWakeLockHandoff.release()
+            WearFlushWakeLockHandoff.releaseAlarmFgs(expectedGeneration = alarmGen)
             Log.w(TAG, "Unable to deliver scheduled flush alarm to FGS: ${t.message}")
         }
     }

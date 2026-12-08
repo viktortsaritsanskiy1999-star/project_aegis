@@ -300,6 +300,8 @@ class WearTelemetryQueueStore(context: Context) {
             .remove(KEY_HANDLED_WORKOUT_REQ_IDS)
             .remove(KEY_DEGRADATION_STATE_JSON)
             .remove(KEY_PIPELINE_COUNTERS_JSON)
+            .remove(KEY_FGS_RECOVERY_NEEDED)
+            .remove(KEY_FGS_RECOVERY_REASON)
             .putBoolean(KEY_HR_DESIRED_ACTIVE, false)
             .apply()
         runCatching { legacyPendingRecordsFile.delete() }
@@ -354,6 +356,10 @@ class WearTelemetryQueueStore(context: Context) {
 
     fun setHrDesiredActive(active: Boolean, cadenceSeconds: Int? = null) = synchronized(lock) {
         val editor = prefs.edit().putBoolean(KEY_HR_DESIRED_ACTIVE, active)
+        if (!active) {
+            editor.remove(KEY_FGS_RECOVERY_NEEDED)
+            editor.remove(KEY_FGS_RECOVERY_REASON)
+        }
         if (cadenceSeconds != null) {
             editor.putInt(
                 KEY_FLUSH_CADENCE_SEC,
@@ -362,6 +368,25 @@ class WearTelemetryQueueStore(context: Context) {
                     WearTransportPaths.MAX_FLUSH_CADENCE_SEC,
                 ),
             )
+        }
+        editor.apply()
+    }
+
+    fun isFgsRecoveryNeeded(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_FGS_RECOVERY_NEEDED, false)
+    }
+
+    fun getFgsRecoveryReason(): String? = synchronized(lock) {
+        sanitizeNullableField(prefs.getString(KEY_FGS_RECOVERY_REASON, null))
+    }
+
+    fun setFgsRecoveryNeeded(needed: Boolean, reason: String? = null) = synchronized(lock) {
+        val editor = prefs.edit().putBoolean(KEY_FGS_RECOVERY_NEEDED, needed)
+        val cleanReason = sanitizeNullableField(reason)
+        if (needed && cleanReason != null) {
+            editor.putString(KEY_FGS_RECOVERY_REASON, cleanReason)
+        } else {
+            editor.remove(KEY_FGS_RECOVERY_REASON)
         }
         editor.apply()
     }
@@ -1220,6 +1245,8 @@ class WearTelemetryQueueStore(context: Context) {
         private const val KEY_HANDLED_WORKOUT_REQ_IDS = "handled_workout_req_ids"
         private const val KEY_DEGRADATION_STATE_JSON = "hr02a_degradation_state_json"
         private const val KEY_PIPELINE_COUNTERS_JSON = "hr02a_pipeline_counters_json"
+        private const val KEY_FGS_RECOVERY_NEEDED = "tech01a_fgs_recovery_needed"
+        private const val KEY_FGS_RECOVERY_REASON = "tech01a_fgs_recovery_reason"
 
         private const val MAX_PROCESSED_COMMANDS = 100
         private const val MAX_SEEN_RECORD_IDS = 100_000

@@ -11,6 +11,12 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.hai.aegis.auth.NativeAuthCoordinator
+import com.hai.aegis.auth.NativeTokenResolution
+import com.hai.aegis.wear.PhoneWatchFlushScheduler
+import com.hai.aegis.wear.WearDataLayerBridge
+import com.hai.aegis.wear.WearDataLayerClient
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -114,8 +120,8 @@ class HealthMetricsSyncWorker(
 
     override suspend fun doWork(): Result {
         val appCtx = applicationContext
-        val session = HealthMetricsCursorStore.readSession(appCtx)
-        if (session == null || session.cycleId.isBlank() || session.apiBaseUrl.isBlank() || session.accessToken.isBlank()) {
+        val rawSession = HealthMetricsCursorStore.readSession(appCtx)
+        if (rawSession == null || rawSession.cycleId.isBlank() || rawSession.apiBaseUrl.isBlank() || rawSession.accessToken.isBlank()) {
             HealthMetricsCursorStore.recordRunSummary(
                 context = appCtx,
                 status = "skipped_unbound_session",
@@ -129,12 +135,145 @@ class HealthMetricsSyncWorker(
             return Result.success()
         }
 
+        // TECH-01A TASK A: Pre-resolve valid JWT via single-flight native refresh coordinator
+        var transientAuthFailure = false
+        var activeSession = when (
+            val preAuth = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                context = appCtx,
+                expectedPatientId = rawSession.patientId,
+                fallbackAccessToken = rawSession.accessToken,
+                forceRefresh = false,
+            )
+        ) {
+            is NativeTokenResolution.Ready -> rawSession.copy(accessToken = preAuth.state.accessToken)
+            is NativeTokenResolution.TransientUnavailable -> {
+                HealthMetricsCursorStore.recordRunSummary(
+                    context = appCtx,
+                    status = "retry_scheduled",
+                    primaryChannel = "none",
+                    fallbackUsed = false,
+                    dataSdkError = preAuth.reason,
+                    uploadedCount = 0,
+                    replacedCount = 0,
+                    deletedCount = 0,
+                )
+                return Result.retry()
+            }
+            is NativeTokenResolution.SessionRevoked -> {
+                PhoneWatchFlushScheduler.cancelSchedule(appCtx)
+                runCatching {
+                    WearDataLayerClient.sendCommand(appCtx, "STOP_HR_MONITORING", ttlSeconds = 600)
+                }
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                HealthMetricsCursorStore.recordRunSummary(
+                    context = appCtx,
+                    status = "auth_refresh_required",
+                    primaryChannel = "none",
+                    fallbackUsed = false,
+                    dataSdkError = preAuth.reason,
+                    uploadedCount = 0,
+                    replacedCount = 0,
+                    deletedCount = 0,
+                )
+                return Result.success()
+            }
+            is NativeTokenResolution.ReauthRequired -> {
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                HealthMetricsCursorStore.recordRunSummary(
+                    context = appCtx,
+                    status = "auth_refresh_required",
+                    primaryChannel = "none",
+                    fallbackUsed = false,
+                    dataSdkError = null,
+                    uploadedCount = 0,
+                    replacedCount = 0,
+                    deletedCount = 0,
+                )
+                return Result.success()
+            }
+            is NativeTokenResolution.SessionChanged -> return Result.success()
+        }
+
+        var sessionRevokedDuringRefresh = false
+        var reauthRequiredDuringRefresh = false
+        val performRevocationTeardown: (String) -> Unit = { reason ->
+            runBlocking {
+                NativeAuthCoordinator.markConfirmedSessionRevoked(
+                    context = appCtx,
+                    expectedPatientId = activeSession.patientId,
+                    reason = reason,
+                )
+            }
+            PhoneWatchFlushScheduler.cancelSchedule(appCtx)
+            runBlocking {
+                runCatching {
+                    WearDataLayerClient.sendCommand(appCtx, "STOP_HR_MONITORING", ttlSeconds = 600)
+                }
+            }
+            WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+        }
+
+        val tokenRefresher: (String) -> String? = { failedToken ->
+            runBlocking {
+                val resolution = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                    context = appCtx,
+                    expectedPatientId = activeSession.patientId,
+                    fallbackAccessToken = "",
+                    forceRefresh = true,
+                    failedAccessToken = failedToken,
+                )
+                when (val outcome = HealthMetricsRefreshAuthPolicy.evaluate(resolution)) {
+                    is HealthMetricsRefreshOutcome.Rotated -> {
+                        activeSession = activeSession.copy(accessToken = outcome.newAccessToken)
+                        outcome.newAccessToken
+                    }
+                    HealthMetricsRefreshOutcome.TransientUnavailable -> {
+                        transientAuthFailure = true
+                        null
+                    }
+                    is HealthMetricsRefreshOutcome.ConfirmedSessionRevoked -> {
+                        sessionRevokedDuringRefresh = true
+                        PhoneWatchFlushScheduler.cancelSchedule(appCtx)
+                        runCatching {
+                            WearDataLayerClient.sendCommand(appCtx, "STOP_HR_MONITORING", ttlSeconds = 600)
+                        }
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                        null
+                    }
+                    HealthMetricsRefreshOutcome.ReauthRequired -> {
+                        reauthRequiredDuringRefresh = true
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                        null
+                    }
+                    HealthMetricsRefreshOutcome.SessionChanged -> null
+                }
+            }
+        }
+        val session = activeSession
+
         // Sync device IANA timezone once per cycle/tz change
         val deviceTz = HealthConnectSyncEngine.getDeviceTimezoneId()
         if (HealthMetricsCursorStore.getLastSyncedTimezoneForCycle(appCtx, session.cycleId) != deviceTz) {
-            if (HealthMetricsBackendUploader.syncTimezoneIfNeeded(session, deviceTz)) {
+            transientAuthFailure = false
+            if (HealthMetricsBackendUploader.syncTimezoneIfNeeded(activeSession, deviceTz, refreshAccessToken = tokenRefresher)) {
                 HealthMetricsCursorStore.setLastSyncedTimezoneForCycle(appCtx, session.cycleId, deviceTz)
             }
+            // TECH-01A (R-A6c): If timezone PUT encountered confirmed SessionRevoked or ReauthRequired
+            // inside tokenRefresher, abort worker IMMEDIATELY — zero subsequent batch uploads or cursor moves!
+            if (sessionRevokedDuringRefresh || reauthRequiredDuringRefresh) {
+                HealthMetricsCursorStore.recordRunSummary(
+                    context = appCtx,
+                    status = "auth_refresh_required",
+                    primaryChannel = "none",
+                    fallbackUsed = false,
+                    dataSdkError = if (sessionRevokedDuringRefresh) "session_revoked" else "auth_refresh_required",
+                    uploadedCount = 0,
+                    replacedCount = 0,
+                    deletedCount = 0,
+                )
+                return Result.success()
+            }
+            transientAuthFailure = false
         }
 
         val state = HealthMetricsCursorStore.readCursorState(appCtx, session)
@@ -169,11 +308,13 @@ class HealthMetricsSyncWorker(
                     continue
                 }
 
+                transientAuthFailure = false
                 val uploadRes = HealthMetricsBackendUploader.uploadAtomicBatch(
-                    session = session,
+                    session = activeSession,
                     measurements = delta.measurements,
                     deletedRecordIds = combinedDeletes,
                     replaceExistingExternalIds = true,
+                    refreshAccessToken = tokenRefresher,
                 )
 
                 when (uploadRes.outcome) {
@@ -198,8 +339,23 @@ class HealthMetricsSyncWorker(
                     HealthMetricsBackendUploader.UploadOutcome.AUTH_ERROR -> {
                         // Preserve cursor & pending deletes cleanly without advancing
                         delta.deletedExternalIds.forEach { state.pendingDeleteIds.add(it) }
-                        authFailure = true
+                        if (sessionRevokedDuringRefresh) {
+                            authFailure = true
+                        } else if (transientAuthFailure && !reauthRequiredDuringRefresh) {
+                            retryableFailure = true
+                        } else {
+                            authFailure = true
+                            if (uploadRes.isConfirmedRevocation) {
+                                performRevocationTeardown("health_metrics_http_${uploadRes.httpStatus}_revoked")
+                            }
+                        }
                         break
+                    }
+                    HealthMetricsBackendUploader.UploadOutcome.FORBIDDEN_OPERATION -> {
+                        // A-6: Non-revocation HTTP 403 (e.g., insufficient scope / closed operation):
+                        // preserve cursors & session, NEVER revoke session or block Health Connect fallback!
+                        delta.deletedExternalIds.forEach { state.pendingDeleteIds.add(it) }
+                        Log.w(TAG, "Data SDK shelf=${delta.dataTypeKey} HTTP 403 forbidden operation; preserving session")
                     }
                     HealthMetricsBackendUploader.UploadOutcome.RETRYABLE_ERROR -> {
                         // Preserve cursor & pending deletes cleanly for next retry
@@ -221,7 +377,7 @@ class HealthMetricsSyncWorker(
         // where Data SDK actually read cleanly; 2003/unavailable/denied types are absent so HC fallback
         // works 100%, while transient 5xx upload errors never cause spurious HC double-uploading!).
         var hcFallbackUsed = false
-        if (!authFailure) {
+        if (!authFailure && !sessionRevokedDuringRefresh && !reauthRequiredDuringRefresh) {
             val suppressionPlan = HealthMetricsSyncConfig.buildHealthConnectSuppressionPlan(
                 activeDataSdkKeys = dataSdkOutcome.activeMetricKeys,
             )
@@ -266,11 +422,13 @@ class HealthMetricsSyncWorker(
 
                     if (filteredMeasurements.isNotEmpty() || hcDeleted.isNotEmpty()) {
                         hcFallbackUsed = true
+                        transientAuthFailure = false
                         val hcUpload = HealthMetricsBackendUploader.uploadAtomicBatch(
-                            session = session,
+                            session = activeSession,
                             measurements = filteredMeasurements,
                             deletedRecordIds = hcDeleted,
                             replaceExistingExternalIds = true,
+                            refreshAccessToken = tokenRefresher,
                         )
                         when (hcUpload.outcome) {
                             HealthMetricsBackendUploader.UploadOutcome.CONFIRMED -> {
@@ -282,7 +440,21 @@ class HealthMetricsSyncWorker(
                                 state.hcLastSuppressedKeys.clear()
                                 state.hcLastSuppressedKeys.addAll(currentSuppressedKeys)
                             }
-                            HealthMetricsBackendUploader.UploadOutcome.AUTH_ERROR -> authFailure = true
+                            HealthMetricsBackendUploader.UploadOutcome.AUTH_ERROR -> {
+                                if (sessionRevokedDuringRefresh) {
+                                    authFailure = true
+                                } else if (transientAuthFailure && !reauthRequiredDuringRefresh) {
+                                    retryableFailure = true
+                                } else {
+                                    authFailure = true
+                                    if (hcUpload.isConfirmedRevocation) {
+                                        performRevocationTeardown("hc_fallback_http_${hcUpload.httpStatus}_revoked")
+                                    }
+                                }
+                            }
+                            HealthMetricsBackendUploader.UploadOutcome.FORBIDDEN_OPERATION -> {
+                                Log.w(TAG, "HC fallback HTTP 403 forbidden operation; preserving session and cursors")
+                            }
                             HealthMetricsBackendUploader.UploadOutcome.RETRYABLE_ERROR -> retryableFailure = true
                             HealthMetricsBackendUploader.UploadOutcome.PERMANENT_CLIENT_ERROR -> {
                                 Log.w(TAG, "HC fallback upload rejected: ${hcUpload.errorSummary}")
@@ -507,4 +679,38 @@ class HealthMetricsSyncWorker(
         item.put("raw_metadata", meta)
         return item
     }
+}
+
+/**
+ * TECH-01A (R-A6c): Pure-Kotlin classification of [NativeTokenResolution] outcomes inside
+ * [HealthMetricsSyncWorker]'s `tokenRefresher` so `SessionRevoked` triggers immediate teardown
+ * and worker abort, strictly separated from `ReauthRequired` and `TransientUnavailable`.
+ */
+internal sealed class HealthMetricsRefreshOutcome {
+    data class Rotated(val newAccessToken: String) : HealthMetricsRefreshOutcome()
+    data class ConfirmedSessionRevoked(val reason: String) : HealthMetricsRefreshOutcome()
+    data object ReauthRequired : HealthMetricsRefreshOutcome()
+    data object TransientUnavailable : HealthMetricsRefreshOutcome()
+    data object SessionChanged : HealthMetricsRefreshOutcome()
+}
+
+internal object HealthMetricsRefreshAuthPolicy {
+    fun evaluate(resolution: NativeTokenResolution): HealthMetricsRefreshOutcome = when (resolution) {
+        is NativeTokenResolution.Ready -> HealthMetricsRefreshOutcome.Rotated(resolution.state.accessToken)
+        is NativeTokenResolution.SessionRevoked -> HealthMetricsRefreshOutcome.ConfirmedSessionRevoked(resolution.reason)
+        is NativeTokenResolution.ReauthRequired -> HealthMetricsRefreshOutcome.ReauthRequired
+        is NativeTokenResolution.TransientUnavailable -> HealthMetricsRefreshOutcome.TransientUnavailable
+        is NativeTokenResolution.SessionChanged -> HealthMetricsRefreshOutcome.SessionChanged
+    }
+
+    fun shouldAbortWorkerAfterRefreshFailure(outcome: HealthMetricsRefreshOutcome): Boolean = when (outcome) {
+        is HealthMetricsRefreshOutcome.ConfirmedSessionRevoked,
+        HealthMetricsRefreshOutcome.ReauthRequired,
+        HealthMetricsRefreshOutcome.SessionChanged,
+        -> true
+        else -> false
+    }
+
+    fun requiresRevocationTeardown(outcome: HealthMetricsRefreshOutcome): Boolean =
+        outcome is HealthMetricsRefreshOutcome.ConfirmedSessionRevoked
 }

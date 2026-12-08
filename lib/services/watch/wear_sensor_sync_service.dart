@@ -377,6 +377,7 @@ class WearSensorSyncService extends ChangeNotifier {
   Future<int>? _inFlightDrainFuture;
   bool _drainRequestedAgain = false;
   bool _isWatchLiveConnected = false;
+  bool _stoppedMonitoringForRevocation = false;
   String? _lastBoundSignature;
   String? _boundPatientHash;
   bool _suppressNextWorkoutCompletedDirectiveSync = false;
@@ -1169,11 +1170,54 @@ class WearSensorSyncService extends ChangeNotifier {
     final accessToken = session?.accessToken.trim() ?? '';
     final cycleId = _syncQueue.activeCycleId?.trim() ?? '';
 
+    final authStatus = _authSessionManager.status;
+    final effectivePatientId = (patientId != null && patientId.isNotEmpty)
+        ? patientId
+        : _authSessionManager.lastKnownPatientId;
+    // TECH-01A (A-5): Preserve Watch SQLite queue, native refresh state, and Watch binding during
+    // temporary auth degradation (rateLimited / indeterminate reauthRequired) for the SAME patient!
+    // Clear native relay ONLY on explicit logout / unauthenticated / confirmed revoked / missing patient.
+    final bool isTemporaryAuthDegradation =
+        authStatus == AuthSessionStatus.rateLimited ||
+        (authStatus == AuthSessionStatus.expired && _authSessionManager.isRefreshIndeterminate);
+    if (isTemporaryAuthDegradation &&
+        effectivePatientId != null &&
+        effectivePatientId.isNotEmpty) {
+      return;
+    }
+
+    // TECH-01A (R-A6a + repeated 401): On expired authorization for a known patient
+    // (whether confirmed server revocation or persistent protected-endpoint 401 after refresh),
+    // stop active monitoring and local polling WITHOUT calling `clearPatientRelay()` (so we do
+    // NOT destroy isolated unuploaded Watch/Phone telemetry, send unjustified RESET_PATIENT_BINDING,
+    // or wipe NativeAuthCoordinator protection). Explicit logout sets `unauthenticated`.
+    final bool isExpiredAuthPreserveRelay =
+        authStatus == AuthSessionStatus.expired &&
+        (_authSessionManager.isSessionRevoked ||
+            (effectivePatientId != null && effectivePatientId.isNotEmpty));
+    if (isExpiredAuthPreserveRelay) {
+      _boundPatientHash = null;
+      _lastBoundSignature = null;
+      _cancelAwaitingActivationPoll();
+      stopWorkoutLiveBpmStream(clearSample: true);
+      if (!_stoppedMonitoringForRevocation) {
+        _stoppedMonitoringForRevocation = true;
+        try {
+          await _channelClient.sendCommand(
+            commandType: 'STOP_HR_MONITORING',
+            ttlSeconds: 600,
+          );
+        } catch (_) {}
+      }
+      return;
+    }
+
     if (!_authSessionManager.isAuthenticated ||
         patientId == null ||
         patientId.isEmpty ||
         accessToken.isEmpty) {
       _boundPatientHash = null;
+      _stoppedMonitoringForRevocation = false;
       _cancelAwaitingActivationPoll();
       stopWorkoutLiveBpmStream(clearSample: true);
       // HR-03A (G-13): Also clear any stale native relay on cold start when logged out/expired.
@@ -1187,6 +1231,7 @@ class WearSensorSyncService extends ChangeNotifier {
       return;
     }
     _clearedUnauthenticatedRelayOnBoot = false;
+    _stoppedMonitoringForRevocation = false;
 
     final sig = '$patientId|${_apiClient.baseUrl}|$cycleId|${accessToken.hashCode}';
     if (!force && sig == _lastBoundSignature) return;
@@ -1229,6 +1274,33 @@ class WearSensorSyncService extends ChangeNotifier {
     _queueDegradation = null;
     _pipelineDiagnostics = null;
     _pendingBackgroundUploadCount = 0;
+
+    // TECH-01A (R-A6a #2 + repeated 401): On expired authorization for a known patient
+    // (confirmed server revocation OR persistent protected-endpoint 401 after refresh),
+    // do NOT call clearPatientRelay() (which wipes isolated unuploaded Watch/Phone telemetry,
+    // sends unjustified RESET_PATIENT_BINDING, and erases NativeAuthCoordinator state).
+    // Stop Watch monitoring while preserving queued telemetry; explicit logout (`unauthenticated`)
+    // still clears relay cleanly.
+    final lastPatient = _authSessionManager.lastKnownPatientId?.trim();
+    final bool isExpiredAuthPreserveRelay =
+        _authSessionManager.status == AuthSessionStatus.expired &&
+        (_authSessionManager.isSessionRevoked ||
+            (lastPatient != null && lastPatient.isNotEmpty));
+    if (isExpiredAuthPreserveRelay) {
+      if (!_stoppedMonitoringForRevocation) {
+        _stoppedMonitoringForRevocation = true;
+        try {
+          await _channelClient.sendCommand(
+            commandType: 'STOP_HR_MONITORING',
+            ttlSeconds: 600,
+          );
+        } catch (_) {}
+      }
+      _safeNotify();
+      return;
+    }
+
+    _stoppedMonitoringForRevocation = false;
     try {
       await _channelClient.clearPatientRelay();
     } catch (_) {}

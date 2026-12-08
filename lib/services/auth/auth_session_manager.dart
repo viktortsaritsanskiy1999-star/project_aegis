@@ -6,6 +6,7 @@ import '../api/vitals_api_models.dart';
 import 'auth_models.dart';
 import 'auth_token_storage.dart';
 import 'google_auth_service.dart';
+import 'native_auth_coordinator_client.dart';
 
 /// High-level lifecycle state of the mobile device authentication session.
 enum AuthSessionStatus {
@@ -75,11 +76,14 @@ class AuthSessionManager extends ChangeNotifier {
   final Duration refreshSkewBuffer;
   final DateTime Function() _nowProvider;
   final Future<bool> Function()? _connectivityCheck;
+  final NativeAuthCoordinatorClient? _nativeAuthCoordinator;
+  int _nativeStateVersion = 0;
 
   AuthSession? _session;
   String? _lastKnownPatientId;
   AuthSessionStatus _status = AuthSessionStatus.unauthenticated;
   bool _isRefreshIndeterminate = false;
+  bool _isSessionRevoked = false;
   bool _hasAttemptedScopeUpgrade = false;
   DateTime? _rateLimitedUntil;
   Duration? _lastRetryAfter;
@@ -104,10 +108,13 @@ class AuthSessionManager extends ChangeNotifier {
     this.refreshSkewBuffer = const Duration(seconds: 60),
     DateTime Function()? nowProvider,
     Future<bool> Function()? connectivityCheck,
+    NativeAuthCoordinatorClient? nativeAuthCoordinator,
   })  : _apiClient = apiClient,
         _storage = storage ?? SecureAuthTokenStorage(),
         _nowProvider = nowProvider ?? (() => DateTime.now().toUtc()),
-        _connectivityCheck = connectivityCheck {
+        _connectivityCheck = connectivityCheck,
+        _nativeAuthCoordinator = nativeAuthCoordinator {
+    _nativeAuthCoordinator?.setSessionUpdateHandler(_handleNativeSessionPush);
     if (_activeStorages.contains(_storage) ||
         (_storage is SecureAuthTokenStorage && _hasActiveSecureStorageManager)) {
       throw StateError(
@@ -169,6 +176,11 @@ class AuthSessionManager extends ChangeNotifier {
   /// and terminated with an unknown/indeterminate outcome (timeout, connection drop, 5xx, or save failure).
   /// When true, automatic refresh with the old token is strictly suspended until re-pairing.
   bool get isRefreshIndeterminate => _isRefreshIndeterminate;
+
+  /// True when the current device session was confirmed revoked by Backend (`session_revoked`).
+  /// Distinguishes confirmed revocation (must stop monitoring, clear credentials, and preserve
+  /// native revocation guard + isolated pending telemetry) from explicit user logout.
+  bool get isSessionRevoked => _isSessionRevoked;
 
   /// UTC timestamp until which rate limiting (`429 Too Many Requests`) remains in effect.
   DateTime? get rateLimitedUntil => _rateLimitedUntil;
@@ -294,18 +306,26 @@ class AuthSessionManager extends ChangeNotifier {
 
   /// Fails closed if secure storage cleanup fails, ensuring in-memory session is wiped
   /// and logging only safe, non-leaking messages without raw platform stack traces.
-  Future<void> _clearStorageFailClosed() async {
+  ///
+  /// TECH-01A (R-A6a): Always clears & verifies Flutter [IAuthTokenStorage] FIRST before
+  /// touching [NativeAuthCoordinator]. When [preserveNativeRevocationGuard] is true
+  /// (confirmed `session_revoked`), keeps the persistent native `lastRevokedRefreshTokenHash`
+  /// intact so stale credentials can never be re-armed across process restarts.
+  Future<void> _clearStorageFailClosed({
+    bool preserveNativeRevocationGuard = false,
+  }) async {
+    bool flutterStorageVerifiedCleared = false;
     try {
       await _storage.clearSession();
 
       // Invariant: Verify that stored session is genuinely removed
-      // BEFORE deleting the protective in-flight guard.
+      // BEFORE deleting the protective in-flight guard or native state.
       AuthSession? remainingSession;
       try {
         remainingSession = await _storage.loadSession();
       } catch (e) {
         // Verification read failed: storage state is indeterminate.
-        // DO NOT delete guard! Keep fail-closed.
+        // DO NOT delete guard or native revocation proof! Keep fail-closed.
         _isRefreshIndeterminate = true;
         _lastStorageError = e is SecureStorageUnavailableException
             ? e
@@ -326,6 +346,7 @@ class AuthSessionManager extends ChangeNotifier {
       }
 
       await _storage.clearRefreshInFlightRecord();
+      flutterStorageVerifiedCleared = true;
     } on SecureStorageUnavailableException catch (e) {
       _log('Secure storage cleanup error: ${e.message}');
       _lastStorageError = e;
@@ -336,6 +357,11 @@ class AuthSessionManager extends ChangeNotifier {
         'Failed to securely clear storage record.',
       );
       _isRefreshIndeterminate = true;
+    }
+    if (flutterStorageVerifiedCleared && !preserveNativeRevocationGuard) {
+      try {
+        await _nativeAuthCoordinator?.clearSession();
+      } catch (_) {}
     }
     _hasAttemptedScopeUpgrade = false;
   }
@@ -430,6 +456,133 @@ class AuthSessionManager extends ChangeNotifier {
       notifyListeners();
       return null;
     }
+    // 0. TECH-01A TASK A: Reconcile against single authoritative native Android auth coordinator
+    // BEFORE deciding on session validity so tokens rotated in background (or indeterminate
+    // rotation / revocation after process death) are adopted cleanly without replaying old tokens.
+    NativeAuthSessionSnapshot? nativeSnap;
+    if (_nativeAuthCoordinator != null) {
+      try {
+        nativeSnap = await _nativeAuthCoordinator.readAuthoritativeSession();
+      } catch (_) {
+        nativeSnap = null;
+      }
+    }
+
+    final bool nativeTokenSuspendedByLocalGuard =
+        inFlightRecord != null &&
+        nativeSnap != null &&
+        inFlightRecord.dispatchedRefreshToken == nativeSnap.refreshToken;
+
+    if (stored == null &&
+        nativeSnap != null &&
+        !nativeSnap.reauthRequired &&
+        !nativeTokenSuspendedByLocalGuard &&
+        isValidMobileAccessTokenJwt(nativeSnap.accessToken) &&
+        nativeSnap.refreshToken.isNotEmpty) {
+      final adopted = nativeSnap.toAuthSession();
+      try {
+        await _storage.saveSession(adopted);
+        stored = adopted;
+        _nativeStateVersion = nativeSnap.stateVersion;
+      } catch (_) {}
+    }
+
+    if (stored == null && nativeTokenSuspendedByLocalGuard) {
+      _nativeStateVersion = nativeSnap.stateVersion;
+      _dispatchedRefreshTokens.add(nativeSnap.refreshToken);
+      _isSessionRevoked = false;
+      _isRefreshIndeterminate = false;
+      _lastKnownPatientId = nativeSnap.patientId;
+      _session = null;
+      _status = AuthSessionStatus.expired;
+      _isInitialized = true;
+      notifyListeners();
+      return null;
+    }
+
+    // TECH-01A (R-A6b): Fail-closed Keystore unreadable sentinel MUST NEVER be overwritten by a stale
+    // Flutter snapshot on cold-start; preserve local patient attribution (no medical data loss) and
+    // block automatic refresh until Keystore recovers or user performs explicit fresh login.
+    if (stored != null &&
+        nativeSnap != null &&
+        nativeSnap.patientId == '__keystore_unreadable__') {
+      _registerActiveDevice(stored.deviceId);
+      _session = stored;
+      _lastKnownPatientId = stored.patientId;
+      _dispatchedRefreshTokens.add(stored.refreshToken);
+      _isSessionRevoked = false;
+      _isRefreshIndeterminate = true;
+      _status = AuthSessionStatus.expired;
+      _isInitialized = true;
+      notifyListeners();
+      return stored;
+    }
+
+    if (stored == null &&
+        nativeSnap != null &&
+        nativeSnap.reauthRequired &&
+        nativeSnap.reauthReason == 'session_revoked') {
+      _isSessionRevoked = true;
+      _isRefreshIndeterminate = false;
+      _lastKnownPatientId = nativeSnap.patientId;
+      _status = AuthSessionStatus.expired;
+      _isInitialized = true;
+      notifyListeners();
+      return null;
+    }
+
+    if (stored != null &&
+        nativeSnap != null &&
+        nativeSnap.patientId == stored.patientId &&
+        nativeSnap.deviceId == stored.deviceId) {
+      if (nativeSnap.reauthRequired) {
+        if (nativeSnap.reauthReason == 'session_revoked') {
+          // TECH-01A (R-A6a): Invalidate revoked Flutter credentials while preserving native
+          // revocation guard so revoked tokens can NEVER be re-armed after restart.
+          _isSessionRevoked = true;
+          _isRefreshIndeterminate = false;
+          _lastKnownPatientId = stored.patientId;
+          _nativeStateVersion = nativeSnap.stateVersion;
+          _dispatchedRefreshTokens.add(stored.refreshToken);
+          _session = null;
+          _status = AuthSessionStatus.expired;
+          await _clearStorageFailClosed(preserveNativeRevocationGuard: true);
+          _isInitialized = true;
+          notifyListeners();
+          return null;
+        }
+        _registerActiveDevice(stored.deviceId);
+        _session = stored;
+        _lastKnownPatientId = stored.patientId;
+        _nativeStateVersion = nativeSnap.stateVersion;
+        _dispatchedRefreshTokens.add(stored.refreshToken);
+        _isSessionRevoked = false;
+        _isRefreshIndeterminate = nativeSnap.isRefreshIndeterminate;
+        _status = AuthSessionStatus.expired;
+        _isInitialized = true;
+        notifyListeners();
+        return stored;
+      }
+      if (nativeSnap.stateVersion > _nativeStateVersion) {
+        _nativeStateVersion = nativeSnap.stateVersion;
+      }
+      if (nativeSnap.refreshToken.isNotEmpty &&
+          nativeSnap.refreshToken != stored.refreshToken &&
+          isValidMobileAccessTokenJwt(nativeSnap.accessToken) &&
+          (nativeSnap.expiresAt.isAfter(stored.expiresAt) ||
+              nativeSnap.stateVersion >= _nativeStateVersion)) {
+        final adopted = nativeSnap.toAuthSession();
+        _dispatchedRefreshTokens.add(stored.refreshToken);
+        try {
+          await _storage.saveSession(adopted);
+          await _storage.clearRefreshInFlightRecord();
+          stored = adopted;
+          inFlightRecord = null;
+          _nativeStateVersion = nativeSnap.stateVersion;
+        } catch (_) {}
+      }
+    }
+
     if (stored == null) {
       if (inFlightRecord != null) {
         try {
@@ -500,6 +653,7 @@ class AuthSessionManager extends ChangeNotifier {
       _status = AuthSessionStatus.authenticated;
       _isRefreshIndeterminate = false;
       _hasAttemptedScopeUpgrade = false;
+      await _syncSessionToNativeCoordinator(stored);
     }
 
     _isInitialized = true;
@@ -597,11 +751,13 @@ class AuthSessionManager extends ChangeNotifier {
       _isInitialized = true;
       _status = AuthSessionStatus.authenticated;
       _isRefreshIndeterminate = false;
+      _isSessionRevoked = false;
       _hasAttemptedScopeUpgrade = false;
       _rateLimitedUntil = null;
       _lastRetryAfter = null;
       _lastError = null;
       _lastStorageError = null;
+      await _syncSessionToNativeCoordinator(newSession, isExplicitFreshLogin: true);
       _log('Device paired successfully (deviceId: ${newSession.deviceId}, patientId: ${newSession.patientId})');
       notifyListeners();
       return newSession;
@@ -707,11 +863,13 @@ class AuthSessionManager extends ChangeNotifier {
       _isInitialized = true;
       _status = AuthSessionStatus.authenticated;
       _isRefreshIndeterminate = false;
+      _isSessionRevoked = false;
       _hasAttemptedScopeUpgrade = false;
       _rateLimitedUntil = null;
       _lastRetryAfter = null;
       _lastError = null;
       _lastStorageError = null;
+      await _syncSessionToNativeCoordinator(newSession, isExplicitFreshLogin: true);
       _log('Device authenticated via Google successfully (deviceId: ${newSession.deviceId}, patientId: ${newSession.patientId})');
       notifyListeners();
       return newSession;
@@ -723,6 +881,8 @@ class AuthSessionManager extends ChangeNotifier {
     } on AegisApiException catch (e) {
       _lastError = e;
       notifyListeners();
+      rethrow;
+    } on SecureStorageUnavailableException {
       rethrow;
     } on GoogleOAuthConfigurationException {
       rethrow;
@@ -843,6 +1003,7 @@ class AuthSessionManager extends ChangeNotifier {
       } else {
         _status = AuthSessionStatus.authenticated;
         _rateLimitedUntil = null;
+        notifyListeners();
       }
     }
 
@@ -967,6 +1128,49 @@ class AuthSessionManager extends ChangeNotifier {
 
     final previousSession = _session!;
     final oldRefreshToken = previousSession.refreshToken;
+
+    // TECH-01A TASK A (A-3): On Android with NativeAuthCoordinator attached, delegate refresh rotation
+    // STRICTLY to the SINGLE process-wide native single-flight coordinator so foreground Flutter and all
+    // native background workers share one Mutex + atomic Keystore pre-dispatch guard.
+    // NEVER fall back to an independent Dart /auth/refresh when NativeAuthCoordinator is authoritative!
+    if (_nativeAuthCoordinator != null) {
+      var nativeRes = await _nativeAuthCoordinator.refreshTokensSingleFlight(
+        expectedPatientId: previousSession.patientId,
+        expectedDeviceId: previousSession.deviceId,
+        forceRefresh: true,
+        failedAccessToken: previousSession.accessToken,
+      );
+      if (nativeRes.outcome == NativeRefreshOutcome.channelUnavailable ||
+          (nativeRes.outcome == NativeRefreshOutcome.unsupported &&
+              _nativeAuthCoordinator.isAuthoritativeOwner)) {
+        // Bounded 1x retry after brief delay to ride out Activity recreation / channel re-attach.
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (!_isDisposed) {
+          nativeRes = await _nativeAuthCoordinator.refreshTokensSingleFlight(
+            expectedPatientId: previousSession.patientId,
+            expectedDeviceId: previousSession.deviceId,
+            forceRefresh: true,
+            failedAccessToken: previousSession.accessToken,
+          );
+        }
+      }
+      if (nativeRes.outcome == NativeRefreshOutcome.channelUnavailable ||
+          (nativeRes.outcome == NativeRefreshOutcome.unsupported &&
+              _nativeAuthCoordinator.isAuthoritativeOwner)) {
+        final chanErr = AegisNetworkException(
+          'Authoritative native auth coordinator temporarily unavailable (${nativeRes.reason ?? 'channel_unavailable'}); retry safely without bypassing single-owner mutex.',
+        );
+        _lastError = chanErr;
+        notifyListeners();
+        throw chanErr;
+      }
+      if (nativeRes.outcome != NativeRefreshOutcome.unsupported) {
+        return _applyNativeRefreshOutcome(
+          previousSession: previousSession,
+          result: nativeRes,
+        );
+      }
+    }
 
     if (_dispatchedRefreshTokens.contains(oldRefreshToken)) {
       _status = AuthSessionStatus.expired;
@@ -1277,10 +1481,31 @@ class AuthSessionManager extends ChangeNotifier {
 
     if (error is AegisAuthException) {
       if (alreadyRetried) {
-        // Prevent infinite retry loops when 401 persists after refresh
+        // Prevent infinite retry loops when 401 persists after a successful refresh.
+        // Preserve the existing fail-closed D10 contract (`status = expired`, `_session = null`,
+        // Flutter token storage cleared) WITHOUT automatically classifying this as confirmed
+        // server-side revocation (`_isSessionRevoked` remains false) and WITHOUT wiping
+        // native auth protection (`preserveNativeRevocationGuard: true`).
+        // Persist a local in-flight guard for the rejected token so restart / lifecycle resume
+        // cannot silently re-adopt the exact same rejected native snapshot.
+        final current = _session;
+        _lastKnownPatientId = current?.patientId ?? _lastKnownPatientId;
+        _isSessionRevoked = false;
+        _isRefreshIndeterminate = false;
         _status = AuthSessionStatus.expired;
         _session = null;
-        await _clearStorageFailClosed();
+        await _clearStorageFailClosed(preserveNativeRevocationGuard: true);
+        if (current != null) {
+          _dispatchedRefreshTokens.add(current.refreshToken);
+          try {
+            await _storage.markRefreshInFlight(
+              deviceId: current.deviceId,
+              dispatchedRefreshToken: current.refreshToken,
+            );
+          } on SecureStorageUnavailableException catch (e) {
+            _lastStorageError = e;
+          } catch (_) {}
+        }
         notifyListeners();
         return false;
       }
@@ -1343,6 +1568,7 @@ class AuthSessionManager extends ChangeNotifier {
       _session = null;
       _status = AuthSessionStatus.unauthenticated;
       _isRefreshIndeterminate = false;
+      _isSessionRevoked = false;
       _rateLimitedUntil = null;
       _lastRetryAfter = null;
       _lastError = null;
@@ -1396,6 +1622,10 @@ class AuthSessionManager extends ChangeNotifier {
       }
 
       try {
+        await _nativeAuthCoordinator?.clearSession();
+      } catch (_) {}
+
+      try {
         await GoogleAuthService.instance.signOut();
       } catch (_) {}
 
@@ -1409,6 +1639,266 @@ class AuthSessionManager extends ChangeNotifier {
     }
   }
 
+  /// Reconciles Flutter session state against the authoritative Android native coordinator
+  /// (called on `AppLifecycleState.resumed` and on live push from native background workers).
+  Future<void> syncFromNativeIfNewer() async {
+    if (_isDisposed || _nativeAuthCoordinator == null) return;
+    final snap = await _nativeAuthCoordinator.readAuthoritativeSession();
+    if (snap == null || _isDisposed) return;
+    await _adoptNativeSnapshot(snap);
+  }
+
+  void _handleNativeSessionPush(NativeAuthSessionSnapshot snapshot) {
+    if (_isDisposed) return;
+    unawaited(_adoptNativeSnapshot(snapshot));
+  }
+
+  Future<void> _adoptNativeSnapshot(NativeAuthSessionSnapshot snap) async {
+    if (_isDisposed || _session == null) return;
+    final current = _session!;
+    if (snap.patientId == '__keystore_unreadable__') {
+      _dispatchedRefreshTokens.add(current.refreshToken);
+      _isSessionRevoked = false;
+      _isRefreshIndeterminate = true;
+      _status = AuthSessionStatus.expired;
+      notifyListeners();
+      return;
+    }
+    if (snap.patientId != current.patientId || snap.deviceId != current.deviceId) {
+      return;
+    }
+    if (snap.reauthRequired) {
+      _nativeStateVersion = snap.stateVersion;
+      _dispatchedRefreshTokens.add(current.refreshToken);
+      if (snap.reauthReason == 'session_revoked') {
+        _isSessionRevoked = true;
+        _isRefreshIndeterminate = false;
+        _lastKnownPatientId = current.patientId;
+        _session = null;
+        _status = AuthSessionStatus.expired;
+        await _clearStorageFailClosed(preserveNativeRevocationGuard: true);
+        notifyListeners();
+        return;
+      }
+      _isSessionRevoked = false;
+      _isRefreshIndeterminate = snap.isRefreshIndeterminate;
+      _status = AuthSessionStatus.expired;
+      notifyListeners();
+      return;
+    }
+    if (_dispatchedRefreshTokens.contains(snap.refreshToken)) {
+      if (snap.stateVersion > _nativeStateVersion) {
+        _nativeStateVersion = snap.stateVersion;
+      }
+      return;
+    }
+    if ((_isRefreshIndeterminate || _status == AuthSessionStatus.expired) &&
+        snap.refreshToken == current.refreshToken &&
+        snap.accessToken == current.accessToken) {
+      if (snap.stateVersion > _nativeStateVersion) {
+        _nativeStateVersion = snap.stateVersion;
+      }
+      return;
+    }
+    if (snap.refreshToken.isNotEmpty &&
+        snap.accessToken.isNotEmpty &&
+        isValidMobileAccessTokenJwt(snap.accessToken) &&
+        (snap.accessToken != current.accessToken ||
+            snap.refreshToken != current.refreshToken ||
+            snap.stateVersion > _nativeStateVersion)) {
+      final adopted = snap.toAuthSession();
+      _dispatchedRefreshTokens.add(current.refreshToken);
+      try {
+        await _storage.saveSession(adopted);
+        await _storage.clearRefreshInFlightRecord();
+      } catch (_) {}
+      if (_isDisposed) return;
+      _session = adopted;
+      _nativeStateVersion = snap.stateVersion;
+      _status = AuthSessionStatus.authenticated;
+      _isRefreshIndeterminate = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _syncSessionToNativeCoordinator(
+    AuthSession session, {
+    bool isExplicitFreshLogin = false,
+  }) async {
+    final coordinator = _nativeAuthCoordinator;
+    if (coordinator == null || _isDisposed) return;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        final authoritative = await coordinator.syncSession(
+          session: session,
+          apiBaseUrl: _apiClient.baseUrl,
+          stateVersion: _nativeStateVersion,
+          isExplicitFreshLogin: isExplicitFreshLogin,
+        );
+        if (authoritative != null && !_isDisposed) {
+          _nativeStateVersion = authoritative.stateVersion;
+          if (!isExplicitFreshLogin &&
+              authoritative.patientId == session.patientId &&
+              authoritative.deviceId == session.deviceId &&
+              (authoritative.reauthRequired ||
+                  (authoritative.refreshToken.isNotEmpty &&
+                      authoritative.refreshToken != session.refreshToken))) {
+            await _adoptNativeSnapshot(authoritative);
+          }
+          return;
+        }
+      } catch (e) {
+        _log('NativeAuthCoordinator syncSession attempt ${attempt + 1} error: ${e.runtimeType}');
+      }
+      if (attempt == 0 && coordinator.isAuthoritativeOwner && !_isDisposed) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      } else {
+        break;
+      }
+    }
+    if (coordinator.isAuthoritativeOwner) {
+      _log('Warning: NativeAuthCoordinator syncSession did not confirm persistence for device ${session.deviceId}.');
+    }
+  }
+
+  Future<String> _applyNativeRefreshOutcome({
+    required AuthSession previousSession,
+    required NativeRefreshResult result,
+  }) async {
+    switch (result.outcome) {
+      case NativeRefreshOutcome.ready:
+        final snap = result.session;
+        if (snap == null || !isValidMobileAccessTokenJwt(snap.accessToken)) {
+          _status = AuthSessionStatus.expired;
+          _isRefreshIndeterminate = true;
+          notifyListeners();
+          const err = AegisAuthException(
+            'Native refresh coordinator returned invalid JWT.',
+            statusCode: 401,
+          );
+          _lastError = err;
+          throw err;
+        }
+        if (snap.patientId != previousSession.patientId ||
+            snap.deviceId != previousSession.deviceId) {
+          _status = AuthSessionStatus.expired;
+          _session = null;
+          await _clearStorageFailClosed();
+          notifyListeners();
+          const err = AegisAuthException(
+            'Security violation: patient_id or device_id changed during native token refresh.',
+            statusCode: 401,
+          );
+          _lastError = err;
+          throw err;
+        }
+        final rotated = snap.toAuthSession();
+        if (previousSession.refreshToken != rotated.refreshToken) {
+          _dispatchedRefreshTokens.add(previousSession.refreshToken);
+        }
+        try {
+          await _storage.saveSession(rotated);
+          await _storage.clearRefreshInFlightRecord();
+        } on SecureStorageUnavailableException catch (e) {
+          _lastStorageError = e;
+          _status = AuthSessionStatus.expired;
+          _isRefreshIndeterminate = true;
+          _session = null;
+          _unregisterActiveDevice(previousSession.deviceId);
+          notifyListeners();
+          rethrow;
+        }
+        _session = rotated;
+        _nativeStateVersion = snap.stateVersion;
+        _status = AuthSessionStatus.authenticated;
+        _isRefreshIndeterminate = false;
+        _rateLimitedUntil = null;
+        _lastRetryAfter = null;
+        _lastError = null;
+        if (rotated.hasStandardDeviceScopes) {
+          _hasAttemptedScopeUpgrade = false;
+        }
+        notifyListeners();
+        return rotated.accessToken;
+
+      case NativeRefreshOutcome.transientUnavailable:
+        if (result.retryAfterSeconds != null && result.retryAfterSeconds! > 0) {
+          final dur = Duration(seconds: result.retryAfterSeconds!);
+          _applyRateLimit(dur);
+          final err = AegisRateLimitException(
+            'Token refresh is temporarily rate-limited (${result.reason}).',
+            statusCode: 429,
+            retryAfter: dur,
+          );
+          _lastError = err;
+          notifyListeners();
+          throw err;
+        }
+        final netErr = AegisNetworkException(
+          'Network unavailable before dispatching native refresh (${result.reason}). Session preserved.',
+        );
+        _lastError = netErr;
+        notifyListeners();
+        throw netErr;
+
+      case NativeRefreshOutcome.sessionRevoked:
+        _dispatchedRefreshTokens.add(previousSession.refreshToken);
+        _isSessionRevoked = true;
+        _isRefreshIndeterminate = false;
+        _lastKnownPatientId = previousSession.patientId;
+        _status = AuthSessionStatus.expired;
+        _session = null;
+        await _clearStorageFailClosed(preserveNativeRevocationGuard: true);
+        notifyListeners();
+        final revErr = AegisAuthException(
+          'Session revoked on server (${result.reason}).',
+          statusCode: result.httpCode ?? 401,
+        );
+        _lastError = revErr;
+        throw revErr;
+
+      case NativeRefreshOutcome.reauthRequired:
+        _dispatchedRefreshTokens.add(previousSession.refreshToken);
+        _isRefreshIndeterminate = result.indeterminate;
+        if (result.reason == 'refresh_indeterminate_rate_limited' &&
+            result.retryAfterSeconds != null &&
+            result.retryAfterSeconds! > 0) {
+          final dur = Duration(seconds: result.retryAfterSeconds!);
+          _applyRateLimit(dur);
+          final rateErr = AegisRateLimitException(
+            'Token refresh rate-limited (${result.reason}).',
+            statusCode: 429,
+            retryAfter: dur,
+          );
+          _lastError = rateErr;
+          notifyListeners();
+          throw rateErr;
+        }
+        _status = AuthSessionStatus.expired;
+        notifyListeners();
+        final reauthErr = AegisAuthException(
+          'Re-authentication required (${result.reason}).',
+          statusCode: 401,
+        );
+        _lastError = reauthErr;
+        throw reauthErr;
+
+      case NativeRefreshOutcome.sessionChanged:
+        const chErr = AegisAuthException(
+          'Session changed during native refresh.',
+          statusCode: 401,
+        );
+        _lastError = chErr;
+        throw chErr;
+
+      case NativeRefreshOutcome.channelUnavailable:
+      case NativeRefreshOutcome.unsupported:
+        throw const AegisNetworkException(
+          'Native auth coordinator temporarily unavailable.',
+        );
+    }
+  }
+
   void _ensureNotDisposed() {
     if (_isDisposed) {
       throw StateError('AuthSessionManager has already been disposed.');
@@ -1418,6 +1908,7 @@ class AuthSessionManager extends ChangeNotifier {
   @override
   void dispose() {
     if (!_isDisposed) {
+      _nativeAuthCoordinator?.setSessionUpdateHandler(null);
       _isDisposed = true;
       if (_boundTokenProviderToClient &&
           _boundTokenProvider != null &&

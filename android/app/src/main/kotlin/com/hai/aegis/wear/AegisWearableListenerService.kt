@@ -242,9 +242,20 @@ class AegisWearableListenerService : WearableListenerService() {
             return
         }
         WearRelayStorage.recordIncomingAck(applicationContext, obj)
+        val cmdId = obj.optString("command_id", "").trim()
+        val cmdType = obj.optString("command_type", "").trim()
+        val ackStatus = obj.optString("status", "").trim()
+        // TECH-01A TASK B: Promote directive signature ONLY when Watch confirms `status == "applied"`,
+        // and clear cache on `fgs_start_blocked` / `rejected_*` / `error` so subsequent syncs re-deliver.
+        WearRelayStorage.reconcileDirectiveAck(
+            context = applicationContext,
+            commandId = cmdId,
+            commandType = cmdType,
+            status = ackStatus,
+        )
         Log.i(
             TAG,
-            "Watch ACK [${obj.optString("command_type")}] status=${obj.optString("status")} " +
+            "Watch ACK [$cmdType] id=$cmdId status=$ackStatus " +
                 "hr=${obj.optBoolean("hr_active")} spo2=${obj.optBoolean("spo2_active")} " +
                 "screen=${obj.optBoolean("screen_interactive")} detail=${obj.optString("detail")}"
         )

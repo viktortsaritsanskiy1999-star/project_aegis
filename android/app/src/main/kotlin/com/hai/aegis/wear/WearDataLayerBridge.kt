@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.work.WorkManager
+import com.hai.aegis.auth.NativeAuthCoordinator
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
@@ -101,6 +102,30 @@ class WearDataLayerBridge(context: Context) {
                     if (WearRelayStorage.getPendingBackgroundUploadCount(appContext) > 0) {
                         WearBackgroundUploadWorker.enqueue(appContext)
                     }
+                    // A-6/B-3: Also re-enqueue any pending auth-retry/retry-pending YES/NO replies once session is bound
+                    for (rec in WearRelayStorage.listPendingRetryWorkoutConfirmations(appContext)) {
+                        val reqId = rec.optString("request_id", "").trim()
+                        val epId = rec.optString("episode_id", "").trim()
+                        val hasDecision = rec.has("answered_is_workout") || rec.has("pending_is_workout")
+                        if (reqId.isNotEmpty() && epId.isNotEmpty() && hasDecision) {
+                            val isWorkout = if (rec.has("answered_is_workout")) {
+                                rec.optBoolean("answered_is_workout", false)
+                            } else {
+                                rec.optBoolean("pending_is_workout", false)
+                            }
+                            val surface = rec.optString("answered_surface", "").ifBlank {
+                                rec.optString("reply_surface", "phone_notification").ifBlank { "phone_notification" }
+                            }
+                            PhoneWorkoutReplyWorker.enqueue(
+                                context = appContext,
+                                requestId = reqId,
+                                episodeId = epId,
+                                isWorkout = isWorkout,
+                                surface = surface,
+                                expiresAtUtcMs = rec.optLong("expires_at_utc_ms", 0L),
+                            )
+                        }
+                    }
                     mainHandler.post {
                         result.success(
                             mapOf(
@@ -116,15 +141,33 @@ class WearDataLayerBridge(context: Context) {
             "clearPatientRelay" -> {
                 scope.launch {
                     val prevHash = WearRelayStorage.getBoundPatientHash(appContext)
-                    // HR-03A (G-07): Cancel all background workers BEFORE wiping relay storage
-                    // so no in-flight upload/directive/reply worker can re-arm monitoring post-logout.
+                    val prevPatientId = WearRelayStorage.readSessionBinding(appContext)?.patientId
+                    // HR-03A (G-07): Cancel all background workers BEFORE clearing tokens/relay
+                    // so no in-flight upload/directive/reply worker can re-arm monitoring.
                     PhoneDirectiveSyncWorker.cancelAll(appContext)
                     val wm = WorkManager.getInstance(appContext)
                     wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
                     wm.cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
                     PhoneWatchFlushScheduler.cancelSchedule(appContext)
                     PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                    // TECH-01A (R-A6a #2): On confirmed server-side revocation, preserve isolated
+                    // unuploaded Watch telemetry in WearRelayStorage AND NativeAuthCoordinator's
+                    // revocation proof (`lastRevokedRefreshTokenHash`), clear only cached access
+                    // token, and send STOP_HR_MONITORING (NEVER wipe queue or RESET_PATIENT_BINDING).
+                    if (NativeAuthCoordinator.isConfirmedSessionRevoked(appContext)) {
+                        if (!prevPatientId.isNullOrBlank()) {
+                            WearRelayStorage.clearAccessTokenForSameSession(appContext, prevPatientId)
+                        }
+                        WearDataLayerClient.sendCommand(
+                            context = appContext,
+                            commandType = "STOP_HR_MONITORING",
+                            ttlSeconds = 600,
+                        )
+                        mainHandler.post { result.success(true) }
+                        return@launch
+                    }
                     WearRelayStorage.clearPatientRelay(appContext)
+                    NativeAuthCoordinator.clearSession(appContext)
                     if (!prevHash.isNullOrBlank()) {
                         WearDataLayerClient.sendCommand(
                             context = appContext,

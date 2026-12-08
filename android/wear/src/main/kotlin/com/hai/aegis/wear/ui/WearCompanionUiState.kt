@@ -26,6 +26,7 @@ sealed class WearCompanionUiState {
 
     data class SensorsPaused(
         val hasSdkResolution: Boolean,
+        val pendingFgsRecovery: Boolean = false,
     ) : WearCompanionUiState()
 }
 
@@ -72,8 +73,15 @@ object WearCompanionUiStateResolver {
         }
 
         // 5. Permissions granted & phone reachable, but sensors/FGS are currently paused or SDK error.
+        // TECH-01A Task B (Gap #5/#6): Expose pendingFgsRecovery ONLY when Backend previously
+        // authorized monitoring (hrDesiredActive + boundPatientHash) or FGS start was blocked.
+        // Standby (hrDesiredActive == false) keeps pendingFgsRecovery == false (HR-03A preserved).
+        val pendingFgsRecovery = transport.hrDesiredActive &&
+            !transport.boundPatientHash.isNullOrBlank() &&
+            !transport.foregroundServiceRunning
         return WearCompanionUiState.SensorsPaused(
             hasSdkResolution = sensor.lastError?.hasResolution == true,
+            pendingFgsRecovery = pendingFgsRecovery,
         )
     }
 }

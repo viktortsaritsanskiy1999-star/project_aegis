@@ -42,6 +42,7 @@ import 'services/api/vitals_api_models.dart';
 import 'services/api/medical_ai_api_models.dart';
 import 'services/api/wellness_api_models.dart';
 import 'services/auth/auth_session_manager.dart';
+import 'services/auth/native_auth_coordinator_client.dart';
 import 'services/sync/vitals_sync_queue.dart';
 import 'widgets/aegis_device_pairing_modal.dart';
 import 'widgets/aegis_shutters.dart';
@@ -85,6 +86,7 @@ void main() => runApp(
         create: (context) {
           final manager = AuthSessionManager(
             apiClient: context.read<AegisApiClient>(),
+            nativeAuthCoordinator: MethodChannelNativeAuthCoordinatorClient(),
           );
           context.read<VaultService>().bindAuthSessionManager(manager);
           context.read<VitalsMonitorService>().bindAuthSessionManager(manager);
@@ -269,6 +271,16 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
       final queue = context.read<VitalsSyncQueue>();
       switch (state) {
         case AppLifecycleState.resumed:
+          try {
+            final auth = context.read<AuthSessionManager>();
+            final vitals = context.read<VitalsMonitorService>();
+            unawaited(
+              auth
+                  .syncFromNativeIfNewer()
+                  .catchError((_) {})
+                  .then((_) => vitals.retryPendingMode2ResponseIfEligible().catchError((_) => null)),
+            );
+          } catch (_) {}
           queue.startPeriodicSync();
           if (queue.isInitialized && !queue.isPaused && !queue.isSyncing && queue.hasPendingWork) {
             queue.flush().catchError((error) {

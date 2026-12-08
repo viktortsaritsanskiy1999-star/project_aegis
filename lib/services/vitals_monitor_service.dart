@@ -221,6 +221,21 @@ class VitalsMonitorService extends ChangeNotifier {
   String? _lastMode2ErrorCode;
   int? _lastHandledSpikeEpochMs;
 
+  // TECH-01A Task B (Gap #7): Bounded automatic retry state for PendingMode2ResponseOperation.
+  Timer? _mode2AutoRetryTimer;
+  int _mode2AutoRetryAttempts = 0;
+  String? _mode2AutoRetryKey;
+  DateTime? _lastObservedSyncSuccessAt;
+  final List<Duration> _mode2AutoRetryDelays;
+  static const List<Duration> defaultMode2AutoRetryDelays = <Duration>[
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+    Duration(seconds: 60),
+    Duration(seconds: 120),
+  ];
+  static const Duration nonWorkoutMode2MaxAge = Duration(minutes: 15);
+  static const Duration inactiveWorkoutMode2MaxAge = Duration(minutes: 30);
+
   /// Optional S4-C hook notified whenever Flutter confirms YES/NO so Android & Wear OS
   /// notifications for the same canonical `request_id` are immediately synchronized.
   void Function(String requestId, bool isWorkout)? onWorkoutConfirmationSubmitted;
@@ -302,14 +317,21 @@ class VitalsMonitorService extends ChangeNotifier {
     AuthSessionManager? authSessionManager,
     AegisApiClient? apiClient,
     VitalsSyncQueue? syncQueue,
+    List<Duration>? mode2AutoRetryDelays,
   })  : _apiClient = apiClient,
-        _syncQueue = syncQueue {
+        _syncQueue = syncQueue,
+        _mode2AutoRetryDelays =
+            mode2AutoRetryDelays ?? defaultMode2AutoRetryDelays {
     _activePatientId = _normalizePatientId(
       authSessionManager?.confirmedAttributionPatientId ?? _vaultService.activePatientId,
     );
     _activeCycleId = _vaultService.activeOnboardingCycleId;
     _timeService.addListener(_onTimeShifted);
     _vaultService.addListener(_onVaultChanged);
+    if (_syncQueue != null) {
+      _lastObservedSyncSuccessAt = _syncQueue!.lastSyncSuccessAt;
+      _syncQueue!.addListener(_onSyncQueueChanged);
+    }
     if (authSessionManager != null) {
       bindAuthSessionManager(authSessionManager);
     }
@@ -320,9 +342,57 @@ class VitalsMonitorService extends ChangeNotifier {
     _apiClient = apiClient;
   }
 
-  /// Binds [VitalsSyncQueue] so active server-confirmed `cycle_id` is coordinated.
+  /// Binds [VitalsSyncQueue] so active server-confirmed `cycle_id` and connectivity recovery are coordinated.
   void bindSyncQueue(VitalsSyncQueue? syncQueue) {
+    if (identical(_syncQueue, syncQueue)) return;
+    _syncQueue?.removeListener(_onSyncQueueChanged);
     _syncQueue = syncQueue;
+    _lastObservedSyncSuccessAt = syncQueue?.lastSyncSuccessAt;
+    syncQueue?.addListener(_onSyncQueueChanged);
+  }
+
+  void _onSyncQueueChanged() {
+    if (_isDisposed) return;
+    final syncSuccessAt = _syncQueue?.lastSyncSuccessAt;
+    if (syncSuccessAt != null && syncSuccessAt != _lastObservedSyncSuccessAt) {
+      _lastObservedSyncSuccessAt = syncSuccessAt;
+      unawaited(retryPendingMode2ResponseIfEligible(isAutomatic: true));
+    }
+  }
+
+  void _cancelMode2AutoRetryTimer({bool resetAttempts = false}) {
+    _mode2AutoRetryTimer?.cancel();
+    _mode2AutoRetryTimer = null;
+    if (resetAttempts) {
+      _mode2AutoRetryAttempts = 0;
+      _mode2AutoRetryKey = null;
+    }
+  }
+
+  void _scheduleMode2AutoRetryIfEligible(PendingMode2ResponseOperation op) {
+    if (_isDisposed || _activePatientId == null || _apiClient == null) return;
+    if (op.isBlocked ||
+        op.isProvenanceSimulated ||
+        op.errorCode == 'mode2_not_found' ||
+        op.errorCode == 'auth_required') {
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
+      return;
+    }
+    if (_mode2AutoRetryKey != op.idempotencyKey) {
+      _mode2AutoRetryKey = op.idempotencyKey;
+      _mode2AutoRetryAttempts = 0;
+    }
+    if (_mode2AutoRetryAttempts >= _mode2AutoRetryDelays.length) {
+      return;
+    }
+    final delay = _mode2AutoRetryDelays[_mode2AutoRetryAttempts];
+    _mode2AutoRetryTimer?.cancel();
+    _mode2AutoRetryTimer = Timer(delay, () {
+      _mode2AutoRetryTimer = null;
+      if (_isDisposed) return;
+      _mode2AutoRetryAttempts++;
+      unawaited(retryPendingMode2ResponseIfEligible(isAutomatic: true));
+    });
   }
 
   static String? _normalizePatientId(String? rawId) {
@@ -347,7 +417,13 @@ class VitalsMonitorService extends ChangeNotifier {
     final manager = _authSessionManager;
     if (manager == null) return;
     final confirmedId = _normalizePatientId(manager.confirmedAttributionPatientId);
+    final bool samePatient = confirmedId != null && confirmedId == _activePatientId;
     _handlePatientTransition(confirmedId);
+    if (samePatient &&
+        manager.status == AuthSessionStatus.authenticated &&
+        pendingMode2ResponseOperation?.errorCode == 'auth_required') {
+      unawaited(retryPendingMode2ResponseIfEligible(isAutomatic: true));
+    }
   }
 
   void _onVaultChanged() {
@@ -410,6 +486,7 @@ class VitalsMonitorService extends ChangeNotifier {
   }
 
   void _clearActiveMonitoringRuntimeStateLocked() {
+    _cancelMode2AutoRetryTimer(resetAttempts: true);
     currentState = AlertState.idle;
     currentEvent = null;
     criticalAnomalyReason = null;
@@ -470,6 +547,7 @@ class VitalsMonitorService extends ChangeNotifier {
         : null;
 
     // Immediately clear all active workout, alert, modal, and transient pulse state
+    _cancelMode2AutoRetryTimer(resetAttempts: true);
     currentState = AlertState.idle;
     currentEvent = null;
     criticalAnomalyReason = null;
@@ -1109,6 +1187,123 @@ class VitalsMonitorService extends ChangeNotifier {
     return future;
   }
 
+  /// TECH-01A Task B (Gap #7): Automatic bounded retry for [PendingMode2ResponseOperation]
+  /// triggered on app resume, sync-queue connectivity recovery, auth recovery, or bounded backoff timer.
+  ///
+  /// Strictly enforces:
+  /// - Patient & active NEO cycle fencing (discards stale pending op from a closed cycle).
+  /// - Episode relevance / staleness window (never replays expired non-workout escalation or
+  ///   stale inactive workout reply).
+  /// - Blocked conflict / simulated / already-resolved suppression.
+  /// - Exact original `Idempotency-Key` & `measured_at` preservation.
+  Future<Mode2ActivityResponseResult?> retryPendingMode2ResponseIfEligible({
+    bool isAutomatic = true,
+    AegisApiClient? apiClient,
+    VitalsSyncQueue? syncQueue,
+  }) async {
+    if (_isDisposed || _activeMode2SubmissionFuture != null) {
+      return null;
+    }
+    final effectiveClient = apiClient ?? _apiClient;
+    if (effectiveClient == null) {
+      return null;
+    }
+    if (_authSessionManager != null &&
+        _authSessionManager!.status != AuthSessionStatus.authenticated) {
+      return null;
+    }
+
+    final effectiveQueue = syncQueue ?? _syncQueue;
+    final effectiveCycleId = _resolveEffectiveCycleId(null, effectiveQueue);
+    final requestPatientId = _activePatientId;
+    final requestVaultEpoch = _vaultService.sessionEpoch;
+
+    // 1. Cycle fencing: if Vault holds a pending Mode 2 op for a closed prior cycle of the
+    //    same patient, discard it cleanly so it can never fire against a new NEO cycle.
+    final rawPending = _vaultService.pendingMode2ResponseOperation;
+    if (rawPending != null &&
+        requestPatientId != null &&
+        rawPending.patientId == requestPatientId &&
+        rawPending.cycleId != null &&
+        effectiveCycleId != null &&
+        rawPending.cycleId != effectiveCycleId) {
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
+      await _vaultService.clearPendingMode2ResponseOperation(
+        expectedPatientId: requestPatientId,
+        expectedSessionEpoch: requestVaultEpoch,
+      );
+      _lastMode2ErrorCode = 'mode2_pending_cycle_changed';
+      _lastMode2ErrorMessage =
+          'Pending Mode 2 response belonged to a previous cycle and was safely cleared.';
+      if (!_isDisposed) notifyListeners();
+      return null;
+    }
+
+    final pending = _vaultService.getPendingMode2ResponseOperationForCycle(
+      effectiveCycleId,
+      expectedPatientId: requestPatientId,
+    );
+    if (pending == null) {
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
+      return null;
+    }
+
+    // 2. Never auto-retry blocked conflicts, simulated telemetry, or missing cycle errors.
+    if (pending.isBlocked ||
+        pending.isProvenanceSimulated ||
+        pending.errorCode == 'mode2_not_found') {
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
+      return null;
+    }
+
+    // 3. Skip if this canonical request/idempotency key was already resolved in this session.
+    if (_resolvedWorkoutConfirmationRequestIds.contains(pending.idempotencyKey)) {
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
+      if (requestPatientId != null) {
+        await _vaultService.clearPendingMode2ResponseOperation(
+          expectedPatientId: requestPatientId,
+          expectedSessionEpoch: requestVaultEpoch,
+        );
+      }
+      if (!_isDisposed) notifyListeners();
+      return null;
+    }
+
+    // 4. Episode relevance / expiry guard: do not replay stale clinical escalations or
+    //    stale inactive workout confirmations after the clinical window has elapsed.
+    final referenceUtc = pending.measuredAtDateTime ??
+        DateTime.tryParse(pending.createdAtUtc)?.toUtc();
+    if (referenceUtc != null) {
+      final age = _timeService.now.toUtc().difference(referenceUtc);
+      final bool isStaleNonWorkout = !pending.isWorkout && age > nonWorkoutMode2MaxAge;
+      final bool isActiveLocalWorkout = pending.isWorkout &&
+          currentState == AlertState.workoutActive &&
+          pending.sessionId != null &&
+          pending.sessionId == _currentSessionId;
+      final bool isStaleInactiveWorkout =
+          pending.isWorkout && !isActiveLocalWorkout && age > inactiveWorkoutMode2MaxAge;
+      if (isStaleNonWorkout || isStaleInactiveWorkout) {
+        _cancelMode2AutoRetryTimer(resetAttempts: true);
+        if (requestPatientId != null) {
+          await _vaultService.clearPendingMode2ResponseOperation(
+            expectedPatientId: requestPatientId,
+            expectedSessionEpoch: requestVaultEpoch,
+          );
+        }
+        _lastMode2ErrorCode = 'mode2_pending_expired';
+        _lastMode2ErrorMessage =
+            'Pending Mode 2 episode expired before delivery; stale reply discarded.';
+        if (!_isDisposed) notifyListeners();
+        return null;
+      }
+    }
+
+    return retryPendingMode2Response(
+      apiClient: effectiveClient,
+      syncQueue: effectiveQueue,
+    );
+  }
+
   /// Safely retries a persisted encrypted [PendingMode2ResponseOperation] using the
   /// exact original `Idempotency-Key`, `is_workout`, `session_id`, `trigger_pulse`,
   /// `baseline_pulse`, `spo2`, and `measured_at`.
@@ -1625,6 +1820,7 @@ class VitalsMonitorService extends ChangeNotifier {
           expectedSessionEpoch: requestVaultEpoch,
         );
       }
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
 
       final resolvedReqId = _activeWorkoutConfirmationRequestId ?? inFlightOp.idempotencyKey;
       if (resolvedReqId.trim().isNotEmpty) {
@@ -1677,6 +1873,7 @@ class VitalsMonitorService extends ChangeNotifier {
       }
       _lastMode2ErrorCode = 'timeout';
       _lastMode2ErrorMessage = errMsg;
+      _scheduleMode2AutoRetryIfEligible(updated);
       if (isFenceIntact()) notifyListeners();
       debugPrint("⏱️ [VitalsMonitor Mode2 Timeout]: ${e.message}");
       return Mode2ActivityResponseResult(
@@ -1716,6 +1913,7 @@ class VitalsMonitorService extends ChangeNotifier {
         }
         _lastMode2ErrorCode = 'mode2_in_flight';
         _lastMode2ErrorMessage = errMsg;
+        _scheduleMode2AutoRetryIfEligible(updated);
         if (isFenceIntact()) notifyListeners();
         return Mode2ActivityResponseResult(
           succeeded: false,
@@ -1746,6 +1944,7 @@ class VitalsMonitorService extends ChangeNotifier {
         }
         _lastMode2ErrorCode = 'mode2_lease_lost';
         _lastMode2ErrorMessage = errMsg;
+        _scheduleMode2AutoRetryIfEligible(updated);
         if (isFenceIntact()) notifyListeners();
         return Mode2ActivityResponseResult(
           succeeded: false,
@@ -1778,6 +1977,7 @@ class VitalsMonitorService extends ChangeNotifier {
       }
       _lastMode2ErrorCode = code;
       _lastMode2ErrorMessage = errMsg;
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
       if (isFenceIntact()) notifyListeners();
       return Mode2ActivityResponseResult(
         succeeded: false,
@@ -1825,6 +2025,7 @@ class VitalsMonitorService extends ChangeNotifier {
           expectedSessionEpoch: requestVaultEpoch,
         );
       }
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
       _lastMode2ErrorCode = code;
       _lastMode2ErrorMessage = errMsg;
       if (isFenceIntact()) notifyListeners();
@@ -1860,6 +2061,7 @@ class VitalsMonitorService extends ChangeNotifier {
           expectedSessionEpoch: requestVaultEpoch,
         );
       }
+      _cancelMode2AutoRetryTimer(resetAttempts: true);
       _lastMode2ErrorCode = code;
       _lastMode2ErrorMessage = errMsg;
       if (isFenceIntact()) notifyListeners();
@@ -1903,6 +2105,7 @@ class VitalsMonitorService extends ChangeNotifier {
       }
       _lastMode2ErrorCode = code;
       _lastMode2ErrorMessage = errMsg;
+      _scheduleMode2AutoRetryIfEligible(updated);
       if (isFenceIntact()) notifyListeners();
       return Mode2ActivityResponseResult(
         succeeded: false,
@@ -1938,6 +2141,7 @@ class VitalsMonitorService extends ChangeNotifier {
       }
       _lastMode2ErrorCode = 'unexpected_error';
       _lastMode2ErrorMessage = errMsg;
+      _scheduleMode2AutoRetryIfEligible(updated);
       if (isFenceIntact()) notifyListeners();
       return Mode2ActivityResponseResult(
         succeeded: false,
@@ -2498,6 +2702,7 @@ class VitalsMonitorService extends ChangeNotifier {
 
   /// Complete state reset to default without deleting persistent workout history
   void reset() {
+    _cancelMode2AutoRetryTimer(resetAttempts: true);
     currentState = AlertState.idle;
     currentEvent = null;
     _lastRecordedTime = null;
@@ -2534,8 +2739,10 @@ class VitalsMonitorService extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _cancelMode2AutoRetryTimer(resetAttempts: true);
     _timeService.removeListener(_onTimeShifted);
     _vaultService.removeListener(_onVaultChanged);
+    _syncQueue?.removeListener(_onSyncQueueChanged);
     _authSessionManager?.removeListener(_onAuthSessionChanged);
     super.dispose();
   }

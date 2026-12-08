@@ -154,6 +154,75 @@ object HealthMetricsCursorStore {
     }
 
     /**
+     * TECH-01A: Updates access token in-place for the EXACT same bound patient after
+     * autonomous native JWT refresh, strictly preserving cycleFloorUtcMs and all cursors.
+     */
+    fun updateAccessTokenForSameSession(
+        context: Context,
+        expectedPatientId: String,
+        newAccessToken: String,
+    ): Boolean = synchronized(lock) {
+        val cleanPatient = expectedPatientId.trim()
+        val cleanToken = newAccessToken.trim()
+        if (cleanPatient.isEmpty() || cleanToken.isEmpty()) return@synchronized false
+        val p = prefs(context.applicationContext)
+        val current = readSessionLocked(p) ?: return@synchronized false
+        if (current.patientId != cleanPatient) return@synchronized false
+        if (current.accessToken == cleanToken) return@synchronized true
+        return@synchronized try {
+            val sessionJson = JSONObject().apply {
+                put("patient_id", current.patientId)
+                put("patient_hash", current.patientHash)
+                put("cycle_id", current.cycleId)
+                if (current.cycleFloorUtcMs != null) put("cycle_floor_utc_ms", current.cycleFloorUtcMs)
+                put("api_base_url", current.apiBaseUrl)
+                put("access_token", cleanToken)
+            }.toString()
+            p.edit()
+                .putString(
+                    KEY_SESSION_ENC,
+                    HealthConnectKeystoreCipher.encrypt(sessionJson, aad(current.patientHash, "session")),
+                )
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * A-6: Clears cached access token on confirmed session revocation while preserving cursors.
+     */
+    fun clearAccessTokenForSameSession(
+        context: Context,
+        expectedPatientId: String,
+    ): Boolean = synchronized(lock) {
+        val cleanPatient = expectedPatientId.trim()
+        if (cleanPatient.isEmpty()) return@synchronized false
+        val p = prefs(context.applicationContext)
+        val current = readSessionLocked(p) ?: return@synchronized false
+        if (current.patientId != cleanPatient) return@synchronized false
+        if (current.accessToken.isEmpty()) return@synchronized true
+        return@synchronized try {
+            val sessionJson = JSONObject().apply {
+                put("patient_id", current.patientId)
+                put("patient_hash", current.patientHash)
+                put("cycle_id", current.cycleId)
+                if (current.cycleFloorUtcMs != null) put("cycle_floor_utc_ms", current.cycleFloorUtcMs)
+                put("api_base_url", current.apiBaseUrl)
+                put("access_token", "")
+            }.toString()
+            p.edit()
+                .putString(
+                    KEY_SESSION_ENC,
+                    HealthConnectKeystoreCipher.encrypt(sessionJson, aad(current.patientHash, "session")),
+                )
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Resolves active session binding. If HR-04 store lacks a fresh token/cycle, safely checks
      * WearRelayStorage's hardware-encrypted session binding as read-only fallback so background
      * workers always have valid auth credentials without requiring Flutter to open.

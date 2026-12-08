@@ -896,6 +896,14 @@ class VitalsSyncQueue extends ChangeNotifier {
     if (token == null || token.trim().isEmpty) {
       _isCycleConfirmedByServer = false;
       final manager = _authSessionManager;
+      // TECH-01A (R-A5): Offline or HTTP 429 rateLimited with a recoverable session MUST NOT
+      // permanently pause the queue; keep retryable networkError so periodic sync resumes automatically!
+      if (_isRecoverableTransientAuth(manager)) {
+        _applyTransientAuthDeferral(manager!);
+        notifyListeners();
+        debugPrint('[VitalsSyncQueue] Cycle resolution deferred (transient auth/offline): $_lastSyncError');
+        return false;
+      }
       if (manager != null && manager.isRefreshIndeterminate) {
         _cycleStatus = CycleResolutionStatus.networkError;
         _pauseReason = 'Session refresh indeterminate: outbound sync paused';
@@ -2315,6 +2323,17 @@ class VitalsSyncQueue extends ChangeNotifier {
         if (verifiedToken == null || verifiedToken.trim().isEmpty) {
           _isCycleConfirmedByServer = false;
           final manager = _authSessionManager;
+          // TECH-01A (R-A5): When session is still recoverable (authenticated offline / channelUnavailable,
+          // or HTTP 429 rateLimited with active session & non-indeterminate), do NOT pause queue as
+          // awaitingAuthorization; return retryableError and respect Retry-After so periodic sync resumes!
+          if (_isRecoverableTransientAuth(manager)) {
+            _applyTransientAuthDeferral(manager!);
+            notifyListeners();
+            return SyncResult(
+              status: SyncStatus.retryableError,
+              message: _lastSyncError,
+            );
+          }
           if (manager != null && manager.isRefreshIndeterminate) {
             _cycleStatus = CycleResolutionStatus.networkError;
             _pauseReason = 'Session refresh indeterminate: outbound sync paused';
@@ -2454,17 +2473,41 @@ class VitalsSyncQueue extends ChangeNotifier {
         // Re-verify token in case cycle resolution refreshed it
         verifiedToken = await _resolveCurrentAuthToken(flushClient);
         final recheckPatientId = AuthSessionManager.extractPatientIdFromJwt(verifiedToken);
-        if (verifiedToken == null ||
-            verifiedToken.trim().isEmpty ||
-            _sessionGeneration != flushEpoch ||
+        final sessionChangedBeforeBatch = _sessionGeneration != flushEpoch ||
             !identical(_apiClient, flushClient) ||
-            _activePatientId != expectedPatientId ||
-            (_patientIsolationEnabled && (recheckPatientId == null || recheckPatientId != expectedPatientId))) {
+            _activePatientId != expectedPatientId;
+        if (sessionChangedBeforeBatch) {
           _isCycleConfirmedByServer = false;
           _isPaused = true;
-          _pauseReason = (_patientIsolationEnabled && recheckPatientId != expectedPatientId)
-              ? 'Patient isolation mismatch before batch dispatch'
-              : 'Authorization lost before batch dispatch';
+          _pauseReason = 'Authorization lost before batch dispatch';
+          _lastSyncError = _pauseReason;
+          notifyListeners();
+          return SyncResult(status: SyncStatus.paused, message: _pauseReason);
+        }
+        if (verifiedToken == null || verifiedToken.trim().isEmpty) {
+          final manager = _authSessionManager;
+          // TECH-01A (R-A5): Transient offline / 429 during post-cycle token re-check MUST NOT
+          // permanently pause the queue; return retryableError so periodic sync resumes automatically!
+          if (_isRecoverableTransientAuth(manager)) {
+            _isCycleConfirmedByServer = false;
+            _applyTransientAuthDeferral(manager!);
+            notifyListeners();
+            return SyncResult(
+              status: SyncStatus.retryableError,
+              message: _lastSyncError,
+            );
+          }
+          _isCycleConfirmedByServer = false;
+          _isPaused = true;
+          _pauseReason = 'Authorization lost before batch dispatch';
+          _lastSyncError = _pauseReason;
+          notifyListeners();
+          return SyncResult(status: SyncStatus.paused, message: _pauseReason);
+        }
+        if (_patientIsolationEnabled && (recheckPatientId == null || recheckPatientId != expectedPatientId)) {
+          _isCycleConfirmedByServer = false;
+          _isPaused = true;
+          _pauseReason = 'Patient isolation mismatch before batch dispatch';
           _lastSyncError = _pauseReason;
           notifyListeners();
           return SyncResult(status: SyncStatus.paused, message: _pauseReason);
@@ -3218,6 +3261,27 @@ class VitalsSyncQueue extends ChangeNotifier {
     debugPrint('[VitalsSyncQueue] Retryable Error: $errorMsg. Retry #$_consecutiveFailures scheduled in ${delaySeconds}s.');
     notifyListeners();
     return SyncResult(status: SyncStatus.retryableError, message: errorMsg);
+  }
+
+  bool _isRecoverableTransientAuth(AuthSessionManager? manager) {
+    if (manager == null) return false;
+    if (manager.isRefreshIndeterminate || manager.isSessionRevoked) return false;
+    if (manager.currentSession == null) return false;
+    return manager.status == AuthSessionStatus.authenticated ||
+        manager.status == AuthSessionStatus.rateLimited;
+  }
+
+  void _applyTransientAuthDeferral(AuthSessionManager manager) {
+    _cycleStatus = CycleResolutionStatus.networkError;
+    if (manager.status == AuthSessionStatus.rateLimited) {
+      final remaining = manager.rateLimitRemaining;
+      if (remaining != null && remaining > Duration.zero) {
+        _nextRetryAllowedAfter = DateTime.now().add(remaining);
+      }
+      _lastSyncError = 'Rate limited: awaiting Retry-After cooldown';
+    } else {
+      _lastSyncError = 'Offline: awaiting connectivity to refresh session token';
+    }
   }
 
   /// Safely executes flush with comprehensive error handling to prevent unhandled asynchronous exceptions in timers.

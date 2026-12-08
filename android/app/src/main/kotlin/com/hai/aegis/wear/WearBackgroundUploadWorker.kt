@@ -9,6 +9,10 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.hai.aegis.auth.BackendAuthErrorKind
+import com.hai.aegis.auth.NativeAuthCoordinator
+import com.hai.aegis.auth.NativeAuthErrorClassifier
+import com.hai.aegis.auth.NativeTokenResolution
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -292,11 +296,98 @@ class WearBackgroundUploadWorker(
                 put("telemetry_diagnostics", diagSummary)
             }.toString()
 
-            val postRes = postBatch(
-                endpoint = "${session.apiBaseUrl}/api/v1/vitals/batch",
-                accessToken = session.accessToken,
+            val batchEndpoint = "${session.apiBaseUrl}/api/v1/vitals/batch"
+            var activeToken = when (
+                val preAuth = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                    context = applicationContext,
+                    expectedPatientId = session.patientId,
+                    fallbackAccessToken = session.accessToken,
+                    forceRefresh = false,
+                )
+            ) {
+                is NativeTokenResolution.Ready -> preAuth.state.accessToken
+                is NativeTokenResolution.TransientUnavailable -> {
+                    Log.w(TAG, "Background upload deferred: transient auth/network (${preAuth.reason})")
+                    return Result.retry()
+                }
+                is NativeTokenResolution.SessionRevoked -> {
+                    Log.w(TAG, "Background upload stopped: confirmed session revocation; preserving pending rows")
+                    PhoneWatchFlushScheduler.cancelSchedule(applicationContext)
+                    WearDataLayerClient.sendCommand(
+                        context = applicationContext,
+                        commandType = "STOP_HR_MONITORING",
+                        ttlSeconds = 600,
+                    )
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    return Result.success()
+                }
+                is NativeTokenResolution.ReauthRequired -> {
+                    Log.w(TAG, "Background upload paused: reauth required (${preAuth.reason}); preserving pending rows")
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    return Result.success()
+                }
+                is NativeTokenResolution.SessionChanged -> {
+                    Log.i(TAG, "Background upload stopped: session changed (${preAuth.reason})")
+                    return Result.success()
+                }
+            }
+
+            var postRes = postBatch(
+                endpoint = batchEndpoint,
+                accessToken = activeToken,
                 bodyJson = batchBody,
             )
+            // TECH-01A TASK A: On recoverable HTTP 401, perform single-flight refresh + strictly 1 bounded retry
+            if (postRes.code == 401 &&
+                NativeAuthErrorClassifier.classifyResourceResponse(postRes.code, postRes.body) == BackendAuthErrorKind.EXPIRED_ACCESS_TOKEN
+            ) {
+                when (
+                    val refreshed = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                        context = applicationContext,
+                        expectedPatientId = session.patientId,
+                        fallbackAccessToken = "",
+                        forceRefresh = true,
+                        failedAccessToken = activeToken,
+                    )
+                ) {
+                    is NativeTokenResolution.Ready -> {
+                        activeToken = refreshed.state.accessToken
+                        postRes = postBatch(
+                            endpoint = batchEndpoint,
+                            accessToken = activeToken,
+                            bodyJson = batchBody,
+                        )
+                        if (postRes.code == 401) {
+                            NativeAuthCoordinator.markConfirmedSessionRevoked(
+                                context = applicationContext,
+                                expectedPatientId = session.patientId,
+                                reason = "wear_upload_401_after_refresh",
+                            )
+                        }
+                    }
+                    is NativeTokenResolution.TransientUnavailable -> {
+                        Log.w(TAG, "Background upload deferred after 401: transient refresh (${refreshed.reason})")
+                        return Result.retry()
+                    }
+                    is NativeTokenResolution.SessionRevoked -> {
+                        PhoneWatchFlushScheduler.cancelSchedule(applicationContext)
+                        WearDataLayerClient.sendCommand(
+                            context = applicationContext,
+                            commandType = "STOP_HR_MONITORING",
+                            ttlSeconds = 600,
+                        )
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                        return Result.success()
+                    }
+                    is NativeTokenResolution.ReauthRequired -> {
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                        return Result.success()
+                    }
+                    is NativeTokenResolution.SessionChanged -> {
+                        return Result.success()
+                    }
+                }
+            }
             val httpCode = postRes.code
 
             when {
@@ -341,8 +432,20 @@ class WearBackgroundUploadWorker(
                     }
                 }
                 httpCode == 401 || httpCode == 403 -> {
-                    Log.w(TAG, "Background upload auth rejected (HTTP $httpCode); preserving pending records until token refresh")
-                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    val kind = NativeAuthErrorClassifier.classifyResourceResponse(httpCode, postRes.body)
+                    if (kind == BackendAuthErrorKind.CONFIRMED_SESSION_REVOCATION || httpCode == 401) {
+                        Log.w(TAG, "Background upload confirmed auth rejection (HTTP $httpCode, $kind); stopping monitoring while preserving pending rows")
+                        NativeAuthCoordinator.markConfirmedSessionRevoked(
+                            context = applicationContext,
+                            expectedPatientId = session.patientId,
+                            reason = "wear_bg_upload_http_${httpCode}_revoked",
+                        )
+                        PhoneWatchFlushScheduler.cancelSchedule(applicationContext)
+                        WearDataLayerClient.sendCommand(applicationContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    } else {
+                        Log.w(TAG, "Background upload HTTP 403 forbidden operation; preserving pending rows and session")
+                    }
                     return Result.success()
                 }
                 httpCode == 400 || httpCode == 422 -> {
@@ -359,7 +462,7 @@ class WearBackgroundUploadWorker(
                     if (itemList.size > 1) {
                         val salvage = salvageBoundaryRejectedItems(
                             endpoint = "${session.apiBaseUrl}/api/v1/vitals/batch",
-                            accessToken = session.accessToken,
+                            accessToken = activeToken,
                             targetCycleId = targetCycleId,
                             diagSummary = diagSummary,
                             items = itemList,
@@ -529,6 +632,10 @@ class WearBackgroundUploadWorker(
             val req = OneTimeWorkRequestBuilder<WearBackgroundUploadWorker>()
                 .setConstraints(constraints)
                 .build()
+            // B-2: APPEND_OR_REPLACE serializes background upload workers cleanly so an incoming Watch batch
+            // NEVER cancels an in-flight blocking HttpURLConnection upload (preventing duplicate concurrent POSTs,
+            // double-counted diagnostics, dropped monitoring_directive, and multi-batch reconnect starvation),
+            // while still guaranteeing a follow-up drain if a new batch arrived after the active worker queried SQLite.
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
         }

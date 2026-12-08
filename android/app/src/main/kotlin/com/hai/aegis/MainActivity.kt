@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import com.hai.aegis.auth.NativeAuthCoordinator
 import com.hai.aegis.health.HealthConnectBridge
 import com.hai.aegis.wear.WearDataLayerBridge
 import com.hai.aegis.wear.WearRelayStorage
@@ -84,6 +85,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        NativeAuthCoordinator.detachChannel()
         healthConnectBridge.dispose()
         wearDataLayerBridge.dispose()
         super.onDestroy()
@@ -91,6 +93,14 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        NativeAuthCoordinator.attachChannel(
+            this,
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                NativeAuthCoordinator.CHANNEL_NAME,
+            ),
+        )
 
         healthConnectBridge.attachChannel(
             MethodChannel(

@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.hai.aegis.MainActivity
+import com.hai.aegis.auth.BackendAuthErrorKind
+import com.hai.aegis.auth.NativeAuthCoordinator
+import com.hai.aegis.auth.NativeAuthErrorClassifier
+import com.hai.aegis.auth.NativeTokenResolution
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -36,14 +40,21 @@ object PhoneScenarioCoordinator {
         context: Context,
         directive: JSONObject,
         awaitingAttempt: Int = 0,
+        skipCancelAwaitingSelf: Boolean = false,
     ) = coordinatorMutex.withLock {
-        applyBackendDirectiveLocked(context.applicationContext, directive, awaitingAttempt)
+        applyBackendDirectiveLocked(
+            appContext = context.applicationContext,
+            directive = directive,
+            awaitingAttempt = awaitingAttempt,
+            skipCancelAwaitingSelf = skipCancelAwaitingSelf,
+        )
     }
 
     private suspend fun applyBackendDirectiveLocked(
         appContext: Context,
         directive: JSONObject,
         awaitingAttempt: Int = 0,
+        skipCancelAwaitingSelf: Boolean = false,
     ) {
         val directiveCycleId = directive.optNonNullString("cycle_id").orEmpty()
         val mode = directive.optString("mode", "normal").trim().lowercase().ifBlank { "normal" }
@@ -103,11 +114,14 @@ object PhoneScenarioCoordinator {
                     extraPayload = extra,
                 )
             }
-            // P1-5: Only cache applied directive signature when delivered directly to a reachable Watch!
-            if (cmdRes["sentViaMessage"] == true) {
-                WearRelayStorage.setLastAppliedDirectiveSignature(appContext, sig)
-            }
-            Log.i(TAG, "Synced Watch monitoring directive: cycle=$directiveCycleId mode=$mode cadence=${cadenceSec}s owner=$flushOwner hrObs=$hrObservationEnabled gate=$activationGateStatus msg=${cmdRes["sentViaMessage"]} data=${cmdRes["sentViaDataClient"]}")
+            // TECH-01A TASK B: Never cache `lastAppliedDirectiveSignature` merely on `sentViaMessage == true`!
+            // Record pending `(commandId -> sig)` and promote ONLY when Watch ACKs `status == "applied"`.
+            WearRelayStorage.recordPendingDirectiveCommand(
+                context = appContext,
+                commandId = cmdRes["commandId"]?.toString(),
+                signature = sig,
+            )
+            Log.i(TAG, "Dispatched Watch monitoring directive (awaiting ACK): cycle=$directiveCycleId mode=$mode cadence=${cadenceSec}s owner=$flushOwner hrObs=$hrObservationEnabled gate=$activationGateStatus cmdId=${cmdRes["commandId"]} msg=${cmdRes["sentViaMessage"]} data=${cmdRes["sentViaDataClient"]}")
         }
 
         // HR-02B Hypothesis C: Keep single authoritative Phone-side periodic FLUSH_HR alarm synchronized
@@ -130,7 +144,7 @@ object PhoneScenarioCoordinator {
                 cycleId = directiveCycleId,
                 nextAttempt = awaitingAttempt,
             )
-        } else {
+        } else if (!skipCancelAwaitingSelf) {
             PhoneDirectiveSyncWorker.cancelAwaitingAthenaCheck(appContext)
         }
 
@@ -193,6 +207,7 @@ object PhoneScenarioCoordinator {
                             "confirmed_no",
                             "submitting",
                             "retry_pending",
+                            "auth_retry_pending",
                         )
                         val alreadyShown = existingLocalStatus == "pending"
                         if (!alreadyAnsweredLocally && System.currentTimeMillis() < expiresAtMs) {
@@ -406,7 +421,8 @@ object PhoneScenarioCoordinator {
         val storedEmergencyChatId = stored?.optString("emergency_chat_id", "")?.takeIf { it.isNotBlank() }
             ?: explicitEmergencyChatId
 
-        // Mark submitting before HTTP POST
+        // Mark submitting before HTTP POST (B-3: persist BOTH pending_is_workout & answered_is_workout
+        // so PhoneBootReceiver can always recover an interrupted in-flight YES/NO reply!)
         val submittingRecord = (stored ?: JSONObject().apply {
             put("request_id", requestId)
             put("episode_id", episodeId)
@@ -414,7 +430,9 @@ object PhoneScenarioCoordinator {
         }).apply {
             put("local_status", "submitting")
             put("pending_is_workout", isWorkout)
+            put("answered_is_workout", isWorkout)
             put("reply_surface", surface)
+            put("answered_surface", surface)
         }
         WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
 
@@ -434,12 +452,137 @@ object PhoneScenarioCoordinator {
             put("is_simulated", false)
         }
 
-        val httpRes = postJson(
-            endpoint = "${session.apiBaseUrl}/api/v1/vitals/mode2/workout-response",
-            accessToken = session.accessToken,
+        // TECH-01A TASK A: Resolve valid access token via single-flight native refresh coordinator
+        var activeToken = when (
+            val initialAuth = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                context = appContext,
+                expectedPatientId = session.patientId,
+                fallbackAccessToken = session.accessToken,
+                forceRefresh = false,
+            )
+        ) {
+            is NativeTokenResolution.Ready -> initialAuth.state.accessToken
+            is NativeTokenResolution.TransientUnavailable -> {
+                Log.w(TAG, "Workout reply $requestId deferred: transient auth/network (${initialAuth.reason}); preserving pending reply")
+                submittingRecord.put("local_status", "retry_pending")
+                submittingRecord.put("answered_is_workout", isWorkout)
+                submittingRecord.put("answered_surface", surface)
+                WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+                PhoneWorkoutReplyWorker.enqueue(
+                    context = appContext,
+                    requestId = requestId,
+                    episodeId = episodeId,
+                    isWorkout = isWorkout,
+                    surface = surface,
+                    expiresAtUtcMs = expiresAtMs,
+                )
+                return@withLock false
+            }
+            is NativeTokenResolution.ReauthRequired -> {
+                Log.w(TAG, "Workout reply $requestId awaiting reauth (${initialAuth.reason}); preserving pending reply without terminal drop")
+                submittingRecord.put("local_status", "auth_retry_pending")
+                submittingRecord.put("answered_is_workout", isWorkout)
+                submittingRecord.put("answered_surface", surface)
+                WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                return@withLock true
+            }
+            is NativeTokenResolution.SessionRevoked -> {
+                Log.w(TAG, "Workout reply $requestId aborted: confirmed session revocation")
+                submittingRecord.put("local_status", "rejected_session_revoked")
+                WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = false)
+                PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                PhoneNotificationManager.dismissWorkoutConfirmation(appContext, onlyIfRequestId = requestId)
+                WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                return@withLock true
+            }
+            is NativeTokenResolution.SessionChanged -> {
+                Log.i(TAG, "Workout reply $requestId discarded: session changed (${initialAuth.reason})")
+                return@withLock true
+            }
+        }
+
+        val replyEndpoint = "${session.apiBaseUrl}/api/v1/vitals/mode2/workout-response"
+        var httpRes = postJson(
+            endpoint = replyEndpoint,
+            accessToken = activeToken,
             idempotencyKey = requestId,
             bodyJson = body.toString(),
         )
+
+        // TECH-01A TASK A: On recoverable HTTP 401, perform single-flight JWT refresh + strictly 1 bounded retry
+        // preserving the EXACT SAME Idempotency-Key (`requestId`). Never silently drop YES/NO as rejected_401!
+        if (httpRes.code == 401 &&
+            NativeAuthErrorClassifier.classifyResourceResponse(httpRes.code, httpRes.body) == BackendAuthErrorKind.EXPIRED_ACCESS_TOKEN
+        ) {
+            when (
+                val refreshed = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                    context = appContext,
+                    expectedPatientId = session.patientId,
+                    fallbackAccessToken = "",
+                    forceRefresh = true,
+                    failedAccessToken = activeToken,
+                )
+            ) {
+                is NativeTokenResolution.Ready -> {
+                    activeToken = refreshed.state.accessToken
+                    httpRes = postJson(
+                        endpoint = replyEndpoint,
+                        accessToken = activeToken,
+                        idempotencyKey = requestId,
+                        bodyJson = body.toString(),
+                    )
+                    if (httpRes.code == 401) {
+                        NativeAuthCoordinator.markConfirmedSessionRevoked(
+                            context = appContext,
+                            expectedPatientId = session.patientId,
+                            reason = "workout_reply_401_after_refresh",
+                        )
+                        PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                        WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                    }
+                }
+                is NativeTokenResolution.TransientUnavailable -> {
+                    Log.w(TAG, "Workout reply $requestId deferred after 401: transient refresh (${refreshed.reason})")
+                    submittingRecord.put("local_status", "retry_pending")
+                    submittingRecord.put("answered_is_workout", isWorkout)
+                    submittingRecord.put("answered_surface", surface)
+                    WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+                    PhoneWorkoutReplyWorker.enqueue(
+                        context = appContext,
+                        requestId = requestId,
+                        episodeId = episodeId,
+                        isWorkout = isWorkout,
+                        surface = surface,
+                        expiresAtUtcMs = expiresAtMs,
+                    )
+                    return@withLock false
+                }
+                is NativeTokenResolution.ReauthRequired -> {
+                    Log.w(TAG, "Workout reply $requestId awaiting reauth after 401 (${refreshed.reason}); preserving pending reply")
+                    submittingRecord.put("local_status", "auth_retry_pending")
+                    submittingRecord.put("answered_is_workout", isWorkout)
+                    submittingRecord.put("answered_surface", surface)
+                    WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    return@withLock true
+                }
+                is NativeTokenResolution.SessionRevoked -> {
+                    Log.w(TAG, "Workout reply $requestId confirmed session revocation during refresh")
+                    submittingRecord.put("local_status", "rejected_session_revoked")
+                    WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = false)
+                    PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                    PhoneNotificationManager.dismissWorkoutConfirmation(appContext, onlyIfRequestId = requestId)
+                    WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    return@withLock true
+                }
+                is NativeTokenResolution.SessionChanged -> {
+                    return@withLock true
+                }
+            }
+        }
 
         if (httpRes.code in 200..299) {
             val respJson = try {
@@ -548,9 +691,22 @@ object PhoneScenarioCoordinator {
             return@withLock true
         }
 
-        // Non-retryable 4xx (e.g. 404/409/422): dismiss ONLY matching stale requestId across
-        // all 3 surfaces and immediately reconcile against Backend's authoritative directive
-        // so a newer active confirmation request is NEVER mistakenly dismissed.
+        if (httpRes.code == 401 || httpRes.code == 403) {
+            val authKind = NativeAuthErrorClassifier.classifyResourceResponse(httpRes.code, httpRes.body)
+            if (authKind == BackendAuthErrorKind.CONFIRMED_SESSION_REVOCATION) {
+                NativeAuthCoordinator.markConfirmedSessionRevoked(
+                    context = appContext,
+                    expectedPatientId = session.patientId,
+                    reason = "workout_reply_http_${httpRes.code}_revoked",
+                )
+                PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+            }
+        }
+
+        // Non-retryable terminal 4xx (e.g. 400/404/409/422, or confirmed 401 revocation after retry):
+        // dismiss ONLY matching stale requestId across all 3 surfaces and reconcile directive.
         if (httpRes.code in 400..499 && httpRes.code != 408 && httpRes.code != 429) {
             Log.w(TAG, "Backend rejected workout reply $requestId with HTTP ${httpRes.code}: ${httpRes.body}")
             submittingRecord.put("local_status", "rejected_${httpRes.code}")
@@ -575,14 +731,16 @@ object PhoneScenarioCoordinator {
                     detail = "Server status ${httpRes.code}; synced with AEGIS.",
                 )
             }
-            val dirUrl = "${session.apiBaseUrl}/api/v1/vitals/monitoring/directive?cycle_id=${URLEncoder.encode(cycleId, "UTF-8")}"
-            val dirRes = getJson(endpoint = dirUrl, accessToken = session.accessToken)
-            if (dirRes.code in 200..299 && !dirRes.body.isNullOrBlank()) {
-                try {
-                    val authoritativeDirective = JSONObject(dirRes.body)
-                    applyBackendDirectiveLocked(appContext, authoritativeDirective)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Failed to parse reconciled directive after HTTP ${httpRes.code}: ${t.message}")
+            if (httpRes.code != 401) {
+                val dirUrl = "${session.apiBaseUrl}/api/v1/vitals/monitoring/directive?cycle_id=${URLEncoder.encode(cycleId, "UTF-8")}"
+                val dirRes = getJson(endpoint = dirUrl, accessToken = activeToken)
+                if (dirRes.code in 200..299 && !dirRes.body.isNullOrBlank()) {
+                    try {
+                        val authoritativeDirective = JSONObject(dirRes.body)
+                        applyBackendDirectiveLocked(appContext, authoritativeDirective)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to parse reconciled directive after HTTP ${httpRes.code}: ${t.message}")
+                    }
                 }
             }
             return@withLock true
@@ -591,6 +749,8 @@ object PhoneScenarioCoordinator {
         // Retryable network/5xx error -> schedule WorkManager retry with exact same canonical Idempotency-Key
         Log.w(TAG, "Transient failure delivering workout reply $requestId (HTTP ${httpRes.code}); enqueueing retry")
         submittingRecord.put("local_status", "retry_pending")
+        submittingRecord.put("answered_is_workout", isWorkout)
+        submittingRecord.put("answered_surface", surface)
         WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, submittingRecord, setActive = true)
         PhoneWorkoutReplyWorker.enqueue(
             context = appContext,

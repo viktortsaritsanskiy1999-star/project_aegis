@@ -87,10 +87,12 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
     ) {
         sensorManager.refreshPermissions()
         if (sensorManager.state.value.permissions.allBackgroundGranted) {
-            // HR-03A (G-02): Granting permissions MUST NOT self-start FGS, HR tracking, or local alarms.
-            // Watch stays in Standby until Phone delivers an authoritative Backend SET_MONITORING_MODE directive.
+            // HR-03A (G-02): Granting permissions MUST NOT self-start FGS, HR tracking, or local alarms
+            // in Standby. TECH-01A (Gap #6): resumePendingAuthorizedMonitoringFromForeground() is a strict
+            // NO-OP in Standby and ONLY resumes when Backend already authorized hrDesiredActive=true.
             runtime.ensureSdkConnected()
             runtime.refreshPhoneReachabilityAsync()
+            runtime.resumePendingAuthorizedMonitoringFromForeground()
         }
     }
 
@@ -164,6 +166,10 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
         super.onResume()
         sensorManager.refreshPermissions()
         runtime.refreshPhoneReachabilityAsync()
+        // TECH-01A Task B (Gap #6): Automatically recover FGS ONLY if Backend previously authorized
+        // monitoring (hrDesiredActive=true + bound patient) and background FGS start was blocked.
+        // Strictly NO-OP in HR-03A Standby.
+        runtime.resumePendingAuthorizedMonitoringFromForeground()
         ringView.setAnimationsEnabled(true)
     }
 
@@ -265,6 +271,8 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
                 is WearCompanionUiState.SensorsPaused -> {
                     if (state.hasSdkResolution) {
                         sensorManager.resolveConnectionError(this)
+                    } else if (state.pendingFgsRecovery) {
+                        resumePendingAuthorizedMonitoring()
                     }
                 }
                 else -> Unit
@@ -338,6 +346,18 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
         }
     }
 
+    private fun resumePendingAuthorizedMonitoring() {
+        lifecycleScope.launch {
+            isStatusActionBusy.value = true
+            try {
+                runtime.resumePendingAuthorizedMonitoringFromForeground()
+                delay(350L)
+            } finally {
+                isStatusActionBusy.value = false
+            }
+        }
+    }
+
     private fun submitWorkoutAlertAnswer(
         req: WearWorkoutConfirmationRequest,
         isWorkout: Boolean,
@@ -404,6 +424,13 @@ class MainActivity : ComponentActivity(), CapabilityClient.OnCapabilityChangedLi
                     tvStatusSubtitle.text = "Sensor service issue"
                     btnStatusAction.visibility = View.VISIBLE
                     bindStatusActionButton(label = "Resolve", busy = actionBusy)
+                } else if (state.pendingFgsRecovery) {
+                    // TECH-01A Task B (Gap #5/#6): Backend authorized monitoring, but background
+                    // FGS start was restricted by OS (e.g. after reboot or background directive).
+                    tvStatusTitle.text = "Monitoring\nPaused"
+                    tvStatusSubtitle.text = "Tap to resume"
+                    btnStatusAction.visibility = View.VISIBLE
+                    bindStatusActionButton(label = "Resume", busy = actionBusy)
                 } else {
                     // HR-03A §3 (G-03): Passive Standby state — no local Resume button bypass.
                     tvStatusTitle.text = "Standby"

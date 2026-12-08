@@ -34,6 +34,10 @@ import kotlinx.coroutines.launch
 class WearSensorForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeFlushJob: Job? = null
+    @Volatile
+    private var activeLaunchGeneration: Long = 0L
+    @Volatile
+    private var ownsActiveForeground: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -42,16 +46,38 @@ class WearSensorForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START_MONITORING
+        val intentLaunchGeneration = intent?.getLongExtra(EXTRA_LAUNCH_GENERATION, 0L) ?: 0L
+        val intentStopGeneration = intent?.getLongExtra(EXTRA_STOP_GENERATION, 0L) ?: 0L
+        val intentExpectedCycleId = intent?.getStringExtra(EXTRA_EXPECTED_CYCLE_ID)?.takeIf { it.isNotBlank() }
         if (action == ACTION_STOP_MONITORING) {
+            val runtime = WearSensorRuntime.getInstance(this)
+            // R-B5c (#4): Generation-fenced STOP so a delayed ACTION_STOP_MONITORING from an older
+            // stop generation NEVER tears down a newer valid START / NEO cycle generation!
+            if (!WearFgsStopCommandPolicy.shouldExecuteStop(
+                    intentStopGeneration = intentStopGeneration,
+                    currentGeneration = runtime.currentFgsLaunchGeneration(),
+                )
+            ) {
+                Log.w(
+                    TAG,
+                    "Ignoring stale ACTION_STOP_MONITORING (stopGen=$intentStopGeneration, currentGen=${runtime.currentFgsLaunchGeneration()}, startId=$startId)",
+                )
+                return if (runtime.isFgsCurrentlyRunning()) START_STICKY else START_NOT_STICKY
+            }
             cancelScheduledFlushAlarm()
             activeFlushJob?.cancel()
-            WearFlushWakeLockHandoff.resetForStop()
-            val runtime = WearSensorRuntime.getInstance(this)
+            WearFlushWakeLockHandoff.resetAlarmFgsForStop()
             runtime.queueStore.setHrDesiredActive(false)
             runtime.sensorManager.stopAllTrackers()
-            runtime.markForegroundServiceRunning(false)
+            val stopGen = intentStopGeneration.takeIf { it > 0L } ?: activeLaunchGeneration
+            ownsActiveForeground = false
+            activeLaunchGeneration = stopGen
+            runtime.markForegroundServiceRunning(
+                running = false,
+                launchGeneration = stopGen,
+            )
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -67,16 +93,54 @@ class WearSensorForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (t: Throwable) {
-            WearFlushWakeLockHandoff.release()
-            Log.e(TAG, "Unable to enter FOREGROUND_SERVICE_TYPE_HEALTH: ${t.message}", t)
-            stopSelf()
+            // TASK C (#4): Only release alarm/FGS WakeLock when THIS intent owned ACTION_SCHEDULED_FLUSH.
+            if (action == ACTION_SCHEDULED_FLUSH) {
+                WearFlushWakeLockHandoff.releaseAlarmFgs()
+            }
+            val runtime = WearSensorRuntime.getInstance(this)
+            // R-B5c (#5): Generation-fenced failure propagation; NEVER call stopSelf(startId) when
+            // a stale/superseded failure arrives while a newer legitimate FGS generation is active!
+            val applied = runtime.recordFgsStartBlocked(
+                reason = t.javaClass.simpleName,
+                launchGeneration = intentLaunchGeneration.takeIf { it > 0L },
+            )
+            if (applied) {
+                // B-5: Never leave Samsung HR tracker running outside an active health FGS!
+                runtime.sensorManager.stopAllTrackers()
+            }
+            Log.e(TAG, "Unable to enter FOREGROUND_SERVICE_TYPE_HEALTH (gen=$intentLaunchGeneration, applied=$applied): ${t.message}", t)
+            if (!applied && runtime.isFgsCurrentlyRunning()) {
+                return START_STICKY
+            }
+            ownsActiveForeground = false
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
         val runtime = WearSensorRuntime.getInstance(this)
-        runtime.markForegroundServiceRunning(true)
 
         if (action == ACTION_RESCHEDULE_FLUSH) {
+            // R-B5c (#5): Never mark FGS running or schedule flush alarms when Standby/unbound!
+            if (!runtime.queueStore.isHrDesiredActive() ||
+                runtime.queueStore.getBoundPatientHash().isNullOrBlank()
+            ) {
+                cancelScheduledFlushAlarm()
+                if (!runtime.isFgsCurrentlyRunning()) {
+                    ownsActiveForeground = false
+                    runtime.markForegroundServiceRunning(
+                        running = false,
+                        launchGeneration = activeLaunchGeneration,
+                    )
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
+            }
+            if (!ownsActiveForeground || activeLaunchGeneration == 0L) {
+                activeLaunchGeneration = runtime.currentFgsLaunchGeneration()
+            }
+            ownsActiveForeground = true
+            runtime.markForegroundServiceRunning(true)
             scheduleNextFlushAlarm(runtime)
             return START_STICKY
         }
@@ -86,12 +150,21 @@ class WearSensorForegroundService : Service() {
                 runtime.queueStore.getBoundPatientHash().isNullOrBlank()
             ) {
                 cancelScheduledFlushAlarm()
-                WearFlushWakeLockHandoff.release()
-                runtime.markForegroundServiceRunning(false)
+                WearFlushWakeLockHandoff.releaseAlarmFgs()
+                ownsActiveForeground = false
+                runtime.markForegroundServiceRunning(
+                    running = false,
+                    launchGeneration = activeLaunchGeneration,
+                )
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
+            if (!ownsActiveForeground || activeLaunchGeneration == 0L) {
+                activeLaunchGeneration = runtime.currentFgsLaunchGeneration()
+            }
+            ownsActiveForeground = true
+            runtime.markForegroundServiceRunning(true)
             val scheduledAtUtcMs = intent?.getLongExtra(EXTRA_SCHEDULED_AT_UTC_MS, 0L)
                 ?.takeIf { it > 0L }
             val triggerSource = intent?.getStringExtra(EXTRA_TRIGGER_SOURCE)?.takeIf { it.isNotBlank() }
@@ -110,26 +183,64 @@ class WearSensorForegroundService : Service() {
             return START_STICKY
         }
 
+        // TECH-01A (R-B5b / R-B5c): Foreground Service is NEVER the source of clinical authorization!
+        // Evaluate Backend-authoritative desired state, patient binding, launch generation, and cycle binding
+        // BEFORE marking FGS running, starting HR tracking, or scheduling flush alarms.
+        val startDecision = WearFgsStartCommandPolicy.evaluate(
+            hrDesiredActive = runtime.queueStore.isHrDesiredActive(),
+            boundPatientHash = runtime.queueStore.getBoundPatientHash(),
+            intentLaunchGeneration = intentLaunchGeneration,
+            currentGeneration = runtime.currentFgsLaunchGeneration(),
+            intentExpectedCycleId = intentExpectedCycleId,
+            currentBoundCycleId = runtime.queueStore.getBoundCycleId(),
+        )
+        if (startDecision != WearFgsStartCommandDecision.START_AUTHORIZED) {
+            Log.w(
+                TAG,
+                "Aborting ACTION_START_MONITORING (decision=$startDecision, gen=$intentLaunchGeneration, startId=$startId)",
+            )
+            if (startDecision == WearFgsStartCommandDecision.ABORT_UNBOUND) {
+                runtime.queueStore.setHrDesiredActive(false)
+            }
+            val shouldStopSelf = WearFgsStartCommandPolicy.shouldStopSelfOnRejectedStart(
+                decision = startDecision,
+                isFgsCurrentlyRunning = runtime.isFgsCurrentlyRunning(),
+            )
+            if (shouldStopSelf) {
+                cancelScheduledFlushAlarm()
+                ownsActiveForeground = false
+                runtime.markForegroundServiceRunning(
+                    running = false,
+                    launchGeneration = intentLaunchGeneration.takeIf { it > 0L } ?: activeLaunchGeneration,
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            // R-B5c (#5): Stale/mismatched START arrived while a newer valid FGS generation is running ->
+            // ignore without calling stopSelf(startId) so the newer FGS stays alive!
+            return START_STICKY
+        }
+
+        val acceptedForeground = runtime.markForegroundServiceRunning(
+            running = true,
+            launchGeneration = intentLaunchGeneration.takeIf { it > 0L },
+        )
+        if (!acceptedForeground) {
+            Log.w(TAG, "Ignoring superseded foreground entry (gen=$intentLaunchGeneration, startId=$startId)")
+            if (runtime.isFgsCurrentlyRunning()) {
+                return START_STICKY
+            }
+            ownsActiveForeground = false
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        ownsActiveForeground = true
+        activeLaunchGeneration = intentLaunchGeneration.takeIf { it > 0L }
+            ?: runtime.currentFgsLaunchGeneration()
+
         val autoStartHr = intent?.getBooleanExtra(EXTRA_AUTO_START_HR, false)
             ?: runtime.queueStore.isHrDesiredActive()
-        if (!autoStartHr && !runtime.queueStore.isHrDesiredActive()) {
-            cancelScheduledFlushAlarm()
-            runtime.markForegroundServiceRunning(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (runtime.queueStore.getBoundPatientHash().isNullOrBlank()) {
-            cancelScheduledFlushAlarm()
-            runtime.queueStore.setHrDesiredActive(false)
-            runtime.markForegroundServiceRunning(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (intent != null && autoStartHr) {
-            runtime.queueStore.setHrDesiredActive(true)
-        }
         runtime.ensureSdkConnected()
 
         if (autoStartHr &&
@@ -152,8 +263,17 @@ class WearSensorForegroundService : Service() {
         cancelScheduledFlushAlarm()
         activeFlushJob?.cancel()
         serviceScope.cancel()
-        WearFlushWakeLockHandoff.resetForStop()
-        WearSensorRuntime.getInstance(this).markForegroundServiceRunning(false)
+        WearFlushWakeLockHandoff.resetAlarmFgsForStop()
+        val hadActiveForeground = ownsActiveForeground
+        val destroyedGeneration = activeLaunchGeneration
+        ownsActiveForeground = false
+        activeLaunchGeneration = 0L
+        if (hadActiveForeground) {
+            WearSensorRuntime.getInstance(this).markForegroundServiceRunning(
+                running = false,
+                launchGeneration = destroyedGeneration,
+            )
+        }
         super.onDestroy()
     }
 
@@ -196,8 +316,8 @@ class WearSensorForegroundService : Service() {
             return
         }
         val actualAtUtcMs = System.currentTimeMillis()
-        // Ensure handoff WakeLock is held even if ACTION_SCHEDULED_FLUSH was started directly
-        WearFlushWakeLockHandoff.acquireBounded(this, FLUSH_WAKELOCK_TIMEOUT_MS)
+        // Ensure handoff WakeLock is held even if ACTION_SCHEDULED_FLUSH was started directly (idempotent)
+        val alarmGen = WearFlushWakeLockHandoff.acquireAlarmFgsBounded(this, FLUSH_WAKELOCK_TIMEOUT_MS)
         activeFlushJob = serviceScope.launch {
             try {
                 val canExact = readCanScheduleExactAlarms()
@@ -217,7 +337,7 @@ class WearSensorForegroundService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "Scheduled flush cycle error: ${t.message}")
             } finally {
-                val heldMs = WearFlushWakeLockHandoff.release()
+                val heldMs = WearFlushWakeLockHandoff.releaseAlarmFgs(expectedGeneration = alarmGen)
                 runtime.recordCompletedWakeLockHold(heldMs, WearFlushWakeLockHandoff.snapshot())
                 if (!isDestroyed && runtime.queueStore.isHrDesiredActive()) {
                     scheduleNextFlushAlarm(runtime)
@@ -378,14 +498,28 @@ class WearSensorForegroundService : Service() {
         const val ACTION_SCHEDULED_FLUSH = "com.hai.aegis.wear.action.SCHEDULED_FLUSH"
         const val ACTION_RESCHEDULE_FLUSH = "com.hai.aegis.wear.action.RESCHEDULE_FLUSH"
         const val EXTRA_AUTO_START_HR = "auto_start_hr"
+        const val EXTRA_LAUNCH_GENERATION = "launch_generation"
+        const val EXTRA_STOP_GENERATION = "stop_generation"
+        const val EXTRA_EXPECTED_CYCLE_ID = "expected_cycle_id"
         const val EXTRA_SCHEDULED_AT_UTC_MS = "scheduled_at_utc_ms"
         const val EXTRA_TRIGGER_SOURCE = "trigger_source"
         const val EXTRA_SCREEN_INTERACTIVE_AT_TRIGGER = "screen_interactive_at_trigger"
 
-        fun startMonitoring(context: Context, autoStartHr: Boolean = true) {
+        fun startMonitoring(
+            context: Context,
+            autoStartHr: Boolean = true,
+            launchGeneration: Long = 0L,
+            expectedCycleId: String? = null,
+        ) {
             val intent = Intent(context, WearSensorForegroundService::class.java).apply {
                 action = ACTION_START_MONITORING
                 putExtra(EXTRA_AUTO_START_HR, autoStartHr)
+                if (launchGeneration > 0L) {
+                    putExtra(EXTRA_LAUNCH_GENERATION, launchGeneration)
+                }
+                if (!expectedCycleId.isNullOrBlank()) {
+                    putExtra(EXTRA_EXPECTED_CYCLE_ID, expectedCycleId)
+                }
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -397,10 +531,13 @@ class WearSensorForegroundService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun stopMonitoring(context: Context) {
+        fun stopMonitoring(context: Context, stopGeneration: Long = 0L) {
             cancelScheduledFlushAlarmDirect(context)
             val intent = Intent(context, WearSensorForegroundService::class.java).apply {
                 action = ACTION_STOP_MONITORING
+                if (stopGeneration > 0L) {
+                    putExtra(EXTRA_STOP_GENERATION, stopGeneration)
+                }
             }
             context.startService(intent)
         }

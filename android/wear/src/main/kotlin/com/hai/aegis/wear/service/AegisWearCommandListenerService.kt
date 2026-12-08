@@ -27,18 +27,23 @@ class AegisWearCommandListenerService : WearableListenerService() {
                 Log.i(TAG, "Received Data Layer command message from ${messageEvent.sourceNodeId}")
                 val isFlushCommand = payload.contains("\"FLUSH_HR\"")
                 val isLiveBpmPoll = payload.contains("\"POLL_LIVE_BPM\"")
-                if (isFlushCommand) {
-                    // HR-02B Hypothesis C: hold bounded handoff PARTIAL_WAKE_LOCK (<= 15s) across
-                    // GMS IPC -> coroutine flush handoff so Watch AP CPU cannot re-suspend mid-flush.
-                    WearFlushWakeLockHandoff.acquireBounded(this)
-                } else if (isLiveBpmPoll) {
-                    // HR-03: dedicated bounded <=5s WakeLock strictly for foreground Workout live BPM poll.
-                    WearLiveBpmWakeLock.acquireBounded(this)
+                val flushLeaseId = if (isFlushCommand) {
+                    // HR-02B + TASK C: per-command tokenized lease (<= 15s) so concurrent FLUSH_HR
+                    // commands or Alarm/FGS handoff NEVER drop each other's WakeLock.
+                    WearFlushWakeLockHandoff.acquireCommandLease(this)
+                } else {
+                    0L
+                }
+                val liveBpmLeaseId = if (!isFlushCommand && isLiveBpmPoll) {
+                    // HR-03 + TASK C: dedicated tokenized <=5s WakeLock strictly for foreground Workout live BPM poll.
+                    WearLiveBpmWakeLock.acquireLease(this)
+                } else {
+                    0L
                 }
                 runtime.handleIncomingCommandJson(
                     rawJson = payload,
-                    releaseFlushWakeLockOnFinish = isFlushCommand,
-                    releaseLiveBpmWakeLockOnFinish = isLiveBpmPoll,
+                    flushWakeLockLeaseId = flushLeaseId,
+                    liveBpmWakeLockLeaseId = liveBpmLeaseId,
                 )
             }
             WearTransportPaths.PATH_TELEMETRY_ACK -> {

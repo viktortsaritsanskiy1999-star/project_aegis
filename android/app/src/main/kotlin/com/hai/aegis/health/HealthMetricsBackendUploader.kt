@@ -1,6 +1,8 @@
 package com.hai.aegis.health
 
 import android.util.Log
+import com.hai.aegis.auth.BackendAuthErrorKind
+import com.hai.aegis.auth.NativeAuthErrorClassifier
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -25,6 +27,7 @@ object HealthMetricsBackendUploader {
     enum class UploadOutcome {
         CONFIRMED,
         AUTH_ERROR,
+        FORBIDDEN_OPERATION,
         RETRYABLE_ERROR,
         PERMANENT_CLIENT_ERROR,
     }
@@ -38,6 +41,7 @@ object HealthMetricsBackendUploader {
         val softDeletedCount: Int = 0,
         val skippedBoundaryItems: Int = 0,
         val errorSummary: String? = null,
+        val isConfirmedRevocation: Boolean = false,
     )
 
     fun uploadAtomicBatch(
@@ -45,11 +49,13 @@ object HealthMetricsBackendUploader {
         measurements: List<JSONObject>,
         deletedRecordIds: List<String> = emptyList(),
         replaceExistingExternalIds: Boolean = true,
+        refreshAccessToken: ((failedToken: String) -> String?)? = null,
     ): BatchUploadResult {
         if (measurements.isEmpty() && deletedRecordIds.isEmpty()) {
             return BatchUploadResult(outcome = UploadOutcome.CONFIRMED, httpStatus = 200)
         }
 
+        var activeSession = session
         var totalRecorded = 0
         var totalDedup = 0
         var totalReplaced = 0
@@ -66,10 +72,12 @@ object HealthMetricsBackendUploader {
         for ((idx, chunk) in chunks.withIndex()) {
             val chunkDeletes = if (idx == 0) deletedRecordIds else emptyList()
             val res = postSingleChunkWithSalvage(
-                session = session,
+                session = activeSession,
                 chunk = chunk,
                 deletedIds = chunkDeletes,
                 replaceExisting = replaceExistingExternalIds,
+                refreshAccessToken = refreshAccessToken,
+                onSessionUpdated = { activeSession = it },
             )
             totalRecorded += res.recordedCount
             totalDedup += res.deduplicatedCount
@@ -104,9 +112,27 @@ object HealthMetricsBackendUploader {
         chunk: List<JSONObject>,
         deletedIds: List<String>,
         replaceExisting: Boolean,
+        refreshAccessToken: ((failedToken: String) -> String?)? = null,
+        onSessionUpdated: ((HealthMetricsCursorStore.SessionBinding) -> Unit)? = null,
         postExecutor: (HealthMetricsCursorStore.SessionBinding, List<JSONObject>, List<String>, Boolean) -> BatchUploadResult = ::executeBatchPost,
     ): BatchUploadResult {
-        val raw = postExecutor(session, chunk, deletedIds, replaceExisting)
+        var currentSession = session
+        var raw = postExecutor(currentSession, chunk, deletedIds, replaceExisting)
+        if (raw.outcome == UploadOutcome.AUTH_ERROR &&
+            raw.httpStatus == 401 &&
+            !raw.isConfirmedRevocation &&
+            refreshAccessToken != null
+        ) {
+            val rotated = refreshAccessToken(currentSession.accessToken)
+            if (!rotated.isNullOrBlank() && rotated != currentSession.accessToken) {
+                currentSession = currentSession.copy(accessToken = rotated)
+                onSessionUpdated?.invoke(currentSession)
+                raw = postExecutor(currentSession, chunk, deletedIds, replaceExisting)
+                if (raw.outcome == UploadOutcome.AUTH_ERROR && raw.httpStatus == 401) {
+                    raw = raw.copy(isConfirmedRevocation = true)
+                }
+            }
+        }
         if (raw.outcome == UploadOutcome.CONFIRMED) return raw
 
         if (raw.httpStatus == 422 || raw.httpStatus == 400) {
@@ -115,17 +141,33 @@ object HealthMetricsBackendUploader {
             // bisect `chunk` with empty `deletedIds` (and never convert child failures into CONFIRMED).
             var baseSoftDeleted = 0
             if (deletedIds.isNotEmpty() && chunk.isNotEmpty()) {
-                val delRes = postExecutor(session, emptyList(), deletedIds, replaceExisting)
+                val delRes = postSingleChunkWithSalvage(
+                    session = currentSession,
+                    chunk = emptyList(),
+                    deletedIds = deletedIds,
+                    replaceExisting = replaceExisting,
+                    postExecutor = postExecutor,
+                    refreshAccessToken = refreshAccessToken,
+                    onSessionUpdated = {
+                        currentSession = it
+                        onSessionUpdated?.invoke(it)
+                    },
+                )
                 if (delRes.outcome != UploadOutcome.CONFIRMED) {
                     return delRes
                 }
                 baseSoftDeleted = delRes.softDeletedCount
                 val chunkRes = postSingleChunkWithSalvage(
-                    session = session,
+                    session = currentSession,
                     chunk = chunk,
                     deletedIds = emptyList(),
                     replaceExisting = replaceExisting,
                     postExecutor = postExecutor,
+                    refreshAccessToken = refreshAccessToken,
+                    onSessionUpdated = {
+                        currentSession = it
+                        onSessionUpdated?.invoke(it)
+                    },
                 )
                 return chunkRes.copy(softDeletedCount = baseSoftDeleted + chunkRes.softDeletedCount)
             }
@@ -133,21 +175,31 @@ object HealthMetricsBackendUploader {
             if (chunk.size > 1) {
                 val mid = chunk.size / 2
                 val left = postSingleChunkWithSalvage(
-                    session = session,
+                    session = currentSession,
                     chunk = chunk.subList(0, mid),
                     deletedIds = emptyList(),
                     replaceExisting = replaceExisting,
                     postExecutor = postExecutor,
+                    refreshAccessToken = refreshAccessToken,
+                    onSessionUpdated = {
+                        currentSession = it
+                        onSessionUpdated?.invoke(it)
+                    },
                 )
                 if (left.outcome != UploadOutcome.CONFIRMED) {
                     return left
                 }
                 val right = postSingleChunkWithSalvage(
-                    session = session,
+                    session = currentSession,
                     chunk = chunk.subList(mid, chunk.size),
                     deletedIds = emptyList(),
                     replaceExisting = replaceExisting,
                     postExecutor = postExecutor,
+                    refreshAccessToken = refreshAccessToken,
+                    onSessionUpdated = {
+                        currentSession = it
+                        onSessionUpdated?.invoke(it)
+                    },
                 )
                 if (right.outcome != UploadOutcome.CONFIRMED) {
                     return right.copy(
@@ -237,11 +289,29 @@ object HealthMetricsBackendUploader {
                         softDeletedCount = obj?.optInt("soft_deleted_count", 0) ?: 0,
                     )
                 }
-                code == 401 || code == 403 -> BatchUploadResult(
-                    outcome = UploadOutcome.AUTH_ERROR,
-                    httpStatus = code,
-                    errorSummary = "HTTP $code auth error",
-                )
+                code == 401 || code == 403 -> {
+                    val errKind = NativeAuthErrorClassifier.classifyResourceResponse(code, body)
+                    when (errKind) {
+                        BackendAuthErrorKind.FORBIDDEN_OPERATION -> BatchUploadResult(
+                            outcome = UploadOutcome.FORBIDDEN_OPERATION,
+                            httpStatus = code,
+                            errorSummary = body.take(240).ifBlank { "HTTP 403 forbidden operation" },
+                            isConfirmedRevocation = false,
+                        )
+                        BackendAuthErrorKind.CONFIRMED_SESSION_REVOCATION -> BatchUploadResult(
+                            outcome = UploadOutcome.AUTH_ERROR,
+                            httpStatus = code,
+                            errorSummary = body.take(240).ifBlank { "HTTP $code session revoked" },
+                            isConfirmedRevocation = true,
+                        )
+                        else -> BatchUploadResult(
+                            outcome = UploadOutcome.AUTH_ERROR,
+                            httpStatus = code,
+                            errorSummary = body.take(240).ifBlank { "HTTP $code auth error" },
+                            isConfirmedRevocation = false,
+                        )
+                    }
+                }
                 code == 429 || code >= 500 -> BatchUploadResult(
                     outcome = UploadOutcome.RETRYABLE_ERROR,
                     httpStatus = code,
@@ -267,8 +337,25 @@ object HealthMetricsBackendUploader {
     fun syncTimezoneIfNeeded(
         session: HealthMetricsCursorStore.SessionBinding,
         timezoneId: String,
+        refreshAccessToken: ((failedToken: String) -> String?)? = null,
     ): Boolean {
-        val urlStr = "${session.apiBaseUrl}/api/v1/client/wellness/timezone"
+        val firstCode = executeTimezonePut(session.apiBaseUrl, session.accessToken, timezoneId)
+        if (firstCode in 200..299) return true
+        if (firstCode == 401 && refreshAccessToken != null) {
+            val rotated = refreshAccessToken(session.accessToken)
+            if (!rotated.isNullOrBlank() && rotated != session.accessToken) {
+                return executeTimezonePut(session.apiBaseUrl, rotated, timezoneId) in 200..299
+            }
+        }
+        return false
+    }
+
+    private fun executeTimezonePut(
+        apiBaseUrl: String,
+        accessToken: String,
+        timezoneId: String,
+    ): Int {
+        val urlStr = "$apiBaseUrl/api/v1/client/wellness/timezone"
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -278,15 +365,15 @@ object HealthMetricsBackendUploader {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("Authorization", "Bearer ${session.accessToken}")
+                setRequestProperty("Authorization", "Bearer $accessToken")
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(JSONObject().apply { put("timezone", timezoneId) }.toString())
                 writer.flush()
             }
-            conn.responseCode in 200..299
+            conn.responseCode
         } catch (_: Throwable) {
-            false
+            -1
         } finally {
             conn?.disconnect()
         }

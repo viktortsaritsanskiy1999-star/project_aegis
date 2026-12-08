@@ -31,13 +31,46 @@ class PhoneBootReceiver : BroadcastReceiver() {
             PhoneWatchFlushScheduler.cancelSchedule(appContext)
             return
         }
-        Log.i(TAG, "Boot/update ($action): clearing directive cache and fetching authoritative Backend directive")
+        Log.i(TAG, "Boot/update ($action): clearing directive cache, restoring pending queues, and fetching authoritative Backend directive")
         WearRelayStorage.clearLastAppliedDirectiveSignature(appContext)
         PhoneDirectiveSyncWorker.enqueueImmediateSync(
             context = appContext,
             reason = "phone_boot_$action",
             expectedCycleId = session.cycleId,
         )
+        // TECH-01A TASK B: Resume pending durable Wear upload queue if unuploaded batches survived reboot.
+        val pendingUploads = WearRelayStorage.getPendingBackgroundUploadCount(appContext)
+        if (pendingUploads > 0) {
+            Log.i(TAG, "Boot/update ($action): re-enqueueing WearBackgroundUploadWorker for $pendingUploads pending record(s)")
+            WearBackgroundUploadWorker.enqueue(appContext)
+        }
+        // TECH-01A TASK B (B-3): Resume any non-expired pending YES/NO workout confirmation replies,
+        // supporting both `answered_is_workout` (`retry_pending`/`auth_retry_pending`) and
+        // `pending_is_workout` (`submitting` interrupted by crash/reboot).
+        val pendingReplies = WearRelayStorage.listPendingRetryWorkoutConfirmations(appContext)
+        for (rec in pendingReplies) {
+            val reqId = rec.optString("request_id", "").trim()
+            val epId = rec.optString("episode_id", "").trim()
+            val hasDecision = rec.has("answered_is_workout") || rec.has("pending_is_workout")
+            if (reqId.isNotEmpty() && epId.isNotEmpty() && hasDecision) {
+                val isWorkout = if (rec.has("answered_is_workout")) {
+                    rec.optBoolean("answered_is_workout", false)
+                } else {
+                    rec.optBoolean("pending_is_workout", false)
+                }
+                val surface = rec.optString("answered_surface", "").ifBlank {
+                    rec.optString("reply_surface", "phone_notification").ifBlank { "phone_notification" }
+                }
+                PhoneWorkoutReplyWorker.enqueue(
+                    context = appContext,
+                    requestId = reqId,
+                    episodeId = epId,
+                    isWorkout = isWorkout,
+                    surface = surface,
+                    expiresAtUtcMs = rec.optLong("expires_at_utc_ms", 0L),
+                )
+            }
+        }
     }
 
     companion object {

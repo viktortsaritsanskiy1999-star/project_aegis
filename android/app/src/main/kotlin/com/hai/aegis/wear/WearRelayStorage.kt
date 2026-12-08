@@ -257,6 +257,9 @@ object WearRelayStorage {
     private const val KEY_LAST_TELEMETRY_MS = "last_telemetry_received_ms"
     private const val KEY_LAST_WATCH_MODEL = "last_watch_model"
     private const val KEY_LAST_DIRECTIVE_SIG = "s4c_last_directive_sig"
+    private const val KEY_PENDING_DIRECTIVE_CMD_ID = "tech01a_pending_directive_cmd_id"
+    private const val KEY_PENDING_DIRECTIVE_SIG = "tech01a_pending_directive_sig"
+    private const val KEY_LAST_DIRECTIVE_ACK_STATUS = "tech01a_last_directive_ack_status"
     private const val KEY_DISPATCHED_SPO2_IDS = "s4c_dispatched_spo2_ids"
     private const val KEY_NOTIFIED_EMERGENCY_EP_IDS = "s4c_notified_emergency_ep_ids"
     private const val KEY_WORKOUT_CONFIRM_MAP_ENC = "s4c_workout_confirm_map_enc"
@@ -373,6 +376,9 @@ object WearRelayStorage {
             quarantineUnknownCyclePendingRowsLocked(context, newHash, reason = "cycle_transition_unknown_legacy")
             p.edit()
                 .remove(KEY_LAST_DIRECTIVE_SIG)
+                .remove(KEY_PENDING_DIRECTIVE_CMD_ID)
+                .remove(KEY_PENDING_DIRECTIVE_SIG)
+                .remove(KEY_LAST_DIRECTIVE_ACK_STATUS)
                 .remove(KEY_ACTIVE_WORKOUT_REQ_ID)
                 .remove(KEY_DISPATCHED_SPO2_IDS)
                 .apply()
@@ -399,6 +405,63 @@ object WearRelayStorage {
 
     fun readSessionBinding(context: Context): WearRelaySessionBinding? = synchronized(lock) {
         readSessionBindingLocked(prefs(context))
+    }
+
+    /**
+     * TECH-01A: Atomically updates the stored access token in-place after autonomous native
+     * JWT refresh for the EXACT same bound patient, preserving cycle binding, queues, and
+     * directive signature cache untouched. Never writes refresh tokens into WearRelayStorage.
+     */
+    fun updateAccessTokenForSameSession(
+        context: Context,
+        expectedPatientId: String,
+        newAccessToken: String,
+    ): Boolean = synchronized(lock) {
+        val cleanPatient = expectedPatientId.trim()
+        val cleanToken = newAccessToken.trim()
+        if (cleanPatient.isEmpty() || cleanToken.isEmpty()) return@synchronized false
+        val p = prefs(context)
+        val current = readSessionBindingLocked(p) ?: return@synchronized false
+        if (current.patientId != cleanPatient) return@synchronized false
+        if (current.accessToken == cleanToken) return@synchronized true
+        val updatedJson = JSONObject().apply {
+            put("patient_id", current.patientId)
+            put("patient_hash", current.patientHash)
+            put("api_base_url", current.apiBaseUrl)
+            put("access_token", cleanToken)
+            put("cycle_id", current.cycleId)
+        }.toString()
+        runCatching {
+            val enc = WearRelayKeystoreCipher.encrypt(updatedJson, aad = "session:${current.patientHash}")
+            p.edit().putString(KEY_SESSION_ENC, enc).commit()
+        }.getOrDefault(false)
+    }
+
+    /**
+     * A-6: Clears only the cached access token on confirmed session revocation so stale tokens
+     * are never reused by workers, while preserving durable pending telemetry rows.
+     */
+    fun clearAccessTokenForSameSession(
+        context: Context,
+        expectedPatientId: String,
+    ): Boolean = synchronized(lock) {
+        val cleanPatient = expectedPatientId.trim()
+        if (cleanPatient.isEmpty()) return@synchronized false
+        val p = prefs(context)
+        val current = readSessionBindingLocked(p) ?: return@synchronized false
+        if (current.patientId != cleanPatient) return@synchronized false
+        if (current.accessToken.isEmpty()) return@synchronized true
+        val updatedJson = JSONObject().apply {
+            put("patient_id", current.patientId)
+            put("patient_hash", current.patientHash)
+            put("api_base_url", current.apiBaseUrl)
+            put("access_token", "")
+            put("cycle_id", current.cycleId)
+        }.toString()
+        runCatching {
+            val enc = WearRelayKeystoreCipher.encrypt(updatedJson, aad = "session:${current.patientHash}")
+            p.edit().putString(KEY_SESSION_ENC, enc).commit()
+        }.getOrDefault(false)
     }
 
     private fun readSessionBindingLocked(p: SharedPreferences): WearRelaySessionBinding? {
@@ -818,6 +881,7 @@ object WearRelayStorage {
         val db = writableDbLocked(context)
         val targetState = if (permanentFailure) STATE_FAILED_PERMANENT else STATE_UPLOADED
 
+        var transitionedRows = 0
         db.beginTransaction()
         try {
             val cv = ContentValues().apply {
@@ -826,11 +890,11 @@ object WearRelayStorage {
             }
             for (chunk in rowIds.chunked(200)) {
                 val placeholders = chunk.joinToString(",") { "?" }
-                val args = arrayOf(hash) + chunk.map { it.toString() }.toTypedArray()
-                db.update(
+                val args = arrayOf(hash, STATE_PENDING_UPLOAD) + chunk.map { it.toString() }.toTypedArray()
+                transitionedRows += db.update(
                     "wear_relay_batches",
                     cv,
-                    "patient_hash = ? AND row_id IN ($placeholders)",
+                    "patient_hash = ? AND upload_state = ? AND row_id IN ($placeholders)",
                     args,
                 )
             }
@@ -846,7 +910,9 @@ object WearRelayStorage {
             db.endTransaction()
         }
 
-        if (!permanentFailure) {
+        // B-2: Increment upload counters ONLY when rows actually transitioned out of STATE_PENDING_UPLOAD
+        // (guards against double-counted diagnostics even across unexpected process restarts).
+        if (!permanentFailure && transitionedRows > 0) {
             val persisted = (backendRecordedCount + backendDeduplicatedCount).coerceAtLeast(0)
             updatePhoneDiagnosticsLocked(p) { diag ->
                 diag.put("phone_sent", diag.optLong("phone_sent", 0L) + sentRecordCount.coerceAtLeast(0))
@@ -1126,11 +1192,92 @@ object WearRelayStorage {
     }
 
     fun setLastAppliedDirectiveSignature(context: Context, sig: String) = synchronized(lock) {
-        prefs(context).edit().putString(KEY_LAST_DIRECTIVE_SIG, sig).apply()
+        prefs(context).edit()
+            .putString(KEY_LAST_DIRECTIVE_SIG, sig)
+            .remove(KEY_PENDING_DIRECTIVE_CMD_ID)
+            .remove(KEY_PENDING_DIRECTIVE_SIG)
+            .apply()
     }
 
     fun clearLastAppliedDirectiveSignature(context: Context) = synchronized(lock) {
-        prefs(context).edit().remove(KEY_LAST_DIRECTIVE_SIG).apply()
+        prefs(context).edit()
+            .remove(KEY_LAST_DIRECTIVE_SIG)
+            .remove(KEY_PENDING_DIRECTIVE_CMD_ID)
+            .remove(KEY_PENDING_DIRECTIVE_SIG)
+            .apply()
+    }
+
+    fun recordPendingDirectiveCommand(
+        context: Context,
+        commandId: String?,
+        signature: String,
+    ) = synchronized(lock) {
+        val p = prefs(context)
+        val current = DirectiveDeliveryState(
+            confirmedSignature = p.getString(KEY_LAST_DIRECTIVE_SIG, null),
+            pendingCommandId = p.getString(KEY_PENDING_DIRECTIVE_CMD_ID, null),
+            pendingSignature = p.getString(KEY_PENDING_DIRECTIVE_SIG, null),
+            lastAckStatus = p.getString(KEY_LAST_DIRECTIVE_ACK_STATUS, null),
+        )
+        val next = current.onDispatched(commandId = commandId, signature = signature)
+        p.edit().apply {
+            if (next.confirmedSignature != null) putString(KEY_LAST_DIRECTIVE_SIG, next.confirmedSignature)
+            else remove(KEY_LAST_DIRECTIVE_SIG)
+            if (next.pendingCommandId != null) putString(KEY_PENDING_DIRECTIVE_CMD_ID, next.pendingCommandId)
+            else remove(KEY_PENDING_DIRECTIVE_CMD_ID)
+            if (next.pendingSignature != null) putString(KEY_PENDING_DIRECTIVE_SIG, next.pendingSignature)
+            else remove(KEY_PENDING_DIRECTIVE_SIG)
+        }.apply()
+    }
+
+    fun reconcileDirectiveAck(
+        context: Context,
+        commandId: String,
+        commandType: String,
+        status: String,
+    ): DirectiveDeliveryState = synchronized(lock) {
+        val p = prefs(context)
+        val current = DirectiveDeliveryState(
+            confirmedSignature = p.getString(KEY_LAST_DIRECTIVE_SIG, null),
+            pendingCommandId = p.getString(KEY_PENDING_DIRECTIVE_CMD_ID, null),
+            pendingSignature = p.getString(KEY_PENDING_DIRECTIVE_SIG, null),
+            lastAckStatus = p.getString(KEY_LAST_DIRECTIVE_ACK_STATUS, null),
+        )
+        val next = current.onWatchAck(
+            commandId = commandId,
+            commandType = commandType,
+            status = status,
+        )
+        p.edit().apply {
+            if (next.confirmedSignature != null) putString(KEY_LAST_DIRECTIVE_SIG, next.confirmedSignature)
+            else remove(KEY_LAST_DIRECTIVE_SIG)
+            if (next.pendingCommandId != null) putString(KEY_PENDING_DIRECTIVE_CMD_ID, next.pendingCommandId)
+            else remove(KEY_PENDING_DIRECTIVE_CMD_ID)
+            if (next.pendingSignature != null) putString(KEY_PENDING_DIRECTIVE_SIG, next.pendingSignature)
+            else remove(KEY_PENDING_DIRECTIVE_SIG)
+            if (next.lastAckStatus != null) putString(KEY_LAST_DIRECTIVE_ACK_STATUS, next.lastAckStatus)
+            else remove(KEY_LAST_DIRECTIVE_ACK_STATUS)
+        }.apply()
+        next
+    }
+
+    fun listPendingRetryWorkoutConfirmations(context: Context): List<JSONObject> = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized emptyList()
+        val map = loadWorkoutConfirmMapLocked(p, hash)
+        val nowMs = System.currentTimeMillis()
+        val out = mutableListOf<JSONObject>()
+        val keys = map.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val rec = map.optJSONObject(k) ?: continue
+            val st = rec.optString("local_status", "")
+            val exp = rec.optLong("expires_at_utc_ms", 0L)
+            if (st in setOf("retry_pending", "submitting", "auth_retry_pending") && (exp <= 0L || nowMs <= exp)) {
+                out.add(JSONObject(rec.toString()))
+            }
+        }
+        out
     }
 
     fun isSpo2RequestDispatched(context: Context, spo2RequestId: String): Boolean = synchronized(lock) {
