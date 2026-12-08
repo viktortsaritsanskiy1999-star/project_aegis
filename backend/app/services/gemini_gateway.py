@@ -67,6 +67,8 @@ class GeminiClinicalTask(str, Enum):
     ATHENA_MODE2_ALERT = "athena_mode2_alert"
     ATHENA_WEEKLY_PLAN = "athena_weekly_plan"
     ATHENA_DAILY_JOURNAL = "athena_daily_journal"
+    ATHENA_ARCHIVIST = "athena_archivist"
+    ATHENA_CYCLE_ARCHIVIST = "athena_cycle_archivist"
     WELLNESS_DAILY = "wellness_daily"
     PRIMARY_CHIEF = "primary_chief"
     NEO_CHIEF = "neo_chief"
@@ -141,6 +143,8 @@ C5_3C_DEFAULT_TASK_MODELS: Dict[GeminiClinicalTask, str] = {
     GeminiClinicalTask.ATHENA_MODE2_ALERT: "gemini-4-hydrogen",
     GeminiClinicalTask.ATHENA_WEEKLY_PLAN: "gemini-4-hydrogen",
     GeminiClinicalTask.ATHENA_DAILY_JOURNAL: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_ARCHIVIST: "gemini-4-hydrogen",
+    GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST: "gemini-4-hydrogen",
     GeminiClinicalTask.WELLNESS_DAILY: "gemini-4-hydrogen",
     GeminiClinicalTask.DEPUTY_SYNTHESIS: "gemini-4-neon",
     GeminiClinicalTask.PRIMARY_DEPUTY: "gemini-4-neon",
@@ -167,6 +171,8 @@ C5_3D_DEFAULT_TASK_THINKING_LEVELS: Dict[GeminiClinicalTask, str] = {
     GeminiClinicalTask.ATHENA_MODE2_ALERT: "high",
     GeminiClinicalTask.ATHENA_WEEKLY_PLAN: "medium",
     GeminiClinicalTask.ATHENA_DAILY_JOURNAL: "medium",
+    GeminiClinicalTask.ATHENA_ARCHIVIST: "medium",
+    GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST: "medium",
     GeminiClinicalTask.WELLNESS_DAILY: "low",
     GeminiClinicalTask.DEPUTY_SYNTHESIS: "high",
     GeminiClinicalTask.PRIMARY_DEPUTY: "high",
@@ -213,6 +219,8 @@ C5_CANDIDATE_ROUTING_MATRIX: Dict[GeminiClinicalTask, Tuple[str, str]] = {
     GeminiClinicalTask.ATHENA_MODE2_ALERT: ("gemini-4-hydrogen", "high"),
     GeminiClinicalTask.ATHENA_WEEKLY_PLAN: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.ATHENA_DAILY_JOURNAL: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.ATHENA_ARCHIVIST: ("gemini-4-hydrogen", "medium"),
+    GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.WELLNESS_DAILY: ("gemini-4-hydrogen", "low"),
     # 5. Chief Pro in Primary, Neo & Lab Revision -> gemini-4-carbon
     GeminiClinicalTask.PRIMARY_CHIEF: ("gemini-4-carbon", "high"),
@@ -835,6 +843,17 @@ class GeminiGateway:
                 or athena_group_ovr
                 or _get_default("gemini_daily_journal_model", GeminiClinicalTask.ATHENA_DAILY_JOURNAL)
             ),
+            GeminiClinicalTask.ATHENA_ARCHIVIST: (
+                _get_override("gemini_athena_archivist_model", "AEGIS_GEMINI_ATHENA_ARCHIVIST_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_archivist_model", GeminiClinicalTask.ATHENA_ARCHIVIST)
+            ),
+            GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST: (
+                _get_override("gemini_athena_cycle_archivist_model", "AEGIS_GEMINI_ATHENA_CYCLE_ARCHIVIST_MODEL")
+                or _get_override("gemini_athena_archivist_model", "AEGIS_GEMINI_ATHENA_ARCHIVIST_MODEL")
+                or athena_group_ovr
+                or _get_default("gemini_athena_cycle_archivist_model", GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST)
+            ),
             GeminiClinicalTask.WELLNESS_DAILY: (
                 _get_override("gemini_wellness_model", "AEGIS_GEMINI_WELLNESS_MODEL")
                 or _get_default("gemini_wellness_model", GeminiClinicalTask.WELLNESS_DAILY)
@@ -990,6 +1009,18 @@ class GeminiGateway:
                 _get_override("gemini_daily_journal_thinking_level", "AEGIS_GEMINI_DAILY_JOURNAL_THINKING_LEVEL")
                 or _get_default("gemini_daily_journal_thinking_level", GeminiClinicalTask.ATHENA_DAILY_JOURNAL)
             ),
+            GeminiClinicalTask.ATHENA_ARCHIVIST: (
+                _get_override("gemini_athena_archivist_thinking_level", "AEGIS_GEMINI_ATHENA_ARCHIVIST_THINKING_LEVEL")
+                or _get_default("gemini_athena_archivist_thinking_level", GeminiClinicalTask.ATHENA_ARCHIVIST)
+            ),
+            GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST: (
+                _get_override(
+                    "gemini_athena_cycle_archivist_thinking_level",
+                    "AEGIS_GEMINI_ATHENA_CYCLE_ARCHIVIST_THINKING_LEVEL",
+                )
+                or _get_override("gemini_athena_archivist_thinking_level", "AEGIS_GEMINI_ATHENA_ARCHIVIST_THINKING_LEVEL")
+                or _get_default("gemini_athena_cycle_archivist_thinking_level", GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST)
+            ),
             GeminiClinicalTask.WELLNESS_DAILY: (
                 _get_override("gemini_wellness_thinking_level", "AEGIS_GEMINI_WELLNESS_THINKING_LEVEL")
                 or _get_default("gemini_wellness_thinking_level", GeminiClinicalTask.WELLNESS_DAILY)
@@ -1108,6 +1139,10 @@ class GeminiGateway:
             return GeminiClinicalTask.ATHENA_GREETING
         if sname == "AthenaDailyAssessmentModelOutput":
             return GeminiClinicalTask.ATHENA_DAILY_JOURNAL
+        if sname == "AthenaCycleArchivistModelOutput" or stg == "athena_cycle_archivist":
+            return GeminiClinicalTask.ATHENA_CYCLE_ARCHIVIST
+        if sname == "AthenaArchivistModelOutput" or stg == "athena_archivist":
+            return GeminiClinicalTask.ATHENA_ARCHIVIST
         if sname == "WellnessModelOutput":
             return GeminiClinicalTask.WELLNESS_DAILY
         if sname == "NeoProMasterOutput":
@@ -1566,6 +1601,9 @@ class GeminiGateway:
 
         backoff = self.initial_backoff_seconds
         last_transient_error: Optional[Exception] = None
+        current_attempt_num: int = 0
+        current_att_started_utc: str = logical_started_utc
+        current_att_t0: float = start_time
 
         def _publish_exec_trace() -> None:
             _CTX_LAST_EXECUTION_TRACE.set(
@@ -1597,6 +1635,9 @@ class GeminiGateway:
                 for attempt in range(1, self.max_retries + 1):
                     att_started_utc = datetime.now(timezone.utc).isoformat()
                     att_t0 = time.perf_counter()
+                    current_attempt_num = attempt
+                    current_att_started_utc = att_started_utc
+                    current_att_t0 = att_t0
                     try:
                         response = await client.post(url, json=request_body, headers=headers)
                     except (httpx.TimeoutException, httpx.NetworkError) as net_err:
@@ -2011,6 +2052,61 @@ class GeminiGateway:
                     append_logical_attempt=append_mode,
                 )
             raise final_err
+        except asyncio.CancelledError:
+            cancel_completed_utc = datetime.now(timezone.utc).isoformat()
+            cancel_latency_ms = (time.perf_counter() - start_time) * 1000.0
+            att_num = max(1, current_attempt_num or (len(attempts_log) + 1))
+            if not attempts_log or attempts_log[-1].attempt_number < att_num:
+                attempts_log.append(
+                    AuditAttemptRecord(
+                        attempt_number=att_num,
+                        started_at_utc=current_att_started_utc,
+                        completed_at_utc=cancel_completed_utc,
+                        latency_ms=round((time.perf_counter() - current_att_t0) * 1000.0, 2),
+                        model_name=resolved_model,
+                        http_status=None,
+                        outcome="CANCELLED",
+                        retry_reason=None,
+                        error_message="Gemini API invocation cancelled by caller deadline.",
+                        token_usage=None,
+                        finish_reason=None,
+                        raw_response_text=None,
+                    )
+                )
+            if not _skip_audit_record and self.is_audit_enabled():
+                ctx = audit_context or get_current_audit_context()
+                self._record_audit_event(
+                    call_id=call_id,
+                    ctx=ctx,
+                    model=model,
+                    system_instruction=system_instruction,
+                    prompt=eff_prompt_for_record,
+                    raw_response_text=final_raw_http_text or "",
+                    cleaned_json_text=None,
+                    parsed_json=None,
+                    status="CANCELLED",
+                    schema_name=None,
+                    validation_error="Gemini API invocation cancelled by caller deadline.",
+                    latency_ms=cancel_latency_ms,
+                    attempt=len(attempts_log) or att_num,
+                    total_attempts=len(attempts_log) or att_num,
+                    diagnostic_log="Cancelled by caller deadline before completion.",
+                    clinical_task=resolved_task,
+                    contents=request_contents,
+                    started_at_utc=logical_started_utc,
+                    max_output_tokens=max_output_tokens,
+                    response_mime_type=response_mime_type,
+                    request_params=request_params,
+                    token_usage=None,
+                    finish_reason=None,
+                    prompt_builder=prompt_builder,
+                    prompt_sha256=prompt_sha256,
+                    structured_contents=sanitized_contents,
+                    multimodal_attachments=multimodal_attachments,
+                    attempts=attempts_log,
+                    append_logical_attempt=append_mode,
+                )
+            raise
         finally:
             _publish_exec_trace()
 
@@ -2293,6 +2389,41 @@ class GeminiGateway:
                 latency_ms=latency_ms,
                 attempt=len(trace_attempts) or 1,
                 total_attempts=len(trace_attempts) or self.max_retries,
+                clinical_task=eff_task,
+                started_at_utc=trace.get("started_at_utc"),
+                max_output_tokens=max_output_tokens,
+                response_mime_type="application/json",
+                request_params=trace.get("request_params"),
+                token_usage=trace.get("token_usage"),
+                finish_reason=trace.get("finish_reason"),
+                prompt_builder=prompt_builder,
+                prompt_sha256=trace.get("prompt_sha256"),
+                structured_contents=trace.get("structured_contents"),
+                multimodal_attachments=trace.get("multimodal_attachments"),
+                attempts=trace_attempts,
+                append_logical_attempt=append_mode,
+            )
+            raise
+        except asyncio.CancelledError:
+            trace = _CTX_LAST_EXECUTION_TRACE.get() or {}
+            trace_attempts = list(trace.get("attempts") or [])
+            latency_ms = (time.perf_counter() - start_time) * 1000.0
+            self._record_audit_event(
+                call_id=call_id,
+                ctx=ctx,
+                model=model,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                raw_response_text=str(trace.get("raw_http_text") or ""),
+                cleaned_json_text=None,
+                parsed_json=None,
+                status="CANCELLED",
+                schema_name=response_schema.__name__,
+                validation_error="Gemini structured invocation cancelled by caller deadline.",
+                latency_ms=latency_ms,
+                attempt=len(trace_attempts) or 1,
+                total_attempts=len(trace_attempts) or 1,
+                diagnostic_log="Cancelled by caller deadline before completion.",
                 clinical_task=eff_task,
                 started_at_utc=trace.get("started_at_utc"),
                 max_output_tokens=max_output_tokens,
