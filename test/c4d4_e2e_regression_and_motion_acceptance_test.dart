@@ -338,6 +338,7 @@ void main() {
         const cycleId = 'cycle_c4d4_init_1';
 
         int vitalsBatchCalls = 0;
+        int clinicalBaselinePostSampleCount = 0;
         final ocrUploadedBatches = <List<String>>[];
         int runPrimaryCalls = 0;
         final runPrimaryIdempotencyKeys = <String>[];
@@ -498,6 +499,38 @@ void main() {
                 'Long-running consilium continues in background on server',
               );
             }
+            if (path.endsWith('/api/v1/vitals/clinical-baseline')) {
+              if (request.method == 'GET') {
+                return http.Response(
+                  json.encode({
+                    'patient_id': patientId,
+                    'cycle_id': cycleId,
+                    'version': 0,
+                    'status': 'not_found',
+                    'completeness_status': 'not_found',
+                  }),
+                  200,
+                );
+              }
+              final decoded = json.decode(request.body) as Map<String, dynamic>;
+              final samples = decoded['samples'] as List<dynamic>? ?? const [];
+              clinicalBaselinePostSampleCount = samples.length;
+              return http.Response(
+                json.encode({
+                  'schema_version': 1,
+                  'patient_id': patientId,
+                  'cycle_id': cycleId,
+                  'version': 1,
+                  'status': 'ready',
+                  'origin': 'watch_24h_history',
+                  'median_hr_bpm': 70,
+                  'median_hr_bpm_exact': 70.0,
+                  'valid_measurement_count': samples.length,
+                  'completeness_status': 'full',
+                }),
+                200,
+              );
+            }
             if (path.endsWith('/api/v1/reports/client')) {
               return http.Response(
                 json.encode(_sampleReportsJson(cycleId)),
@@ -590,8 +623,10 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 600));
 
-        // 10 watch samples (5 pulse + 5 spo2) + 1 manual BP = 11 items enqueued in VitalsSyncQueue
-        expect(syncQueue.pendingCount, equals(11));
+        // HR-01: 5 watch HR samples submitted to POST /api/v1/vitals/clinical-baseline;
+        // 5 watch SpO2 samples + 1 manual BP = 6 items enqueued in VitalsSyncQueue
+        expect(clinicalBaselinePostSampleCount, equals(5));
+        expect(syncQueue.pendingCount, equals(6));
         expect(vault.systolic, equals(120));
         expect(vault.diastolic, equals(78));
         expect(vault.pulse, equals(70)); // median of [68, 70, 72, 71, 69]

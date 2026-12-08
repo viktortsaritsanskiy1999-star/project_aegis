@@ -56,6 +56,12 @@ void main() {
   });
 
   test('2. Завершение и физиологическое восстановление', () async {
+    // HR-01/HR-02: Physiological recovery compares against authoritative server baseline
+    vitalsService.syncAuthoritativeMonitoringParameters(
+      referenceBaselineBpm: 70,
+      referenceBaselineSource: 'authoritative_clinical_baseline',
+      authoritativeParametersAvailable: true,
+    );
     vitalsService.onNewPulseRead(70);
     vitalsService.onNewPulseRead(70);
     vitalsService.onNewPulseRead(135);

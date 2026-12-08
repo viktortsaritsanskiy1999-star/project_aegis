@@ -306,9 +306,9 @@ void main() {
       await tester.tap(find.byKey(const Key('open_m2_modal')));
       await tester.pumpAndSettle();
 
-      final noBtn = find.textContaining('No');
-      expect(noBtn, findsWidgets);
-      await tester.tap(noBtn.first);
+      final noBtn = find.byKey(const Key('mode2_no_button'));
+      expect(noBtn, findsOneWidget);
+      await tester.tap(noBtn);
       await tester.pumpAndSettle();
 
       // CuratorChatScreen must open directly into the emergency thread

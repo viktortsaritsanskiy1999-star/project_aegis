@@ -190,6 +190,12 @@ void _triggerRealSpike(
   String source = 'watch_sensor',
   bool isSimulated = false,
 }) {
+  // HR-01/HR-02: Sync authoritative server resting baseline before operational samples
+  vitalsService.syncAuthoritativeMonitoringParameters(
+    referenceBaselineBpm: baseline,
+    referenceBaselineSource: 'authoritative_clinical_baseline',
+    authoritativeParametersAvailable: true,
+  );
   vitalsService.onNewPulseRead(
     baseline,
     timestamp: spikeTime.subtract(const Duration(minutes: 2)),
@@ -1238,7 +1244,17 @@ void main() {
 
       final h = await _buildTestHarness(
         handler: (request) async {
-          postCount++;
+          if (request.url.path.contains('/workout/session/') &&
+              request.url.path.endsWith('/telemetry')) {
+            if (failFirst) {
+              throw http.ClientException('Temporary offline');
+            }
+            return http.Response(json.encode({'points': []}), 200);
+          }
+          if (request.method == 'POST' &&
+              request.url.path.endsWith('/mode2/workout-response')) {
+            postCount++;
+          }
           if (failFirst) {
             throw http.ClientException('Temporary offline');
           }

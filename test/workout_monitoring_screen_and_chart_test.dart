@@ -495,6 +495,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
 
       int workoutFinishPosts = 0;
+      bool workoutStillActive = true;
       final postedResponses = <Map<String, dynamic>>[];
 
       final mockHttp = MockClient((request) async {
@@ -512,8 +513,30 @@ void main() {
             200,
           );
         }
+        if (request.url.path.endsWith('/api/v1/vitals/monitoring/directive')) {
+          return http.Response(
+            json.encode({
+              'cycle_id': 'cyc_rep_ui',
+              'mode': workoutStillActive ? 'workout' : 'mode2',
+              'hr_upload_cadence_seconds': workoutStillActive ? 60 : 30,
+              'hr_observation_enabled': true,
+              'request_spo2': !workoutStillActive,
+              'active_episode_id': workoutStillActive ? null : 'ep_reconfirm_no',
+              'active_session_id': workoutStillActive ? 'ws_orig_01' : null,
+              'active_emergency_chat_id':
+                  workoutStillActive ? null : 'chat_cyc_rep_ui_emg_ep_reconfirm_no',
+              'workout_completion_reason':
+                  workoutStillActive ? null : 'emergency_escalation',
+              'workout_confirmation': null,
+              'generated_at_utc': DateTime.now().toUtc().toIso8601String(),
+            }),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
         if (request.url.path.endsWith('/api/v1/vitals/mode2/workout-finish')) {
           workoutFinishPosts++;
+          workoutStillActive = false;
           return http.Response(json.encode({'status': 'recovery'}), 200);
         }
         if (request.url.path.endsWith('/api/v1/vitals/mode2/workout-response')) {
@@ -522,6 +545,9 @@ void main() {
             'body': body,
           });
           final bool isW = body['is_workout'] == true;
+          if (!isW) {
+            workoutStillActive = false;
+          }
           return http.Response(
             json.encode({
               'episode_id': isW ? 'ep_reconfirm_yes' : 'ep_reconfirm_no',

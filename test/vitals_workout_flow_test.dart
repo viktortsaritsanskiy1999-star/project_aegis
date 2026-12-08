@@ -86,9 +86,9 @@ void main() {
     timeService.fastForward(const Duration(minutes: 15));
     expect(vitalsService.getRequiredIntervalMinutes(), 5);
 
-    // Fast forward 40 minutes (now at 55m since end) -> interval is 10 minutes (Samsung Health standard)
+    // Fast forward 40 minutes (now at 55m since end) -> interval is 5 minutes (HR-02/HR-03 300s normal monitoring)
     timeService.fastForward(const Duration(minutes: 40));
-    expect(vitalsService.getRequiredIntervalMinutes(), 10);
+    expect(vitalsService.getRequiredIntervalMinutes(), 5);
   });
 
   test('Post-workout anomaly: Pulse >= 140 bpm restarts trigger cycle', () {
