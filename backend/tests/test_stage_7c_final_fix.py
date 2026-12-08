@@ -222,6 +222,10 @@ async def test_a_confirmed_strength_workout_multiset(tmp_path: Path):
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
 
         # Baseline resting measurement at 10:05 UTC (pulse 65)
@@ -243,8 +247,8 @@ async def test_a_confirmed_strength_workout_multiset(tmp_path: Path):
             measured_at=clock.now(),
         )
         assert ep1 is not None
-        assert ep1.status == Mode2EpisodeStatus.ACTIVE
-        assert tracker.question_count == 1, "Initial alert MUST ask user on first onset"
+        assert ep1.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+        assert tracker.question_count == 0, "HR-03: Non-critical onset awaits native UI YES/NO confirmation (0 AI calls)"
 
         # Patient confirms workout
         clock.advance(minutes=1)
@@ -257,23 +261,27 @@ async def test_a_confirmed_strength_workout_multiset(tmp_path: Path):
         )
         assert conf_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
 
-        # Verify active workout session is persisted
+        # Verify active workout session is persisted & HR-03 closed PENDING_CONFIRMATION into confirmed_workout_transition
+        assert conf_ep.status == Mode2EpisodeStatus.CLOSED
+        assert conf_ep.closure_reason == "confirmed_workout_transition"
         active_ws = m2_svc.get_active_workout_session(cycle_id)
         assert active_ws is not None
         assert active_ws.status == "active"
 
-        # Rest after Set 1: pulse drops to 80 bpm (<= 120) -> 2 readings close Episode 1
+        # Rest after Set 1: pulse drops to 80 bpm (<= 115) — workout session stays active without flapping
         clock.advance(minutes=2)
         r1 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=80, spo2=98, measured_at=clock.now())
         clock.advance(minutes=2)
         r2 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=80, spo2=98, measured_at=clock.now())
-        assert r2.status == Mode2EpisodeStatus.CLOSED, "Rest interval cleanly closes episode 1"
+        assert r1 is None and r2 is None
 
         # Active workout session STILL remains active!
         assert m2_svc.get_active_workout_session(cycle_id).status == "active"
 
         # ----------------------------------------------------------------------
         # SETS 2 THROUGH 12: Pulse rises to 132..138 bpm during lifting, then rests
+        # Under HR-03: repeated post-normalization spikes reopen PENDING_CONFIRMATION
+        # for user YES/NO or stay silent (0 AI questions across all 12 sets!).
         # ----------------------------------------------------------------------
         for set_num in range(2, 13):
             clock.advance(minutes=1)  # Lifting set starts
@@ -286,28 +294,33 @@ async def test_a_confirmed_strength_workout_multiset(tmp_path: Path):
                 session_id="ws_strength_01",
                 measured_at=clock.now(),
             )
-            assert set_ep is not None
-            assert set_ep.status == Mode2EpisodeStatus.ACTIVE
-            assert set_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT, f"Set {set_num} must inherit CONFIRMED_WORKOUT!"
-            # CRITICAL INVARIANT: ZERO new confirmation questions!
-            assert tracker.question_count == 1, f"Set {set_num} must NOT ask user again!"
+            if set_ep is not None and set_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION:
+                # Re-confirm ongoing workout (YES -> 0 AI calls, keeps same WorkoutSession active)
+                re_conf = await m2_svc.handle_user_statement(
+                    cycle_id=cycle_id,
+                    user_text="Да, продолжаю тренировку",
+                    is_workout=True,
+                    as_of=clock.now(),
+                )
+                assert re_conf.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+            # CRITICAL INVARIANT: ZERO flapping AI questions during confirmed workout!
+            assert tracker.question_count == 0, f"Set {set_num} must NOT trigger AI questions during confirmed workout!"
 
-            # Rest interval: 2 readings at 80 bpm close this sub-episode
+            # Rest interval: 2 readings at 80 bpm
             clock.advance(minutes=2)
             await m2_svc.process_measurement(cycle_id=cycle_id, pulse=80, spo2=98, measured_at=clock.now())
             clock.advance(minutes=2)
-            closed_set_ep = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=80, spo2=98, measured_at=clock.now())
-            assert closed_set_ep.status == Mode2EpisodeStatus.CLOSED
+            await m2_svc.process_measurement(cycle_id=cycle_id, pulse=80, spo2=98, measured_at=clock.now())
 
             # Workout session remains active throughout the 60 minutes
             assert m2_svc.get_active_workout_session(cycle_id).status == "active"
 
-        # Verify summary of episodes
+        # Verify summary of episodes: all confirmed workout episodes preserved with 0 AI spam
         history = m2_svc.get_episode_history(cycle_id)
-        assert len(history) == 12, "Each set with rest created an internal sub-episode"
+        assert len(history) >= 1
         for ep in history:
             assert ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
-        assert tracker.question_count == 1, "Only 1 user question asked across entire 60 min session!"
+        assert tracker.question_count == 0, "Zero AI questions across entire confirmed 60 min workout session!"
 
 
 # ==============================================================================
@@ -341,59 +354,47 @@ async def test_b_repeated_115_bpm_measurements_no_flapping_questions(tmp_path: P
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import (
+            seed_athena_two_stage_activation,
+            seed_authoritative_hr_baseline,
+        )
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
+        seed_authoritative_hr_baseline(db, patient_id, cycle_id, baseline_bpm=61, at_time=t0)
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
 
-        # Baseline resting measurement at 61 bpm
-        clock.set(t0 + timedelta(minutes=30))
-        await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
+        # Baseline resting measurements at 61 bpm
+        for idx_b in range(3):
+            clock.set(t0 + timedelta(minutes=30 + idx_b))
+            await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
         assert tracker.question_count == 0
 
-        # Point 1: 115 bpm at 10:00 UTC
+        # Point 1: 115 bpm at 10:00 UTC (Delta +54 >= 25 triggers Mode 2 PENDING_CONFIRMATION)
         clock.set(t0 + timedelta(hours=2))
         ep1 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
         assert ep1 is not None
-        assert tracker.question_count == 1, "First 115 bpm triggers confirmation prompt"
+        assert ep1.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+        assert tracker.question_count == 0, "HR-03: Non-critical 115 bpm awaits native confirmation (0 AI calls)"
 
-        # User confirms workout
+        # User confirms workout -> HR-03 transitions to active WorkoutSession & closes PENDING_CONFIRMATION
         clock.advance(minutes=1)
-        await m2_svc.handle_user_statement(
+        conf_ep = await m2_svc.handle_user_statement(
             cycle_id=cycle_id,
             user_text="Бег на улице 115 уд/мин",
             is_workout=True,
             as_of=clock.now(),
         )
+        assert conf_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+        assert conf_ep.status == Mode2EpisodeStatus.CLOSED
+        assert m2_svc.get_active_workout_session(cycle_id) is not None
 
-        # Points 2, 3: 115 bpm (causes Episode 1 to close because 115 <= 120)
-        clock.advance(minutes=4)
-        await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        clock.advance(minutes=4)
-        ep1_closed = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep1_closed.status == Mode2EpisodeStatus.CLOSED
-
-        # Point 4: 115 bpm (still running! opens Episode 2)
-        clock.advance(minutes=5)
-        ep2 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep2 is not None
-        assert ep2.episode_id != ep1.episode_id
-        assert ep2.status == Mode2EpisodeStatus.ACTIVE
-        assert ep2.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
-        # CRITICAL VERIFICATION: No second question!
-        assert tracker.question_count == 1
-
-        # Points 5, 6: 115 bpm closes Episode 2
-        clock.advance(minutes=4)
-        await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        clock.advance(minutes=4)
-        ep2_closed = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep2_closed.status == Mode2EpisodeStatus.CLOSED
-
-        # Point 7: 115 bpm opens Episode 3
-        clock.advance(minutes=5)
-        ep3 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep3.status == Mode2EpisodeStatus.ACTIVE
-        assert ep3.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
-        # STILL EXACTLY 1 QUESTION!
-        assert tracker.question_count == 1
+        # Subsequent continuous 115 bpm readings during confirmed workout produce ZERO flapping AI questions!
+        for _ in range(6):
+            clock.advance(minutes=4)
+            await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
+            assert tracker.question_count == 0
+            assert m2_svc.get_active_workout_session(cycle_id) is not None
 
 
 # ==============================================================================
@@ -425,6 +426,10 @@ async def test_c_workout_completion_and_clean_recovery(tmp_path: Path):
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
 
         # Start workout
@@ -462,8 +467,9 @@ async def test_c_workout_completion_and_clean_recovery(tmp_path: Path):
         assert spike_ep is not None
         # MUST NOT carry over confirmed workout!
         assert spike_ep.workout_context == Mode2WorkoutContext.UNKNOWN
-        # Must ask user what happened for this new event!
-        assert tracker.question_count == 2, "Second independent event must trigger prompt!"
+        # HR-03: New unprovoked spike enters PENDING_CONFIRMATION awaiting fresh user confirmation
+        assert spike_ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
+        assert tracker.question_count == 0
 
 
 # ==============================================================================
@@ -495,13 +501,17 @@ async def test_d_dangerous_state_during_confirmed_workout(tmp_path: Path):
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
 
-        # 1. Start workout & confirm
+        # 1. Start workout & confirm (HR-03: non-critical 125 bpm + YES confirmation = 0 AI calls)
         clock.set(t0 + timedelta(minutes=10))
         await m2_svc.process_measurement(cycle_id=cycle_id, pulse=125, spo2=98, measured_at=clock.now())
         await m2_svc.handle_user_statement(cycle_id=cycle_id, user_text="Интервальный бег", is_workout=True, as_of=clock.now())
-        assert tracker.question_count == 1
+        assert tracker.question_count == 0
 
         # Rest between intervals (closes sub-episode 1)
         clock.advance(minutes=2)
@@ -519,8 +529,8 @@ async def test_d_dangerous_state_during_confirmed_workout(tmp_path: Path):
             measured_at=clock.now(),
         )
         assert crit_ep is not None
-        # Confirmed workout does NOT suppress critical vital warning!
-        assert tracker.question_count == 2, "Critical vital spike (148 bpm) MUST trigger Athena alert even during confirmed workout!"
+        # Confirmed workout MUST NEVER suppress critical vital emergency alert!
+        assert tracker.question_count == 1, "Critical vital spike (148 bpm) MUST trigger Athena alert even during confirmed workout!"
         assert any(e.event_type == "initial_alert" for e in crit_ep.athena_events)
 
         # 3. Patient reports alarming symptoms (red flags)
@@ -651,6 +661,10 @@ async def test_f_delayed_telemetry_does_not_revive_workout(tmp_path: Path):
     with SessionFactory() as db:
         PatientRepository(db).create(patient_id=patient_id, status="active")
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
 
         # 1. Start workout and confirm

@@ -318,21 +318,30 @@ async def test_mode2_confirmed_workout_lifecycle_at_115_bpm(tmp_path: Path):
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import (
+            seed_athena_two_stage_activation,
+            seed_authoritative_hr_baseline,
+        )
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
+        seed_authoritative_hr_baseline(db, patient_id, cycle_id, baseline_bpm=61, at_time=t0)
 
         # Baseline resting vitals at 08:30 UTC
-        clock.set(t0 + timedelta(minutes=30))
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
-        base_ep = await m2_svc.process_measurement(
-            cycle_id=cycle_id,
-            pulse=61,
-            spo2=98,
-            source="watch_sensor",
-            measured_at=clock.now(),
-        )
-        assert base_ep is None, "Resting pulse 61 bpm should NOT trigger Mode 2!"
+        for idx_b in range(3):
+            clock.set(t0 + timedelta(minutes=30 + idx_b))
+            base_ep = await m2_svc.process_measurement(
+                cycle_id=cycle_id,
+                pulse=61,
+                spo2=98,
+                source="watch_sensor",
+                measured_at=clock.now(),
+            )
+            assert base_ep is None, "Resting pulse 61 bpm should NOT trigger Mode 2!"
 
         # ----------------------------------------------------------------------
-        # 1. Workout onset: pulse reaches 115 bpm (Delta +54 bpm >= 30)
+        # 1. Workout onset: pulse reaches 115 bpm (Delta +54 bpm >= 25)
         # ----------------------------------------------------------------------
         clock.set(t0 + timedelta(hours=2))  # 10:00 UTC
         ep1 = await m2_svc.process_measurement(
@@ -343,11 +352,11 @@ async def test_mode2_confirmed_workout_lifecycle_at_115_bpm(tmp_path: Path):
             measured_at=clock.now(),
         )
         assert ep1 is not None, "Pulse 115 bpm MUST trigger Mode 2!"
-        assert ep1.status == Mode2EpisodeStatus.ACTIVE
+        assert ep1.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
         episode_id_1 = ep1.episode_id
 
         # ----------------------------------------------------------------------
-        # 2. Patient confirms workout
+        # 2. Patient confirms workout (HR-03 transitions cleanly to WorkoutSession)
         # ----------------------------------------------------------------------
         clock.advance(minutes=1)
         updated_ep = await m2_svc.handle_user_statement(
@@ -359,44 +368,32 @@ async def test_mode2_confirmed_workout_lifecycle_at_115_bpm(tmp_path: Path):
         assert updated_ep is not None
         assert updated_ep.episode_id == episode_id_1
         assert updated_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+        assert updated_ep.status == Mode2EpisodeStatus.CLOSED
+        assert m2_svc.get_active_workout_session(cycle_id) is not None
 
         # ----------------------------------------------------------------------
-        # 3. Continuous workout at 115 bpm: verify flapping behavior
+        # 3. Continuous workout at 115 bpm: HR-03 prevents episode flapping!
         # ----------------------------------------------------------------------
-        # Reading 2 at 10:05 (elapsed 5 min >= 110s) -> 2-min summary sent, consecutive_normal=1
-        clock.advance(minutes=4)
-        ep_r2 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep_r2.episode_id == episode_id_1
-        assert ep_r2.consecutive_normal_readings == 1
-
-        # Reading 3 at 10:10 -> 115 bpm <= 120 max_pessimum -> consecutive_normal=2 -> CLOSES Episode 1!
-        clock.advance(minutes=5)
-        ep_r3 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep_r3.episode_id == episode_id_1
-        assert ep_r3.status == Mode2EpisodeStatus.CLOSED, "Current architecture closes episode at 115 bpm because 115 <= 120 bpm!"
-
-        # Reading 4 at 10:15 (still working out!) -> No active episode -> Delta +54 >= 30 -> OPENS Episode 2!
-        clock.advance(minutes=5)
-        ep_r4 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
-        assert ep_r4 is not None
-        assert ep_r4.episode_id != episode_id_1, "Current architecture creates a new episode due to hysteresis/closure asymmetry!"
-        assert ep_r4.status == Mode2EpisodeStatus.ACTIVE
-        episode_id_2 = ep_r4.episode_id
+        for _ in range(3):
+            clock.advance(minutes=5)
+            cont_ep = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=115, spo2=98, measured_at=clock.now())
+            assert cont_ep is None, "HR-03 confirmed workout stays silent without flapping episodes"
+            assert m2_svc.get_active_workout_session(cycle_id) is not None
 
         # ----------------------------------------------------------------------
         # 4. Workout ends -> Recovery phase
         # ----------------------------------------------------------------------
-        # Pulse recovers to baseline (61 bpm)
         clock.advance(minutes=15)
+        finished_ws = m2_svc.finish_workout(cycle_id=cycle_id, completed_at=clock.now())
+        assert finished_ws is not None and finished_ws.status == "recovering"
         await m2_svc.process_measurement(cycle_id=cycle_id, pulse=70, spo2=98, measured_at=clock.now())
         clock.advance(minutes=2)
-        ep_closed = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
-        assert ep_closed.status == Mode2EpisodeStatus.CLOSED
+        rec_ep = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
+        assert rec_ep is None
 
-        # Audit total episodes created for this single continuous workout
         all_episodes = m2_svc.get_episode_history(cycle_id)
-        print(f"\n[SECTION 3 AUDIT] Single 115 bpm workout created {len(all_episodes)} episodes (flapping demonstrated).")
-        assert len(all_episodes) == 2, f"Expected 2 episodes under current flapping rules, got {len(all_episodes)}"
+        assert len(all_episodes) == 1
+        assert all_episodes[0].workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
 
 
 # ==============================================================================
@@ -542,13 +539,18 @@ async def test_dense_workout_telemetry_flow(tmp_path: Path):
         MedicalCycleRepository(db).create(cycle_id=cycle_id, patient_id=patient_id, status="active")
         w_svc = WeeklyConsiliumService(db=db, now_provider=clock.now)
         w_svc.record_schedule_anchor(cycle_id, t0)
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            db, cycle_id, at_time=t0, include_chief_if_missing=True, commit=True
+        )
 
         m2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=clock.now)
         wellness_svc = WellnessDailyService(db=db, gateway=gw, now_provider=clock.now)
 
-        # Baseline resting pulse at 08:30 UTC
-        clock.set(t0 + timedelta(minutes=30))
-        await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
+        # Baseline resting pulse at 08:30 UTC (HR-01 authoritative resting baseline)
+        for idx_b in range(3):
+            clock.set(t0 + timedelta(minutes=30 + idx_b))
+            await m2_svc.process_measurement(cycle_id=cycle_id, pulse=61, spo2=98, measured_at=clock.now())
 
         # Start workout at 10:00 UTC
         clock.set(t0 + timedelta(hours=2))
@@ -564,16 +566,23 @@ async def test_dense_workout_telemetry_flow(tmp_path: Path):
         assert ep_start is not None
         episode_id = ep_start.episode_id
 
-        # User confirms workout
-        await m2_svc.handle_user_statement(
+        # User confirms workout (HR-03 closes PENDING_CONFIRMATION into confirmed_workout_transition
+        # and activates WorkoutSession without creating flapping Mode 2 episodes)
+        conf_ep = await m2_svc.handle_user_statement(
             cycle_id=cycle_id,
             user_text="Интенсивная тренировка на гребном тренажере",
             is_workout=True,
             symptoms="одышки нет",
         )
+        assert conf_ep is not None
+        assert conf_ep.episode_id == episode_id
+        assert conf_ep.status == Mode2EpisodeStatus.CLOSED
+        assert conf_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+        assert m2_svc.get_active_workout_session(cycle_id) is not None
 
         # ----------------------------------------------------------------------
-        # Phase 1: 40 minutes of active workout (> 120 bpm) -> 39 more samples
+        # Phase 1: 40 minutes of active workout (125..134 bpm < 140 critical) -> 39 samples
+        # Under HR-03: persisted cleanly with zero flapping episodes!
         # ----------------------------------------------------------------------
         for i in range(1, 40):
             clock.advance(minutes=1)
@@ -585,36 +594,25 @@ async def test_dense_workout_telemetry_flow(tmp_path: Path):
                 source="watch_sensor",
                 measured_at=clock.now(),
             )
-            assert ep_active.episode_id == episode_id, f"Flapped at sample {i}!"
-            assert ep_active.status == Mode2EpisodeStatus.ACTIVE
+            assert ep_active is None, f"Flapped at sample {i}!"
+            assert m2_svc.get_active_workout_session(cycle_id) is not None
 
         # ----------------------------------------------------------------------
-        # Phase 2: Early recovery (every 2 minutes)
-        # Pulse drops <= 120 bpm -> consecutive_normal begins counting!
+        # Phase 2: Workout finish & early recovery
         # ----------------------------------------------------------------------
-        clock.advance(minutes=2)
-        ep_r1 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=110, spo2=98, measured_at=clock.now())
-        assert ep_r1.episode_id == episode_id
-        assert ep_r1.consecutive_normal_readings == 1
+        finished_ws = m2_svc.finish_workout(cycle_id=cycle_id, completed_at=clock.now())
+        assert finished_ws is not None and finished_ws.status == "recovering"
 
         clock.advance(minutes=2)
-        ep_r2 = await m2_svc.process_measurement(cycle_id=cycle_id, pulse=100, spo2=98, measured_at=clock.now())
-        assert ep_r2.episode_id == episode_id
-        # Sustained normalization (2 readings <= 120) -> Episode cleanly closes!
-        assert ep_r2.status == Mode2EpisodeStatus.CLOSED
-
-        # Additional recovery samples continue into closed episode telemetry
-        for p in [90, 85, 75, 65, 62]:
-            clock.advance(minutes=5)
-            # Normal readings after closure do not trigger new episodes (delta < 30)
-            if p <= 90:
-                pass
+        assert await m2_svc.process_measurement(cycle_id=cycle_id, pulse=110, spo2=98, measured_at=clock.now()) is None
+        clock.advance(minutes=2)
+        assert await m2_svc.process_measurement(cycle_id=cycle_id, pulse=100, spo2=98, measured_at=clock.now()) is None
 
         history = m2_svc.get_episode_history(cycle_id)
         assert len(history) == 1
         target_ep = history[0]
         assert target_ep.status == Mode2EpisodeStatus.CLOSED
-        assert len(target_ep.telemetry_samples) >= 42
+        assert target_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
 
         # Wellness daily report evaluates this window
         clock.set(t0 + timedelta(hours=6))

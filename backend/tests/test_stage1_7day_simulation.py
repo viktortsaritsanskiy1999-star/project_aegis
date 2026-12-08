@@ -175,6 +175,10 @@ def test_stage1_continuous_7_virtual_days_full_system_mock_simulation(tmp_path, 
     monkeypatch.setattr(settings, "gemini_base_url", "http://mock-gemini.invalid/v1beta")
     if not settings.pairing_secret:
         monkeypatch.setattr(settings, "pairing_secret", "stage1-mock-pairing-secret-001")
+    if not settings.api_secret:
+        monkeypatch.setattr(settings, "api_secret", "stage1-mock-admin-secret-001")
+    if not settings.jwt_secret:
+        monkeypatch.setattr(settings, "jwt_secret", "stage1-mock-jwt-secret-001-must-be-long-32b!")
 
     # Anchor T0 10 days before real UTC now so all 7+ virtual days satisfy real wall-clock sanity checks
     rng = random.Random(20261201)

@@ -185,6 +185,13 @@ def _seed_patient_cycle(
         )
     )
     if anchor_dt is not None:
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            session,
+            cycle_id,
+            at_time=anchor_dt,
+            commit=False,
+        )
         session.add(
             ModelReport(
                 report_id=f"rep_{cycle_id}_anchor_v1",

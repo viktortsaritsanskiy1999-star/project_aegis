@@ -920,7 +920,7 @@ async def test_stage_7b1_full_first_week_lifecycle(tmp_path: Path, monkeypatch: 
             assert active_m2_resp.status_code == 200
             active_m2_data = active_m2_resp.json()
             assert active_m2_data is not None
-            assert active_m2_data["status"] == "active"
+            assert active_m2_data["status"] == "pending_confirmation"
             assert active_m2_data["trigger_pulse"] == 138
             mode2_ep_id = active_m2_data["episode_id"]
 

@@ -144,6 +144,14 @@ def _setup_patient_and_cycle(
         anchor_dt=t0_dt,
         commit=True,
     )
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        db,
+        cycle_id,
+        at_time=t0_dt,
+        include_chief_if_missing=True,
+        commit=True,
+    )
     return t0_dt
 
 

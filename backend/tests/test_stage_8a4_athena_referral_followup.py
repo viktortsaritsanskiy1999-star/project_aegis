@@ -1433,7 +1433,11 @@ async def test_11_emergency_guards_and_mode2_vitals_unaffected(test_db):
     )
     assert vitals_resp.emergency_trigger is True
 
-    # 3. Mode2VitalsMonitoringService telemetry ingestion remains active
+    # 3. Mode2VitalsMonitoringService telemetry ingestion remains active (HR-03A Stage 1+2 completed)
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        db, cycle_id, at_time=t_ref - timedelta(minutes=5), include_chief_if_missing=True, commit=True
+    )
     mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=lambda: now_box[0])
     ep_res = await mode2_svc.process_measurement(
         cycle_id=cycle_id,
@@ -1734,6 +1738,10 @@ async def test_13_full_15_step_e2e_referral_lifecycle_and_api_contracts(test_db)
             assert pdf_after.status_code == 200
 
             # Step 15: Mode 2, Athena Daily Journal, and Weekly Consilium continue working normally
+            from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+            seed_athena_two_stage_activation(
+                db, cycle_id, at_time=now_box[0] - timedelta(days=1), include_chief_if_missing=True, commit=True
+            )
             mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=lambda: now_box[0])
             ep = await mode2_svc.process_measurement(
                 cycle_id=cycle_id,

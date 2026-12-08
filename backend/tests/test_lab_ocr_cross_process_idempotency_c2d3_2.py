@@ -1647,7 +1647,12 @@ async def test_18_zero_plaintext_phi_filenames_or_pdf_content_in_lease_and_logs(
             ).fetchall()
             for r in rows:
                 raw_lock_json_holder.append(str(r[0]))
-        return httpx.Response(200, json=_gemini_envelope(_sample_lab_ocr_payload()))
+        phi_payload = _sample_lab_ocr_payload()
+        # Use a distinctive numeric lab value that cannot collide with ISO-8601 UTC timestamps
+        # (unlike short '24.5' which matches seconds :24.5xxxxx).
+        phi_payload["markers"][0]["raw_value"] = "873.49"
+        phi_payload["markers"][0]["numeric_value"] = 873.49
+        return httpx.Response(200, json=_gemini_envelope(phi_payload))
 
     mock_gateway = GeminiGateway(
         api_key="test-key",
@@ -1674,7 +1679,7 @@ async def test_18_zero_plaintext_phi_filenames_or_pdf_content_in_lease_and_logs(
         assert "HIV" not in raw_lock_str
         assert "Hepatitis" not in raw_lock_str
         assert "pat_phi_audit" not in raw_lock_str
-        assert "24.5" not in raw_lock_str
+        assert "873.49" not in raw_lock_str
         assert "%PDF" not in raw_lock_str
 
     # 2. Verify all persisted medical reports in SQLite are encrypted at rest (__aegis_enc_v1__)
@@ -1692,13 +1697,14 @@ async def test_18_zero_plaintext_phi_filenames_or_pdf_content_in_lease_and_logs(
             assert "Ivanov" not in raw_str
             assert "_HIV_" not in raw_str
             assert "Hepatitis" not in raw_str
-            assert "24.5" not in raw_str
+            assert "873.49" not in raw_str
 
     # 3. Verify logs contain zero medical filename or marker values
     full_logs = caplog.text
     assert "Ivanov" not in full_logs
     assert "HIV" not in full_logs
     assert "Hepatitis" not in full_logs
+    assert "873.49" not in full_logs
 
 
 # ==============================================================================

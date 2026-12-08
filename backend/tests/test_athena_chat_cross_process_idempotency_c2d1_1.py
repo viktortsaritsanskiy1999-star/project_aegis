@@ -1339,11 +1339,13 @@ async def test_k_regression_mode2_weekly_automation_and_chat_coexistence(tmp_pat
             assert greet_resp.reply == "Ответ Афины #1"
             assert raw_calls["count"] == 1
 
-            # 2. Mode 2 pulse deviation -> invokes AthenaChatService.handle_turn(event_type="vitals_alert")
+            # 2. Complete HR-03A Stage 2, then Mode 2 critical pulse deviation -> invokes AthenaChatService.handle_turn(event_type="vitals_alert")
+            from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+            seed_athena_two_stage_activation(s1, cycle_id, include_chief_if_missing=True, commit=True)
             mode2_svc = Mode2VitalsMonitoringService(db=s1, gateway=gw)
             ep = await mode2_svc.process_measurement(
                 cycle_id=cycle_id,
-                pulse=138,
+                pulse=148,
                 spo2=98,
                 source="wearable",
             )

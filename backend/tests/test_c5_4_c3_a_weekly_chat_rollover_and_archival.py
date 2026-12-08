@@ -524,8 +524,10 @@ def test_01_full_week1_to_week2_and_week3_rollover_sequence_and_daily_journals(t
                 enable_automatic_weekly=True,
             )
 
-            # T0: Anchor recorded + patient dialogue in Week 1
+            # T0: Anchor recorded + HR-03A Stage 1+2 activation + patient dialogue in Week 1
             weekly_svc.record_schedule_anchor(cycle_id=cycle_id, anchor_dt=t0, source="initial_greeting_turn")
+            from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+            seed_athena_two_stage_activation(db, cycle_id, at_time=t0, commit=True)
             w1_turn = asyncio.run(
                 chat_svc.handle_turn(
                     patient_id=patient_id,

@@ -860,6 +860,14 @@ async def test_04_vitals_calculations_historical_queries_and_mode2_preserved(
             max_retries=1,
             sleep_func=lambda _: asyncio.sleep(0),
         )
+        from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+        seed_athena_two_stage_activation(
+            s,
+            cycle_id,
+            at_time=now - timedelta(minutes=5),
+            include_chief_if_missing=True,
+            commit=True,
+        )
         mode2 = Mode2VitalsMonitoringService(db=s, gateway=mock_gw)
         ev = await mode2.process_measurement(
             cycle_id=cycle_id,

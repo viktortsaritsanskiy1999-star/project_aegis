@@ -1490,6 +1490,15 @@ async def test_branch_02_mode2_resting_spike_triage_and_chat_escalation(
     cycle.status = "active"
     db.commit()
 
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        db,
+        cycle.cycle_id,
+        at_time=clock.now() - timedelta(minutes=5),
+        include_chief_if_missing=True,
+        commit=True,
+    )
+
     mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gateway, now_provider=clock.now)
     episode = await mode2_svc.process_measurement(
         cycle_id=cycle.cycle_id,

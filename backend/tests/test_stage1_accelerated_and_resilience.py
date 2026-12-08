@@ -103,6 +103,8 @@ def _setup_isolated_env(
         monkeypatch.setattr(settings, "pairing_secret", "stage1-mock-pairing-secret-001")
     if not settings.api_secret:
         monkeypatch.setattr(settings, "api_secret", "stage1-mock-admin-secret-001")
+    if not settings.jwt_secret:
+        monkeypatch.setattr(settings, "jwt_secret", "stage1-mock-jwt-secret-001-must-be-long-32b!")
 
     t0 = (datetime.now(timezone.utc) - timedelta(days=days_ago)).replace(
         hour=8, minute=0, second=0, microsecond=0
@@ -141,7 +143,9 @@ def _setup_isolated_env(
     app.dependency_overrides[cascade_router.get_server_now_provider] = lambda: clock.now
     app.dependency_overrides[client_cascade_router.get_server_now_provider] = lambda: clock.now
     app.dependency_overrides[client_chat_router.get_server_now_provider] = lambda: clock.now
+    from app.routers import cycles as cycles_router
     app.dependency_overrides[vitals_router.get_server_now_provider] = lambda: clock.now
+    app.dependency_overrides[cycles_router.get_server_now_provider] = lambda: clock.now
     app.dependency_overrides[draft_router.get_draft_now_provider] = lambda: clock.now
 
     def run_worker_drain(max_cycles: int = 12, *, enable_automatic_weekly: bool = True) -> List[Dict[str, Any]]:
@@ -382,6 +386,9 @@ def test_accelerated_initial_to_neo_two_phase_reassessment_lifecycle(tmp_path, m
         c2_id = start_neo.json()["cycle_id"]
         assert c2_id != c1_id
         assert start_neo.json()["status"] == "pending_reassessment"
+
+        # Advance server clock past Cycle 1 closure timestamp before submitting Cycle 2 vitals
+        env["clock"].advance(timedelta(minutes=1))
 
         # Submit fresh NEO intake on pending Cycle 2
         m1_c2 = client.post(
@@ -911,6 +918,9 @@ def test_resilience_workout_red_flag_override_and_pre_emergency_llm_failsafe(tmp
         headers = env["pair_patient"](client, "pat_res_m2rf_001", "555555")
         cid = env["run_full_initial_baseline"](client, headers, suffix="m2rf")
         env["run_worker_drain"]()
+        # HR-03A: Advance +35s and drain so Stage 2 (first_planned_question) completes and activates Mode 2
+        env["clock"].advance(timedelta(seconds=35))
+        env["run_worker_drain"]()
 
         # Start confirmed workout (normal 124 bpm)
         env["clock"].advance(timedelta(hours=2))
@@ -1001,6 +1011,7 @@ def test_resilience_stale_cycle_after_neo_and_two_patient_anti_idor(tmp_path, mo
         s_neo = client.post("/api/v1/cycles/start-neo-reassessment", headers=headers_a)
         assert s_neo.status_code in (200, 201)
         c2_a = s_neo.json()["cycle_id"]
+        env["clock"].advance(timedelta(minutes=1))
         client.post(
             "/api/v1/client/cascade/intake/anamnesis",
             headers={**headers_a, "Idempotency-Key": "isoA_m1_c2"},

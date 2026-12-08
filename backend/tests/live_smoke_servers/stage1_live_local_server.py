@@ -76,6 +76,8 @@ settings.gemini_api_key = "mock-stage1-zero-live-key"
 settings.gemini_base_url = "http://mock-gemini.invalid/v1beta"
 if not settings.pairing_secret:
     settings.pairing_secret = "stage1-mock-pairing-secret-001"
+if not settings.jwt_secret:
+    settings.jwt_secret = "stage1-mock-jwt-secret-001-min-32-chars"
 
 assert resolve_sqlite_path(settings.database_url) == db_path, (
     f"DB isolation guard failed: {settings.database_url!r} != {db_path}"

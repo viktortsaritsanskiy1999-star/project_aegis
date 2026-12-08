@@ -279,6 +279,14 @@ def c3b_env():
         source="initial_greeting_turn",
         commit=True,
     )
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        db,
+        cycle.cycle_id,
+        at_time=now_holder[0],
+        include_chief_if_missing=True,
+        commit=True,
+    )
     weekly_svc.ensure_weekly_chat_thread(
         cycle_id=cycle.cycle_id,
         week_number=1,

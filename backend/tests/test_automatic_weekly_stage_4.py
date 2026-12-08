@@ -413,6 +413,8 @@ def _seed_completed_primary_and_anchor(
         source="post_primary_init",
         commit=True,
     )
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(session, cycle_id, at_time=t0, commit=True)
 
 
 def _seed_daily_journals(

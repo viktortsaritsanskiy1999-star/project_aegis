@@ -89,6 +89,8 @@ if not settings.pairing_secret:
     settings.pairing_secret = "neo-e2e-mock-pairing-secret-001"
 if not settings.api_secret:
     settings.api_secret = "neo-e2e-mock-admin-secret-001"
+if not settings.jwt_secret:
+    settings.jwt_secret = "neo-e2e-mock-jwt-secret-001-min-32-chars"
 
 
 class RealUtcClock:

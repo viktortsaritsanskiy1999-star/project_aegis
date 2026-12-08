@@ -176,12 +176,21 @@ def _pair_and_get_token(client: TestClient, session: Session, patient_id: str, d
     return jwt_token
 
 
+from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+
+
 async def _seed_primary(session: Session, cycle_id: str, gw: GeminiGateway, now_provider: Callable[[], datetime]):
     _seed_preparatory_cycle_context(session, cycle_id=cycle_id, seed_ledger=True)
     p_calls: List[Dict[str, Any]] = []
     p_gw = _build_consilium_mock_gateway(p_calls)
     p_service = PrimaryConsiliumService(db=session, gateway=p_gw, now_provider=now_provider)
     await p_service.run_primary_consilium(cycle_id=cycle_id, report_date="2026-10-01")
+    seed_athena_two_stage_activation(
+        session,
+        cycle_id,
+        at_time=now_provider() - timedelta(minutes=2),
+        commit=True,
+    )
 
 
 # ==============================================================================

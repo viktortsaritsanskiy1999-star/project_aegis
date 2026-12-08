@@ -79,7 +79,7 @@ from app.services.lab_scheduling_service import (
     BACKGROUND_LAB_REVISION_COOLDOWN_HOURS,
     LabSchedulingService,
 )
-from app.services.mode2_vitals_service import Mode2EpisodeStatus, Mode2VitalsMonitoringService
+from app.services.mode2_vitals_service import Mode2EpisodeStatus, Mode2VitalsMonitoringService, Mode2WorkoutContext
 from app.services.primary_consilium_service import PrimaryConsiliumService
 from app.services.weekly_consilium_service import (
     ATHENA_ACTIVE_STRATEGY_REPORT_TYPE,
@@ -730,17 +730,22 @@ async def test_priority1_wakeup_and_wellness_continuity(tmp_path: Path):
             source="watch_sensor",
         )
         assert ep is not None
-        assert ep.status == Mode2EpisodeStatus.ACTIVE
+        assert ep.status == Mode2EpisodeStatus.PENDING_CONFIRMATION
         ep_id = ep.episode_id
 
-        # 2. Patient confirms workout
-        await m2_svc.handle_user_statement(
+        # 2. Patient confirms workout (HR-03 closes PENDING_CONFIRMATION into confirmed_workout_transition
+        #    and activates WorkoutSession so routine workout/recovery readings do not flap Mode 2)
+        conf_ep = await m2_svc.handle_user_statement(
             cycle_id=cycle_id,
             user_text="Интенсивная тренировка на тренажере",
             is_workout=True,
         )
+        assert conf_ep is not None
+        assert conf_ep.workout_context == Mode2WorkoutContext.CONFIRMED_WORKOUT
+        assert conf_ep.status == Mode2EpisodeStatus.CLOSED
+        assert m2_svc.get_active_workout_session(cycle_id) is not None
 
-        # 3. Sustained normalization closes episode (2 normal readings required)
+        # 3. Normal recovery readings arrive without flapping Mode 2
         clock.advance(minutes=2)
         ep_norm1 = await m2_svc.process_measurement(
             cycle_id=cycle_id,
@@ -749,8 +754,7 @@ async def test_priority1_wakeup_and_wellness_continuity(tmp_path: Path):
             measured_at=clock.now(),
             source="watch_sensor",
         )
-        assert ep_norm1 is not None
-        assert ep_norm1.status == Mode2EpisodeStatus.ACTIVE
+        assert ep_norm1 is None
 
         clock.advance(minutes=1)
         ep_closed = await m2_svc.process_measurement(
@@ -760,8 +764,8 @@ async def test_priority1_wakeup_and_wellness_continuity(tmp_path: Path):
             measured_at=clock.now(),
             source="watch_sensor",
         )
-        assert ep_closed is not None
-        assert ep_closed.status == Mode2EpisodeStatus.CLOSED
+        assert ep_closed is None
+        m2_svc.finish_workout(cycle_id=cycle_id, completed_at=clock.now())
 
     # --- Day 6 Morning: Next Wake-up at T0 + 121h (09:00 UTC) ---
     clock.set(t0_dt + timedelta(hours=121))

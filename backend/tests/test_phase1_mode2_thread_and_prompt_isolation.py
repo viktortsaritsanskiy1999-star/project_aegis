@@ -99,6 +99,14 @@ async def test_phase1_mode2_single_emergency_thread_and_zero_prompt_leak(
         content={"title": "Overview", "summary": "Baseline HR 68", "metrics": {"min_pessimum_bpm": 46, "max_pessimum_bpm": 112, "max_spike_delta_bpm": 28}},
         commit=True,
     )
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        db_session,
+        cycle_id,
+        at_time=clock.now() - timedelta(minutes=5),
+        include_chief_if_missing=True,
+        commit=True,
+    )
 
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_reply("Пожалуйста, присядьте и дышите спокойно."))

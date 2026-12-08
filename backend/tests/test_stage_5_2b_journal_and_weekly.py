@@ -270,6 +270,13 @@ def _seed_patient_and_cycle(
         anchor_dt=anchor_dt,
         commit=True,
     )
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        session,
+        cycle_id,
+        at_time=anchor_dt,
+        commit=True,
+    )
 
 
 # ==============================================================================

@@ -987,7 +987,10 @@ async def test_02_manual_edit_debounce_and_cooldown_lifecycle(tmp_path: Path, mo
             status_resp_4 = await client.get("/api/v1/client/cascade/labs/scheduling-status", headers=auth_headers)
             assert status_resp_4.json()["is_ready_for_revision"] is True
 
-            # 5. Worker executes 10-model Lab Revision
+            # 5. Worker executes 10-model Lab Revision (HR-03A Stage 1+2 already completed on cycle)
+            with TestSessionFactory() as s_init:
+                from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+                seed_athena_two_stage_activation(s_init, cycle_id, at_time=clock.now() - timedelta(minutes=20), commit=True)
             calls_before_rev = len(recorded_calls)
             worker = ClinicalAutomationWorker(
                 session_factory=TestSessionFactory,

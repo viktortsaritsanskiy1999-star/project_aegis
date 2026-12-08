@@ -463,19 +463,30 @@ def test_defghij_all_curator_origins_receive_stable_ids_and_update_cascade_statu
         status_d = client.get("/api/v1/client/cascade/status").json()
         assert status_d["latest_curator_message_id"] == greeting_msg_id
 
-        # (E) Routine question (daily_pulse on Day 1)
-        current_time["dt"] += timedelta(minutes=5)
-        resp_e = client.post(
+        # HR-03A: Confirm daily_pulse is blocked before Stage 2 (first_planned_question)
+        blocked_e = client.post(
             "/api/v1/client/chat/athena",
             json={
                 "event_type": "daily_pulse",
                 "sprint_number": 1,
                 "sprint_day": 1,
-                "idempotency_key": "idem_e_daily_1",
+                "idempotency_key": "idem_e_blocked_before_s2",
             },
         )
-        assert resp_e.status_code == 200
-        routine_msg_id = resp_e.json()["message_id"]
+        assert blocked_e.status_code == 409
+
+        # (E) Routine question via authoritative HR-03A Stage 2 (FIRST_PLANNED_QUESTION at T0 + 1m)
+        current_time["dt"] += timedelta(minutes=1)
+        with SessionFactory() as db:
+            auto_svc_e = ClinicalAutomationService(
+                db=db, gateway=gw, now_provider=lambda: current_time["dt"]
+            )
+            asyncio.run(auto_svc_e.process_due_jobs(discover=True))
+
+        hist_e = client.get("/api/v1/client/chat/athena/history").json()["messages"]
+        curator_e = [m for m in hist_e if m["sender"] == "curator"]
+        assert len(curator_e) >= 2
+        routine_msg_id = curator_e[-1]["message_id"]
         assert routine_msg_id != greeting_msg_id
 
         status_e = client.get("/api/v1/client/cascade/status").json()

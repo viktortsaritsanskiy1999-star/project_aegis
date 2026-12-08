@@ -213,6 +213,12 @@ async def test_anchor_real_first_daily_question_establishes_schedule(sched_test_
     weekly_service = WeeklyConsiliumService(db=session, gateway=mock_gw, now_provider=time_ctrl.now)
     assert weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id) is None
 
+    # HR-03A: Satisfy two-stage ATHENA initialization before routine daily_pulse (without setting anchor)
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        session, cycle.cycle_id, at_time=time_ctrl.now() - timedelta(minutes=2), commit=True
+    )
+
     # Athena sends the first real daily question via active path
     pulse_resp = client.post(
         "/api/v1/client/chat/athena",
@@ -365,6 +371,8 @@ async def test_anchor_timeout_replay_and_repeat_never_alter_t0(sched_test_env):
     assert weekly_service.find_schedule_anchor_timestamp(cycle.cycle_id) == t0_expected
 
     # 3. Advance to Day 2 (24 hours total) and send repeated greeting / pulse: T_0 remains untouched
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(session, cycle.cycle_id, at_time=t0_expected, commit=True)
     time_ctrl.advance(hours=22)
     r2 = client.post(
         "/api/v1/client/chat/athena",
@@ -575,6 +583,11 @@ async def test_weekly_post_transition_to_week_2_with_explicit_next_sprint_id(sch
 
     cycle, _ = MedicalCycleRepository(session).get_or_create_active_for_patient(patient_id)
     await _seed_primary(session, cycle.cycle_id, mock_gw, time_ctrl.now)
+
+    from tests.hr03a_test_helpers import seed_athena_two_stage_activation
+    seed_athena_two_stage_activation(
+        session, cycle.cycle_id, at_time=time_ctrl.now() - timedelta(minutes=2), commit=True
+    )
 
     # Establish anchor via daily pulse
     client.post(

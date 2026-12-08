@@ -1227,38 +1227,44 @@ def _run_ij_mode2_and_wellness_verification(tmp_path: Path):
 
             mode2_svc = Mode2VitalsMonitoringService(db=db, gateway=gw, now_provider=lambda: t0)
 
-            # Save two distinct Mode 2 episodes in the same cycle (one crossing Week 1 -> Week 2 boundary)
+            # Save two distinct escalated Mode 2 episodes (ACTIVE -> CLOSED) in the same cycle
             ep1 = Mode2EpisodeRecord(
                 episode_id=f"ep_mode2_{cycle_id}_001",
                 cycle_id=cycle_id,
                 patient_id=patient_id,
-                status=Mode2EpisodeStatus.CLOSED,
+                status=Mode2EpisodeStatus.ACTIVE,
                 started_at_utc=(t0 + timedelta(hours=4)).isoformat(),
-                closed_at_utc=(t0 + timedelta(hours=5)).isoformat(),
                 baseline_pulse=70,
                 trigger_pulse=145,
                 trigger_source="watch_sensor",
                 trigger_reason="Tachycardia 145 bpm",
                 min_pulse=72,
                 max_pulse=145,
-                latest_pulse=74,
+                latest_pulse=145,
             )
             ep2_cross_week = Mode2EpisodeRecord(
                 episode_id=f"ep_mode2_{cycle_id}_002_cross",
                 cycle_id=cycle_id,
                 patient_id=patient_id,
-                status=Mode2EpisodeStatus.CLOSED,
+                status=Mode2EpisodeStatus.ACTIVE,
                 started_at_utc=(t0 + timedelta(days=6, hours=23, minutes=30)).isoformat(),
-                closed_at_utc=(t0 + timedelta(days=7, hours=0, minutes=45)).isoformat(),
                 baseline_pulse=70,
                 trigger_pulse=150,
                 trigger_source="watch_sensor",
                 trigger_reason="Boundary-crossing tachycardia 150 bpm",
                 min_pulse=75,
                 max_pulse=150,
-                latest_pulse=76,
+                latest_pulse=150,
             )
 
+            mode2_svc.save_episode(ep1)
+            mode2_svc.save_episode(ep2_cross_week)
+            ep1.status = Mode2EpisodeStatus.CLOSED
+            ep1.closed_at_utc = (t0 + timedelta(hours=5)).isoformat()
+            ep1.latest_pulse = 74
+            ep2_cross_week.status = Mode2EpisodeStatus.CLOSED
+            ep2_cross_week.closed_at_utc = (t0 + timedelta(days=7, hours=0, minutes=45)).isoformat()
+            ep2_cross_week.latest_pulse = 76
             rep1 = mode2_svc.save_episode(ep1)
             rep2 = mode2_svc.save_episode(ep2_cross_week)
 
