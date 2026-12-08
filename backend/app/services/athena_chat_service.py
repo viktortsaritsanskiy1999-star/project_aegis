@@ -7135,8 +7135,63 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             else ""
         )
 
+        # HR-05 Phase 4B: Bounded conversational memory integration.
+        # Loads latest valid `athena_consolidated_memory` (if archived) + ONLY current-week
+        # and unarchived messages (plus active emergency thread messages when in emergency),
+        # eliminating unbounded full-cycle chat loading while preserving 100% of originals.
+        from app.services.athena_archivist_service import (
+            AthenaArchivistService,
+            format_consolidated_memory_for_athena,
+        )
+
+        archivist_svc = AthenaArchivistService(
+            db=self.db, gateway=self.gateway, now_provider=self.now_provider
+        )
+        latest_memory, _mem_rep_id, bounded_chat_history = (
+            archivist_svc.select_bounded_athena_chat_context(
+                cycle_id,
+                resolved_chat_id=resolved_chat_id,
+                resolved_chat_type=resolved_chat_type,
+                active_episode_id=active_episode_id,
+            )
+        )
+        consolidated_memory_block = format_consolidated_memory_for_athena(
+            latest_memory,
+            emergency_mode=(resolved_chat_type == "emergency"),
+        )
+
+        # HR-05 Phase 4B: Direct cross-cycle Patient Lifetime Memory integration into
+        # BOTH Standard Chat and Emergency Chat (strictly patient-scoped, non-blocking
+        # fallback if absent; current cycle medical data & ARGON strategy strictly take
+        # precedence over historical memory).
+        lifetime_memory_block = ""
         try:
-            ctx = self.weekly_service.get_active_athena_context(cycle_id, as_of=as_of)
+            cycle_row = self.cycle_repo.get(cycle_id)
+            if cycle_row is not None and cycle_row.patient_id:
+                from app.services.athena_cycle_archivist_service import (
+                    AthenaCycleArchivistService,
+                    format_lifetime_memory_for_athena,
+                )
+
+                cycle_arch_svc = AthenaCycleArchivistService(
+                    db=self.db, gateway=self.gateway, now_provider=self.now_provider
+                )
+                latest_lifetime_memory, _lifetime_rep_id = (
+                    cycle_arch_svc.get_latest_lifetime_memory_report(cycle_row.patient_id)
+                )
+                lifetime_memory_block = format_lifetime_memory_for_athena(
+                    latest_lifetime_memory,
+                    emergency_mode=(resolved_chat_type == "emergency"),
+                )
+        except Exception:
+            lifetime_memory_block = ""
+
+        try:
+            ctx = self.weekly_service.get_active_athena_context(
+                cycle_id,
+                as_of=as_of,
+                include_chat_history=False,
+            )
             context_parts = [
                 medical_context,
                 "=== GUIDELINES AND CLINICAL ROUTE FROM CHIEF PHYSICIAN (PRO) ===",
@@ -7147,6 +7202,10 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 ctx.deputy_synthesis_text,
                 ctx.athena_logs_summary,
             ]
+            if lifetime_memory_block:
+                context_parts.append(lifetime_memory_block)
+            if consolidated_memory_block:
+                context_parts.append(consolidated_memory_block)
             if emergency_ctx_block:
                 context_parts.append(emergency_ctx_block)
             full_curator_context = "\n\n".join(context_parts)
@@ -7154,7 +7213,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 full_curator_context,
                 referral_context_block=referral_ctx_block,
             )
-            return system_prompt, ctx.chat_history, ctx.sprint_id
+            return system_prompt, bounded_chat_history, ctx.sprint_id
         except ConsiliumContextMissingError:
             # Fallback for newly paired patient prior to Primary Consilium execution
             onboarding_route = (
@@ -7168,6 +7227,10 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 medical_context,
                 onboarding_route,
             ]
+            if lifetime_memory_block:
+                context_parts.append(lifetime_memory_block)
+            if consolidated_memory_block:
+                context_parts.append(consolidated_memory_block)
             if emergency_ctx_block:
                 context_parts.append(emergency_ctx_block)
             full_curator_context = "\n\n".join(context_parts)
@@ -7175,8 +7238,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 full_curator_context,
                 referral_context_block=referral_ctx_block,
             )
-            chat_history = self.weekly_service.get_athena_chat_history(cycle_id)
-            return system_prompt, chat_history, None
+            return system_prompt, bounded_chat_history, None
 
     def _build_turn_prompt_and_record(
         self,

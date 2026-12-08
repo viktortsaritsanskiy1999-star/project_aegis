@@ -518,6 +518,52 @@ class AthenaWeeklyPlanService:
         measurements_summary = self._gather_objective_measurements(clean_cycle)
         identified_gaps = self._gather_identified_gaps(clean_cycle, measurements_summary)
 
+        # HR-05 Phase 4B: Incorporate latest valid consolidated conversational memory AND
+        # latest valid cross-cycle Patient Lifetime Memory alongside the newly approved
+        # ARGON strategy (strictly non-blocking fallback if absent; current cycle medical
+        # data and ARGON strategy strictly take precedence over historical memory).
+        memory_report_id: Optional[str] = None
+        lifetime_memory_report_id: Optional[str] = None
+        pre_cycle = self.cycle_repo.get(clean_cycle)
+        try:
+            from app.services.athena_archivist_service import (
+                AthenaArchivistService,
+                format_consolidated_memory_for_weekly_plan,
+            )
+
+            archivist_svc = AthenaArchivistService(
+                db=self.db, gateway=self.gateway, now_provider=self.now_provider
+            )
+            latest_memory, memory_report_id = archivist_svc.get_latest_consolidated_memory_report(
+                clean_cycle
+            )
+            memory_fact_lines = format_consolidated_memory_for_weekly_plan(latest_memory)
+            if memory_fact_lines:
+                known_facts = list(known_facts) + memory_fact_lines
+        except Exception:
+            memory_report_id = None
+
+        if pre_cycle is not None and pre_cycle.patient_id:
+            try:
+                from app.services.athena_cycle_archivist_service import (
+                    AthenaCycleArchivistService,
+                    format_lifetime_memory_for_weekly_plan,
+                )
+
+                cycle_arch_svc = AthenaCycleArchivistService(
+                    db=self.db, gateway=self.gateway, now_provider=self.now_provider
+                )
+                latest_lifetime_memory, lifetime_memory_report_id = (
+                    cycle_arch_svc.get_latest_lifetime_memory_report(pre_cycle.patient_id)
+                )
+                lifetime_fact_lines = format_lifetime_memory_for_weekly_plan(
+                    latest_lifetime_memory
+                )
+                if lifetime_fact_lines:
+                    known_facts = list(known_facts) + lifetime_fact_lines
+            except Exception:
+                lifetime_memory_report_id = None
+
         prev_goals_summary = None
         if week_number > 1:
             prev_plan = self.get_active_weekly_plan(clean_cycle, week_number=week_number - 1)
@@ -551,14 +597,17 @@ class AthenaWeeklyPlanService:
 
         from app.services.audit_trail_service import audit_scope
 
-        pre_cycle = self.cycle_repo.get(clean_cycle)
         eff_patient_id = (
             (pre_cycle.patient_id if pre_cycle is not None and pre_cycle.patient_id else None)
             or "unassigned_patient"
         )
         cand_sprint = f"sprint_{clean_cycle}_w{week_number}"
         pre_sprint_id = cand_sprint if self.sprint_repo.get(cand_sprint) is not None else None
-        plan_source_report_ids = [rid for rid in (rep_id,) if isinstance(rid, str) and rid]
+        plan_source_report_ids = [
+            rid
+            for rid in (rep_id, memory_report_id, lifetime_memory_report_id)
+            if isinstance(rid, str) and rid
+        ]
 
         with audit_scope(
             patient_id=eff_patient_id,

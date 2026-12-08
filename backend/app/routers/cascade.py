@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -86,6 +86,7 @@ def get_server_now_provider() -> Callable[[], datetime]:
 )
 async def submit_anamnesis_intake_endpoint(
     payload: AnamnesisIntakeRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     gateway: GeminiGateway = Depends(get_gemini_gateway),
@@ -93,12 +94,18 @@ async def submit_anamnesis_intake_endpoint(
     _token: ServiceAdminSession = Depends(require_service_admin_session),
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ) -> AnamnesisIntakeClientResponse:
+    def _notify_cycle_archivist_worker() -> None:
+        worker = getattr(request.app.state, "automation_worker", None)
+        if worker is not None:
+            worker.notify()
+
     service = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
     try:
         result = await service.process_anamnesis_intake(
             cycle_id=payload.cycle_id,
             answers=payload.answers,
             idempotency_key=idempotency_key,
+            on_neo_cycle_archival_enqueued=_notify_cycle_archivist_worker,
         )
         if result.idempotent_replay:
             response.headers["X-Aegis-Idempotent-Replay"] = "true"

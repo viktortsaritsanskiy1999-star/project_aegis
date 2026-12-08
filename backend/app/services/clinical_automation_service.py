@@ -53,6 +53,7 @@ DEFAULT_JOB_MAX_ATTEMPTS: int = 5
 DEFAULT_BASE_BACKOFF_SECONDS: int = 30
 DEFAULT_MAX_BACKOFF_SECONDS: int = 3600
 DEFAULT_WORKER_POLL_INTERVAL_SECONDS: float = 30.0
+WEEKLY_ARCHIVIST_INLINE_DEADLINE_SECONDS: float = 90.0
 
 
 class AutomationJobType(str, Enum):
@@ -75,6 +76,8 @@ class AutomationJobType(str, Enum):
     WEEKLY_CONSILIUM_A = "weekly_consilium_step_a"
     WEEKLY_CONSILIUM_B = "weekly_consilium_step_b"
     WEEKLY_CONSILIUM_C = "weekly_consilium_step_c"
+    ATHENA_MEMORY_ARCHIVAL = "athena_memory_archival"
+    ATHENA_CYCLE_MEMORY_ARCHIVAL = "athena_cycle_memory_archival"
     LAB_REVISION = "lab_revision"
     REFERRAL_DOCUMENT_GENERATION = "referral_document_generation"
     REFERRAL_FOLLOWUP_REMINDER = "referral_followup_reminder"
@@ -143,6 +146,7 @@ class ClinicalAutomationService:
         enable_wellness_user_finalization: bool = False,
         enable_automatic_weekly: bool = False,
         enable_lab_revision: bool = False,
+        archivist_inline_deadline_seconds: float = WEEKLY_ARCHIVIST_INLINE_DEADLINE_SECONDS,
     ):
         self.db = db
         self.gateway = gateway or GeminiGateway()
@@ -151,6 +155,7 @@ class ClinicalAutomationService:
         self.lease_heartbeat_interval_seconds = max(0.001, float(lease_heartbeat_interval_seconds))
         self.base_backoff_seconds = max(1, int(base_backoff_seconds))
         self.max_backoff_seconds = max(self.base_backoff_seconds, int(max_backoff_seconds))
+        self.archivist_inline_deadline_seconds = max(0.01, float(archivist_inline_deadline_seconds))
         self.enable_daily_journal = enable_daily_journal
         self.enable_weekly_plan = enable_weekly_plan
         self.enable_server_daily_questions = enable_server_daily_questions
@@ -1041,6 +1046,141 @@ class ClinicalAutomationService:
             patient_id=effective_patient_id,
             cycle_id=clean_cycle,
             job_type=AutomationJobType.WEEKLY_CONSILIUM_B,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+            next_attempt_at_utc=eff_available,
+        )
+
+    def enqueue_athena_memory_archival(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str] = None,
+        sprint_number: int = 1,
+        available_at_utc: Optional[datetime] = None,
+        max_attempts: int = DEFAULT_JOB_MAX_ATTEMPTS,
+    ) -> Optional[AutomationJobRecord]:
+        """
+        Enqueues an idempotent retry/recovery job for the isolated ATHENA Archivist
+        ONLY when the parallel Archivist branch fails during a completed weekly sprint
+        (`WEEKLY_CONSILIUM_A`). Never triggered by an independent timer, chat turns,
+        Emergency closure, app startup, or Wellness updates.
+        """
+        clean_cycle = (cycle_id or "").strip()
+        if not clean_cycle:
+            return None
+        cycle = self.cycle_repo.get(clean_cycle)
+        if cycle is None or cycle.status != "active":
+            return None
+        effective_patient_id = (patient_id or cycle.patient_id or "").strip()
+        if not effective_patient_id:
+            return None
+        if not self.primary_service.is_primary_consilium_completed(clean_cycle):
+            return None
+        if self.weekly_service.find_schedule_anchor_timestamp(clean_cycle) is None:
+            return None
+
+        eff_available = (available_at_utc or self._now_utc()).isoformat()
+        idempotency_key = f"athena_memory_archival_{clean_cycle}_w{sprint_number}"
+        return self.enqueue_or_get_job(
+            patient_id=effective_patient_id,
+            cycle_id=clean_cycle,
+            job_type=AutomationJobType.ATHENA_MEMORY_ARCHIVAL,
+            idempotency_key=idempotency_key,
+            max_attempts=max_attempts,
+            next_attempt_at_utc=eff_available,
+        )
+
+    def enqueue_athena_cycle_memory_archival(
+        self,
+        *,
+        target_cycle_id: str,
+        source_cycle_id: str,
+        patient_id: Optional[str] = None,
+        available_at_utc: Optional[datetime] = None,
+        max_attempts: int = DEFAULT_JOB_MAX_ATTEMPTS,
+    ) -> Optional[AutomationJobRecord]:
+        """
+        Enqueues a strictly idempotent background job for the isolated ATHENA Cycle Archivist
+        (Hydrogen MEDIUM) ONLY upon confirmed NEO reassessment anamnesis submission for
+        `target_cycle_id` transitioning from closed `source_cycle_id` with prior conversational
+        history.
+
+        Invariants:
+        - Strictly idempotent by `(patient_id, source_cycle_id)` across all patient cycles:
+          at most ONE logical run and ONE `athena_lifetime_memory` version per cycle transition.
+        - Never triggered for primary Cycle 1 (no `neo_cycle_lineage`), empty prior history,
+          ordinary weekly sprints, cycle close without NEO, draft open/save, or app startup.
+        - Executes immediately via `ClinicalAutomationWorker` in parallel with M1, labs/ECG,
+          8 specialists, NEON, and ARGON without ever blocking the medical branch.
+        """
+        clean_target = (target_cycle_id or "").strip()
+        clean_source = (source_cycle_id or "").strip()
+        if not clean_target or not clean_source or clean_target == clean_source:
+            return None
+
+        target_cycle = self.cycle_repo.get_fresh(clean_target)
+        if target_cycle is None or target_cycle.status not in ("pending_reassessment", "active"):
+            return None
+        effective_patient_id = (patient_id or target_cycle.patient_id or "").strip()
+        if not effective_patient_id or target_cycle.patient_id != effective_patient_id:
+            return None
+
+        source_cycle = self.cycle_repo.get_fresh(clean_source)
+        if source_cycle is None or source_cycle.patient_id != effective_patient_id:
+            return None
+
+        # Verify authoritative `neo_cycle_lineage` links target_cycle_id -> source_cycle_id
+        from app.services.primary_consilium_service import NEO_CYCLE_LINEAGE_REPORT_TYPE
+
+        lineage_rows = self.report_repo.list_server_only(
+            cycle_id=clean_target,
+            report_type=NEO_CYCLE_LINEAGE_REPORT_TYPE,
+        )
+        linked_prev_ids = {
+            str(r.content.get("previous_cycle_id") or "").strip()
+            for r in lineage_rows
+            if isinstance(r.content, dict)
+        }
+        if clean_source not in linked_prev_ids:
+            return None
+
+        from app.services.athena_cycle_archivist_service import AthenaCycleArchivistService
+
+        cycle_arch_svc = AthenaCycleArchivistService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        if not cycle_arch_svc.has_source_cycle_conversational_history(
+            patient_id=effective_patient_id,
+            source_cycle_id=clean_source,
+        ):
+            return None
+
+        idempotency_key = f"athena_cycle_memory|{effective_patient_id}|{clean_source}"
+
+        # Patient-wide idempotency check by (patient_id, source_cycle_id) across ALL cycles
+        for existing_job in self.list_jobs():
+            if (
+                existing_job.patient_id == effective_patient_id
+                and existing_job.job_type == AutomationJobType.ATHENA_CYCLE_MEMORY_ARCHIVAL
+                and existing_job.idempotency_key == idempotency_key
+            ):
+                return existing_job
+
+        existing_lm, _existing_lm_id = cycle_arch_svc.find_lifetime_memory_for_source_cycle(
+            patient_id=effective_patient_id,
+            source_cycle_id=clean_source,
+        )
+        if existing_lm is not None:
+            return None
+
+        eff_available = (available_at_utc or self._now_utc()).isoformat()
+        return self.enqueue_or_get_job(
+            patient_id=effective_patient_id,
+            cycle_id=clean_target,
+            job_type=AutomationJobType.ATHENA_CYCLE_MEMORY_ARCHIVAL,
             idempotency_key=idempotency_key,
             max_attempts=max_attempts,
             next_attempt_at_utc=eff_available,
@@ -3023,19 +3163,117 @@ class ClinicalAutomationService:
 
         sprint_id = f"sprint_{job.cycle_id}_w{week_num}"
         core_idem = f"weekly_consilium_core_{job.cycle_id}_w{week_num}"
+
+        # HR-05 Phase 4B: Prepare frozen completed-week snapshot (messages strictly < cutoff)
+        # right after the 7-day ATHENA package is finalized, and run the isolated ATHENA
+        # Archivist (Hydrogen Medium) in parallel with the medical NEON -> ARGON branch.
+        # The medical branch NEVER depends on Archivist success.
+        from app.services.athena_archivist_service import AthenaArchivistService
+
+        archivist_svc = AthenaArchivistService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        arch_snapshot = None
+        arch_prep_error: Optional[str] = None
         try:
-            client_resp = await self.weekly_service.run_weekly_consilium(
+            arch_snapshot = archivist_svc.prepare_sprint_snapshot(
+                cycle_id=job.cycle_id,
+                sprint_id=sprint_id,
+                week_number=week_num,
+            )
+        except Exception as prep_exc:
+            arch_prep_error = str(prep_exc)[:240]
+
+        async def _run_archivist_branch():
+            if arch_snapshot is None:
+                return None
+            return await asyncio.wait_for(
+                archivist_svc.execute_archivist_llm(arch_snapshot),
+                timeout=self.archivist_inline_deadline_seconds,
+            )
+
+        weekly_outcome, arch_outcome = await asyncio.gather(
+            self.weekly_service.run_weekly_consilium(
                 cycle_id=job.cycle_id,
                 sprint_id=sprint_id,
                 idempotency_key=core_idem,
-            )
-        except ConsiliumCycleInactiveError:
+            ),
+            _run_archivist_branch(),
+            return_exceptions=True,
+        )
+
+        # Handle medical branch outcome first (unchanged clinical semantics)
+        if isinstance(weekly_outcome, ConsiliumCycleInactiveError):
             return {
                 "skipped": True,
                 "reason": "cycle_not_active",
             }
+        if isinstance(weekly_outcome, BaseException):
+            # If Archivist succeeded while Weekly Consilium failed transiently, persist
+            # Archivist result best-effort so Step A retry remains strictly exactly-once
+            # without ever masking the medical branch exception.
+            if (
+                arch_snapshot is not None
+                and arch_outcome is not None
+                and not isinstance(arch_outcome, BaseException)
+            ):
+                try:
+                    archivist_svc.persist_archivist_memory(arch_snapshot, arch_outcome)
+                except Exception:
+                    pass
+            raise weekly_outcome
 
-        # Enqueue Step B immediately (never blocked by Referral Document Generation)
+        client_resp = weekly_outcome
+
+        # Handle isolated Archivist branch outcome (NEVER blocks Step B / medical workflow)
+        archivist_status = "skipped_empty"
+        archivist_report_id: Optional[str] = None
+        archivist_memory_version: Optional[int] = None
+        archivist_retry_job_id: Optional[str] = None
+        archivist_error: Optional[str] = arch_prep_error
+
+        if arch_prep_error is not None:
+            archivist_status = "failed"
+        elif isinstance(arch_outcome, (asyncio.TimeoutError, TimeoutError)):
+            archivist_status = "timed_out"
+            archivist_error = (
+                f"Weekly Archivist inline deadline exceeded "
+                f"({self.archivist_inline_deadline_seconds:.1f}s); deferred to ATHENA_MEMORY_ARCHIVAL."
+            )
+        elif isinstance(arch_outcome, BaseException):
+            archivist_status = "failed"
+            archivist_error = str(arch_outcome)[:240]
+        elif arch_snapshot is not None and arch_snapshot.already_archived_record is not None:
+            archivist_status = "already_archived"
+            archivist_report_id = arch_snapshot.already_archived_report_id
+            archivist_memory_version = arch_snapshot.already_archived_record.memory_version
+        elif arch_snapshot is not None and arch_outcome is not None:
+            try:
+                saved_mem, saved_mem_rep_id = archivist_svc.persist_archivist_memory(
+                    arch_snapshot, arch_outcome
+                )
+                if saved_mem is not None:
+                    archivist_status = "archived"
+                    archivist_report_id = saved_mem_rep_id
+                    archivist_memory_version = saved_mem.memory_version
+            except Exception as persist_exc:
+                archivist_status = "failed"
+                archivist_error = str(persist_exc)[:240]
+
+        if archivist_status in ("failed", "timed_out"):
+            retry_job = self.enqueue_athena_memory_archival(
+                cycle_id=job.cycle_id,
+                patient_id=job.patient_id,
+                sprint_number=week_num,
+                available_at_utc=self._now_utc() + timedelta(seconds=self.base_backoff_seconds),
+            )
+            if retry_job is not None:
+                archivist_retry_job_id = retry_job.job_id
+
+        # Enqueue Step B immediately (never blocked by Archivist or Referral Document Generation;
+        # when Archivist succeeded above, fresh consolidated memory is already persisted for Step B)
         self.enqueue_weekly_consilium_b(
             cycle_id=job.cycle_id,
             patient_id=job.patient_id,
@@ -3063,10 +3301,134 @@ class ClinicalAutomationService:
             "system_reports_count": len(client_resp.system_reports),
             "completed_at_utc": self._now_utc().isoformat(),
             "has_active_referral": has_active_referral,
+            "archivist_status": archivist_status,
         }
+        if archivist_report_id is not None:
+            result_meta["archivist_memory_report_id"] = archivist_report_id
+        if archivist_memory_version is not None:
+            result_meta["archivist_memory_version"] = archivist_memory_version
+        if archivist_retry_job_id is not None:
+            result_meta["archivist_retry_job_id"] = archivist_retry_job_id
+        if archivist_error is not None:
+            result_meta["archivist_error"] = archivist_error
         if referral_doc_job_id is not None:
             result_meta["referral_document_job_id"] = referral_doc_job_id
         return result_meta
+
+    async def _execute_athena_memory_archival(
+        self, job: AutomationJobRecord
+    ) -> Dict[str, Any]:
+        """
+        Safe, idempotent retry handler for a previously failed isolated ATHENA Archivist
+        sprint archival. Never duplicates memory versions and never skips weekly ranges.
+        """
+        cycle = self.cycle_repo.get(job.cycle_id)
+        if cycle is None or cycle.patient_id != job.patient_id:
+            raise ConsiliumCycleNotFoundError(
+                f"Active cycle '{job.cycle_id}' not found for patient '{job.patient_id}'."
+            )
+        if cycle.status != "active":
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+                "cycle_status": cycle.status,
+            }
+
+        week_num = 1
+        marker = f"athena_memory_archival_{job.cycle_id}_w"
+        if job.idempotency_key.startswith(marker):
+            try:
+                week_num = max(1, int(job.idempotency_key[len(marker) :]))
+            except ValueError:
+                week_num = 1
+
+        sprint_id = f"sprint_{job.cycle_id}_w{week_num}"
+        from app.services.athena_archivist_service import AthenaArchivistService
+
+        archivist_svc = AthenaArchivistService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        try:
+            rec, rep_id, created = await archivist_svc.archive_completed_sprint(
+                cycle_id=job.cycle_id,
+                sprint_id=sprint_id,
+                week_number=week_num,
+            )
+        except ConsiliumCycleInactiveError:
+            return {
+                "skipped": True,
+                "reason": "cycle_not_active",
+            }
+        return {
+            "sprint_id": sprint_id,
+            "week_number": week_num,
+            "archived": rec is not None,
+            "newly_created": created,
+            "memory_report_id": rep_id,
+            "memory_version": rec.memory_version if rec is not None else None,
+            "completed_at_utc": self._now_utc().isoformat(),
+        }
+
+    async def _execute_athena_cycle_memory_archival(
+        self, job: AutomationJobRecord
+    ) -> Dict[str, Any]:
+        """
+        Isolated, idempotent handler for Cycle Archivist (`ATHENA_CYCLE_MEMORY_ARCHIVAL`).
+        Runs in parallel with NEO medical preparation & consilium (and retries safely on
+        transient error/timeout) without ever blocking medical workflows.
+        """
+        target_cycle = self.cycle_repo.get_fresh(job.cycle_id)
+        if target_cycle is None or target_cycle.patient_id != job.patient_id:
+            raise ConsiliumCycleNotFoundError(
+                f"Target cycle '{job.cycle_id}' not found for patient '{job.patient_id}'."
+            )
+
+        source_cycle_id: Optional[str] = None
+        prefix = f"athena_cycle_memory|{job.patient_id}|"
+        if job.idempotency_key.startswith(prefix):
+            source_cycle_id = job.idempotency_key[len(prefix) :].strip() or None
+        if not source_cycle_id:
+            from app.services.primary_consilium_service import NEO_CYCLE_LINEAGE_REPORT_TYPE
+
+            lineage_rows = self.report_repo.list_server_only(
+                cycle_id=job.cycle_id,
+                report_type=NEO_CYCLE_LINEAGE_REPORT_TYPE,
+            )
+            if lineage_rows and isinstance(lineage_rows[-1].content, dict):
+                source_cycle_id = str(
+                    lineage_rows[-1].content.get("previous_cycle_id") or ""
+                ).strip() or None
+
+        if not source_cycle_id:
+            return {
+                "skipped": True,
+                "reason": "missing_source_cycle_id",
+                "target_cycle_id": job.cycle_id,
+            }
+
+        from app.services.athena_cycle_archivist_service import AthenaCycleArchivistService
+
+        cycle_arch_svc = AthenaCycleArchivistService(
+            db=self.db,
+            gateway=self.gateway,
+            now_provider=self.now_provider,
+        )
+        rec, rep_id, created = await cycle_arch_svc.archive_closed_cycle(
+            patient_id=job.patient_id,
+            source_cycle_id=source_cycle_id,
+            target_cycle_id=job.cycle_id,
+        )
+        return {
+            "source_cycle_id": source_cycle_id,
+            "target_cycle_id": job.cycle_id,
+            "archived": rec is not None,
+            "newly_created": created,
+            "lifetime_memory_report_id": rep_id,
+            "lifetime_memory_version": rec.lifetime_memory_version if rec is not None else None,
+            "completed_at_utc": self._now_utc().isoformat(),
+        }
 
     async def _execute_weekly_consilium_b(
         self, job: AutomationJobRecord
@@ -3486,6 +3848,18 @@ class ClinicalAutomationService:
                     claimed.job_id,
                     lease_owner_id,
                     lambda: self._execute_weekly_consilium_c(claimed),
+                )
+            elif claimed.job_type == AutomationJobType.ATHENA_MEMORY_ARCHIVAL:
+                result_meta = await self._execute_with_job_lease_renewal(
+                    claimed.job_id,
+                    lease_owner_id,
+                    lambda: self._execute_athena_memory_archival(claimed),
+                )
+            elif claimed.job_type == AutomationJobType.ATHENA_CYCLE_MEMORY_ARCHIVAL:
+                result_meta = await self._execute_with_job_lease_renewal(
+                    claimed.job_id,
+                    lease_owner_id,
+                    lambda: self._execute_athena_cycle_memory_archival(claimed),
                 )
             elif claimed.job_type == AutomationJobType.LAB_REVISION:
                 result_meta = await self._execute_with_job_lease_renewal(

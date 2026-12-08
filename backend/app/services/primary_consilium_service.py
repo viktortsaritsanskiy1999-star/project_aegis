@@ -1871,11 +1871,79 @@ class PrimaryConsiliumService:
                         actual_payload_hash=payload_hash,
                     )
 
+    def _trigger_neo_cycle_archivist_if_eligible(
+        self,
+        cycle: Any,
+        *,
+        on_enqueued: Optional[Callable[[], None]] = None,
+    ) -> Optional[str]:
+        """
+        HR-05 Phase 4B — Authoritative Cycle Archivist trigger on completed NEO anamnesis intake.
+
+        Fires ONLY when:
+        1. `cycle` is a NEO reassessment cycle with a valid `neo_cycle_lineage.previous_cycle_id`
+           belonging to the same patient (`cycle.patient_id`).
+        2. The closed previous cycle (`source_cycle_id`) has prior ATHENA conversational history.
+        3. Strictly idempotent by `(patient_id, source_cycle_id)`: at most ONE logical background
+           job (`ATHENA_CYCLE_MEMORY_ARCHIVAL`) and ONE `athena_lifetime_memory` version per transition.
+
+        Runs BEFORE Gemini M1 execution and wakes `ClinicalAutomationWorker` immediately so Cycle
+        Archivist executes in parallel with M1, Labs OCR, ECG Vision, 8 specialists, NEON, and ARGON
+        without ever blocking the medical pipeline. NEVER passes the NEO anamnesis to Archivist.
+        """
+        if not cycle.patient_id:
+            return None
+        try:
+            lineage_rows = self.report_repo.list_server_only(
+                cycle_id=cycle.cycle_id,
+                report_type=NEO_CYCLE_LINEAGE_REPORT_TYPE,
+            )
+            if not lineage_rows:
+                return None
+            source_cycle_id = ""
+            for lr in reversed(lineage_rows):
+                if isinstance(lr.content, dict):
+                    cand = str(lr.content.get("previous_cycle_id") or "").strip()
+                    if cand:
+                        source_cycle_id = cand
+                        break
+            if not source_cycle_id or source_cycle_id == cycle.cycle_id:
+                return None
+
+            from app.services.clinical_automation_service import ClinicalAutomationService
+
+            auto_svc = ClinicalAutomationService(
+                db=self.db,
+                gateway=self.gateway,
+                now_provider=self.now_provider,
+            )
+            job = auto_svc.enqueue_athena_cycle_memory_archival(
+                target_cycle_id=cycle.cycle_id,
+                source_cycle_id=source_cycle_id,
+                patient_id=cycle.patient_id,
+            )
+            if job is not None and on_enqueued is not None:
+                try:
+                    on_enqueued()
+                except Exception:
+                    pass
+            return job.job_id if job is not None else None
+        except Exception as exc:
+            import logging
+
+            logging.getLogger("aegis.primary_consilium").warning(
+                "Non-blocking Cycle Archivist enqueue skipped for cycle '%s': %s",
+                cycle.cycle_id,
+                exc,
+            )
+            return None
+
     async def process_anamnesis_intake(
         self,
         cycle_id: str,
         answers: AnamnesisQuestionnaireAnswers,
         idempotency_key: Optional[str] = None,
+        on_neo_cycle_archival_enqueued: Optional[Callable[[], None]] = None,
     ) -> AnamnesisIntakeClientResponse:
         """
         Processes raw questionnaire answers from the client with cross-process SQLite lease,
@@ -1993,6 +2061,15 @@ class PrimaryConsiliumService:
             if post_lock_raw is not None and post_lock_raw.version != base_version:
                 base_version = post_lock_raw.version
                 target_version = base_version + 1
+
+        # 3b. HR-05 Phase 4B: Immediately enqueue isolated Cycle Archivist (Hydrogen MEDIUM) for
+        # eligible NEO transitions BEFORE calling M1 so Lifetime Memory builds in parallel with
+        # M1, labs/ECG preparation, 8 specialists, NEON, and ARGON (never blocks medical branch,
+        # never receives NEO anamnesis, strictly idempotent by patient_id + source_cycle_id).
+        self._trigger_neo_cycle_archivist_if_eligible(
+            cycle,
+            on_enqueued=on_neo_cycle_archival_enqueued,
+        )
 
         # 4. Reconstruct blind M1 context and invoke Gemini Flash outside the in-process gate lock
         # so concurrent requests immediately observe the SQLite lease and fail fast with 409 m1_in_flight.
@@ -2264,6 +2341,7 @@ class PrimaryConsiliumService:
             )
         latest_content = dict(reports[0].content or {})
         stored_role = latest_content.pop("agent_role", None)
+        latest_content.pop("audit_call_id", None)
         if stored_role != AegisAgentRole.ANAMNESIS_M1.value:
             raise ConsiliumContextMissingError(
                 f"Invalid agent_role '{stored_role}' on preparatory Anamnesis M1 report; "
@@ -2478,6 +2556,7 @@ class PrimaryConsiliumService:
             else:
                 latest_content = dict(m1_reports[0].content or {})
                 stored_role = latest_content.pop("agent_role", None)
+                latest_content.pop("audit_call_id", None)
                 if stored_role != AegisAgentRole.ANAMNESIS_M1.value:
                     anamnesis_error_detail = (
                         f"Invalid agent_role '{stored_role}' on preparatory Anamnesis M1 report; "

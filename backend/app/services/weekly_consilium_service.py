@@ -3286,7 +3286,11 @@ class WeeklyConsiliumService:
     # ==========================================================================
 
     def get_active_athena_context(
-        self, cycle_id: str, as_of: Optional[datetime] = None
+        self,
+        cycle_id: str,
+        as_of: Optional[datetime] = None,
+        *,
+        include_chat_history: bool = True,
     ) -> ActiveAthenaStrategyContext:
         """
         Returns the authoritative, latest active strategy and system prompt for Athena.
@@ -3373,7 +3377,7 @@ class WeeklyConsiliumService:
             full_curator_context,
             referral_context_block=referral_ctx_block,
         )
-        chat_history = self.get_athena_chat_history(cycle_id)
+        chat_history = self.get_athena_chat_history(cycle_id) if include_chat_history else []
 
         return ActiveAthenaStrategyContext(
             cycle_id=cycle_id,

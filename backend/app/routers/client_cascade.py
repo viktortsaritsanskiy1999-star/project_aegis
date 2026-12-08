@@ -341,6 +341,7 @@ def _recover_primary_consilium_client_response(
 )
 async def submit_client_anamnesis_intake(
     payload: ClientAnamnesisIntakeRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     session: DeviceSession = Depends(require_device_session),
@@ -354,6 +355,11 @@ async def submit_client_anamnesis_intake(
     # 1. Atomically resolve or provision active cycle for authenticated patient
     cycle, _created = cycle_repo.get_or_create_active_for_patient(session.patient_id)
 
+    def _notify_cycle_archivist_worker() -> None:
+        worker = getattr(request.app.state, "automation_worker", None)
+        if worker is not None:
+            worker.notify()
+
     # 2. Invoke PrimaryConsiliumService with cross-process SQLite lease & content-hash idempotency
     service = PrimaryConsiliumService(db=db, gateway=gateway, now_provider=now_provider)
     try:
@@ -361,6 +367,7 @@ async def submit_client_anamnesis_intake(
             cycle_id=cycle.cycle_id,
             answers=payload.answers,
             idempotency_key=idempotency_key,
+            on_neo_cycle_archival_enqueued=_notify_cycle_archivist_worker,
         )
         AnamnesisDraftRepository(db).mark_finalized_for_cycle(
             patient_id=session.patient_id,
