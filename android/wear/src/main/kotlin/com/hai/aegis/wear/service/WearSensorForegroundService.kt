@@ -18,6 +18,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.hai.aegis.wear.MainActivity
+import com.hai.aegis.wear.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -475,7 +476,8 @@ class WearSensorForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(WearNotificationManager.COLOR_CYAN)
             .setContentTitle("AEGIS Watch")
             .setContentText(contentText)
             .setOngoing(true)

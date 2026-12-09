@@ -37,6 +37,10 @@ object WearNotificationManager {
     private const val NOTIF_ID_SPO2_GUIDANCE = 4202
     private const val NOTIF_ID_WORKOUT_ONGOING = 4203
 
+    // WEAR-NOTIF-02: Native system notification accent colors (Amber for workout confirmation prompt, Cyan for all other AEGIS notifications)
+    const val COLOR_AMBER: Int = 0xFFF5A623.toInt()
+    const val COLOR_CYAN: Int = 0xFF2CE8F5.toInt()
+
     const val ACTION_WORKOUT_REPLY_YES = "com.hai.aegis.wear.ACTION_WORKOUT_REPLY_YES"
     const val ACTION_WORKOUT_REPLY_NO = "com.hai.aegis.wear.ACTION_WORKOUT_REPLY_NO"
     const val ACTION_OPEN_WORKOUT_ALERT = "com.hai.aegis.wear.ACTION_OPEN_WORKOUT_ALERT"
@@ -161,7 +165,8 @@ object WearNotificationManager {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_WORKOUT_CONFIRM)
-            .setSmallIcon(R.drawable.ic_aegis_wear_pulse)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_AMBER)
             .setContentTitle("Heart Rate Spike: ${req.triggerPulse} BPM")
             .setContentText("Are you exercising right now?")
             .setStyle(
@@ -209,7 +214,8 @@ object WearNotificationManager {
         if (!hasNotificationPermission(context)) return
         val nm = ensureChannels(context) ?: return
         val notification = NotificationCompat.Builder(context, CHANNEL_WORKOUT_CONFIRM)
-            .setSmallIcon(R.drawable.ic_aegis_wear_pulse)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_CYAN)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -238,7 +244,8 @@ object WearNotificationManager {
         if (!hasNotificationPermission(context)) return
         val nm = ensureChannels(context) ?: return
         val notification = NotificationCompat.Builder(context, CHANNEL_SPO2_GUIDANCE)
-            .setSmallIcon(R.drawable.ic_aegis_wear_pulse)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_CYAN)
             .setContentTitle("AEGIS Measuring SpO2")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
@@ -292,7 +299,8 @@ object WearNotificationManager {
 
         val contentLine = "Workout in progress • $elapsedFormatted"
         val notification = NotificationCompat.Builder(context, CHANNEL_WORKOUT_ONGOING)
-            .setSmallIcon(R.drawable.ic_aegis_wear_pulse)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_CYAN)
             .setContentTitle("AEGIS")
             .setContentText(contentLine)
             .setStyle(NotificationCompat.BigTextStyle().bigText("Workout in progress\n$elapsedFormatted"))

@@ -14,6 +14,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.hai.aegis.MainActivity
+import com.hai.aegis.R
 import java.net.URLEncoder
 
 /**
@@ -30,6 +31,10 @@ object PhoneNotificationManager {
 
     private const val NOTIF_ID_WORKOUT_CONFIRM = 5201
     private const val NOTIF_ID_ATHENA_CHAT = 5202
+
+    // WEAR-NOTIF-02: Native system notification accent colors
+    const val COLOR_AMBER: Int = 0xFFF5A623.toInt()
+    const val COLOR_CYAN: Int = 0xFF2CE8F5.toInt()
 
     const val ACTION_PHONE_WORKOUT_YES = "com.hai.aegis.phone.ACTION_WORKOUT_REPLY_YES"
     const val ACTION_PHONE_WORKOUT_NO = "com.hai.aegis.phone.ACTION_WORKOUT_REPLY_NO"
@@ -162,7 +167,8 @@ object PhoneNotificationManager {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_WORKOUT_CONFIRM)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_AMBER)
             .setContentTitle("Heart Rate Spike: $triggerPulse BPM")
             .setContentText("Are you exercising right now?")
             .setStyle(
@@ -218,7 +224,8 @@ object PhoneNotificationManager {
             ?: "Tap to continue in ATHENA chat regarding your elevated heart rate."
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ATHENA_CHAT)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_CYAN)
             .setContentTitle("AEGIS — Open ATHENA Chat")
             .setContentText(bodyText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))

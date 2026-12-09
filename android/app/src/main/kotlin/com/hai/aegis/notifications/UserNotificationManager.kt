@@ -48,6 +48,9 @@ object UserNotificationManager {
     private const val NOTIF_ID_MIN = 100_000
     private const val NOTIF_ID_RANGE = 800_000_000
 
+    // WEAR-NOTIF-02: Native Cyan accent for Athena, Wellness Daily, and Weekly Medical Update notifications
+    const val COLOR_CYAN: Int = 0xFF2CE8F5.toInt()
+
     data class IncomingUserNotification(
         val notificationId: String,
         val notificationType: String,
@@ -304,7 +307,8 @@ object UserNotificationManager {
         // Intentionally NO `.setLocalOnly(true)` so Wear OS natively mirrors to Galaxy Watch8 Classic
         // with standard "Open on phone" action and automatic dismissal sync.
         val notification = NotificationCompat.Builder(appContext, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
+            .setColor(COLOR_CYAN)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
