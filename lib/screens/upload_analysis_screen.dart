@@ -426,13 +426,29 @@ class UploadAnalysisScreenState extends State<UploadAnalysisScreen>
     });
   }
 
+  /// E2E-01 Defect #6: Authoritative cycle ID resolution for lab OCR onboarding/uploads.
+  /// Always prefers active onboarding / NEO cycle IDs over potentially stale
+  /// `cachedLabLedgerState?.cycleId` left over from a prior completed cycle.
+  String? _resolveAuthoritativeCycleId(VaultService vault) {
+    final candidates = <String?>[
+      vault.activeOnboardingCycleId,
+      vault.consiliumCycleId,
+      vault.anamnesisCycleId,
+      vault.cachedLabLedgerState?.cycleId,
+    ];
+    for (final raw in candidates) {
+      final clean = raw?.trim();
+      if (clean != null && clean.isNotEmpty) {
+        return clean;
+      }
+    }
+    return null;
+  }
+
   void _restorePendingLabOcrStateIfAny() {
     try {
       final vault = Provider.of<VaultService>(context, listen: false);
-      final String? activeCycle =
-          vault.activeOnboardingCycleId ??
-          vault.cachedLabLedgerState?.cycleId ??
-          vault.consiliumCycleId;
+      final String? activeCycle = _resolveAuthoritativeCycleId(vault);
 
       // 1. Restore already confirmed biomarkers from Vault's LabLedger snapshot for the current cycle
       final cachedLedger = vault.cachedLabLedgerState;
@@ -440,7 +456,7 @@ class UploadAnalysisScreenState extends State<UploadAnalysisScreen>
           (activeCycle == null ||
               activeCycle.isEmpty ||
               cachedLedger.cycleId.isEmpty ||
-              cachedLedger.cycleId == activeCycle)) {
+              cachedLedger.cycleId.trim() == activeCycle)) {
         final restoredMarkers = <VisionOcrMarkerItem>[];
         cachedLedger.activeMarkers.forEach((key, entry) {
           restoredMarkers.add(
@@ -474,12 +490,8 @@ class UploadAnalysisScreenState extends State<UploadAnalysisScreen>
         }
       }
 
-      // 2. Restore PendingLabOcrOperation if any
-      final pending = vault.getPendingLabOcrOperationForCycle(
-        vault.cachedLabLedgerState?.cycleId ??
-            vault.activeOnboardingCycleId ??
-            vault.consiliumCycleId,
-      );
+      // 2. Restore PendingLabOcrOperation strictly scoped to the authoritative current cycle
+      final pending = vault.getPendingLabOcrOperationForCycle(activeCycle);
       if (pending != null && !_isLoading) {
         final namesSummary = pending.filenames.isNotEmpty
             ? pending.filenames.join(', ')
@@ -870,10 +882,15 @@ class UploadAnalysisScreenState extends State<UploadAnalysisScreen>
       // 5. Patient attribution epoch fencing & pre-upload baseline capture
       capturedPatientId = vault.activePatientId;
       capturedVaultEpoch = vault.sessionEpoch;
-      final LabLedgerStateResponse? cachedLedger = vault.cachedLabLedgerState;
-      final String? baselineCycleId = cachedLedger?.cycleId ??
-          vault.activeOnboardingCycleId ??
-          vault.consiliumCycleId;
+      final String? baselineCycleId = _resolveAuthoritativeCycleId(vault);
+      final LabLedgerStateResponse? rawCachedLedger = vault.cachedLabLedgerState;
+      final bool cachedMatchesActiveCycle = rawCachedLedger != null &&
+          (baselineCycleId == null ||
+              baselineCycleId.isEmpty ||
+              rawCachedLedger.cycleId.trim().isEmpty ||
+              rawCachedLedger.cycleId.trim() == baselineCycleId);
+      final LabLedgerStateResponse? cachedLedger =
+          cachedMatchesActiveCycle ? rawCachedLedger : null;
       final bool baselineKnown = cachedLedger != null;
       final int baselineLedgerVersion = cachedLedger?.ledgerVersion ?? 0;
       final List<String> baselineObservationIds = cachedLedger != null
@@ -1412,13 +1429,20 @@ class UploadAnalysisScreenState extends State<UploadAnalysisScreen>
 
     final String? capturedPatientId = vault.activePatientId;
     final int capturedVaultEpoch = vault.sessionEpoch;
-    final PendingLabOcrOperation? pendingOp = _pendingLabOcrOp ??
-        vault.getPendingLabOcrOperationForCycle(
-          vault.cachedLabLedgerState?.cycleId ?? vault.consiliumCycleId,
-        );
-    final String? expectedCycleId = pendingOp?.cycleId ??
-        vault.cachedLabLedgerState?.cycleId ??
-        vault.consiliumCycleId;
+    final String? authoritativeCycleId = _resolveAuthoritativeCycleId(vault);
+    final PendingLabOcrOperation? candidatePending = _pendingLabOcrOp ??
+        vault.getPendingLabOcrOperationForCycle(authoritativeCycleId);
+    final bool pendingBelongsToOtherCycle = candidatePending != null &&
+        authoritativeCycleId != null &&
+        authoritativeCycleId.isNotEmpty &&
+        (candidatePending.cycleId?.trim().isNotEmpty ?? false) &&
+        candidatePending.cycleId!.trim() != authoritativeCycleId;
+    final PendingLabOcrOperation? pendingOp =
+        pendingBelongsToOtherCycle ? null : candidatePending;
+    if (pendingBelongsToOtherCycle) {
+      _pendingLabOcrOp = null;
+    }
+    final String? expectedCycleId = authoritativeCycleId ?? pendingOp?.cycleId;
 
     final String? queryOperationId = pendingOp?.serverOperationId;
     final String? queryIdempotencyKey = pendingOp?.idempotencyKey;

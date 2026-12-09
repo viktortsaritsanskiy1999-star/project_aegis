@@ -254,6 +254,50 @@ class NeoConsiliumActivationService:
                 commit=False,
             )
 
+            # 3.5b E2E-01 Defect #5: Ensure the activated NEO cycle immediately inherits
+            # the patient's authoritative IANA timezone from the prior cycle (if not already
+            # recorded on the new cycle) so Daily Journal, Wellness Daily, and Daily Quota
+            # schedulers run on the patient's true timezone from T0.
+            try:
+                from app.services.wellness_daily_service import (
+                    DEFAULT_USER_TIMEZONE,
+                    PATIENT_TIMEZONE_REPORT_TYPE,
+                    WellnessDailyService,
+                )
+
+                existing_tz_reports = self.report_repo.list_server_only(
+                    cycle_id=clean_cycle_id,
+                    report_type=PATIENT_TIMEZONE_REPORT_TYPE,
+                )
+                if not existing_tz_reports:
+                    wellness_svc = WellnessDailyService(
+                        db=self.db, now_provider=self.now_provider
+                    )
+                    inherited_tz: Optional[str] = None
+                    for prior_cid in validation_ctx.get("prior_cycle_ids") or []:
+                        prior_tz_reports = self.report_repo.list_server_only(
+                            cycle_id=str(prior_cid),
+                            report_type=PATIENT_TIMEZONE_REPORT_TYPE,
+                        )
+                        if prior_tz_reports:
+                            cand = wellness_svc.get_patient_timezone(str(prior_cid))
+                            if cand and cand != DEFAULT_USER_TIMEZONE:
+                                inherited_tz = cand
+                                break
+                            if cand and inherited_tz is None:
+                                inherited_tz = cand
+                    if inherited_tz:
+                        wellness_svc.save_patient_timezone(
+                            cycle_id=clean_cycle_id,
+                            timezone_name=inherited_tz,
+                            patient_id=fresh_cycle.patient_id,
+                            commit=False,
+                        )
+            except Exception as tz_exc:
+                logger.warning(
+                    f"[NeoActivation] Non-fatal timezone carryover warning for cycle '{clean_cycle_id}': {tz_exc}"
+                )
+
             # 3.6 Create audit report
             self.report_repo.create_next_version(
                 cycle_id=clean_cycle_id,

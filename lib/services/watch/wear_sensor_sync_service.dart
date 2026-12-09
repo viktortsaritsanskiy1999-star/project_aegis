@@ -626,7 +626,7 @@ class WearSensorSyncService extends ChangeNotifier {
     }
     if (cycleId.isEmpty) {
       _lastDirectiveSyncedScope = null;
-      if (!_isResolvingCycle) {
+      if (!_isResolvingCycle && !_syncQueue.isCycleResolutionBackedOff) {
         _isResolvingCycle = true;
         try {
           await _syncQueue.resolveActiveCycle();

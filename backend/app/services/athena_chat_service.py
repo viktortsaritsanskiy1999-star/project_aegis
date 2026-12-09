@@ -7751,6 +7751,47 @@ YOUR INSTRUCTION:
         contents.append({"role": "user", "parts": [{"text": current_prompt}]})
         return contents
 
+    @staticmethod
+    def _is_malformed_or_raw_json_reply(raw_text: Optional[str]) -> bool:
+        """
+        E2E-01 Defect #3: Rejects truncated/corrupted or raw JSON blobs returned by the LLM
+        instead of a patient-facing natural-language reply.
+        Preserves all normal plain-text responses (with or without [CLINICAL_REPORT] /
+        [GOAL_PROGRESSION] blocks, brackets, or inline braces).
+        """
+        text = (raw_text or "").strip()
+        if not text:
+            return False
+
+        # Strip valid hidden structured blocks before inspecting the user-facing portion
+        candidate = EMERGENCY_TRIGGER_REGEX.sub("", text)
+        candidate = CLINICAL_REPORT_REGEX.sub("", candidate)
+        candidate = GOAL_PROGRESSION_REGEX.sub("", candidate).strip()
+        if not candidate:
+            return False
+
+        # Markdown JSON code fence as the entire/leading reply (closed or truncated)
+        if re.match(r"^```json\b", candidate, flags=re.IGNORECASE):
+            return True
+
+        # Strip generic markdown code fence if the entire reply is fenced
+        unwrapped = candidate
+        if unwrapped.startswith("```"):
+            unwrapped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", unwrapped)
+            unwrapped = re.sub(r"\s*```$", "", unwrapped).strip()
+
+        # Leading '{' indicates a raw JSON object or truncated malformed JSON payload
+        # (e.g. '{not_valid_json_truncated', '{"reply": "hel', or '{"status": "NORMAL"}').
+        if unwrapped.startswith("{"):
+            try:
+                parsed = json.loads(unwrapped)
+                if isinstance(parsed, dict):
+                    return True
+            except Exception:
+                return True
+
+        return False
+
     async def _execute_generation_with_fallback(
         self,
         *,
@@ -7774,6 +7815,10 @@ YOUR INSTRUCTION:
                 response_mime_type="text/plain",
                 **raw_kwargs,
             )
+            if self._is_malformed_or_raw_json_reply(raw_text):
+                raise ValueError(
+                    "Athena AI returned malformed or raw JSON instead of a patient-facing reply."
+                )
             return raw_text, False
         except Exception as exc:
             if pre_emergency:

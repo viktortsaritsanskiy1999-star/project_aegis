@@ -950,11 +950,21 @@ class HealthConnectSyncService extends ChangeNotifier {
         return tsA.compareTo(tsB);
       });
 
-      // 4. Sync patient's IANA timezone if changed or new cycle
+      // 4. Sync patient's IANA timezone if changed or new cycle.
+      // E2E-01 Defect #5: Defer PUT /api/v1/client/wellness/timezone while a NEO cycle is
+      // still in `pending_reassessment` (backend rejects with 409 Conflict until active),
+      // leaving `effectiveSyncedTzCycle` unchanged so timezone syncs immediately upon activation.
       bool timezoneSynced = false;
       String? effectiveSyncedTz = lastSyncedTz;
       String? effectiveSyncedTzCycle = lastSyncedTzCycle;
-      if (deviceTimezone != null &&
+      final bool isCycleActiveInVault = _vaultService.isConsiliumCompleted &&
+          (_vaultService.consiliumCycleId?.trim() == cycleId);
+      final bool isPendingReassessmentCycle = !isCycleActiveInVault &&
+          (_syncQueue.activeCycleServerStatus == 'pending_reassessment' ||
+              (_vaultService.isNeoReassessment &&
+                  !_vaultService.isConsiliumCompleted));
+      if (!isPendingReassessmentCycle &&
+          deviceTimezone != null &&
           deviceTimezone.isNotEmpty &&
           (deviceTimezone != lastSyncedTz || cycleId != lastSyncedTzCycle)) {
         try {

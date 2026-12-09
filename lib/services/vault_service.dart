@@ -3250,6 +3250,15 @@ class VaultService extends ChangeNotifier {
         loadedData['neo_returning_banner_dismissed_cycle_id'] as String?;
     _neoPrefillSourceCycleId =
         loadedData['neo_prefill_source_cycle_id'] as String?;
+    // E2E-01 Defect #6 self-heal on storage hydration: if Vault is currently in an
+    // uncompleted NEO reassessment cycle, archive any stale prior-cycle cachedLabLedgerState
+    // into _labLedgerHistoryByCycle and drop stale prior-cycle pendingLabOcrOperation.
+    if (_isNeoReassessment &&
+        !_isConsiliumCompleted &&
+        _consiliumCycleId != null &&
+        _consiliumCycleId!.trim().isNotEmpty) {
+      _archiveStaleLabStateForCycle(_consiliumCycleId!.trim());
+    }
     _viewedReferralDocumentIds.clear();
     final rawViewedDocs = loadedData['viewed_referral_document_ids'];
     if (rawViewedDocs is List) {
@@ -8013,6 +8022,8 @@ class VaultService extends ChangeNotifier {
         global['anamnesis_last_page'] =
             _draftConfirmedCard > 0 ? (_draftConfirmedCard + 1).clamp(1, 16) : 1;
       }
+      // E2E-01 Defect #6: Archive stale prior-cycle lab cache & clear stale pending OCR op on re-entry too.
+      _archiveStaleLabStateForCycle(normalizedNewCycle);
       if (serverDraftVersion != null &&
           _draftServerVersion == null &&
           _draftClientSequence == 0) {
@@ -8169,6 +8180,10 @@ class VaultService extends ChangeNotifier {
         _pendingLabOcrOperation!.cycleId != normalizedNewCycle) {
       _pendingLabOcrOperation = null;
     }
+    // E2E-01 Defect #6: Archive prior-cycle cachedLabLedgerState into _labLedgerHistoryByCycle
+    // and clear temporary active-cycle snapshot so NEO Cycle 2 never reads Cycle 1's cycleId
+    // while preserving 100% of prior-cycle lab history.
+    _archiveStaleLabStateForCycle(normalizedNewCycle);
     if (_pendingConsiliumOperation != null &&
         _pendingConsiliumOperation!.cycleId != normalizedNewCycle) {
       _pendingConsiliumOperation = null;
@@ -8778,6 +8793,39 @@ class VaultService extends ChangeNotifier {
 // LABORATORIES
   LabLedgerStateResponse? _cachedLabLedgerState;
   final Map<String, LabLedgerStateResponse> _labLedgerHistoryByCycle = {};
+
+  /// Archives any cached active-cycle lab ledger snapshot belonging to a different cycle
+  /// into [_labLedgerHistoryByCycle] and clears only temporary active-cycle lab cache &
+  /// stale pending OCR operation. Never deletes historical lab observations.
+  void _archiveStaleLabStateForCycle(String targetCycleId) {
+    final cleanTarget = targetCycleId.trim();
+    if (cleanTarget.isEmpty) return;
+
+    final cached = _cachedLabLedgerState;
+    if (cached != null) {
+      final cachedCycle = cached.cycleId.trim();
+      if (cachedCycle.isNotEmpty && cachedCycle != cleanTarget) {
+        if (cached.activeMarkers.isNotEmpty ||
+            cached.observationsHistory.isNotEmpty) {
+          _labLedgerHistoryByCycle[cachedCycle] = cached;
+        }
+        _cachedLabLedgerState = null;
+        final global = _systemFolders['global'] ??= <String, dynamic>{};
+        global.remove('lab_ledger_snapshot');
+        global['lab_ledger_history_by_cycle'] = _labLedgerHistoryByCycle.map(
+          (k, v) => MapEntry(k, v.toJson()),
+        );
+      }
+    }
+
+    final pending = _pendingLabOcrOperation;
+    if (pending != null) {
+      final pendingCycle = pending.cycleId?.trim() ?? '';
+      if (pendingCycle.isNotEmpty && pendingCycle != cleanTarget) {
+        _pendingLabOcrOperation = null;
+      }
+    }
+  }
 
   /// Authoritative laboratory ledger state snapshot retrieved from the server.
   LabLedgerStateResponse? get cachedLabLedgerState => _cachedLabLedgerState;

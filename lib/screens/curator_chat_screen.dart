@@ -22,15 +22,29 @@ class CuratorChatScreen extends StatefulWidget {
   static String buildCanonicalInitialGreetingKey(String cycleId) =>
       'athena_init_greeting_${cycleId.trim()}';
 
+  /// Exact backend-emitted synthetic technical user-turn prefixes that are kept
+  /// intact in persisted history, Vault sync, and AI context, but excluded strictly
+  /// from user-facing `SENDER // PATIENT` message bubbles.
+  /// Real patient messages (including `[Out-of-turn]: ...`) are NEVER hidden.
+  static const List<String> technicalServerMarkerPrefixes = <String>[
+    '[Initialization]:',
+    '[First Question]:',
+    '[Daily Pulse]:',
+    '[Manual SOS Activated]:',
+    '[Wearable Event]:',
+  ];
+
   /// Technical synthetic user turns stored by the server when initializing an
-  /// ATHENA greeting (e.g. `[Initialization]: First introduction` or
-  /// `[Initialization]: Neo reassessment introduction`) remain untouched in
-  /// persisted history and Vault sync, and are excluded strictly from
-  /// user-facing message bubbles.
+  /// ATHENA greeting, scheduled question, daily pulse, manual SOS, or wearable
+  /// trigger remain untouched in persisted history and Vault sync, and are
+  /// excluded strictly from user-facing message bubbles.
   static bool isTechnicalInitializationMarker(Map<String, String> message) {
     if (message['sender'] != 'user') return false;
     final String text = (message['text'] ?? '').trimLeft();
-    return text.startsWith('[Initialization]:');
+    for (final prefix in technicalServerMarkerPrefixes) {
+      if (text.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   @visibleForTesting

@@ -367,6 +367,47 @@ class VitalsSyncQueue extends ChangeNotifier {
   DateTime? _nextRetryAllowedAfter;
   int _consecutiveFailures = 0;
 
+  // E2E-01 Defect #1: Single-flight & bounded exponential backoff for GET /api/v1/cycle/current
+  // to prevent request storms on 404 (pre-cycle onboarding) or transient network outages.
+  static const List<Duration> _cycleResolutionBackoffSchedule = <Duration>[
+    Duration(seconds: 2),
+    Duration(seconds: 5),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+    Duration(seconds: 60),
+  ];
+  Future<bool>? _inFlightCycleResolution;
+  int _inFlightCycleResolutionEpoch = -1;
+  int _consecutiveCycleResolutionFailures = 0;
+  DateTime? _nextCycleResolutionAllowedAfter;
+  @visibleForTesting
+  List<Duration>? cycleResolutionBackoffOverrideForTesting;
+  @visibleForTesting
+  DateTime Function()? clockOverrideForTesting;
+
+  DateTime _nowUtc() => (clockOverrideForTesting?.call() ?? DateTime.now()).toUtc();
+
+  bool get isCycleResolutionBackedOff {
+    final allowedAfter = _nextCycleResolutionAllowedAfter;
+    if (allowedAfter == null) return false;
+    return _nowUtc().isBefore(allowedAfter);
+  }
+
+  DateTime? get nextCycleResolutionAllowedAfter => _nextCycleResolutionAllowedAfter;
+
+  void _resetCycleResolutionBackoff() {
+    _consecutiveCycleResolutionFailures = 0;
+    _nextCycleResolutionAllowedAfter = null;
+  }
+
+  void _scheduleCycleResolutionBackoff() {
+    final schedule = cycleResolutionBackoffOverrideForTesting ??
+        _cycleResolutionBackoffSchedule;
+    final idx = _consecutiveCycleResolutionFailures.clamp(0, schedule.length - 1);
+    _consecutiveCycleResolutionFailures++;
+    _nextCycleResolutionAllowedAfter = _nowUtc().add(schedule[idx]);
+  }
+
   Future<void>? _initFuture;
   bool _isInitialized = false;
   Object? _initError;
@@ -552,6 +593,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           _lastSyncError = null;
           _consecutiveFailures = 0;
           _nextRetryAllowedAfter = null;
+          _resetCycleResolutionBackoff();
           if (_cycleStatus == CycleResolutionStatus.authError ||
               _cycleStatus == CycleResolutionStatus.awaitingAuthorization) {
             _cycleStatus = (_activeCycleId != null && _isCycleConfirmedByServer)
@@ -576,6 +618,7 @@ class VitalsSyncQueue extends ChangeNotifier {
         }
         _consecutiveFailures = 0;
         _nextRetryAllowedAfter = null;
+        _resetCycleResolutionBackoff();
         cancelScheduledFlush();
         notifyListeners();
 
@@ -611,6 +654,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           _lastSyncError = null;
           _consecutiveFailures = 0;
           _nextRetryAllowedAfter = null;
+          _resetCycleResolutionBackoff();
           if (_cycleStatus == CycleResolutionStatus.authError ||
               _cycleStatus == CycleResolutionStatus.awaitingAuthorization ||
               _cycleStatus == CycleResolutionStatus.networkError) {
@@ -860,6 +904,48 @@ class VitalsSyncQueue extends ChangeNotifier {
     final requestEpoch = _sessionGeneration;
     final client = _apiClient;
 
+    if (force) {
+      _resetCycleResolutionBackoff();
+    } else if (_activeCycleId != null && _isCycleConfirmedByServer) {
+      _cycleStatus = CycleResolutionStatus.active;
+      return true;
+    } else if (isCycleResolutionBackedOff) {
+      return false;
+    }
+
+    // Single-flight deduplication: coalesce concurrent non-locked cycle resolution calls
+    // within the same session generation into a single GET /api/v1/cycle/current request.
+    if (!alreadyLocked &&
+        _inFlightCycleResolution != null &&
+        _inFlightCycleResolutionEpoch == requestEpoch) {
+      return await _inFlightCycleResolution!;
+    }
+
+    final future = _executeCycleResolution(
+      force: force,
+      alreadyLocked: alreadyLocked,
+      requestEpoch: requestEpoch,
+      client: client,
+    );
+    if (!alreadyLocked) {
+      _inFlightCycleResolution = future;
+      _inFlightCycleResolutionEpoch = requestEpoch;
+      future.whenComplete(() {
+        if (identical(_inFlightCycleResolution, future)) {
+          _inFlightCycleResolution = null;
+          _inFlightCycleResolutionEpoch = -1;
+        }
+      });
+    }
+    return await future;
+  }
+
+  Future<bool> _executeCycleResolution({
+    required bool force,
+    required bool alreadyLocked,
+    required int requestEpoch,
+    required AegisApiClient client,
+  }) async {
     if (_initFuture != null) {
       try {
         await _initFuture;
@@ -1062,6 +1148,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           return false;
         }
 
+        _resetCycleResolutionBackoff();
         _isPaused = false;
         _pauseReason = null;
         _lastSyncError = null;
@@ -1070,13 +1157,20 @@ class VitalsSyncQueue extends ChangeNotifier {
         return true;
       } else {
         if (_sessionGeneration != requestEpoch || !identical(_apiClient, client)) return false;
+        _scheduleCycleResolutionBackoff();
+        final newReason = 'No active cycle: status is "${cycle.status}"';
+        final changed = _activeCycleServerStatus != cycle.status ||
+            _isCycleConfirmedByServer ||
+            _cycleStatus != CycleResolutionStatus.noActiveCycle ||
+            !_isPaused ||
+            _pauseReason != newReason;
         _activeCycleServerStatus = cycle.status;
         _isCycleConfirmedByServer = false;
         _cycleStatus = CycleResolutionStatus.noActiveCycle;
         _isPaused = true;
-        _pauseReason = 'No active cycle: status is "${cycle.status}"';
+        _pauseReason = newReason;
         _lastSyncError = _pauseReason;
-        notifyListeners();
+        if (changed) notifyListeners();
         debugPrint('[VitalsSyncQueue] Cycle not active: status "${cycle.status}"');
         return false;
       }
@@ -1086,12 +1180,18 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
+      final newReason = '404 Cycle Not Found: ${e.message}';
+      final changed = _isCycleConfirmedByServer ||
+          _cycleStatus != CycleResolutionStatus.noActiveCycle ||
+          !_isPaused ||
+          _pauseReason != newReason;
       _isCycleConfirmedByServer = false;
       _cycleStatus = CycleResolutionStatus.noActiveCycle;
       _isPaused = true;
-      _pauseReason = '404 Cycle Not Found: ${e.message}';
+      _pauseReason = newReason;
       _lastSyncError = _pauseReason;
-      notifyListeners();
+      if (changed) notifyListeners();
       debugPrint('[VitalsSyncQueue] Paused: No active cycle available on server (404)');
       return false;
     } on AegisAuthException catch (e) {
@@ -1100,6 +1200,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
       _isCycleConfirmedByServer = false;
       _cycleStatus = CycleResolutionStatus.authError;
       _isPaused = true;
@@ -1114,6 +1215,7 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
       _isCycleConfirmedByServer = false;
       _cycleStatus = CycleResolutionStatus.authError;
       _isPaused = true;
@@ -1128,9 +1230,13 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
+      final newError = 'Timeout during cycle resolution: ${e.message}';
+      final changed = _cycleStatus != CycleResolutionStatus.networkError ||
+          _lastSyncError != newError;
       _cycleStatus = CycleResolutionStatus.networkError;
-      _lastSyncError = 'Timeout during cycle resolution: ${e.message}';
-      notifyListeners();
+      _lastSyncError = newError;
+      if (changed) notifyListeners();
       debugPrint('[VitalsSyncQueue] Network timeout during cycle resolution');
       return false;
     } on AegisNetworkException catch (e) {
@@ -1139,9 +1245,13 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
+      final newError = 'Network error during cycle resolution: ${e.message}';
+      final changed = _cycleStatus != CycleResolutionStatus.networkError ||
+          _lastSyncError != newError;
       _cycleStatus = CycleResolutionStatus.networkError;
-      _lastSyncError = 'Network error during cycle resolution: ${e.message}';
-      notifyListeners();
+      _lastSyncError = newError;
+      if (changed) notifyListeners();
       debugPrint('[VitalsSyncQueue] Network connection error during cycle resolution: ${e.message}');
       return false;
     } on VitalsQueuePersistenceException catch (e) {
@@ -1164,9 +1274,13 @@ class VitalsSyncQueue extends ChangeNotifier {
           _activePatientId != expectedPatientId) {
         return false;
       }
+      _scheduleCycleResolutionBackoff();
+      final newError = 'Unexpected error during cycle resolution: $e';
+      final changed = _cycleStatus != CycleResolutionStatus.networkError ||
+          _lastSyncError != newError;
       _cycleStatus = CycleResolutionStatus.networkError;
-      _lastSyncError = 'Unexpected error during cycle resolution: $e';
-      notifyListeners();
+      _lastSyncError = newError;
+      if (changed) notifyListeners();
       debugPrint('[VitalsSyncQueue] Unexpected error during cycle resolution: $e');
       return false;
     }
@@ -1191,6 +1305,9 @@ class VitalsSyncQueue extends ChangeNotifier {
           'Cannot setActiveCycleId: VitalsSyncQueue is not initialized or storage snapshot restoration failed',
           _initError,
         );
+      }
+      if (cycleId != null && cycleId.trim().isNotEmpty) {
+        _resetCycleResolutionBackoff();
       }
       await _resolveActiveCycleLocked(
         cycleId,
@@ -2400,7 +2517,10 @@ class VitalsSyncQueue extends ChangeNotifier {
 
         // If activeCycleId is unknown or unconfirmed, attempt cycle resolution via resolveActiveCycle()
         if (_activeCycleId == null || !_isCycleConfirmedByServer) {
-          final resolved = await _resolveActiveCycleInternal(force: true, alreadyLocked: true);
+          final resolved = await _resolveActiveCycleInternal(
+            force: ignoreBackoff,
+            alreadyLocked: true,
+          );
           if (!resolved) {
             if (_lastSyncError != null && (_lastSyncError!.contains('VitalsQueuePersistenceException') ||
                 _lastSyncError!.contains('Failed to persist cycle confirmation') ||
