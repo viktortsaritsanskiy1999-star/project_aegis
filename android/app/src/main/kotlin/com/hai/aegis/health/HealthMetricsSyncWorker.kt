@@ -13,6 +13,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.hai.aegis.auth.NativeAuthCoordinator
 import com.hai.aegis.auth.NativeTokenResolution
+import com.hai.aegis.wear.PhoneScenarioCoordinator
 import com.hai.aegis.wear.PhoneWatchFlushScheduler
 import com.hai.aegis.wear.WearDataLayerBridge
 import com.hai.aegis.wear.WearDataLayerClient
@@ -283,6 +284,22 @@ class HealthMetricsSyncWorker(
         var totalDeleted = 0
         var retryableFailure = false
         var authFailure = false
+        var newestSpo2Pct: Int? = null
+        var newestSpo2MeasuredAtMs: Long = 0L
+
+        fun observeSyncedSpO2(measurements: List<JSONObject>) {
+            for (item in measurements) {
+                if (!item.has("spo2") || item.isNull("spo2")) continue
+                val pct = item.optInt("spo2", -1)
+                if (pct !in 50..100) continue
+                val tsIso = item.optString("measured_at", "").trim()
+                val tsMs = runCatching { Instant.parse(tsIso).toEpochMilli() }.getOrNull() ?: continue
+                if (tsMs > 0L && tsMs >= newestSpo2MeasuredAtMs) {
+                    newestSpo2MeasuredAtMs = tsMs
+                    newestSpo2Pct = pct
+                }
+            }
+        }
 
         // 1. Primary Channel: Samsung Health Data SDK 1.1.0 (strictly READ-ONLY)
         val dataSdkOutcome = SamsungHealthDataSyncAdapter.pullDeltas(appCtx, session, state)
@@ -335,6 +352,7 @@ class HealthMetricsSyncWorker(
                         }
                         combinedDeletes.forEach { state.pendingDeleteIds.remove(it) }
                         confirmedDataSdkKeys.add(delta.dataTypeKey)
+                        observeSyncedSpO2(delta.measurements)
                     }
                     HealthMetricsBackendUploader.UploadOutcome.AUTH_ERROR -> {
                         // Preserve cursor & pending deletes cleanly without advancing
@@ -439,6 +457,7 @@ class HealthMetricsSyncWorker(
                                 state.hcGrantedSignature = nextHcSig
                                 state.hcLastSuppressedKeys.clear()
                                 state.hcLastSuppressedKeys.addAll(currentSuppressedKeys)
+                                observeSyncedSpO2(filteredMeasurements)
                             }
                             HealthMetricsBackendUploader.UploadOutcome.AUTH_ERROR -> {
                                 if (sessionRevokedDuringRefresh) {
@@ -469,6 +488,16 @@ class HealthMetricsSyncWorker(
                     HealthMetricsCursorStore.saveCursorState(appCtx, session, state, nowMs)
                 }
             }
+        }
+
+        val spo2ToForward = newestSpo2Pct
+        if (spo2ToForward != null && newestSpo2MeasuredAtMs > 0L && !authFailure && !sessionRevokedDuringRefresh) {
+            PhoneScenarioCoordinator.syncLatestSpO2ToWatch(
+                context = appCtx,
+                cycleId = session.cycleId,
+                spo2Percent = spo2ToForward,
+                measuredAtUtcMs = newestSpo2MeasuredAtMs,
+            )
         }
 
         val primaryChannel = when {

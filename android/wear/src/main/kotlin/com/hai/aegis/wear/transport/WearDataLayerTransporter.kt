@@ -166,6 +166,58 @@ class WearDataLayerTransporter(context: Context) {
     }
 
     /**
+     * WEAR-UI-01 TASK B: Sends a Watch-initiated workout finish request to Phone over MessageClient,
+     * with durable DataClient fallback only when MessageClient fails or Phone is offline.
+     */
+    suspend fun sendWorkoutFinishRequest(request: WearWorkoutFinishRequest): WorkoutReplySendResult {
+        val json = request.toJson().toString()
+        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+        var sentViaMessage = false
+        var queuedViaDataClient = false
+
+        val nodeId = findReachablePhoneNodeId()
+        if (nodeId != null) {
+            try {
+                messageClient.sendMessage(nodeId, WearTransportPaths.PATH_WORKOUT_FINISH_MESSAGE, bytes).await()
+                sentViaMessage = true
+                Log.i(TAG, "Sent workout finish request (session=${request.sessionId}) via MessageClient")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Workout finish MessageClient failed for ${request.sessionId}: ${t.message}")
+            }
+        }
+
+        if (!sentViaMessage) {
+            try {
+                val req = PutDataMapRequest.create(WearTransportPaths.PATH_WORKOUT_FINISH_DATA).apply {
+                    dataMap.putString(WearTransportPaths.DATA_KEY_PAYLOAD_JSON, json)
+                    dataMap.putLong(WearTransportPaths.DATA_KEY_UPDATED_AT_MS, System.currentTimeMillis())
+                }.asPutDataRequest().setUrgent()
+                dataClient.putDataItem(req).await()
+                queuedViaDataClient = true
+                Log.i(TAG, "Queued offline workout finish request (session=${request.sessionId}) via DataClient")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Workout finish DataClient fallback failed for ${request.sessionId}: ${t.message}")
+            }
+        }
+        return WorkoutReplySendResult(
+            sentViaMessage = sentViaMessage,
+            queuedViaDataClient = queuedViaDataClient,
+        )
+    }
+
+    suspend fun deleteWorkoutFinishDataItem() {
+        try {
+            val uri = Uri.Builder()
+                .scheme("wear")
+                .path(WearTransportPaths.PATH_WORKOUT_FINISH_DATA)
+                .build()
+            dataClient.deleteDataItems(uri).await()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to prune workout finish DataItem: ${t.message}")
+        }
+    }
+
+    /**
      * HR-03: Ephemeral UI-only live BPM push Watch -> Phone over `MessageClient`.
      * NEVER writes to `DataClient`, NEVER touches persistent queues, and NEVER uploads to Backend.
      */

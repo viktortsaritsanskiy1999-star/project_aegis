@@ -1780,8 +1780,8 @@ def test_part2_repeated_spike_after_normalization_yes_continues_same_workout(s4c
         assert r_norm.json()["monitoring_directive"]["mode"] == "workout"
         assert r_norm.json()["monitoring_directive"]["workout_confirmation"] is None
 
-    # 4. ~1.5h into session: NEW independent non-critical spike (125 bpm) after normalization!
-    clock.advance(minutes=20)
+    # 4. >= 90m (~1.5h) into session: NEW independent non-critical spike (125 bpm) after normalization!
+    clock.advance(minutes=26)
     r_rep = client.post(
         "/api/v1/vitals/batch",
         json={

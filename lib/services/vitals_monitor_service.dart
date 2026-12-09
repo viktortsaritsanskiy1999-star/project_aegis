@@ -325,7 +325,7 @@ class VitalsMonitorService extends ChangeNotifier {
     _activePatientId = _normalizePatientId(
       authSessionManager?.confirmedAttributionPatientId ?? _vaultService.activePatientId,
     );
-    _activeCycleId = _vaultService.activeOnboardingCycleId;
+    _activeCycleId = _resolveAuthoritativeCycleId();
     _timeService.addListener(_onTimeShifted);
     _vaultService.addListener(_onVaultChanged);
     if (_syncQueue != null) {
@@ -349,15 +349,78 @@ class VitalsMonitorService extends ChangeNotifier {
     _syncQueue = syncQueue;
     _lastObservedSyncSuccessAt = syncQueue?.lastSyncSuccessAt;
     syncQueue?.addListener(_onSyncQueueChanged);
+    _syncActiveCycleFromQueueIfAuthorized();
   }
 
   void _onSyncQueueChanged() {
     if (_isDisposed) return;
+    _syncActiveCycleFromQueueIfAuthorized();
     final syncSuccessAt = _syncQueue?.lastSyncSuccessAt;
     if (syncSuccessAt != null && syncSuccessAt != _lastObservedSyncSuccessAt) {
       _lastObservedSyncSuccessAt = syncSuccessAt;
       unawaited(retryPendingMode2ResponseIfEligible(isAutomatic: true));
     }
+  }
+
+  /// Resolves the authoritative cycle ID strictly for [_activePatientId],
+  /// preferring the live server-confirmed [VitalsSyncQueue.activeCycleId] (e.g. after NEO cycle switch)
+  /// over an older cached [VaultService.activeOnboardingCycleId].
+  String? _resolveAuthoritativeCycleId({String? forPatientId}) {
+    final targetPatient = _normalizePatientId(forPatientId ?? _activePatientId);
+    final queue = _syncQueue;
+    if (queue != null) {
+      final queueCycle = queue.activeCycleId?.trim();
+      final queuePatient = _normalizePatientId(queue.activePatientId);
+      final patientMatches = targetPatient == null ||
+          queuePatient == null ||
+          queuePatient == targetPatient;
+      if (patientMatches && queueCycle != null && queueCycle.isNotEmpty) {
+        return queueCycle;
+      }
+    }
+    if (targetPatient == null ||
+        targetPatient == _normalizePatientId(_vaultService.activePatientId)) {
+      final vaultCycle = _vaultService.activeOnboardingCycleId?.trim();
+      if (vaultCycle != null && vaultCycle.isNotEmpty) {
+        return vaultCycle;
+      }
+    }
+    return null;
+  }
+
+  void _syncActiveCycleFromQueueIfAuthorized() {
+    final queue = _syncQueue;
+    if (queue == null) return;
+    final queueCycle = queue.activeCycleId?.trim();
+    if (queueCycle == null || queueCycle.isEmpty) return;
+    final queuePatient = _normalizePatientId(queue.activePatientId);
+    if (_activePatientId != null &&
+        queuePatient != null &&
+        queuePatient != _activePatientId) {
+      return;
+    }
+    if (_applyCycleTransitionIfNeeded(queueCycle) && !_isDisposed) {
+      notifyListeners();
+    }
+  }
+
+  bool _applyCycleTransitionIfNeeded(String? newCycleId) {
+    final cleanNew = (newCycleId != null && newCycleId.trim().isNotEmpty)
+        ? newCycleId.trim()
+        : null;
+    if (cleanNew == _activeCycleId) return false;
+    final bool hadPriorCycle = _activeCycleId != null && _activeCycleId!.isNotEmpty;
+    _activeCycleId = cleanNew;
+    // HR-02 / HR-03A (G-09): Clear authoritative baseline AND stale workout/recovery/Mode 2
+    // session state across cycle boundaries (e.g., Cycle 1 -> NEO Cycle 2).
+    _authoritativeBaselinePulse = null;
+    _authoritativeBaselineSource = 'unavailable';
+    _authoritativeParametersAvailable = false;
+    _baselinePulse = 60;
+    if (hadPriorCycle) {
+      _clearActiveMonitoringRuntimeStateLocked();
+    }
+    return true;
   }
 
   void _cancelMode2AutoRetryTimer({bool resetAttempts = false}) {
@@ -441,20 +504,8 @@ class VitalsMonitorService extends ChangeNotifier {
       }
     }
     if (_activePatientId == _normalizePatientId(_vaultService.activePatientId)) {
-      final String? newCycleId = _vaultService.activeOnboardingCycleId;
-      if (newCycleId != _activeCycleId) {
-        final bool hadPriorCycle = _activeCycleId != null && _activeCycleId!.isNotEmpty;
-        _activeCycleId = newCycleId;
-        // HR-02 / HR-03A (G-09): Clear authoritative baseline AND stale workout/recovery/Mode 2
-        // session state across cycle boundaries (e.g., Cycle 1 -> NEO Cycle 2).
-        _authoritativeBaselinePulse = null;
-        _authoritativeBaselineSource = 'unavailable';
-        _authoritativeParametersAvailable = false;
-        _baselinePulse = 60;
-        if (hadPriorCycle) {
-          _clearActiveMonitoringRuntimeStateLocked();
-        }
-      }
+      final String? newCycleId = _resolveAuthoritativeCycleId();
+      _applyCycleTransitionIfNeeded(newCycleId);
       // If a pending Mode 2 response was hydrated from encrypted Vault after app restart,
       // notify listeners without blindly firing any network/AI request.
       if (!_isDisposed && _vaultService.pendingMode2ResponseOperation != null) {
@@ -525,7 +576,10 @@ class VitalsMonitorService extends ChangeNotifier {
     if (newPatientId == _activePatientId) {
       // Same patient (including token refresh / rotation): preserve active workout and pulse buffer!
       if (_activePatientId == _normalizePatientId(_vaultService.activePatientId)) {
-        _activeCycleId = _vaultService.activeOnboardingCycleId;
+        final resolved = _resolveAuthoritativeCycleId(forPatientId: _activePatientId);
+        if (resolved != null && resolved.isNotEmpty) {
+          _activeCycleId = resolved;
+        }
       }
       return;
     }
@@ -542,9 +596,7 @@ class VitalsMonitorService extends ChangeNotifier {
 
     _sessionEpoch++;
     _activePatientId = newPatientId;
-    _activeCycleId = (_normalizePatientId(_vaultService.activePatientId) == newPatientId)
-        ? _vaultService.activeOnboardingCycleId
-        : null;
+    _activeCycleId = _resolveAuthoritativeCycleId(forPatientId: newPatientId);
 
     // Immediately clear all active workout, alert, modal, and transient pulse state
     _cancelMode2AutoRetryTimer(resetAttempts: true);
@@ -1026,10 +1078,20 @@ class VitalsMonitorService extends ChangeNotifier {
   }
 
   String? _resolveEffectiveCycleId([String? explicitCycleId, VitalsSyncQueue? overrideQueue]) {
+    String? trustedQueueCycle(VitalsSyncQueue? q) {
+      if (q == null) return null;
+      final qPatient = q.activePatientId?.trim();
+      final activePat = _activePatientId?.trim();
+      if (activePat != null && activePat.isNotEmpty && qPatient != null && qPatient.isNotEmpty && qPatient != activePat) {
+        return null;
+      }
+      return q.activeCycleId;
+    }
+
     final candidates = [
       explicitCycleId,
-      overrideQueue?.activeCycleId,
-      _syncQueue?.activeCycleId,
+      trustedQueueCycle(overrideQueue),
+      trustedQueueCycle(_syncQueue),
       _activeCycleId,
       _vaultService.activeOnboardingCycleId,
     ];
@@ -2531,11 +2593,12 @@ class VitalsMonitorService extends ChangeNotifier {
       return false;
     }
     final cleanCycle = expectedCycleId?.trim();
+    final effectiveActiveCycle = _resolveEffectiveCycleId();
     if (cleanCycle != null &&
         cleanCycle.isNotEmpty &&
-        _activeCycleId != null &&
-        _activeCycleId!.isNotEmpty &&
-        cleanCycle != _activeCycleId) {
+        effectiveActiveCycle != null &&
+        effectiveActiveCycle.isNotEmpty &&
+        cleanCycle != effectiveActiveCycle) {
       return false;
     }
     final cleanServerSession = serverSessionId?.trim();
@@ -2642,11 +2705,12 @@ class VitalsMonitorService extends ChangeNotifier {
       return false;
     }
     final cleanCycle = expectedCycleId?.trim();
+    final effectiveActiveCycle = _resolveEffectiveCycleId();
     if (cleanCycle != null &&
         cleanCycle.isNotEmpty &&
-        _activeCycleId != null &&
-        _activeCycleId!.isNotEmpty &&
-        cleanCycle != _activeCycleId) {
+        effectiveActiveCycle != null &&
+        effectiveActiveCycle.isNotEmpty &&
+        cleanCycle != effectiveActiveCycle) {
       return false;
     }
 

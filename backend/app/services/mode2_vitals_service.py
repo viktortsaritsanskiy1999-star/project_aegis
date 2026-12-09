@@ -71,6 +71,11 @@ FALLBACK_MIN_PESSIMUM_BPM = 45
 FALLBACK_MAX_PESSIMUM_BPM = 115
 FALLBACK_MAX_SPIKE_DELTA_BPM = 25
 
+# WEAR-UI-01 Final Remediation: Minimum backend-owned interval before a repeat
+# non-critical "Exercising?" prompt is permitted during an already-active WorkoutSession.
+# Critical vitals, red-flag symptoms, SOS, and emergency escalation are NEVER gated by this.
+WORKOUT_RECONFIRMATION_MIN_INTERVAL = timedelta(minutes=90)
+
 # Red flag keywords for dangerous symptoms during Mode 2
 RED_FLAG_KEYWORDS = [
     "боль в груди",
@@ -922,17 +927,31 @@ class Mode2VitalsMonitoringService:
         now_dt: datetime,
     ) -> Tuple[bool, Optional[int]]:
         """
-        Part 2 — Production rule for detecting a new independent non-critical HR deviation
-        during an active WorkoutSession:
-        Reuses the existing personalized Mode 2 normalization rule
-        (`min_pessimum_bpm <= pulse <= max_pessimum_bpm` and safe SpO2 for >= 2 consecutive
-        valid non-simulated measurements) strictly AFTER the latest workout confirmation
-        timestamp (`max(active_workout.activity_confirmed_at, latest confirmed_workout_transition closed_at)`).
+        Part 2 + WEAR-UI-01 Final Remediation — Production rule for permitting a repeat
+        non-critical "Exercising?" prompt during an already-active WorkoutSession:
+        1. Persisted backend-owned 90-minute minimum interval since workout start or last
+           confirmation (`max(active_workout.activity_confirmed_at, latest
+           confirmed_workout_transition closed_at)`). Survives Backend restart via SQLite.
+           Never auto-creates a prompt at 90 minutes; only permits evaluation on the next
+           qualifying non-critical HR deviation. Never gates critical vitals, dangerous
+           symptoms, SOS, or emergency escalation.
+        2. Reuses the existing personalized Mode 2 normalization rule
+           (`min_pessimum_bpm <= pulse <= max_pessimum_bpm` and safe SpO2 for >= 2 consecutive
+           valid non-simulated measurements) strictly AFTER `last_confirmed_dt`.
 
-        Returns `(True, normalized_median_bpm)` if sustained normalization occurred after the
-        last confirmation; otherwise `(False, None)` so ongoing routine workout stays silent.
+        Returns `(True, authoritative_baseline_bpm)` if both the 90-minute interval and
+        sustained normalization occurred after the last confirmation; otherwise `(False, None)`.
         """
-        last_confirmed_dt = active_workout.activity_confirmed_at or active_workout.anomaly_detected_at
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+
+        last_confirmed_dt = (
+            active_workout.activity_confirmed_at
+            or active_workout.anomaly_detected_at
+            or active_workout.created_at
+        )
         if last_confirmed_dt is None:
             return False, None
         if last_confirmed_dt.tzinfo is None:
@@ -952,6 +971,8 @@ class Mode2VitalsMonitoringService:
                     last_confirmed_dt = ep_closed_dt
 
         if now_dt <= last_confirmed_dt:
+            return False, None
+        if (now_dt - last_confirmed_dt) < WORKOUT_RECONFIRMATION_MIN_INTERVAL:
             return False, None
 
         prior_records = self.meas_repo.list_by_cycle(
@@ -1348,6 +1369,7 @@ class Mode2VitalsMonitoringService:
                 "spo2_request_id": None,
                 "active_episode_id": None,
                 "active_session_id": None,
+                "workout_session_active": False,
                 "active_emergency_chat_id": None,
                 "emergency_trigger": False,
                 "workout_completion_reason": None,
@@ -1551,6 +1573,7 @@ class Mode2VitalsMonitoringService:
             "spo2_request_id": spo2_request_id,
             "active_episode_id": active_ep.episode_id if active_ep is not None else None,
             "active_session_id": active_session_id,
+            "workout_session_active": active_workout is not None,
             "active_emergency_chat_id": active_emergency_chat_id,
             "emergency_trigger": emergency_trigger_flag,
             "workout_completion_reason": workout_completion_reason,

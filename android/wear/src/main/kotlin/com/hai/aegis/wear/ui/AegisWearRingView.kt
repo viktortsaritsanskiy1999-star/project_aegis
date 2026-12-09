@@ -32,6 +32,7 @@ class AegisWearRingView @JvmOverloads constructor(
 
     enum class Mode {
         MONITORING_ACTIVE,
+        WORKOUT_MONITORING,
         STATUS_WARNING,
         WORKOUT_ALERT,
     }
@@ -101,13 +102,31 @@ class AegisWearRingView @JvmOverloads constructor(
     }
 
     /**
-     * Triggers the approved 350-400 ms (380 ms) cyan glow boost upon actual telemetry ACK delivery.
+     * Triggers the approved 350 ms cyan glow boost upon local telemetry batch send/ACK.
      */
     fun triggerTelemetryPulse() {
         if (!animationsEnabled || mode != Mode.MONITORING_ACTIVE) return
         pulseAnimator?.cancel()
         pulseAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
             duration = TELEMETRY_PULSE_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                telemetryPulseStrength = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    /**
+     * Triggers the approved subtle 250 ms cyan glow flash (0.75 -> 1.0 -> 0.75) upon live HR update
+     * during active Workout Monitoring (WEAR_OS_WORKOUT_MONITORING_FINAL §1).
+     */
+    fun triggerWorkoutHrPulse() {
+        if (!animationsEnabled || mode != Mode.WORKOUT_MONITORING) return
+        pulseAnimator?.cancel()
+        pulseAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = WORKOUT_HR_PULSE_MS
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 telemetryPulseStrength = anim.animatedValue as Float
@@ -137,10 +156,12 @@ class AegisWearRingView @JvmOverloads constructor(
         } else {
             breathAnimator?.cancel()
             breathAnimator = null
-            pulseAnimator?.cancel()
-            pulseAnimator = null
-            telemetryPulseStrength = 0f
-            breathOpacity = 0.70f
+            if (!animationsEnabled || mode != Mode.WORKOUT_MONITORING) {
+                pulseAnimator?.cancel()
+                pulseAnimator = null
+                telemetryPulseStrength = 0f
+            }
+            breathOpacity = if (mode == Mode.WORKOUT_MONITORING) WORKOUT_BASE_ALPHA else 0.70f
         }
     }
 
@@ -168,14 +189,15 @@ class AegisWearRingView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) return
 
         when (mode) {
-            Mode.MONITORING_ACTIVE -> drawMonitoringRing(canvas)
+            Mode.MONITORING_ACTIVE -> drawMonitoringRing(canvas, baseOpacity = breathOpacity)
+            Mode.WORKOUT_MONITORING -> drawMonitoringRing(canvas, baseOpacity = WORKOUT_BASE_ALPHA)
             Mode.STATUS_WARNING -> drawSegmentedAmberStatus(canvas)
             Mode.WORKOUT_ALERT -> drawWorkoutAlertGlow(canvas)
         }
     }
 
-    private fun drawMonitoringRing(canvas: Canvas) {
-        val effectiveOpacity = (breathOpacity + telemetryPulseStrength * (1f - breathOpacity))
+    private fun drawMonitoringRing(canvas: Canvas, baseOpacity: Float) {
+        val effectiveOpacity = (baseOpacity + telemetryPulseStrength * (1f - baseOpacity))
             .coerceIn(0f, 1f)
         val haloAlpha = ((0.14f + 0.24f * telemetryPulseStrength) * effectiveOpacity * 255f)
             .toInt()
@@ -263,7 +285,9 @@ class AegisWearRingView @JvmOverloads constructor(
         private const val COLOR_AMBER = 0xFFF5A623.toInt()
         private const val BREATH_MIN_ALPHA = 0.55f
         private const val BREATH_MAX_ALPHA = 0.85f
+        private const val WORKOUT_BASE_ALPHA = 0.75f
         private const val BREATH_HALF_CYCLE_MS = 1900L // 3.8 s full cycle (spec: 3.5-4 s)
-        private const val TELEMETRY_PULSE_MS = 380L // Spec: 350-400 ms
+        private const val TELEMETRY_PULSE_MS = 350L // Spec: 350 ms
+        private const val WORKOUT_HR_PULSE_MS = 250L // Spec: 250 ms
     }
 }

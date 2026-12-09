@@ -75,6 +75,7 @@ class WearDataLayerBridge(context: Context) {
                         val wm = WorkManager.getInstance(appContext)
                         wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
                         wm.cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
+                        wm.cancelAllWorkByTag(PhoneWorkoutFinishWorker.WORK_TAG)
                         val resetExtra = bindRes.previousPatientHash?.let {
                             JSONObject().put("target_patient_hash", it)
                         }
@@ -90,6 +91,7 @@ class WearDataLayerBridge(context: Context) {
                         PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
                         PhoneDirectiveSyncWorker.cancelAwaitingAthenaCheck(appContext)
                         WorkManager.getInstance(appContext).cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
+                        WorkManager.getInstance(appContext).cancelAllWorkByTag(PhoneWorkoutFinishWorker.WORK_TAG)
                         val stopExtra = if (cycleId.isNotEmpty()) JSONObject().put("cycle_id", cycleId) else null
                         WearDataLayerClient.sendCommand(
                             context = appContext,
@@ -126,6 +128,19 @@ class WearDataLayerBridge(context: Context) {
                             )
                         }
                     }
+                    for (finRec in WearRelayStorage.listPendingRetryWorkoutFinishes(appContext)) {
+                        val sid = finRec.optString("session_id", "").trim()
+                        val cid = finRec.optNonNullString("cycle_id")
+                        val idem = finRec.optString("idempotency_key", "").trim().ifBlank { "wf_$sid" }
+                        if (sid.isNotEmpty()) {
+                            PhoneWorkoutFinishWorker.enqueue(
+                                context = appContext,
+                                sessionId = sid,
+                                cycleId = cid,
+                                idempotencyKey = idem,
+                            )
+                        }
+                    }
                     mainHandler.post {
                         result.success(
                             mapOf(
@@ -148,6 +163,7 @@ class WearDataLayerBridge(context: Context) {
                     val wm = WorkManager.getInstance(appContext)
                     wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
                     wm.cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
+                    wm.cancelAllWorkByTag(PhoneWorkoutFinishWorker.WORK_TAG)
                     PhoneWatchFlushScheduler.cancelSchedule(appContext)
                     PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
                     // TECH-01A (R-A6a #2): On confirmed server-side revocation, preserve isolated

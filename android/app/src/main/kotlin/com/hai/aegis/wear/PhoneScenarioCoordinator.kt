@@ -72,12 +72,63 @@ object PhoneScenarioCoordinator {
         val wcObj = directive.optJSONObject("workout_confirmation")
 
         // 1. Sync Watch monitoring mode, planned upload cadence, observation gate, cycle_id,
-        //    active session, and read-only authoritative Backend thresholds + reference baseline.
+        //    active session, workout start metadata, and read-only authoritative Backend thresholds.
         //    HR-02B Hypothesis C: declare single-owner flush scheduling (`phone_datalayer`) so Watch
         //    cancels competing periodic alarms and keeps only a >=15m disconnect safety watchdog.
         val flushOwner = "phone_datalayer"
-        val sig = "$directiveCycleId|$mode|$cadenceSec|$hrObservationEnabled|$flushOwner|$activeSessionId|${thresholds?.toString() ?: ""}"
         val prevSig = WearRelayStorage.getLastAppliedDirectiveSignature(appContext)
+        // WEAR-UI-01 Final Remediation (#1): Preserve active WorkoutSession during repeat
+        // non-critical Mode 2 ("Exercising?") when Backend reports `workout_session_active == true`.
+        val workoutSessionActive = directive.optBoolean("workout_session_active", false) ||
+            (mode == "workout" && activeSessionId.isNotEmpty()) ||
+            (mode == "mode2" &&
+                activeSessionId.isNotEmpty() &&
+                wcObj?.optString("status", "") == "pending" &&
+                wcObj.optNonNullString("session_id") == activeSessionId)
+        var workoutMeta: JSONObject? = null
+        if (hrObservationEnabled && workoutSessionActive && activeSessionId.isNotEmpty()) {
+            workoutMeta = resolveWorkoutSessionMetaLocked(
+                appContext = appContext,
+                cycleId = directiveCycleId,
+                sessionId = activeSessionId,
+                wcObj = wcObj,
+                directiveGeneratedAtIso = directive.optNonNullString("generated_at_utc"),
+                forceRefreshSeedStats = prevSig.isNullOrBlank(),
+            )
+        } else {
+            WearRelayStorage.clearCachedWorkoutSessionMeta(appContext)
+            if (activeSessionId.isNotEmpty() && (mode == "recovery" || mode == "normal")) {
+                PhoneWorkoutFinishWorker.cancelForSession(appContext, activeSessionId)
+                WearRelayStorage.saveWorkoutFinishRecord(
+                    appContext,
+                    sessionId = activeSessionId,
+                    record = JSONObject().apply {
+                        put("session_id", activeSessionId)
+                        put("cycle_id", directiveCycleId)
+                        put("local_status", "confirmed")
+                    },
+                )
+            }
+        }
+        val workoutStartedAtMs = workoutMeta?.optLong("started_at_utc_ms", 0L)?.takeIf { it > 0L }
+        val workoutStartedAtAuth = workoutMeta?.optBoolean("authoritative", false) ?: false
+        val workoutSeedStats = workoutMeta?.optJSONObject("seed_stats")
+        val latestSyncedSpo2 = if (hrObservationEnabled && directiveCycleId.isNotEmpty()) {
+            WearRelayStorage.getLatestSyncedSpO2(appContext, expectedCycleId = directiveCycleId)
+        } else {
+            null
+        }
+        val spo2SigPart = if (latestSyncedSpo2 != null) {
+            "|spo2:${latestSyncedSpo2.optInt("spo2_percent", 0)}@${latestSyncedSpo2.optLong("measured_at_utc_ms", 0L)}"
+        } else {
+            ""
+        }
+        val workoutSigPart = if (workoutSessionActive && workoutStartedAtMs != null) {
+            "|ws:$workoutStartedAtMs|$workoutStartedAtAuth"
+        } else {
+            ""
+        }
+        val sig = "$directiveCycleId|$mode|$cadenceSec|$hrObservationEnabled|$flushOwner|$activeSessionId|$workoutSessionActive|${thresholds?.toString() ?: ""}$workoutSigPart$spo2SigPart"
         if (sig != prevSig) {
             val cmdRes = if (!hrObservationEnabled) {
                 // Step 4: Stop watch HR sensor cleanly when Backend disables HR observation
@@ -96,11 +147,22 @@ object PhoneScenarioCoordinator {
                 val extra = JSONObject().apply {
                     put("monitoring_mode", mode)
                     put("flush_scheduler_owner", flushOwner)
+                    put("workout_session_active", workoutSessionActive)
                     if (directiveCycleId.isNotEmpty()) {
                         put("cycle_id", directiveCycleId)
                     }
                     if (activeSessionId.isNotEmpty()) {
                         put("active_session_id", activeSessionId)
+                    }
+                    if (workoutSessionActive && workoutStartedAtMs != null) {
+                        put("workout_started_at_utc_ms", workoutStartedAtMs)
+                        put("workout_started_at_authoritative", workoutStartedAtAuth)
+                        if (workoutSeedStats != null) {
+                            put("workout_seed_stats", workoutSeedStats)
+                        }
+                    }
+                    if (latestSyncedSpo2 != null) {
+                        put("latest_synced_spo2", latestSyncedSpo2)
                     }
                     if (thresholds != null) {
                         put("observation_thresholds", thresholds)
@@ -781,6 +843,513 @@ object PhoneScenarioCoordinator {
         existing.put("answered_is_workout", isWorkout)
         WearRelayStorage.saveWorkoutConfirmationRecord(appContext, requestId, existing, setActive = false)
         dismissWorkoutConfirmationAcrossSurfacesLocked(appContext, requestId, resolution)
+    }
+
+    /**
+     * WEAR-UI-01 TASK B: Handles Watch-initiated Finish Workout confirmation via existing
+     * `POST /api/v1/vitals/mode2/workout-finish` with strict deduplication, offline WorkManager
+     * deferral (`PhoneWorkoutFinishWorker`), and immediate Phone + Watch directive synchronization.
+     */
+    suspend fun handleWorkoutFinishRequest(
+        context: Context,
+        sessionId: String,
+        cycleId: String?,
+        idempotencyKey: String,
+        sourceNodeId: String? = null,
+    ): Boolean = coordinatorMutex.withLock {
+        val appContext = context.applicationContext
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) return@withLock true
+        val cleanIdem = idempotencyKey.trim().ifBlank { "wf_$cleanSid" }
+
+        val existing = WearRelayStorage.getWorkoutFinishRecord(appContext, cleanSid)
+        if (existing?.optString("local_status", "") == "confirmed") {
+            Log.i(TAG, "Idempotent duplicate workout finish for $cleanSid; already confirmed")
+            PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+            WearDataLayerClient.sendWorkoutFinishAck(
+                context = appContext,
+                targetNodeId = sourceNodeId,
+                sessionId = cleanSid,
+                status = "confirmed",
+                detail = "Workout already finished.",
+            )
+            return@withLock true
+        }
+
+        val session = WearRelayStorage.readSessionBinding(appContext)
+        val requestedCycleId = cycleId?.trim().orEmpty()
+        val boundCycleId = session?.cycleId?.trim().orEmpty()
+        if (session != null && boundCycleId.isNotEmpty() && requestedCycleId.isNotEmpty() && requestedCycleId != boundCycleId) {
+            Log.w(TAG, "Rejecting cross-cycle workout finish $cleanSid (reqCycle=$requestedCycleId != boundCycle=$boundCycleId)")
+            PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+            WearDataLayerClient.sendWorkoutFinishAck(
+                context = appContext,
+                targetNodeId = sourceNodeId,
+                sessionId = cleanSid,
+                status = "rejected",
+                detail = "Stale medical cycle.",
+            )
+            return@withLock true
+        }
+        val effectiveCycleId = requestedCycleId.ifEmpty { boundCycleId }
+        if (session == null || session.apiBaseUrl.isBlank() || effectiveCycleId.isEmpty()) {
+            Log.w(TAG, "Relay session incomplete during watch workout finish $cleanSid; deferring")
+            savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "retry_pending")
+            PhoneWorkoutFinishWorker.enqueue(appContext, cleanSid, effectiveCycleId, cleanIdem)
+            WearDataLayerClient.sendWorkoutFinishAck(
+                context = appContext,
+                targetNodeId = sourceNodeId,
+                sessionId = cleanSid,
+                status = "deferred_offline",
+                detail = "Queued until phone session is ready.",
+            )
+            return@withLock false
+        }
+
+        savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "submitting")
+
+        var activeToken = when (
+            val initialAuth = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                context = appContext,
+                expectedPatientId = session.patientId,
+                fallbackAccessToken = session.accessToken,
+                forceRefresh = false,
+            )
+        ) {
+            is NativeTokenResolution.Ready -> initialAuth.state.accessToken
+            is NativeTokenResolution.TransientUnavailable -> {
+                Log.w(TAG, "Workout finish $cleanSid deferred: transient auth/network (${initialAuth.reason})")
+                savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "retry_pending")
+                PhoneWorkoutFinishWorker.enqueue(appContext, cleanSid, effectiveCycleId, cleanIdem)
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = cleanSid,
+                    status = "deferred_offline",
+                    detail = "Phone offline; finish queued for reconnect.",
+                )
+                return@withLock false
+            }
+            is NativeTokenResolution.ReauthRequired -> {
+                Log.w(TAG, "Workout finish $cleanSid awaiting reauth (${initialAuth.reason})")
+                savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "auth_retry_pending")
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = cleanSid,
+                    status = "deferred_offline",
+                    detail = "Awaiting sign-in on phone.",
+                )
+                return@withLock true
+            }
+            is NativeTokenResolution.SessionRevoked -> {
+                Log.w(TAG, "Workout finish $cleanSid aborted: confirmed session revocation")
+                savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "rejected_session_revoked")
+                PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = cleanSid,
+                    status = "rejected",
+                    detail = "Session revoked.",
+                )
+                return@withLock true
+            }
+            is NativeTokenResolution.SessionChanged -> {
+                return@withLock true
+            }
+        }
+
+        val body = JSONObject().apply {
+            put("cycle_id", effectiveCycleId)
+            put("session_id", cleanSid)
+        }.toString()
+        val finishEndpoint = "${session.apiBaseUrl}/api/v1/vitals/mode2/workout-finish"
+        var httpRes = postJson(
+            endpoint = finishEndpoint,
+            accessToken = activeToken,
+            idempotencyKey = cleanIdem,
+            bodyJson = body,
+        )
+
+        if (httpRes.code == 401 &&
+            NativeAuthErrorClassifier.classifyResourceResponse(httpRes.code, httpRes.body) == BackendAuthErrorKind.EXPIRED_ACCESS_TOKEN
+        ) {
+            when (
+                val refreshed = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                    context = appContext,
+                    expectedPatientId = session.patientId,
+                    fallbackAccessToken = "",
+                    forceRefresh = true,
+                    failedAccessToken = activeToken,
+                )
+            ) {
+                is NativeTokenResolution.Ready -> {
+                    activeToken = refreshed.state.accessToken
+                    httpRes = postJson(
+                        endpoint = finishEndpoint,
+                        accessToken = activeToken,
+                        idempotencyKey = cleanIdem,
+                        bodyJson = body,
+                    )
+                    if (httpRes.code == 401) {
+                        val postRefreshAuthKind = NativeAuthErrorClassifier.classifyResourceResponse(
+                            httpRes.code,
+                            httpRes.body,
+                        )
+                        if (postRefreshAuthKind == BackendAuthErrorKind.CONFIRMED_SESSION_REVOCATION) {
+                            savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "rejected_session_revoked")
+                            PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+                            NativeAuthCoordinator.markConfirmedSessionRevoked(
+                                context = appContext,
+                                expectedPatientId = session.patientId,
+                                reason = "workout_finish_401_after_refresh_revoked",
+                            )
+                            PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                            WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                            WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                            WearDataLayerClient.sendWorkoutFinishAck(
+                                context = appContext,
+                                targetNodeId = sourceNodeId,
+                                sessionId = cleanSid,
+                                status = "rejected",
+                                detail = "Session revoked.",
+                            )
+                            return@withLock true
+                        }
+                        // Ambiguous repeated 401 after refresh: preserve telemetry & pending finish,
+                        // request Flutter re-auth without wiping local binding or medical data.
+                        savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "auth_retry_pending")
+                        WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                        WearDataLayerClient.sendWorkoutFinishAck(
+                            context = appContext,
+                            targetNodeId = sourceNodeId,
+                            sessionId = cleanSid,
+                            status = "deferred_offline",
+                            detail = "Awaiting sign-in on phone.",
+                        )
+                        return@withLock true
+                    }
+                }
+                is NativeTokenResolution.TransientUnavailable -> {
+                    savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "retry_pending")
+                    PhoneWorkoutFinishWorker.enqueue(appContext, cleanSid, effectiveCycleId, cleanIdem)
+                    WearDataLayerClient.sendWorkoutFinishAck(
+                        context = appContext,
+                        targetNodeId = sourceNodeId,
+                        sessionId = cleanSid,
+                        status = "deferred_offline",
+                        detail = "Phone offline; finish queued for reconnect.",
+                    )
+                    return@withLock false
+                }
+                is NativeTokenResolution.ReauthRequired -> {
+                    savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "auth_retry_pending")
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    WearDataLayerClient.sendWorkoutFinishAck(
+                        context = appContext,
+                        targetNodeId = sourceNodeId,
+                        sessionId = cleanSid,
+                        status = "deferred_offline",
+                        detail = "Awaiting sign-in on phone.",
+                    )
+                    return@withLock true
+                }
+                is NativeTokenResolution.SessionRevoked -> {
+                    savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "rejected_session_revoked")
+                    PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                    WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                    WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                    WearDataLayerClient.sendWorkoutFinishAck(
+                        context = appContext,
+                        targetNodeId = sourceNodeId,
+                        sessionId = cleanSid,
+                        status = "rejected",
+                        detail = "Session revoked.",
+                    )
+                    return@withLock true
+                }
+                is NativeTokenResolution.SessionChanged -> {
+                    return@withLock true
+                }
+            }
+        }
+
+        if (httpRes.code in 200..299) {
+            savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "confirmed")
+            PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+            WearRelayStorage.clearCachedWorkoutSessionMeta(appContext)
+
+            // Confirm to Watch immediately, then reconcile authoritative Recovery directive for both Phone & Watch.
+            WearDataLayerClient.sendWorkoutFinishAck(
+                context = appContext,
+                targetNodeId = sourceNodeId,
+                sessionId = cleanSid,
+                status = "confirmed",
+                detail = "Workout finished; recovery monitoring active.",
+            )
+
+            val dirUrl = "${session.apiBaseUrl}/api/v1/vitals/monitoring/directive?cycle_id=${URLEncoder.encode(effectiveCycleId, "UTF-8")}"
+            val dirRes = getJson(endpoint = dirUrl, accessToken = activeToken)
+            if (dirRes.code in 200..299 && !dirRes.body.isNullOrBlank()) {
+                try {
+                    val authoritativeDirective = JSONObject(dirRes.body)
+                    applyBackendDirectiveLocked(appContext, authoritativeDirective)
+                    WearDataLayerBridge.notifyMonitoringDirective(authoritativeDirective.toString())
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to parse monitoring directive after workout finish: ${t.message}")
+                }
+            }
+            Log.i(TAG, "Watch-initiated workout finish confirmed on Backend (session=$cleanSid, cycle=$effectiveCycleId)")
+            return@withLock true
+        }
+
+        if (httpRes.code == 401 || httpRes.code == 403) {
+            val authKind = NativeAuthErrorClassifier.classifyResourceResponse(httpRes.code, httpRes.body)
+            if (authKind == BackendAuthErrorKind.CONFIRMED_SESSION_REVOCATION) {
+                savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "rejected_session_revoked")
+                PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+                NativeAuthCoordinator.markConfirmedSessionRevoked(
+                    context = appContext,
+                    expectedPatientId = session.patientId,
+                    reason = "workout_finish_http_${httpRes.code}_revoked",
+                )
+                PhoneWatchFlushScheduler.cancelSchedule(appContext)
+                WearDataLayerClient.sendCommand(appContext, "STOP_HR_MONITORING", ttlSeconds = 600)
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = cleanSid,
+                    status = "rejected",
+                    detail = "Session revoked.",
+                )
+                return@withLock true
+            }
+            if (httpRes.code == 401) {
+                savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "auth_retry_pending")
+                WearDataLayerBridge.notifyRelayAuthRefreshNeeded()
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = appContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = cleanSid,
+                    status = "deferred_offline",
+                    detail = "Awaiting sign-in on phone.",
+                )
+                return@withLock true
+            }
+        }
+
+        if (httpRes.code in 400..499 && httpRes.code != 408 && httpRes.code != 429) {
+            Log.w(TAG, "Backend rejected workout finish $cleanSid with HTTP ${httpRes.code}: ${httpRes.body}")
+            savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "rejected_${httpRes.code}")
+            PhoneWorkoutFinishWorker.cancelForSession(appContext, cleanSid)
+            WearDataLayerClient.sendWorkoutFinishAck(
+                context = appContext,
+                targetNodeId = sourceNodeId,
+                sessionId = cleanSid,
+                status = "rejected",
+                detail = "Server status ${httpRes.code}.",
+            )
+            if (httpRes.code != 401) {
+                val dirUrl = "${session.apiBaseUrl}/api/v1/vitals/monitoring/directive?cycle_id=${URLEncoder.encode(effectiveCycleId, "UTF-8")}"
+                val dirRes = getJson(endpoint = dirUrl, accessToken = activeToken)
+                if (dirRes.code in 200..299 && !dirRes.body.isNullOrBlank()) {
+                    runCatching {
+                        val authoritativeDirective = JSONObject(dirRes.body)
+                        applyBackendDirectiveLocked(appContext, authoritativeDirective)
+                        WearDataLayerBridge.notifyMonitoringDirective(authoritativeDirective.toString())
+                    }
+                }
+            }
+            return@withLock true
+        }
+
+        // Transient network/5xx -> preserve active workout on Watch and enqueue WorkManager retry.
+        Log.w(TAG, "Transient failure delivering watch workout finish $cleanSid (HTTP ${httpRes.code}); enqueueing retry")
+        savePendingWorkoutFinishLocked(appContext, cleanSid, effectiveCycleId, cleanIdem, "retry_pending")
+        PhoneWorkoutFinishWorker.enqueue(appContext, cleanSid, effectiveCycleId, cleanIdem)
+        WearDataLayerClient.sendWorkoutFinishAck(
+            context = appContext,
+            targetNodeId = sourceNodeId,
+            sessionId = cleanSid,
+            status = "deferred_offline",
+            detail = "Phone offline; finish queued for reconnect.",
+        )
+        false
+    }
+
+    private fun savePendingWorkoutFinishLocked(
+        context: Context,
+        sessionId: String,
+        cycleId: String,
+        idempotencyKey: String,
+        status: String,
+    ) {
+        val boundHash = WearRelayStorage.getBoundPatientHash(context).orEmpty()
+        WearRelayStorage.saveWorkoutFinishRecord(
+            context,
+            sessionId = sessionId,
+            record = JSONObject().apply {
+                put("session_id", sessionId)
+                put("cycle_id", cycleId)
+                if (boundHash.isNotEmpty()) put("patient_hash", boundHash)
+                put("idempotency_key", idempotencyKey)
+                put("local_status", status)
+                put("updated_at_utc_ms", System.currentTimeMillis())
+            },
+        )
+    }
+
+    /**
+     * WEAR-UI-01 SpO2 Addendum: Forwards the latest valid SpO2 already collected by existing
+     * hourly Samsung Health / Health Connect sync to the Watch via the existing Wear Data Layer
+     * command channel (`PING_STATUS` extraPayload), without starting any new measurement or timer.
+     */
+    suspend fun syncLatestSpO2ToWatch(
+        context: Context,
+        cycleId: String,
+        spo2Percent: Int,
+        measuredAtUtcMs: Long,
+    ) {
+        val appContext = context.applicationContext
+        val updated = WearRelayStorage.saveLatestSyncedSpO2(
+            context = appContext,
+            cycleId = cycleId,
+            spo2Percent = spo2Percent,
+            measuredAtUtcMs = measuredAtUtcMs,
+        )
+        if (!updated) return
+        val extra = JSONObject().apply {
+            put("cycle_id", cycleId.trim())
+            put(
+                "latest_synced_spo2",
+                JSONObject().apply {
+                    put("cycle_id", cycleId.trim())
+                    put("spo2_percent", spo2Percent)
+                    put("measured_at_utc_ms", measuredAtUtcMs)
+                },
+            )
+        }
+        runCatching {
+            WearDataLayerClient.sendCommand(
+                context = appContext,
+                commandType = "PING_STATUS",
+                ttlSeconds = 3600,
+                extraPayload = extra,
+            )
+        }.onFailure { t ->
+            Log.w(TAG, "Deferred synced SpO2 push to Watch: ${t.message}")
+        }
+    }
+
+    private suspend fun resolveWorkoutSessionMetaLocked(
+        appContext: Context,
+        cycleId: String,
+        sessionId: String,
+        wcObj: JSONObject?,
+        directiveGeneratedAtIso: String?,
+        forceRefreshSeedStats: Boolean = false,
+    ): JSONObject? {
+        val cached = WearRelayStorage.getCachedWorkoutSessionMeta(appContext, cycleId, sessionId)
+        if (!forceRefreshSeedStats && cached != null && cached.optBoolean("authoritative", false)) {
+            return cached
+        }
+
+        val session = WearRelayStorage.readSessionBinding(appContext)
+        if (session != null && session.apiBaseUrl.isNotBlank() && cycleId.isNotBlank()) {
+            val tokenRes = NativeAuthCoordinator.resolveAccessTokenForWorker(
+                context = appContext,
+                expectedPatientId = session.patientId,
+                fallbackAccessToken = session.accessToken,
+                forceRefresh = false,
+            )
+            if (tokenRes is NativeTokenResolution.Ready) {
+                val url = "${session.apiBaseUrl}/api/v1/vitals/workout/session/" +
+                    "${URLEncoder.encode(sessionId, "UTF-8")}/telemetry?cycle_id=${URLEncoder.encode(cycleId, "UTF-8")}"
+                val resp = getJson(endpoint = url, accessToken = tokenRes.state.accessToken)
+                if (resp.code in 200..299 && !resp.body.isNullOrBlank()) {
+                    val parsed = parseAuthoritativeWorkoutMeta(
+                        cycleId = cycleId,
+                        sessionId = sessionId,
+                        rawBody = resp.body,
+                    )
+                    if (parsed != null) {
+                        WearRelayStorage.saveCachedWorkoutSessionMeta(appContext, parsed)
+                        return parsed
+                    }
+                }
+            }
+        }
+
+        if (cached != null) return cached
+
+        val fallbackStartedMs = parseIsoUtcMs(wcObj?.optNonNullString("measured_at_utc"))
+            ?: WearRelayStorage.getActiveWorkoutRequestId(appContext)
+                ?.let { WearRelayStorage.getWorkoutConfirmationRecord(appContext, it) }
+                ?.optLong("measured_at_utc_ms", 0L)
+                ?.takeIf { it > 0L }
+            ?: parseIsoUtcMs(directiveGeneratedAtIso)
+            ?: System.currentTimeMillis()
+        return JSONObject().apply {
+            put("cycle_id", cycleId)
+            put("session_id", sessionId)
+            put("started_at_utc_ms", fallbackStartedMs)
+            put("authoritative", false)
+        }
+    }
+
+    private fun parseAuthoritativeWorkoutMeta(
+        cycleId: String,
+        sessionId: String,
+        rawBody: String,
+    ): JSONObject? {
+        val obj = runCatching { JSONObject(rawBody) }.getOrNull() ?: return null
+        val startedMs = parseIsoUtcMs(obj.optNonNullString("started_at_utc")) ?: return null
+        var seedObj: JSONObject? = null
+        val pointsArr = obj.optJSONArray("points")
+        if (pointsArr != null && pointsArr.length() > 0) {
+            var minBpm = Int.MAX_VALUE
+            var maxBpm = Int.MIN_VALUE
+            var sumBpm = 0L
+            var count = 0
+            var earliestMs = Long.MAX_VALUE
+            var latestMs = Long.MIN_VALUE
+            for (i in 0 until pointsArr.length()) {
+                val pt = pointsArr.optJSONObject(i) ?: continue
+                val bpm = pt.optInt("pulse", -1)
+                val ts = parseIsoUtcMs(pt.optNonNullString("measured_at_utc")) ?: continue
+                if (bpm !in 20..300) continue
+                if (bpm < minBpm) minBpm = bpm
+                if (bpm > maxBpm) maxBpm = bpm
+                sumBpm += bpm.toLong()
+                count += 1
+                if (ts < earliestMs) earliestMs = ts
+                if (ts > latestMs) latestMs = ts
+            }
+            if (count > 0) {
+                seedObj = JSONObject().apply {
+                    put("min_bpm", minBpm)
+                    put("max_bpm", maxBpm)
+                    put("sum_bpm", sumBpm)
+                    put("count", count)
+                    put("earliest_measured_at_utc_ms", earliestMs)
+                    put("last_measured_at_utc_ms", latestMs)
+                }
+            }
+        }
+        return JSONObject().apply {
+            put("cycle_id", cycleId)
+            put("session_id", sessionId)
+            put("started_at_utc_ms", startedMs)
+            put("authoritative", true)
+            if (seedObj != null) {
+                put("seed_stats", seedObj)
+            }
+        }
     }
 
     private suspend fun dismissWorkoutConfirmationAcrossSurfacesLocked(

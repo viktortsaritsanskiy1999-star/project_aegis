@@ -81,6 +81,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal>
   bool _isClosing = false;
   bool _isEmergencyShown = false;
   bool _isReconfirmModalOpen = false;
+  bool _isFinishConfirmDialogOpen = false;
   bool _isAppForeground = true;
 
   // HR-03: Authoritative full-session Backend telemetry snapshot (never rolling window).
@@ -243,6 +244,13 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal>
   }
 
   void _safelyCloseSheet(NavigatorState parentNavigator, ModalRoute<dynamic>? modalRoute) {
+    if (_isFinishConfirmDialogOpen && parentNavigator.mounted && parentNavigator.canPop()) {
+      final rootNav = Navigator.of(context, rootNavigator: true);
+      if (rootNav.canPop()) {
+        rootNav.pop(false);
+      }
+      _isFinishConfirmDialogOpen = false;
+    }
     if (modalRoute == null || !modalRoute.isActive || modalRoute.isFirst) return;
     if (modalRoute.isCurrent && parentNavigator.canPop()) {
       parentNavigator.pop();
@@ -428,6 +436,106 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal>
       }
     }
     return combined;
+  }
+
+  Future<void> _confirmAndFinishWorkout(VitalsMonitorService vitalsService) async {
+    if (_isClosing || _isFinishConfirmDialogOpen || !mounted) return;
+    _isFinishConfirmDialogOpen = true;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      barrierColor: Colors.black.withValues(alpha: 0.72),
+      builder: (dialogCtx) => Dialog(
+        key: const Key('workout_finish_confirm_dialog'),
+        backgroundColor: _WorkoutHudTokens.cardSurface,
+        elevation: 0,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: _WorkoutHudTokens.border),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Finish workout?',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: _WorkoutHudTokens.primaryText,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Container(
+                height: 46,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(23),
+                  boxShadow: [
+                    BoxShadow(
+                      color: _WorkoutHudTokens.primaryAccent.withValues(alpha: 0.28),
+                      blurRadius: 14,
+                      offset: const Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: ElevatedButton(
+                  key: const Key('workout_finish_confirm_yes_button'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _WorkoutHudTokens.primaryAccent,
+                    foregroundColor: _WorkoutHudTokens.background,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(23),
+                    ),
+                    elevation: 0,
+                  ),
+                  onPressed: () => Navigator.of(dialogCtx).pop(true),
+                  child: const Text(
+                    'Yes, finish',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 44,
+                child: OutlinedButton(
+                  key: const Key('workout_finish_confirm_cancel_button'),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: _WorkoutHudTokens.background,
+                    foregroundColor: _WorkoutHudTokens.primaryText,
+                    side: const BorderSide(color: _WorkoutHudTokens.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(22),
+                    ),
+                  ),
+                  onPressed: () => Navigator.of(dialogCtx).pop(false),
+                  child: const Text(
+                    'Cancel',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    _isFinishConfirmDialogOpen = false;
+    if (confirmed == true && mounted && !_isClosing) {
+      _handleFinishWorkoutPressed(vitalsService);
+    }
   }
 
   void _handleFinishWorkoutPressed(VitalsMonitorService vitalsService) {
@@ -1117,7 +1225,7 @@ class _WorkoutSessionModalState extends State<WorkoutSessionModal>
           ),
           elevation: 0,
         ),
-        onPressed: () => _handleFinishWorkoutPressed(vitalsService),
+        onPressed: () => _confirmAndFinishWorkout(vitalsService),
         child: const Text(
           'FINISH WORKOUT',
           style: TextStyle(

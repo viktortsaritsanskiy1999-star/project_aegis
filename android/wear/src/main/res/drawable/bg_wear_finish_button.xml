@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#33080B10">
+    <item>
+        <layer-list>
+            <!-- Soft cyan outer glow (spec: blurRadius ~10, opacity 0.25) -->
+            <item>
+                <shape android:shape="rectangle">
+                    <solid android:color="#302CE8F5" />
+                    <corners android:radius="20dp" />
+                </shape>
+            </item>
+            <item
+                android:bottom="2dp"
+                android:left="2dp"
+                android:right="2dp"
+                android:top="2dp">
+                <shape android:shape="rectangle">
+                    <solid android:color="#2CE8F5" />
+                    <corners android:radius="18dp" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+</ripple>

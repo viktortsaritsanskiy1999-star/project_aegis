@@ -40,6 +40,9 @@ class AegisWearableListenerService : WearableListenerService() {
             WearDataLayerClient.PATH_WORKOUT_REPLY_MESSAGE -> {
                 handleWorkoutReplyPayload(raw, sourceNodeId = messageEvent.sourceNodeId)
             }
+            WearDataLayerClient.PATH_WORKOUT_FINISH_MESSAGE -> {
+                handleWorkoutFinishPayload(raw, sourceNodeId = messageEvent.sourceNodeId)
+            }
             else -> super.onMessageReceived(messageEvent)
         }
     }
@@ -60,6 +63,9 @@ class AegisWearableListenerService : WearableListenerService() {
                 }
                 path == WearDataLayerClient.PATH_WORKOUT_REPLY_DATA -> {
                     handleWorkoutReplyPayload(payload, sourceNodeId = null)
+                }
+                path == WearDataLayerClient.PATH_WORKOUT_FINISH_DATA -> {
+                    handleWorkoutFinishPayload(payload, sourceNodeId = null)
                 }
             }
         }
@@ -302,6 +308,47 @@ class AegisWearableListenerService : WearableListenerService() {
                 surface = "wear_notification",
                 sourceNodeId = sourceNodeId,
                 explicitExpiresAtMs = expiresAtMs,
+            )
+        }
+    }
+
+    private fun handleWorkoutFinishPayload(rawJson: String, sourceNodeId: String?) {
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ignoring malformed watch workout finish payload: ${t.message}")
+            return
+        }
+        val sessionId = obj.optNonNullString("session_id").orEmpty()
+        val cycleId = obj.optNonNullString("cycle_id")
+        val idempotencyKey = obj.optNonNullString("idempotency_key") ?: "wf_$sessionId"
+        val payloadHash = obj.optNonNullString("patient_hash").orEmpty()
+        if (sessionId.isEmpty()) return
+
+        // Fail-closed patient isolation: reject blank OR mismatched patient_hash!
+        val boundHash = WearRelayStorage.getBoundPatientHash(applicationContext)
+        if (boundHash.isNullOrBlank() || payloadHash.isBlank() || payloadHash != boundHash) {
+            Log.w(TAG, "Rejecting unbound/cross-patient watch workout finish ($sessionId)")
+            serviceScope.launch {
+                WearDataLayerClient.sendWorkoutFinishAck(
+                    context = applicationContext,
+                    targetNodeId = sourceNodeId,
+                    sessionId = sessionId,
+                    status = "rejected",
+                    detail = "Patient session mismatch on phone.",
+                )
+            }
+            return
+        }
+
+        Log.i(TAG, "Received Wear OS workout finish request (session=$sessionId, cycle=$cycleId)")
+        serviceScope.launch {
+            PhoneScenarioCoordinator.handleWorkoutFinishRequest(
+                context = applicationContext,
+                sessionId = sessionId,
+                cycleId = cycleId,
+                idempotencyKey = idempotencyKey,
+                sourceNodeId = sourceNodeId,
             )
         }
     }

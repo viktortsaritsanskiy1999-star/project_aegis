@@ -26,6 +26,7 @@ object WearDataLayerClient {
     const val PATH_COMMAND_STATE = "/aegis/s4b/command_state"
     const val PATH_TELEMETRY_ACK = "/aegis/s4b/telemetry_ack"
     const val PATH_WORKOUT_REPLY_ACK = "/aegis/s4b/workout_reply_ack"
+    const val PATH_WORKOUT_FINISH_ACK = "/aegis/s4b/workout_finish_ack"
     const val PATH_ACK_MESSAGE = "/aegis/s4b/ack"
     const val PATH_ACK_DATA_PREFIX = "/aegis/s4b/ack_state/"
     const val PATH_TELEMETRY_BATCH = "/aegis/s4b/telemetry_batch"
@@ -33,6 +34,8 @@ object WearDataLayerClient {
     const val PATH_LIVE_BPM = "/aegis/s4b/live_bpm"
     const val PATH_WORKOUT_REPLY_MESSAGE = "/aegis/s4b/workout_reply"
     const val PATH_WORKOUT_REPLY_DATA = "/aegis/s4b/workout_reply_state/latest"
+    const val PATH_WORKOUT_FINISH_MESSAGE = "/aegis/s4b/workout_finish"
+    const val PATH_WORKOUT_FINISH_DATA = "/aegis/s4b/workout_finish_state/latest"
     const val DATA_KEY_PAYLOAD_JSON = "payload_json"
     const val DATA_KEY_UPDATED_AT_MS = "updated_at_ms"
 
@@ -280,6 +283,39 @@ object WearDataLayerClient {
             Log.i(TAG, "Sent workout reply ACK ($requestId, status=$status) to watch node $resolvedNodeId")
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to send workout reply ACK for $requestId: ${t.message}")
+        }
+    }
+
+    suspend fun sendWorkoutFinishAck(
+        context: Context,
+        targetNodeId: String?,
+        sessionId: String,
+        status: String,
+        detail: String,
+    ) {
+        val appContext = context.applicationContext
+        val payload = JSONObject().apply {
+            put("session_id", sessionId)
+            put("status", status)
+            put("detail", detail)
+            put("acked_at_utc_ms", System.currentTimeMillis())
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        try {
+            val resolvedNodeId = targetNodeId
+                ?: Wearable.getCapabilityClient(appContext)
+                    .getCapability(CAPABILITY_WATCH_SENSOR_NODE, CapabilityClient.FILTER_REACHABLE)
+                    .await()
+                    .nodes
+                    .firstOrNull()?.id
+                ?: Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
+                ?: return
+            Wearable.getMessageClient(appContext)
+                .sendMessage(resolvedNodeId, PATH_WORKOUT_FINISH_ACK, payload)
+                .await()
+            Log.i(TAG, "Sent workout finish ACK ($sessionId, status=$status) to watch node $resolvedNodeId")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to send workout finish ACK for $sessionId: ${t.message}")
         }
     }
 

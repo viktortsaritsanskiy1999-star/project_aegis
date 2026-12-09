@@ -52,6 +52,9 @@ class AegisWearCommandListenerService : WearableListenerService() {
             WearTransportPaths.PATH_WORKOUT_REPLY_ACK -> {
                 runtime.handleWorkoutReplyAckJson(payload)
             }
+            WearTransportPaths.PATH_WORKOUT_FINISH_ACK -> {
+                runtime.handleWorkoutFinishAckJson(payload)
+            }
             else -> super.onMessageReceived(messageEvent)
         }
     }

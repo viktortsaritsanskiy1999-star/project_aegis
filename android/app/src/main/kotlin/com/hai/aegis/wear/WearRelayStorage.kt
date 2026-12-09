@@ -264,6 +264,11 @@ object WearRelayStorage {
     private const val KEY_NOTIFIED_EMERGENCY_EP_IDS = "s4c_notified_emergency_ep_ids"
     private const val KEY_WORKOUT_CONFIRM_MAP_ENC = "s4c_workout_confirm_map_enc"
     private const val KEY_ACTIVE_WORKOUT_REQ_ID = "s4c_active_workout_req_id"
+    private const val KEY_WORKOUT_SESSION_META_JSON = "wear_ui01_workout_session_meta_json" // legacy plaintext cleanup
+    private const val KEY_WORKOUT_FINISH_MAP_JSON = "wear_ui01_workout_finish_map_json" // legacy plaintext cleanup
+    private const val KEY_WORKOUT_SESSION_META_ENC = "wear_ui01_workout_session_meta_enc"
+    private const val KEY_WORKOUT_FINISH_MAP_ENC = "wear_ui01_workout_finish_map_enc"
+    private const val KEY_LATEST_SYNCED_SPO2_ENC = "wear_ui01_latest_synced_spo2_enc"
     private const val KEY_PENDING_ATHENA_DEEPLINK = "s4c_pending_athena_deeplink"
     private const val KEY_DEGRADATION_JSON = "hr02a_relay_degradation_json"
     private const val KEY_DIAGNOSTICS_JSON = "hr02a_relay_diagnostics_json"
@@ -380,6 +385,11 @@ object WearRelayStorage {
                 .remove(KEY_PENDING_DIRECTIVE_SIG)
                 .remove(KEY_LAST_DIRECTIVE_ACK_STATUS)
                 .remove(KEY_ACTIVE_WORKOUT_REQ_ID)
+                .remove(KEY_WORKOUT_SESSION_META_JSON)
+                .remove(KEY_WORKOUT_FINISH_MAP_JSON)
+                .remove(KEY_WORKOUT_SESSION_META_ENC)
+                .remove(KEY_WORKOUT_FINISH_MAP_ENC)
+                .remove(KEY_LATEST_SYNCED_SPO2_ENC)
                 .remove(KEY_DISPATCHED_SPO2_IDS)
                 .apply()
         }
@@ -1358,6 +1368,229 @@ object WearRelayStorage {
 
     fun clearActiveWorkoutRequestId(context: Context) = synchronized(lock) {
         prefs(context).edit().remove(KEY_ACTIVE_WORKOUT_REQ_ID).apply()
+    }
+
+    private fun loadEncryptedJsonObjectLocked(
+        p: SharedPreferences,
+        encKey: String,
+        legacyPlainKey: String?,
+        aad: String,
+    ): JSONObject {
+        val enc = p.getString(encKey, null)?.takeIf { it.isNotBlank() }
+        if (enc != null) {
+            val dec = WearRelayKeystoreCipher.decrypt(enc, aad = aad)
+            if (!dec.isNullOrBlank()) {
+                return runCatching { JSONObject(dec) }.getOrElse { JSONObject() }
+            }
+            return JSONObject()
+        }
+        if (legacyPlainKey != null) {
+            val legacyRaw = p.getString(legacyPlainKey, null)?.takeIf { it.isNotBlank() }
+            if (legacyRaw != null) {
+                val parsed = runCatching { JSONObject(legacyRaw) }.getOrNull()
+                if (parsed != null) {
+                    val migrated = WearRelayKeystoreCipher.encrypt(parsed.toString(), aad = aad)
+                    p.edit()
+                        .putString(encKey, migrated)
+                        .remove(legacyPlainKey)
+                        .apply()
+                    return parsed
+                }
+                p.edit().remove(legacyPlainKey).apply()
+            }
+        }
+        return JSONObject()
+    }
+
+    fun getCachedWorkoutSessionMeta(
+        context: Context,
+        cycleId: String,
+        sessionId: String,
+    ): JSONObject? = synchronized(lock) {
+        val cleanCycle = cycleId.trim()
+        val cleanSid = sessionId.trim()
+        if (cleanCycle.isEmpty() || cleanSid.isEmpty()) return@synchronized null
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val obj = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_WORKOUT_SESSION_META_ENC,
+            legacyPlainKey = KEY_WORKOUT_SESSION_META_JSON,
+            aad = "wmeta:$hash",
+        )
+        if (obj.optString("cycle_id", "") == cleanCycle &&
+            obj.optString("session_id", "") == cleanSid
+        ) {
+            JSONObject(obj.toString())
+        } else {
+            null
+        }
+    }
+
+    fun saveCachedWorkoutSessionMeta(
+        context: Context,
+        meta: JSONObject,
+    ) = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized
+        val enc = WearRelayKeystoreCipher.encrypt(meta.toString(), aad = "wmeta:$hash")
+        p.edit()
+            .putString(KEY_WORKOUT_SESSION_META_ENC, enc)
+            .remove(KEY_WORKOUT_SESSION_META_JSON)
+            .apply()
+    }
+
+    fun clearCachedWorkoutSessionMeta(context: Context) = synchronized(lock) {
+        prefs(context).edit()
+            .remove(KEY_WORKOUT_SESSION_META_ENC)
+            .remove(KEY_WORKOUT_SESSION_META_JSON)
+            .apply()
+    }
+
+    fun getWorkoutFinishRecord(context: Context, sessionId: String): JSONObject? = synchronized(lock) {
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) return@synchronized null
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val map = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_WORKOUT_FINISH_MAP_ENC,
+            legacyPlainKey = KEY_WORKOUT_FINISH_MAP_JSON,
+            aad = "wfin:$hash",
+        )
+        map.optJSONObject(cleanSid)?.let { JSONObject(it.toString()) }
+    }
+
+    fun saveWorkoutFinishRecord(
+        context: Context,
+        sessionId: String,
+        record: JSONObject,
+    ) = synchronized(lock) {
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) return@synchronized
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized
+        val map = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_WORKOUT_FINISH_MAP_ENC,
+            legacyPlainKey = KEY_WORKOUT_FINISH_MAP_JSON,
+            aad = "wfin:$hash",
+        )
+        val scopedRecord = JSONObject(record.toString()).apply {
+            if (optString("patient_hash", "").isBlank()) {
+                put("patient_hash", hash)
+            }
+        }
+        map.put(cleanSid, scopedRecord)
+        val keys = mutableListOf<String>()
+        val it = map.keys()
+        while (it.hasNext()) keys.add(it.next())
+        while (keys.size > 20) {
+            val oldest = keys.removeAt(0)
+            if (oldest != cleanSid) map.remove(oldest)
+        }
+        val enc = WearRelayKeystoreCipher.encrypt(map.toString(), aad = "wfin:$hash")
+        p.edit()
+            .putString(KEY_WORKOUT_FINISH_MAP_ENC, enc)
+            .remove(KEY_WORKOUT_FINISH_MAP_JSON)
+            .apply()
+    }
+
+    fun listPendingRetryWorkoutFinishes(context: Context): List<JSONObject> = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized emptyList()
+        val activeCycleId = readSessionBindingLocked(p)?.cycleId?.trim().orEmpty()
+        val map = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_WORKOUT_FINISH_MAP_ENC,
+            legacyPlainKey = KEY_WORKOUT_FINISH_MAP_JSON,
+            aad = "wfin:$hash",
+        )
+        val out = mutableListOf<JSONObject>()
+        val keys = map.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val rec = map.optJSONObject(k) ?: continue
+            val st = rec.optString("local_status", "")
+            if (st !in setOf("retry_pending", "submitting", "auth_retry_pending")) continue
+            val recHash = rec.optString("patient_hash", "").trim()
+            if (recHash.isNotEmpty() && recHash != hash) continue
+            val recCycle = rec.optString("cycle_id", "").trim()
+            if (activeCycleId.isNotEmpty() && recCycle.isNotEmpty() && recCycle != activeCycleId) continue
+            out.add(JSONObject(rec.toString()))
+        }
+        out
+    }
+
+    /**
+     * WEAR-UI-01 SpO2 Addendum: Stores the latest valid SpO2 obtained from existing hourly
+     * Samsung Health / Health Connect sync (encrypted, scoped strictly by bound patient & cycle).
+     * Never overwrites a newer reading with an older one. Returns true iff the stored reading updated.
+     */
+    fun saveLatestSyncedSpO2(
+        context: Context,
+        cycleId: String,
+        spo2Percent: Int,
+        measuredAtUtcMs: Long,
+    ): Boolean = synchronized(lock) {
+        val cleanCycle = cycleId.trim()
+        if (cleanCycle.isEmpty() || spo2Percent !in 50..100 || measuredAtUtcMs <= 0L) {
+            return@synchronized false
+        }
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized false
+        val sessionCycle = readSessionBindingLocked(p)?.cycleId?.trim().orEmpty()
+        if (sessionCycle.isNotEmpty() && sessionCycle != cleanCycle) {
+            return@synchronized false
+        }
+        val existing = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_LATEST_SYNCED_SPO2_ENC,
+            legacyPlainKey = null,
+            aad = "spo2_ui:$hash",
+        )
+        val prevCycle = existing.optString("cycle_id", "").trim()
+        val prevTs = existing.optLong("measured_at_utc_ms", 0L)
+        val prevPct = existing.optInt("spo2_percent", 0)
+        if (prevCycle == cleanCycle && prevTs > measuredAtUtcMs) {
+            return@synchronized false
+        }
+        if (prevCycle == cleanCycle && prevTs == measuredAtUtcMs && prevPct == spo2Percent) {
+            return@synchronized false
+        }
+        val payload = JSONObject().apply {
+            put("cycle_id", cleanCycle)
+            put("spo2_percent", spo2Percent)
+            put("measured_at_utc_ms", measuredAtUtcMs)
+        }
+        val enc = WearRelayKeystoreCipher.encrypt(payload.toString(), aad = "spo2_ui:$hash")
+        p.edit().putString(KEY_LATEST_SYNCED_SPO2_ENC, enc).apply()
+        true
+    }
+
+    fun getLatestSyncedSpO2(
+        context: Context,
+        expectedCycleId: String? = null,
+    ): JSONObject? = synchronized(lock) {
+        val p = prefs(context)
+        val hash = p.getString(KEY_PATIENT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val obj = loadEncryptedJsonObjectLocked(
+            p = p,
+            encKey = KEY_LATEST_SYNCED_SPO2_ENC,
+            legacyPlainKey = null,
+            aad = "spo2_ui:$hash",
+        )
+        val pct = obj.optInt("spo2_percent", 0)
+        val ts = obj.optLong("measured_at_utc_ms", 0L)
+        val recCycle = obj.optString("cycle_id", "").trim()
+        if (pct !in 50..100 || ts <= 0L || recCycle.isEmpty()) return@synchronized null
+        val cleanExpected = expectedCycleId?.trim().orEmpty()
+        if (cleanExpected.isNotEmpty() && recCycle != cleanExpected) return@synchronized null
+        JSONObject().apply {
+            put("cycle_id", recCycle)
+            put("spo2_percent", pct)
+            put("measured_at_utc_ms", ts)
+        }
     }
 
     fun savePendingAthenaDeepLink(context: Context, payloadJson: String) = synchronized(lock) {

@@ -531,8 +531,14 @@ void main() {
       expect(find.byKey(const Key('workout_server_sync_pending_banner')), findsNothing);
       expect(find.byKey(const Key('workout_retry_mode2_btn')), findsNothing);
 
-      // Tap "ТРЕНИРОВКА ЗАВЕРШЕНА" -> finishes locally with 0 clinical workout-finish POSTs & 0 queued finishes!
+      // Tap "FINISH WORKOUT" -> opens "Finish workout?" confirmation -> "Yes, finish"
       await tester.tap(find.text('FINISH WORKOUT'));
+      await tester.pumpAndSettle();
+      expect(find.text('Finish workout?'), findsOneWidget);
+      expect(find.text('Yes, finish'), findsOneWidget);
+      expect(find.text('Cancel'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('workout_finish_confirm_yes_button')));
       await tester.pumpAndSettle();
 
       expect(h.vitalsService.currentState, AlertState.postWorkoutRecovery);
@@ -621,7 +627,19 @@ void main() {
       await tester.tap(find.text('Open Workout'));
       await tester.pumpAndSettle();
 
+      // Verify Cancel keeps workout open without sending workout-finish
       await tester.tap(find.text('FINISH WORKOUT'));
+      await tester.pumpAndSettle();
+      expect(find.text('Finish workout?'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('workout_finish_confirm_cancel_button')));
+      await tester.pumpAndSettle();
+      expect(finishSessionId, isNull);
+      expect(h.vitalsService.currentState, AlertState.workoutActive);
+
+      // Now confirm Yes, finish -> dispatches workout-finish with identical session_id
+      await tester.tap(find.text('FINISH WORKOUT'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('workout_finish_confirm_yes_button')));
       await tester.pumpAndSettle();
 
       expect(finishSessionId, startSessionId);

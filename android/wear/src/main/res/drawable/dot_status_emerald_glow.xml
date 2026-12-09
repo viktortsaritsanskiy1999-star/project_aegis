@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Subtle glowing emerald halo -->
+    <item>
+        <shape android:shape="oval">
+            <gradient
+                android:centerColor="#6600E599"
+                android:endColor="#0000E599"
+                android:gradientRadius="6dp"
+                android:type="radial" />
+            <size
+                android:width="12dp"
+                android:height="12dp" />
+        </shape>
+    </item>
+    <!-- Crisp 7.5dp emerald core (#00E599) -->
+    <item
+        android:bottom="2.25dp"
+        android:left="2.25dp"
+        android:right="2.25dp"
+        android:top="2.25dp">
+        <shape android:shape="oval">
+            <solid android:color="#00E599" />
+            <size
+                android:width="7.5dp"
+                android:height="7.5dp" />
+        </shape>
+    </item>
+</layer-list>

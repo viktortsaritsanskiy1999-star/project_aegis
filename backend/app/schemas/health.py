@@ -553,6 +553,7 @@ class WatchMonitoringDirective(BaseModel):
     spo2_request_id: Optional[str] = None
     active_episode_id: Optional[str] = None
     active_session_id: Optional[str] = None
+    workout_session_active: bool = False
     active_emergency_chat_id: Optional[str] = None
     emergency_trigger: bool = False
     workout_completion_reason: Optional[str] = None

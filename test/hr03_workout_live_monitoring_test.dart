@@ -431,9 +431,20 @@ void main() {
       await tester.pump();
       expect((tester.widget<Text>(find.byKey(const Key('workout_current_hr_value')))).data, '--');
 
-      // 7. Tapping FINISH WORKOUT stops live stream & dispatches finish lifecycle cleanly;
+      // 7. Tapping FINISH WORKOUT opens "Finish workout?" confirmation; Cancel keeps workout active,
+      //    Yes, finish stops live stream & dispatches finish lifecycle cleanly;
       //    any in-flight live BPM arriving after STOP_LIVE_BPM is dropped.
       await tester.tap(find.byKey(const Key('workout_finish_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Finish workout?'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('workout_finish_confirm_cancel_button')));
+      await tester.pumpAndSettle();
+      expect(monitor.currentState, AlertState.workoutActive);
+      expect(workoutFinishPosts, 0);
+
+      await tester.tap(find.byKey(const Key('workout_finish_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('workout_finish_confirm_yes_button')));
       await tester.pumpAndSettle();
       expect(wearSync.isWorkoutLiveBpmStreamActive, isFalse);
       expect(monitor.currentState, AlertState.postWorkoutRecovery);

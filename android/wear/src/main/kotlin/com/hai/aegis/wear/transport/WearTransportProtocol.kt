@@ -41,6 +41,7 @@ object WearTransportPaths {
     const val PATH_COMMAND_STATE = "/aegis/s4b/command_state"
     const val PATH_TELEMETRY_ACK = "/aegis/s4b/telemetry_ack"
     const val PATH_WORKOUT_REPLY_ACK = "/aegis/s4b/workout_reply_ack"
+    const val PATH_WORKOUT_FINISH_ACK = "/aegis/s4b/workout_finish_ack"
 
     // Watch -> Phone
     const val PATH_ACK_MESSAGE = "/aegis/s4b/ack"
@@ -50,6 +51,8 @@ object WearTransportPaths {
     const val PATH_LIVE_BPM = "/aegis/s4b/live_bpm"
     const val PATH_WORKOUT_REPLY_MESSAGE = "/aegis/s4b/workout_reply"
     const val PATH_WORKOUT_REPLY_DATA = "/aegis/s4b/workout_reply_state/latest"
+    const val PATH_WORKOUT_FINISH_MESSAGE = "/aegis/s4b/workout_finish"
+    const val PATH_WORKOUT_FINISH_DATA = "/aegis/s4b/workout_finish_state/latest"
 
     const val DATA_KEY_PAYLOAD_JSON = "payload_json"
     const val DATA_KEY_UPDATED_AT_MS = "updated_at_ms"
@@ -203,6 +206,69 @@ data class WearWorkoutConfirmationReply(
         put("answered_at_utc_ms", answeredAtUtcMs)
         if (expiresAtUtcMs > 0L) put("expires_at_utc_ms", expiresAtUtcMs)
         put("surface", surface)
+    }
+}
+
+data class WearWorkoutFinishRequest(
+    val sessionId: String,
+    val cycleId: String?,
+    val patientHash: String,
+    val idempotencyKey: String,
+    val requestedAtUtcMs: Long,
+    val surface: String = "wear_workout_screen",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", WearTransportPaths.SCHEMA_VERSION)
+        put("session_id", sessionId)
+        sanitizeNullableField(cycleId)?.let { put("cycle_id", it) }
+        put("patient_hash", patientHash)
+        put("idempotency_key", idempotencyKey)
+        put("requested_at_utc_ms", requestedAtUtcMs)
+        put("surface", surface)
+    }
+}
+
+data class WearWorkoutSeedStats(
+    val minBpm: Int,
+    val maxBpm: Int,
+    val sumBpm: Long,
+    val count: Int,
+    val earliestMeasuredAtUtcMs: Long = 0L,
+    val lastMeasuredAtUtcMs: Long = 0L,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("min_bpm", minBpm)
+        put("max_bpm", maxBpm)
+        put("sum_bpm", sumBpm)
+        put("count", count)
+        if (earliestMeasuredAtUtcMs > 0L) put("earliest_measured_at_utc_ms", earliestMeasuredAtUtcMs)
+        if (lastMeasuredAtUtcMs > 0L) put("last_measured_at_utc_ms", lastMeasuredAtUtcMs)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): WearWorkoutSeedStats? {
+            if (obj == null) return null
+            val count = obj.optInt("count", 0)
+            val minBpm = obj.optInt("min_bpm", 0)
+            val maxBpm = obj.optInt("max_bpm", 0)
+            val sumBpm = obj.optLong("sum_bpm", 0L)
+            if (count <= 0 ||
+                minBpm !in WearTransportPaths.PULSE_MIN_BPM..WearTransportPaths.PULSE_MAX_BPM ||
+                maxBpm !in WearTransportPaths.PULSE_MIN_BPM..WearTransportPaths.PULSE_MAX_BPM ||
+                maxBpm < minBpm ||
+                sumBpm <= 0L
+            ) {
+                return null
+            }
+            return WearWorkoutSeedStats(
+                minBpm = minBpm,
+                maxBpm = maxBpm,
+                sumBpm = sumBpm,
+                count = count,
+                earliestMeasuredAtUtcMs = obj.optLong("earliest_measured_at_utc_ms", 0L).coerceAtLeast(0L),
+                lastMeasuredAtUtcMs = obj.optLong("last_measured_at_utc_ms", 0L).coerceAtLeast(0L),
+            )
+        }
     }
 }
 

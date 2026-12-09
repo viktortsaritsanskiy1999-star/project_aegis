@@ -28,8 +28,14 @@ import com.hai.aegis.wear.transport.WearTelemetryQueueStore
 import com.hai.aegis.wear.transport.WearTelemetryRecord
 import com.hai.aegis.wear.transport.WearWorkoutConfirmationReply
 import com.hai.aegis.wear.transport.WearWorkoutConfirmationRequest
+import com.hai.aegis.wear.transport.WearWorkoutFinishRequest
+import com.hai.aegis.wear.transport.WearWorkoutSeedStats
 import com.hai.aegis.wear.transport.optNonNullString
 import com.hai.aegis.wear.transport.sanitizeNullableField
+import com.hai.aegis.wear.ui.ActiveWearWorkoutSession
+import com.hai.aegis.wear.ui.LiveHrUiSample
+import com.hai.aegis.wear.ui.PendingWearWorkoutFinish
+import com.hai.aegis.wear.ui.WearUiHistoryStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +60,7 @@ data class WearTransportRuntimeStatus(
     val lastTelemetryAckAtUtcMs: Long? = null,
     val flushCadenceSeconds: Int = com.hai.aegis.wear.transport.WearTransportPaths.DEFAULT_FLUSH_CADENCE_SEC,
     val phoneReachable: Boolean = false,
+    val phoneReachabilityKnown: Boolean = true,
     val activeWorkoutConfirmation: WearWorkoutConfirmationRequest? = null,
     val workoutReplyInFlightRequestId: String? = null,
     val monitoringDegraded: Boolean = false,
@@ -64,6 +71,16 @@ data class WearTransportRuntimeStatus(
     val schedulerDiagnostics: WearSchedulerDiagnostics = WearSchedulerDiagnostics(),
     val hrDesiredActive: Boolean = false,
     val fgsRecoveryNeeded: Boolean = false,
+)
+
+data class WearUiRuntimeSnapshot(
+    val metricsRevision: Long = 0L,
+    val latestValidHr: LiveHrUiSample? = null,
+    val activeWorkoutSession: ActiveWearWorkoutSession? = null,
+    val workoutFinishInFlightSessionId: String? = null,
+    val workoutFinishDeferredSessionId: String? = null,
+    val workoutFinishErrorNonce: Long = 0L,
+    val workoutFinishErrorMessage: String? = null,
 )
 
 /**
@@ -91,6 +108,7 @@ class WearSensorRuntime private constructor(context: Context) :
     val sensorManager = SamsungHealthSensorManager(appContext)
     val queueStore = WearTelemetryQueueStore(appContext)
     val transporter = WearDataLayerTransporter(appContext)
+    val uiHistoryStore = WearUiHistoryStore(appContext)
 
     private val commandMutex = Mutex()
     private val sdkFlushMutex = Mutex()
@@ -98,11 +116,14 @@ class WearSensorRuntime private constructor(context: Context) :
     private val fgsReadiness = WearFgsReadinessCoordinator()
     private val resumeLock = Any()
     private val workoutAckLock = Any()
+    private val workoutFinishAckLock = Any()
     private val spo2ResumeCoordinator = SpO2ResumeCoordinator()
     private val sdkFlushCoordinator = WearSdkFlushCoordinator()
     private var spo2TimeoutJob: Job? = null
     private var pendingWorkoutReplyAckJob: Job? = null
     private var pendingWorkoutReplyAckRequestId: String? = null
+    private var pendingWorkoutFinishAckJob: Job? = null
+    private var pendingWorkoutFinishAckSessionId: String? = null
     private val dataClientBatchIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     // Step 4: In-memory cache of authoritative monitoring directive & patient binding to avoid
@@ -139,6 +160,8 @@ class WearSensorRuntime private constructor(context: Context) :
     @Volatile
     private var lastLiveBpmPushedAtUtcMs: Long = 0L
     @Volatile
+    private var lastWorkoutNotifRefreshAtUtcMs: Long = 0L
+    @Volatile
     private var liveUiHardCriticalDetected: Boolean = false
 
     private val _transportStatus = MutableStateFlow(
@@ -146,12 +169,48 @@ class WearSensorRuntime private constructor(context: Context) :
     )
     val transportStatus: StateFlow<WearTransportRuntimeStatus> = _transportStatus.asStateFlow()
 
+    private val _uiRuntimeState = MutableStateFlow(
+        buildInitialUiRuntimeSnapshot()
+    )
+    val uiRuntimeState: StateFlow<WearUiRuntimeSnapshot> = _uiRuntimeState.asStateFlow()
+
+    private fun buildInitialUiRuntimeSnapshot(): WearUiRuntimeSnapshot {
+        val boundHash = queueStore.getBoundPatientHash()
+        val boundCycle = queueStore.getBoundCycleId()
+        val storedWorkout = uiHistoryStore.getActiveWorkoutSession()
+        val currentMode = queueStore.getMonitoringMode()
+        val modeAllowsWorkout = currentMode == "workout" ||
+            (currentMode == "mode2" && storedWorkout != null && storedWorkout.sessionId == queueStore.getActiveSessionId())
+        val restoredWorkout = if (
+            storedWorkout != null &&
+            queueStore.isHrDesiredActive() &&
+            modeAllowsWorkout &&
+            !boundHash.isNullOrBlank() &&
+            storedWorkout.patientHash == boundHash &&
+            sanitizeNullableField(storedWorkout.cycleId) == sanitizeNullableField(boundCycle)
+        ) {
+            storedWorkout
+        } else {
+            null
+        }
+        val pendingFinish = uiHistoryStore.getPendingWorkoutFinish(
+            expectedPatientHash = boundHash,
+            expectedCycleId = boundCycle,
+        )
+        return WearUiRuntimeSnapshot(
+            activeWorkoutSession = restoredWorkout,
+            workoutFinishDeferredSessionId = pendingFinish?.sessionId,
+        )
+    }
+
     private fun buildInitialTransportStatus(): WearTransportRuntimeStatus {
         val deg = queueStore.getDegradationState()
         return WearTransportRuntimeStatus(
             boundPatientHash = queueStore.getBoundPatientHash(),
             pendingTelemetryCount = queueStore.pendingRecordCount(),
             flushCadenceSeconds = queueStore.getFlushCadenceSeconds(),
+            phoneReachable = false,
+            phoneReachabilityKnown = false,
             monitoringDegraded = deg.monitoringDegraded,
             overflowCount = deg.totalOverflowCount,
             gapFromUtcMs = deg.gapFromUtcMs,
@@ -164,6 +223,22 @@ class WearSensorRuntime private constructor(context: Context) :
 
     init {
         sensorManager.setEventObserver(this)
+        val initUi = _uiRuntimeState.value
+        val initActive = initUi.activeWorkoutSession
+        if (initActive != null && initUi.workoutFinishDeferredSessionId != initActive.sessionId) {
+            WearNotificationManager.showOrUpdateActiveWorkoutNotification(
+                context = appContext,
+                sessionId = initActive.sessionId,
+                startedAtUtcMs = initActive.startedAtUtcMs,
+            )
+        } else {
+            WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+        }
+        if (initUi.workoutFinishDeferredSessionId != null) {
+            scope.launch {
+                dispatchPendingWorkoutFinishIfAny()
+            }
+        }
     }
 
     fun isScreenInteractive(): Boolean = powerManager?.isInteractive ?: true
@@ -400,7 +475,11 @@ class WearSensorRuntime private constructor(context: Context) :
 
     fun markPhoneReachable(reachable: Boolean) {
         _transportStatus.update {
-            if (it.phoneReachable == reachable) it else it.copy(phoneReachable = reachable)
+            if (it.phoneReachable == reachable && it.phoneReachabilityKnown) {
+                it
+            } else {
+                it.copy(phoneReachable = reachable, phoneReachabilityKnown = true)
+            }
         }
     }
 
@@ -523,7 +602,9 @@ class WearSensorRuntime private constructor(context: Context) :
             var priorityTriggerBpm: Int? = null
             var priorityIsHardCritical = false
             val recordsToEnqueue = mutableListOf<WearTelemetryRecord>()
+            val uiHrSamples = mutableListOf<Pair<Long, Int>>()
             var runtimeRejected = 0
+            val boundCycleId = queueStore.getBoundCycleId()
 
             val flushRegistration = sdkFlushCoordinator.onDataBatchReceived(
                 callbackReceivedAtUtcMs = callbackReceivedAtUtcMs,
@@ -560,7 +641,6 @@ class WearSensorRuntime private constructor(context: Context) :
                         )
                     }
 
-                    val boundCycleId = queueStore.getBoundCycleId()
                     recordsToEnqueue.add(
                         WearTelemetryRecord(
                             recordId = WearTelemetryRecord.buildHeartRateRecordId(
@@ -588,6 +668,7 @@ class WearSensorRuntime private constructor(context: Context) :
                             medicalCycleId = boundCycleId,
                         )
                     )
+                    uiHrSamples.add(reading.timestampEpochMs to bpm)
 
                     val decision = WearAnomalyObservationGuard.evaluatePriorityFlush(
                         mode = mode,
@@ -622,6 +703,51 @@ class WearSensorRuntime private constructor(context: Context) :
 
             if (recordsToEnqueue.isNotEmpty()) {
                 queueStore.enqueueRecords(recordsToEnqueue)
+                if (patientHash.isNotBlank() && uiHrSamples.isNotEmpty()) {
+                    runCatching {
+                        uiHistoryStore.recordHeartRateSamples(
+                            patientHash = patientHash,
+                            cycleId = boundCycleId,
+                            sessionId = activeSession,
+                            readings = uiHrSamples,
+                            nowUtcMs = callbackReceivedAtUtcMs,
+                        )
+                    }.onFailure { t ->
+                        Log.w(TAG, "Isolated UI HR history update error: ${t.message}")
+                    }
+                    val latest = latestValidHrSample
+                    _uiRuntimeState.update { cur ->
+                        cur.copy(
+                            metricsRevision = cur.metricsRevision + 1L,
+                            latestValidHr = latest?.let {
+                                LiveHrUiSample(
+                                    bpm = it.bpm,
+                                    measuredAtUtcMs = it.measuredAtUtcMs,
+                                    statusCode = it.statusCode,
+                                )
+                            } ?: cur.latestValidHr,
+                        )
+                    }
+                    // Silently refresh ongoing workout notification duration on existing HR callbacks
+                    // (zero extra timers, zero WakeLocks; throttled to >= 5s).
+                    // Skip if user already confirmed Finish locally (pending sync to Backend).
+                    val curUi = _uiRuntimeState.value
+                    val activeWorkout = curUi.activeWorkoutSession
+                    val finishPendingForActive = activeWorkout != null &&
+                        curUi.workoutFinishDeferredSessionId == activeWorkout.sessionId
+                    if (activeWorkout != null &&
+                        !finishPendingForActive &&
+                        (callbackReceivedAtUtcMs - lastWorkoutNotifRefreshAtUtcMs) >= 5_000L
+                    ) {
+                        lastWorkoutNotifRefreshAtUtcMs = callbackReceivedAtUtcMs
+                        WearNotificationManager.showOrUpdateActiveWorkoutNotification(
+                            context = appContext,
+                            sessionId = activeWorkout.sessionId,
+                            startedAtUtcMs = activeWorkout.startedAtUtcMs,
+                            nowUtcMs = callbackReceivedAtUtcMs,
+                        )
+                    }
+                }
                 refreshTransportCounts()
                 // HR-02A: NEVER complete sdkFlushCoordinator here! Wait for onFlushCompleted().
                 if (!flushRegistration.belongsToActiveFlush) {
@@ -782,6 +908,21 @@ class WearSensorRuntime private constructor(context: Context) :
                     medicalCycleId = queueStore.getBoundCycleId(),
                 )
                 queueStore.enqueueRecord(rec)
+                if (patientHash.isNotBlank()) {
+                    runCatching {
+                        uiHistoryStore.recordSpO2Sample(
+                            patientHash = patientHash,
+                            cycleId = queueStore.getBoundCycleId(),
+                            measuredAtUtcMs = reading.timestampEpochMs,
+                            spo2Percent = reading.spo2Percent,
+                        )
+                    }.onFailure { t ->
+                        Log.w(TAG, "Isolated UI SpO2 history update error: ${t.message}")
+                    }
+                    _uiRuntimeState.update { cur ->
+                        cur.copy(metricsRevision = cur.metricsRevision + 1L)
+                    }
+                }
                 refreshTransportCounts()
                 ackStatus = "completed"
                 ackDetail = "SpO2 completed (${reading.statusLabel}, screen_interactive=$interactive)"
@@ -1003,9 +1144,16 @@ class WearSensorRuntime private constructor(context: Context) :
         if (cmd.commandType == WearCommandType.RESET_PATIENT_BINDING) {
             cancelSpO2FailsafeTimer()
             cancelPendingWorkoutReplyAckTimer()
+            cancelPendingWorkoutFinishAckTimer()
             WearNotificationManager.dismissSpO2StillnessGuidance(appContext)
             WearNotificationManager.dismissWorkoutConfirmation(appContext)
+            WearNotificationManager.dismissActiveWorkoutNotification(appContext)
             clearActiveWorkoutConfirmation()
+            uiHistoryStore.clearAll()
+            transporter.deleteWorkoutFinishDataItem()
+            _uiRuntimeState.value = WearUiRuntimeSnapshot(
+                metricsRevision = _uiRuntimeState.value.metricsRevision + 1L,
+            )
             synchronized(resumeLock) { spo2ResumeCoordinator.reset() }
             sdkFlushCoordinator.onTrackerStopped()
             synchronized(hrEmitLock) {
@@ -1125,7 +1273,23 @@ class WearSensorRuntime private constructor(context: Context) :
                 // Flush any remaining records belonging to the ending cycle BEFORE updating bound_cycle_id.
                 flushOutboundQueue()
                 val nextCycleId = cmd.extraPayload?.optNonNullString("cycle_id")
+                val prevCycleId = queueStore.getBoundCycleId()
                 queueStore.setBoundCycleId(nextCycleId)
+                cancelPendingWorkoutFinishAckTimer()
+                uiHistoryStore.clearActiveWorkoutSession()
+                if (nextCycleId != prevCycleId) {
+                    uiHistoryStore.onCycleChanged(nextCycleId)
+                }
+                WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+                _uiRuntimeState.update { cur ->
+                    cur.copy(
+                        metricsRevision = cur.metricsRevision + 1L,
+                        latestValidHr = null,
+                        activeWorkoutSession = null,
+                        workoutFinishInFlightSessionId = null,
+                        workoutFinishDeferredSessionId = null,
+                    )
+                }
                 if (!sensorManager.state.value.isSpO2Measuring && wasFgsRunning) {
                     runCatching { WearSensorForegroundService.stopMonitoring(appContext, stopGeneration = stopGen) }
                 }
@@ -1246,14 +1410,19 @@ class WearSensorRuntime private constructor(context: Context) :
                 val medicalCycleId = extra?.optNonNullString("cycle_id")
                 val flushOwner = extra?.optNonNullString("flush_scheduler_owner")
                 if (cmd.patientHash.isNotBlank()) {
-                    queueStore.bindPatientHash(
+                    val patientChanged = queueStore.bindPatientHash(
                         cmd.patientHash,
                         boundAtUtcMs = cmd.issuedAtUtcMs.takeIf { it > 0L } ?: nowMs,
                     )
+                    if (patientChanged) {
+                        uiHistoryStore.clearAll()
+                        WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+                    }
                     cachedBoundPatientHash = cmd.patientHash.trim()
                 }
                 if (!medicalCycleId.isNullOrBlank()) {
                     queueStore.setBoundCycleId(medicalCycleId)
+                    uiHistoryStore.onCycleChanged(medicalCycleId)
                 }
                 if (!flushOwner.isNullOrBlank()) {
                     queueStore.setFlushSchedulerOwner(flushOwner)
@@ -1266,6 +1435,19 @@ class WearSensorRuntime private constructor(context: Context) :
                     cadenceSeconds = cmd.cadenceSeconds,
                     thresholds = parsedThresholds,
                     activeSessionId = activeSession,
+                )
+                syncWorkoutUiStateFromDirective(
+                    mode = mode,
+                    activeSessionId = activeSession,
+                    patientHash = queueStore.getBoundPatientHash().orEmpty(),
+                    cycleId = queueStore.getBoundCycleId(),
+                    extraPayload = extra,
+                    nowUtcMs = nowMs,
+                )
+                applySyncedSpO2FromExtraPayload(
+                    extraPayload = extra,
+                    patientHash = queueStore.getBoundPatientHash().orEmpty(),
+                    boundCycleId = queueStore.getBoundCycleId(),
                 )
                 queueStore.setHrDesiredActive(true, cmd.cadenceSeconds)
                 refreshDirectiveMemoryCache()
@@ -1357,6 +1539,7 @@ class WearSensorRuntime private constructor(context: Context) :
                         _transportStatus.update {
                             it.copy(
                                 phoneReachable = true,
+                                phoneReachabilityKnown = true,
                                 activeWorkoutConfirmation = req,
                                 workoutReplyInFlightRequestId = null,
                             )
@@ -1382,6 +1565,11 @@ class WearSensorRuntime private constructor(context: Context) :
                 "applied" to "Dismissed workout confirmation ($reqId, resolution=$resolution)"
             }
             WearCommandType.PING_STATUS -> {
+                applySyncedSpO2FromExtraPayload(
+                    extraPayload = cmd.extraPayload,
+                    patientHash = queueStore.getBoundPatientHash().orEmpty(),
+                    boundCycleId = queueStore.getBoundCycleId(),
+                )
                 ensureSdkConnected()
                 flushOutboundQueue()
                 val snap = sensorManager.state.value
@@ -1630,6 +1818,7 @@ class WearSensorRuntime private constructor(context: Context) :
                     _transportStatus.update { status ->
                         status.copy(
                             phoneReachable = false,
+                            phoneReachabilityKnown = true,
                             workoutReplyInFlightRequestId = if (status.workoutReplyInFlightRequestId == requestId) {
                                 null
                             } else {
@@ -1728,6 +1917,342 @@ class WearSensorRuntime private constructor(context: Context) :
         }
     }
 
+    /**
+     * WEAR-UI-01 SpO2 Addendum: Applies the latest valid SpO2 reading already synced on Phone
+     * via existing hourly Samsung Health / Health Connect sync (UI display only; never triggers
+     * sensor measurements or touches Mode 2 forced SpO2).
+     */
+    private fun applySyncedSpO2FromExtraPayload(
+        extraPayload: JSONObject?,
+        patientHash: String,
+        boundCycleId: String?,
+    ) {
+        val spo2Obj = extraPayload?.optJSONObject("latest_synced_spo2") ?: return
+        if (patientHash.isBlank()) return
+        val pct = spo2Obj.optInt("spo2_percent", -1)
+        val measuredAtMs = spo2Obj.optLong("measured_at_utc_ms", 0L)
+        if (pct !in 50..100 || measuredAtMs <= 0L) return
+        val payloadCycle = sanitizeNullableField(spo2Obj.optString("cycle_id", ""))
+        val cleanBoundCycle = sanitizeNullableField(boundCycleId)
+        if (payloadCycle != null && cleanBoundCycle != null && payloadCycle != cleanBoundCycle) {
+            return
+        }
+        val effectiveCycle = cleanBoundCycle ?: payloadCycle
+        val updated = runCatching {
+            uiHistoryStore.recordSpO2Sample(
+                patientHash = patientHash,
+                cycleId = effectiveCycle,
+                measuredAtUtcMs = measuredAtMs,
+                spo2Percent = pct,
+            )
+        }.getOrDefault(false)
+        if (updated) {
+            _uiRuntimeState.update { cur ->
+                cur.copy(metricsRevision = cur.metricsRevision + 1L)
+            }
+        }
+    }
+
+    private suspend fun syncWorkoutUiStateFromDirective(
+        mode: String,
+        activeSessionId: String?,
+        patientHash: String,
+        cycleId: String?,
+        extraPayload: JSONObject?,
+        nowUtcMs: Long,
+    ) {
+        // WEAR-UI-01 Final Remediation (#1): Preserve active WorkoutSession during repeat
+        // non-critical Mode 2 ("Exercising?") when Backend reports `workout_session_active == true`.
+        val workoutStillActiveOnBackend = mode == "workout" ||
+            (mode == "mode2" && extraPayload?.optBoolean("workout_session_active", false) == true)
+
+        if (workoutStillActiveOnBackend && !activeSessionId.isNullOrBlank() && patientHash.isNotBlank()) {
+            val startedAtMs = extraPayload?.optLong("workout_started_at_utc_ms", 0L)?.takeIf { it > 0L }
+            val startedAtAuthoritative = extraPayload?.optBoolean("workout_started_at_authoritative", false) ?: false
+            val seedStats = WearWorkoutSeedStats.fromJson(extraPayload?.optJSONObject("workout_seed_stats"))
+            val activeSession = uiHistoryStore.upsertActiveWorkoutSession(
+                sessionId = activeSessionId,
+                patientHash = patientHash,
+                cycleId = cycleId,
+                startedAtUtcMs = startedAtMs,
+                isStartedAtAuthoritative = startedAtAuthoritative,
+                seedStats = seedStats,
+                fallbackNowUtcMs = nowUtcMs,
+            )
+            if (activeSession != null) {
+                val pendingFinish = uiHistoryStore.getPendingWorkoutFinish(
+                    expectedPatientHash = patientHash,
+                    expectedCycleId = cycleId,
+                )
+                val finishPendingForActive = pendingFinish?.sessionId == activeSession.sessionId
+                if (finishPendingForActive) {
+                    WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+                } else {
+                    WearNotificationManager.showOrUpdateActiveWorkoutNotification(
+                        context = appContext,
+                        sessionId = activeSession.sessionId,
+                        startedAtUtcMs = activeSession.startedAtUtcMs,
+                    )
+                }
+                _uiRuntimeState.update { cur ->
+                    cur.copy(
+                        metricsRevision = cur.metricsRevision + 1L,
+                        activeWorkoutSession = activeSession,
+                        workoutFinishInFlightSessionId = if (cur.workoutFinishInFlightSessionId == activeSession.sessionId) {
+                            cur.workoutFinishInFlightSessionId
+                        } else {
+                            null
+                        },
+                        workoutFinishDeferredSessionId = pendingFinish?.sessionId,
+                    )
+                }
+            }
+        } else {
+            val hadActiveOrPending = _uiRuntimeState.value.activeWorkoutSession != null ||
+                uiHistoryStore.getActiveWorkoutSession() != null ||
+                uiHistoryStore.getPendingFinishSessionId() != null
+            cancelPendingWorkoutFinishAckTimer()
+            uiHistoryStore.clearActiveWorkoutSession()
+            uiHistoryStore.clearPendingWorkoutFinish()
+            WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+            if (hadActiveOrPending) {
+                transporter.deleteWorkoutFinishDataItem()
+            }
+            _uiRuntimeState.update { cur ->
+                cur.copy(
+                    metricsRevision = cur.metricsRevision + 1L,
+                    activeWorkoutSession = null,
+                    workoutFinishInFlightSessionId = null,
+                    workoutFinishDeferredSessionId = null,
+                )
+            }
+        }
+    }
+
+    /**
+     * WEAR-UI-01 Final Remediation (#4): Persists Watch-initiated workout finish durably FIRST,
+     * then immediately closes Workout UI & ongoing notification while keeping monitoring mode
+     * strictly bound to the last authoritative Backend directive until Backend confirms.
+     */
+    fun requestFinishActiveWorkout(sessionId: String): Boolean {
+        val cleanSid = sanitizeNullableField(sessionId) ?: return false
+        val currentUi = _uiRuntimeState.value
+        val active = currentUi.activeWorkoutSession ?: return false
+        if (active.sessionId != cleanSid) return false
+        if (currentUi.workoutFinishInFlightSessionId == cleanSid ||
+            currentUi.workoutFinishDeferredSessionId == cleanSid
+        ) {
+            return true
+        }
+
+        val patientHash = queueStore.getBoundPatientHash().orEmpty()
+        if (patientHash.isBlank()) return false
+        val cycleId = queueStore.getBoundCycleId()
+        val nowMs = System.currentTimeMillis()
+        val pendingRecord = PendingWearWorkoutFinish(
+            sessionId = cleanSid,
+            patientHash = patientHash,
+            cycleId = cycleId,
+            idempotencyKey = "wf_$cleanSid",
+            requestedAtUtcMs = nowMs,
+        )
+
+        // 1. Durably persist BEFORE closing Workout Monitoring or confirmation panel!
+        val persisted = uiHistoryStore.savePendingWorkoutFinish(pendingRecord)
+        if (!persisted) {
+            _uiRuntimeState.update { cur ->
+                cur.copy(
+                    workoutFinishErrorNonce = cur.workoutFinishErrorNonce + 1L,
+                    workoutFinishErrorMessage = "Unable to save finish request",
+                )
+            }
+            return false
+        }
+
+        // 2. Confirmed local persistence: immediately remove ongoing workout notification & mark
+        //    session as pending-sync so UI exits Workout -> Last Hour / Disconnected with "Sync pending".
+        //    Medical monitoring cadence stays strictly on the last authoritative Backend directive.
+        WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+        _uiRuntimeState.update { cur ->
+            cur.copy(
+                metricsRevision = cur.metricsRevision + 1L,
+                workoutFinishInFlightSessionId = cleanSid,
+                workoutFinishDeferredSessionId = cleanSid,
+            )
+        }
+
+        scope.launch {
+            sendPendingWorkoutFinishRecord(pendingRecord)
+        }
+        return true
+    }
+
+    private suspend fun dispatchPendingWorkoutFinishIfAny() {
+        val boundHash = queueStore.getBoundPatientHash()
+        if (boundHash.isNullOrBlank()) return
+        val boundCycle = queueStore.getBoundCycleId()
+        val pending = uiHistoryStore.getPendingWorkoutFinish(
+            expectedPatientHash = boundHash,
+            expectedCycleId = boundCycle,
+        ) ?: return
+        sendPendingWorkoutFinishRecord(pending)
+    }
+
+    private suspend fun sendPendingWorkoutFinishRecord(pending: PendingWearWorkoutFinish) {
+        val req = WearWorkoutFinishRequest(
+            sessionId = pending.sessionId,
+            cycleId = pending.cycleId,
+            patientHash = pending.patientHash,
+            idempotencyKey = pending.idempotencyKey,
+            requestedAtUtcMs = pending.requestedAtUtcMs,
+            surface = "wear_workout_screen",
+        )
+        val sendRes = transporter.sendWorkoutFinishRequest(req)
+        if (sendRes.sentViaMessage) {
+            markPhoneReachable(true)
+            startPendingWorkoutFinishAckTimer(pending.sessionId)
+        } else {
+            markPhoneReachable(false)
+            _uiRuntimeState.update { cur ->
+                cur.copy(
+                    workoutFinishInFlightSessionId = if (cur.workoutFinishInFlightSessionId == pending.sessionId) {
+                        null
+                    } else {
+                        cur.workoutFinishInFlightSessionId
+                    },
+                    workoutFinishDeferredSessionId = pending.sessionId,
+                )
+            }
+        }
+        updateCommandSummary(
+            "WORKOUT_FINISH(${pending.sessionId}) msg=${sendRes.sentViaMessage} data=${sendRes.queuedViaDataClient}",
+        )
+    }
+
+    fun handleWorkoutFinishAckJson(rawJson: String) {
+        scope.launch {
+            try {
+                val obj = JSONObject(rawJson)
+                val sessionId = obj.optString("session_id", "").trim()
+                val status = obj.optString("status", "").trim().lowercase()
+                val detail = obj.optString("detail", "").trim()
+                if (sessionId.isEmpty()) return@launch
+
+                cancelPendingWorkoutFinishAckTimer(onlyIfSessionId = sessionId)
+                markPhoneReachable(true)
+
+                when (status) {
+                    "confirmed" -> {
+                        val active = _uiRuntimeState.value.activeWorkoutSession
+                        uiHistoryStore.clearPendingWorkoutFinish(onlyIfSessionId = sessionId)
+                        transporter.deleteWorkoutFinishDataItem()
+                        if (active == null || active.sessionId == sessionId) {
+                            uiHistoryStore.clearActiveWorkoutSession()
+                            WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+                            _uiRuntimeState.update { cur ->
+                                cur.copy(
+                                    metricsRevision = cur.metricsRevision + 1L,
+                                    activeWorkoutSession = null,
+                                    workoutFinishInFlightSessionId = null,
+                                    workoutFinishDeferredSessionId = null,
+                                )
+                            }
+                        } else {
+                            _uiRuntimeState.update { cur ->
+                                cur.copy(
+                                    workoutFinishInFlightSessionId = null,
+                                    workoutFinishDeferredSessionId = uiHistoryStore.getPendingFinishSessionId(),
+                                )
+                            }
+                        }
+                    }
+                    "deferred_offline" -> {
+                        // Phone persisted the finish request while offline: keep pending-sync state
+                        // (Workout UI stays closed, "Sync pending" shown) until Backend confirms.
+                        if (uiHistoryStore.getPendingFinishSessionId() == null) {
+                            uiHistoryStore.setPendingFinishSessionId(sessionId)
+                        }
+                        WearNotificationManager.dismissActiveWorkoutNotification(appContext)
+                        _uiRuntimeState.update { cur ->
+                            cur.copy(
+                                workoutFinishInFlightSessionId = if (cur.workoutFinishInFlightSessionId == sessionId) {
+                                    null
+                                } else {
+                                    cur.workoutFinishInFlightSessionId
+                                },
+                                workoutFinishDeferredSessionId = sessionId,
+                            )
+                        }
+                    }
+                    else -> {
+                        // Terminal rejection from Backend: clear pending finish, surface concise error,
+                        // and restore authoritative workout state + ongoing notification if still active.
+                        uiHistoryStore.clearPendingWorkoutFinish(onlyIfSessionId = sessionId)
+                        transporter.deleteWorkoutFinishDataItem()
+                        val active = _uiRuntimeState.value.activeWorkoutSession
+                        if (active != null && active.sessionId == sessionId) {
+                            WearNotificationManager.showOrUpdateActiveWorkoutNotification(
+                                context = appContext,
+                                sessionId = active.sessionId,
+                                startedAtUtcMs = active.startedAtUtcMs,
+                            )
+                        }
+                        _uiRuntimeState.update { cur ->
+                            cur.copy(
+                                metricsRevision = cur.metricsRevision + 1L,
+                                workoutFinishInFlightSessionId = if (cur.workoutFinishInFlightSessionId == sessionId) {
+                                    null
+                                } else {
+                                    cur.workoutFinishInFlightSessionId
+                                },
+                                workoutFinishDeferredSessionId = if (cur.workoutFinishDeferredSessionId == sessionId) {
+                                    null
+                                } else {
+                                    cur.workoutFinishDeferredSessionId
+                                },
+                                workoutFinishErrorNonce = cur.workoutFinishErrorNonce + 1L,
+                                workoutFinishErrorMessage = detail.ifBlank { "Unable to finish workout" },
+                            )
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Malformed workout finish ACK: ${t.message}")
+            }
+        }
+    }
+
+    private fun startPendingWorkoutFinishAckTimer(sessionId: String) {
+        synchronized(workoutFinishAckLock) {
+            pendingWorkoutFinishAckJob?.cancel()
+            pendingWorkoutFinishAckSessionId = sessionId
+            pendingWorkoutFinishAckJob = scope.launch {
+                delay(WORKOUT_REPLY_ACK_TIMEOUT_MS)
+                Log.w(TAG, "No phone finish ACK within ${WORKOUT_REPLY_ACK_TIMEOUT_MS}ms for $sessionId; clearing spinner while preserving active workout")
+                _uiRuntimeState.update { cur ->
+                    if (cur.workoutFinishInFlightSessionId == sessionId) {
+                        cur.copy(workoutFinishInFlightSessionId = null)
+                    } else {
+                        cur
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelPendingWorkoutFinishAckTimer(onlyIfSessionId: String? = null) {
+        synchronized(workoutFinishAckLock) {
+            val expected = onlyIfSessionId?.trim().orEmpty()
+            val current = pendingWorkoutFinishAckSessionId
+            if (expected.isNotEmpty() && !current.isNullOrBlank() && current != expected) {
+                return
+            }
+            pendingWorkoutFinishAckJob?.cancel()
+            pendingWorkoutFinishAckJob = null
+            pendingWorkoutFinishAckSessionId = null
+        }
+    }
+
     fun handleTelemetryAckJson(rawJson: String) {
         scope.launch {
             try {
@@ -1750,6 +2275,7 @@ class WearSensorRuntime private constructor(context: Context) :
                     _transportStatus.update {
                         it.copy(
                             phoneReachable = true,
+                            phoneReachabilityKnown = true,
                             lastTelemetryAckAtUtcMs = if (status == "received") nowMs else it.lastTelemetryAckAtUtcMs,
                             boundPatientHash = queueStore.getBoundPatientHash(),
                             pendingTelemetryCount = queueStore.pendingRecordCount(),
@@ -1772,6 +2298,7 @@ class WearSensorRuntime private constructor(context: Context) :
     fun triggerReconnectFlush() {
         scope.launch {
             flushOutboundQueue()
+            dispatchPendingWorkoutFinishIfAny()
         }
     }
 

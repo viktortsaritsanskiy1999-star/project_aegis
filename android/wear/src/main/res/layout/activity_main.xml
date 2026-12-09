@@ -7,13 +7,13 @@
     android:clipChildren="true"
     android:clipToPadding="true">
 
-    <!-- Pure OLED #000000 ambient ring / segmented amber ring / top amber alert glow -->
+    <!-- Shared OLED #000000 Ambient Ring parent layer (never recreated between Monitoring Active & Last Hour) -->
     <com.hai.aegis.wear.ui.AegisWearRingView
         android:id="@+id/wear_ring_view"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Safe-area container (dynamically padded 9% on all sides in MainActivity) -->
+    <!-- Safe-area container (dynamically padded 9% on all sides for status/alert panels) -->
     <FrameLayout
         android:id="@+id/safe_content_container"
         android:layout_width="match_parent"
@@ -157,6 +157,8 @@
             android:id="@+id/panel_workout_alert"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:gravity="center"
             android:orientation="vertical"
             android:visibility="gone">
@@ -169,8 +171,8 @@
 
                 <ImageView
                     android:id="@+id/iv_alert_heart"
-                    android:layout_width="21dp"
-                    android:layout_height="21dp"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
                     android:contentDescription="Heart rate alert"
                     android:src="@drawable/ic_wear_heart" />
 
@@ -183,14 +185,14 @@
                     android:letterSpacing="0.10"
                     android:text="AEGIS ALERT"
                     android:textColor="#F5A623"
-                    android:textSize="10.5sp"
+                    android:textSize="10sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="1dp"
                 android:baselineAligned="true"
                 android:gravity="bottom|center_horizontal"
                 android:orientation="horizontal">
@@ -203,18 +205,18 @@
                     android:includeFontPadding="false"
                     android:text="--"
                     android:textColor="#FFFFFF"
-                    android:textSize="36sp"
+                    android:textSize="32sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/tv_alert_bpm_unit"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="5dp"
+                    android:layout_marginStart="4dp"
                     android:includeFontPadding="false"
                     android:text="BPM"
                     android:textColor="#F5A623"
-                    android:textSize="15sp"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -222,17 +224,17 @@
                 android:id="@+id/tv_alert_question"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="1dp"
                 android:text="Exercising?"
                 android:textColor="#CBD5E1"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
 
-            <!-- YES: cyan capsule, 76-80% width, 42-44 dp height -->
+            <!-- YES: cyan capsule -->
             <FrameLayout
                 android:id="@+id/btn_alert_yes"
-                android:layout_width="172dp"
-                android:layout_height="42dp"
-                android:layout_marginTop="8dp"
+                android:layout_width="162dp"
+                android:layout_height="37dp"
+                android:layout_marginTop="6dp"
                 android:background="@drawable/bg_wear_capsule_cyan"
                 android:clickable="true"
                 android:focusable="true">
@@ -245,25 +247,25 @@
                     android:letterSpacing="0.08"
                     android:text="YES"
                     android:textColor="#080B10"
-                    android:textSize="14sp"
+                    android:textSize="13.5sp"
                     android:textStyle="bold" />
 
                 <ProgressBar
                     android:id="@+id/progress_alert_yes"
                     style="?android:attr/progressBarStyleSmall"
-                    android:layout_width="18dp"
-                    android:layout_height="18dp"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
                     android:layout_gravity="center"
                     android:indeterminateTint="#080B10"
                     android:visibility="gone" />
             </FrameLayout>
 
-            <!-- NO: dark capsule with amber outline, 62-66% width, 40-42 dp height -->
+            <!-- NO: dark capsule with amber outline -->
             <FrameLayout
                 android:id="@+id/btn_alert_no"
-                android:layout_width="142dp"
-                android:layout_height="40dp"
-                android:layout_marginTop="7dp"
+                android:layout_width="136dp"
+                android:layout_height="35dp"
+                android:layout_marginTop="6dp"
                 android:background="@drawable/bg_wear_capsule_amber_outline"
                 android:clickable="true"
                 android:focusable="true">
@@ -276,19 +278,561 @@
                     android:letterSpacing="0.08"
                     android:text="NO"
                     android:textColor="#FFFFFF"
-                    android:textSize="14sp"
+                    android:textSize="13.5sp"
                     android:textStyle="bold" />
 
                 <ProgressBar
                     android:id="@+id/progress_alert_no"
                     style="?android:attr/progressBarStyleSmall"
-                    android:layout_width="18dp"
-                    android:layout_height="18dp"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
                     android:layout_gravity="center"
                     android:indeterminateTint="#F5A623"
                     android:visibility="gone" />
             </FrameLayout>
         </LinearLayout>
 
+        <!-- 4. Compact Workout Finish Confirmation Overlay (Finish workout? -> Yes / Cancel) -->
+        <LinearLayout
+            android:id="@+id/panel_workout_finish_confirm"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tv_finish_confirm_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="Finish workout?"
+                android:textColor="#FFFFFF"
+                android:textSize="17sp" />
+
+            <FrameLayout
+                android:id="@+id/btn_finish_confirm_yes"
+                android:layout_width="146dp"
+                android:layout_height="38dp"
+                android:layout_marginTop="14dp"
+                android:background="@drawable/bg_wear_finish_button"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/tv_finish_confirm_yes_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:text="Yes"
+                    android:textColor="#080B10"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <ProgressBar
+                    android:id="@+id/progress_finish_confirm_yes"
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_gravity="center"
+                    android:indeterminateTint="#080B10"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:id="@+id/btn_finish_confirm_cancel"
+                android:layout_width="126dp"
+                android:layout_height="36dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_wear_capsule_dark_outline"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/tv_finish_confirm_cancel_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="Cancel"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13.5sp" />
+            </FrameLayout>
+        </LinearLayout>
+
+    </FrameLayout>
+
+    <!-- Full-diameter proportional layer for Last Hour Summary & Workout Monitoring (exact spec % margins) -->
+    <FrameLayout
+        android:id="@+id/telemetry_panels_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <!-- 5. Last Hour Summary Screen (WEAR_OS_LAST_HOUR_SUMMARY_FINAL.md) -->
+        <LinearLayout
+            android:id="@+id/panel_last_hour"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <!-- Top zone: glowing emerald dot + LAST HOUR -->
+            <LinearLayout
+                android:id="@+id/row_last_hour_header"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <View
+                    android:layout_width="10dp"
+                    android:layout_height="10dp"
+                    android:background="@drawable/dot_status_emerald_glow" />
+
+                <TextView
+                    android:id="@+id/tv_last_hour_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:letterSpacing="0.11"
+                    android:text="LAST HOUR"
+                    android:textColor="#7CEFF8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Metric subtitle: MEDIAN -->
+            <TextView
+                android:id="@+id/tv_last_hour_median_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:includeFontPadding="false"
+                android:letterSpacing="0.12"
+                android:text="MEDIAN"
+                android:textColor="#8A94A6"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <!-- Central zone: Hero Median HR + Heart-Pulse / BPM -->
+            <LinearLayout
+                android:id="@+id/row_last_hour_hero"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:layout_marginBottom="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_last_hour_median_value"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFeatureSettings="tnum"
+                    android:includeFontPadding="false"
+                    android:shadowColor="#592CE8F5"
+                    android:shadowDx="0"
+                    android:shadowDy="0"
+                    android:shadowRadius="12"
+                    android:text="--"
+                    android:textColor="#2CE8F5"
+                    android:textSize="46sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="7dp"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="19dp"
+                        android:layout_height="19dp"
+                        android:contentDescription="BPM"
+                        android:src="@drawable/ic_wear_heart_pulse_cyan" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:includeFontPadding="false"
+                        android:text="BPM"
+                        android:textColor="#2CE8F5"
+                        android:textSize="12.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Summary capsule: MIN | MAX | SpO2 -->
+            <LinearLayout
+                android:id="@+id/card_last_hour_summary"
+                android:layout_width="160dp"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_wear_summary_capsule"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="6dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="MIN"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_last_hour_min_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="20dp"
+                    android:background="#222B38" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="MAX"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_last_hour_max_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/divider_last_hour_spo2"
+                    android:layout_width="1dp"
+                    android:layout_height="20dp"
+                    android:background="#222B38" />
+
+                <LinearLayout
+                    android:id="@+id/col_last_hour_spo2"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tv_last_hour_spo2_label"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="SpO2"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_last_hour_spo2_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Bottom status caption (no buttons) -->
+            <TextView
+                android:id="@+id/tv_last_hour_footer"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:includeFontPadding="false"
+                android:text="Aegis active"
+                android:textColor="#687385"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- 6. Workout Monitoring Screen (WEAR_OS_WORKOUT_MONITORING_FINAL.md) -->
+        <LinearLayout
+            android:id="@+id/panel_workout_monitoring"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <!-- Top zone: glowing emerald dot + WORKOUT -->
+            <LinearLayout
+                android:id="@+id/row_workout_header"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <View
+                    android:layout_width="10dp"
+                    android:layout_height="10dp"
+                    android:background="@drawable/dot_status_emerald_glow" />
+
+                <TextView
+                    android:id="@+id/tv_workout_mode_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:letterSpacing="0.11"
+                    android:text="WORKOUT"
+                    android:textColor="#7CEFF8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Live Timer HH:MM:SS -->
+            <TextView
+                android:id="@+id/tv_workout_timer"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFeatureSettings="tnum"
+                android:includeFontPadding="false"
+                android:text="00:00:00"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <!-- Central zone: Live BPM + Heart-Pulse / BPM -->
+            <LinearLayout
+                android:id="@+id/row_workout_hero"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="0dp"
+                android:layout_marginBottom="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_workout_live_bpm"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFeatureSettings="tnum"
+                    android:includeFontPadding="false"
+                    android:shadowColor="#592CE8F5"
+                    android:shadowDx="0"
+                    android:shadowDy="0"
+                    android:shadowRadius="12"
+                    android:text="--"
+                    android:textColor="#2CE8F5"
+                    android:textSize="42sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="7dp"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="BPM"
+                        android:src="@drawable/ic_wear_heart_pulse_cyan" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="1dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:includeFontPadding="false"
+                        android:text="BPM"
+                        android:textColor="#2CE8F5"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Summary capsule: MIN | AVG | MAX -->
+            <LinearLayout
+                android:id="@+id/card_workout_summary"
+                android:layout_width="156dp"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_wear_summary_capsule"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="5dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="MIN"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_workout_min_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="19dp"
+                    android:background="#222B38" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="AVG"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_workout_avg_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="19dp"
+                    android:background="#222B38" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:letterSpacing="0.08"
+                        android:text="MAX"
+                        android:textColor="#8A94A6"
+                        android:textSize="9sp" />
+
+                    <TextView
+                        android:id="@+id/tv_workout_max_value"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:fontFeatureSettings="tnum"
+                        android:includeFontPadding="false"
+                        android:text="--"
+                        android:textColor="#687385"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Bottom action CTA: Finish (45% diameter width, 32dp height) -->
+            <FrameLayout
+                android:id="@+id/btn_workout_finish"
+                android:layout_width="96dp"
+                android:layout_height="32dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_wear_finish_button"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/tv_workout_finish_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:text="Finish"
+                    android:textColor="#080B10"
+                    android:textSize="13.5sp"
+                    android:textStyle="bold" />
+
+                <ProgressBar
+                    android:id="@+id/progress_workout_finish"
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:layout_gravity="center"
+                    android:indeterminateTint="#080B10"
+                    android:visibility="gone" />
+            </FrameLayout>
+        </LinearLayout>
     </FrameLayout>
 </FrameLayout>

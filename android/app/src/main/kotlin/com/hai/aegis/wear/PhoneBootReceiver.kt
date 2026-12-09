@@ -71,6 +71,23 @@ class PhoneBootReceiver : BroadcastReceiver() {
                 )
             }
         }
+        // WEAR-UI-01 Final Remediation (#5): Resume pending Watch-initiated Workout Finish requests
+        // (retry_pending, submitting interrupted by reboot, auth_retry_pending) scoped to bound patient & cycle.
+        val pendingFinishes = WearRelayStorage.listPendingRetryWorkoutFinishes(appContext)
+        for (fin in pendingFinishes) {
+            val sid = fin.optString("session_id", "").trim()
+            val cid = fin.optString("cycle_id", "").trim().ifBlank { session.cycleId }
+            val idem = fin.optString("idempotency_key", "").trim().ifBlank { "wf_$sid" }
+            if (sid.isNotEmpty() && cid == session.cycleId) {
+                Log.i(TAG, "Boot/update ($action): re-enqueueing PhoneWorkoutFinishWorker for session=$sid")
+                PhoneWorkoutFinishWorker.enqueue(
+                    context = appContext,
+                    sessionId = sid,
+                    cycleId = cid,
+                    idempotencyKey = idem,
+                )
+            }
+        }
     }
 
     companion object {

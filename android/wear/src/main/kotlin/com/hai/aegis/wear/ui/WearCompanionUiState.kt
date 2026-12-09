@@ -37,17 +37,19 @@ object WearCompanionUiStateResolver {
         openedWorkoutAlertRequest: WearWorkoutConfirmationRequest?,
         nowUtcMs: Long,
     ): WearCompanionUiState {
-        // 1. Circular Workout Confirmation Alert Screen (only when explicitly opened via
-        //    notification tap AND still active/unexpired in runtime state).
-        if (openedWorkoutAlertRequest != null) {
-            val active = transport.activeWorkoutConfirmation
-            val matchesActive = active != null && active.requestId == openedWorkoutAlertRequest.requestId
-            val notExpired = openedWorkoutAlertRequest.expiresAtUtcMs <= 0L ||
-                nowUtcMs <= openedWorkoutAlertRequest.expiresAtUtcMs
-            if (matchesActive && notExpired) {
+        // 1. Circular Workout Confirmation Alert Screen ("Exercising?") always retains top priority
+        //    whether opened via notification tap OR received while Watch UI is already visible.
+        val activeConfirm = transport.activeWorkoutConfirmation
+        if (activeConfirm != null) {
+            val matchesTapOrLive = openedWorkoutAlertRequest == null ||
+                activeConfirm.requestId == openedWorkoutAlertRequest.requestId
+            val effectiveExpiry = activeConfirm.expiresAtUtcMs.takeIf { it > 0L }
+                ?: (openedWorkoutAlertRequest?.expiresAtUtcMs ?: 0L)
+            val notExpired = effectiveExpiry <= 0L || nowUtcMs <= effectiveExpiry
+            if (matchesTapOrLive && notExpired) {
                 return WearCompanionUiState.WorkoutAlert(
-                    request = active,
-                    isSubmitting = transport.workoutReplyInFlightRequestId == active.requestId,
+                    request = activeConfirm,
+                    isSubmitting = transport.workoutReplyInFlightRequestId == activeConfirm.requestId,
                 )
             }
         }
@@ -58,18 +60,32 @@ object WearCompanionUiStateResolver {
         }
 
         // 3. Phone unreachable via real Wear Data Layer (not just Bluetooth state).
-        if (!transport.phoneReachable) {
+        //    Avoid false brief Disconnected flash on cold open before initial reachability probe returns.
+        if (transport.phoneReachabilityKnown && !transport.phoneReachable) {
             return WearCompanionUiState.Disconnected
         }
 
         // 4. Monitoring Active ONLY when monitoring is actually running:
-        //    permissions granted + phone reachable + health FGS running + SDK connected + active tracker.
+        //    permissions granted + phone reachable (or initial probe in progress) + health FGS running
+        //    + SDK connected + active tracker.
         val monitoringActuallyRunning = transport.foregroundServiceRunning &&
             sensor.connectionState == SdkConnectionState.CONNECTED &&
             (sensor.isHeartRateTracking || sensor.isSpO2Measuring)
 
         if (monitoringActuallyRunning) {
             return WearCompanionUiState.MonitoringActive
+        }
+
+        if (!transport.phoneReachable && !transport.phoneReachabilityKnown) {
+            // Cold launch before FGS is running and before reachability probe completed:
+            // keep standby/paused without falsely tripping Disconnected.
+            val pendingFgsRecovery = transport.hrDesiredActive &&
+                !transport.boundPatientHash.isNullOrBlank() &&
+                !transport.foregroundServiceRunning
+            return WearCompanionUiState.SensorsPaused(
+                hasSdkResolution = sensor.lastError?.hasResolution == true,
+                pendingFgsRecovery = pendingFgsRecovery,
+            )
         }
 
         // 5. Permissions granted & phone reachable, but sensors/FGS are currently paused or SDK error.

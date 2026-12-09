@@ -31,16 +31,20 @@ object WearNotificationManager {
 
     private const val CHANNEL_WORKOUT_CONFIRM = "aegis_wear_workout_confirm_v2"
     private const val CHANNEL_SPO2_GUIDANCE = "aegis_wear_spo2_guidance_v1"
+    private const val CHANNEL_WORKOUT_ONGOING = "aegis_wear_workout_ongoing_v1"
 
     private const val NOTIF_ID_WORKOUT_CONFIRM = 4201
     private const val NOTIF_ID_SPO2_GUIDANCE = 4202
+    private const val NOTIF_ID_WORKOUT_ONGOING = 4203
 
     const val ACTION_WORKOUT_REPLY_YES = "com.hai.aegis.wear.ACTION_WORKOUT_REPLY_YES"
     const val ACTION_WORKOUT_REPLY_NO = "com.hai.aegis.wear.ACTION_WORKOUT_REPLY_NO"
     const val ACTION_OPEN_WORKOUT_ALERT = "com.hai.aegis.wear.ACTION_OPEN_WORKOUT_ALERT"
+    const val ACTION_OPEN_WORKOUT_MONITORING = "com.hai.aegis.wear.ACTION_OPEN_WORKOUT_MONITORING"
 
     const val EXTRA_REQUEST_ID = "request_id"
     const val EXTRA_EPISODE_ID = "episode_id"
+    const val EXTRA_SESSION_ID = "session_id"
     const val EXTRA_TRIGGER_PULSE = "trigger_pulse"
     const val EXTRA_BASELINE_PULSE = "baseline_pulse"
     const val EXTRA_EXPIRES_AT_MS = "expires_at_utc_ms"
@@ -82,6 +86,21 @@ object WearNotificationManager {
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
                     description = "Guidance to keep wrist still during SpO2 measurement"
+                }
+            )
+        }
+        if (nm.getNotificationChannel(CHANNEL_WORKOUT_ONGOING) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_WORKOUT_ONGOING,
+                    "AEGIS Workout in Progress",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Ongoing workout monitoring status and quick return to AEGIS"
+                    enableVibration(false)
+                    setSound(null, null)
+                    setShowBadge(false)
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                 }
             )
         }
@@ -234,6 +253,70 @@ object WearNotificationManager {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
         nm.cancel(NOTIF_ID_SPO2_GUIDANCE)
+    }
+
+    /**
+     * WEAR-UI-01 TASK D: Persistent ongoing workout notification backed by the existing notification
+     * infrastructure (no second FGS, no Full Screen Intent, no WakeLock, no screen wake).
+     * Formats `HH:MM:SS` duration anchored strictly at `startedAtUtcMs` of the server WorkoutSession
+     * with `setShowWhen(false)` and `setUsesChronometer(false)`, refreshed passively on existing HR
+     * callbacks and `MainActivity.onPause()` (zero background timers or WakeLocks).
+     */
+    fun showOrUpdateActiveWorkoutNotification(
+        context: Context,
+        sessionId: String,
+        startedAtUtcMs: Long,
+        nowUtcMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!hasNotificationPermission(context)) {
+            Log.w(TAG, "POST_NOTIFICATIONS missing on Watch; cannot display ongoing workout notification")
+            return false
+        }
+        val nm = ensureChannels(context) ?: return false
+        val safeStartedAt = startedAtUtcMs.takeIf { it > 0L } ?: nowUtcMs
+        val elapsedFormatted = com.hai.aegis.wear.ui.WorkoutSessionStatsCalculator.formatElapsedHhMmSs(
+            startedAtUtcMs = safeStartedAt,
+            nowUtcMs = nowUtcMs,
+        )
+        val openWorkoutIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_WORKOUT_MONITORING
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_SESSION_ID, sessionId)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            NOTIF_ID_WORKOUT_ONGOING,
+            openWorkoutIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val contentLine = "Workout in progress • $elapsedFormatted"
+        val notification = NotificationCompat.Builder(context, CHANNEL_WORKOUT_ONGOING)
+            .setSmallIcon(R.drawable.ic_aegis_wear_pulse)
+            .setContentTitle("AEGIS")
+            .setContentText(contentLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("Workout in progress\n$elapsedFormatted"))
+            .setShowWhen(false)
+            .setUsesChronometer(false)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setLocalOnly(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_WORKOUT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(openPi)
+            .build()
+
+        nm.notify(NOTIF_ID_WORKOUT_ONGOING, notification)
+        return true
+    }
+
+    fun dismissActiveWorkoutNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        nm.cancel(NOTIF_ID_WORKOUT_ONGOING)
     }
 
     /**
