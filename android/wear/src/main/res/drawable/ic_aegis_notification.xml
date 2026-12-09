@@ -1,18 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- BRAND-01: Pure white (#FFFFFFFF) monochrome AEGIS constellation + monogram A smallIcon (24x24 dp, 20x20 dp active area). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- WEAR-NOTIF-02: Pure white monochrome AEGIS shield + heart smallIcon on transparent background -->
+
+    <!-- Outer constellation shield frame with sharp original bottom tip -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M12,2.2L4.2,5.6V11.2C4.2,16.1 7.5,20.5 12,21.8C16.5,20.5 19.8,16.1 19.8,11.2V5.6L12,2.2Z"
+        android:pathData="M12,3.45 L19.75,6.62 L17.53,17.45 L12,21.75 L6.47,17.45 L4.25,6.62 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="miter"
+        android:strokeWidth="1.35" />
+
+    <!-- Inner monogram A legs and crossbar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M6.47,17.45 L12,3.45 L17.53,17.45 M8.22,13.01 L15.78,13.01"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="1.75" />
+        android:strokeWidth="1.45" />
+
+    <!-- Top star (Capella) — slightly larger -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M12,15.9L11.4,15.35C9.3,13.45 7.9,12.18 7.9,10.62C7.9,9.36 8.88,8.4 10.12,8.4C10.83,8.4 11.51,8.73 12,9.26C12.49,8.73 13.17,8.4 13.88,8.4C15.12,8.4 16.1,9.36 16.1,10.62C16.1,12.18 14.7,13.45 12.6,15.36L12,15.9Z" />
+        android:pathData="M10.55,3.45 a1.45,1.45 0 1,0 2.9,0 a1.45,1.45 0 1,0 -2.9,0" />
+
+    <!-- Four constellation vertex stars (upper-left, upper-right, lower-left, lower-right) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.25,6.62 a1.0,1.0 0 1,0 2.0,0 a1.0,1.0 0 1,0 -2.0,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.75,6.62 a1.0,1.0 0 1,0 2.0,0 a1.0,1.0 0 1,0 -2.0,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.47,17.45 a1.0,1.0 0 1,0 2.0,0 a1.0,1.0 0 1,0 -2.0,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16.53,17.45 a1.0,1.0 0 1,0 2.0,0 a1.0,1.0 0 1,0 -2.0,0" />
 </vector>

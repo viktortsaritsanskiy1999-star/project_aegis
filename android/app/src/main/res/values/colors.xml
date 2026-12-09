@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- BRAND-01: AEGIS Midnight Obsidian (#070D17) -->
+    <color name="ic_launcher_background">#070D17</color>
+    <color name="splash_background">#070D17</color>
+</resources>
