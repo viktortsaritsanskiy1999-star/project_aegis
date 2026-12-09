@@ -5091,6 +5091,31 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     self.db.rollback()
                     raise
 
+            # NOTIF-01: Emit user notification strictly after DB commit for proactive non-emergency Athena messages.
+            is_proactive_athena_turn = resolved_chat_type != "emergency" and (
+                effective_event_type
+                in (
+                    "initial_greeting",
+                    "first_planned_question",
+                    "routine_question",
+                    "routine_reminder",
+                    "reminder",
+                )
+                or (effective_event_type == "daily_pulse" and not has_patient_reply)
+            )
+            if is_proactive_athena_turn and message_id and resolved_chat_id:
+                from app.services.user_notification_service import UserNotificationService
+
+                UserNotificationService(
+                    db=self.db,
+                    now_provider=self.now_provider,
+                ).emit_athena_proactive_message(
+                    patient_id=clean_patient_id,
+                    cycle_id=resolved_cycle_id,
+                    chat_id=resolved_chat_id,
+                    message_id=message_id,
+                )
+
             if final_quota_status is None:
                 _, final_quota_status = self._get_quota_snapshot_for_turn(
                     cycle_id=resolved_cycle_id,
@@ -5521,6 +5546,22 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                             self.db.rollback()
                             raise
 
+                    wrapup_chat_id = self.weekly_service.build_weekly_chat_id(
+                        clean_cycle_id, sprint_number
+                    )
+                    if message_id and fresh_cycle is not None:
+                        from app.services.user_notification_service import UserNotificationService
+
+                        UserNotificationService(
+                            db=self.db,
+                            now_provider=self.now_provider,
+                        ).emit_athena_proactive_message(
+                            patient_id=fresh_cycle.patient_id,
+                            cycle_id=clean_cycle_id,
+                            chat_id=wrapup_chat_id,
+                            message_id=message_id,
+                        )
+
                     return AthenaChatResponse(
                         reply=clean_reply,
                         emergency_trigger=False,
@@ -5529,7 +5570,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         sprint_day=7,
                         sprint_number=sprint_number,
                         message_id=message_id,
-                        chat_id=self.weekly_service.build_weekly_chat_id(clean_cycle_id, sprint_number),
+                        chat_id=wrapup_chat_id,
                         chat_type="weekly",
                         created_at=turn_now_iso,
                         question_id=None,
@@ -5801,6 +5842,22 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                             self.db.rollback()
                             raise
 
+                    reminder_chat_id = self.weekly_service.build_weekly_chat_id(
+                        clean_cycle_id, auth_week
+                    )
+                    if message_id and fresh_cycle is not None:
+                        from app.services.user_notification_service import UserNotificationService
+
+                        UserNotificationService(
+                            db=self.db,
+                            now_provider=self.now_provider,
+                        ).emit_athena_proactive_message(
+                            patient_id=fresh_cycle.patient_id,
+                            cycle_id=clean_cycle_id,
+                            chat_id=reminder_chat_id,
+                            message_id=message_id,
+                        )
+
                     return AthenaChatResponse(
                         reply=clean_reply,
                         emergency_trigger=False,
@@ -5809,6 +5866,8 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         sprint_day=auth_day,
                         sprint_number=auth_week,
                         message_id=message_id,
+                        chat_id=reminder_chat_id,
+                        chat_type="weekly",
                         created_at=turn_now_iso,
                         question_id=None,
                         routine_question_status=None,

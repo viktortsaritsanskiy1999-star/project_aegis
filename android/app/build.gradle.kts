@@ -6,6 +6,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// NOTIF-01: Apply Google Services plugin for Android FCM when local google-services.json is present
+// (excluded from Git via .gitignore; never includes server credentials).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 // HR-04 Phase 3: Phone-only Samsung Health Data SDK 1.1.0 production archive (excluded from Git via .gitignore).
 // Runtime API >= 29 + ERR_ACCESS_CONTROL (2003) graceful fallback to Health Connect is enforced in Kotlin.
 val samsungDataSdkDir = file("libs")
@@ -81,6 +87,10 @@ dependencies {
     // HR-04 Phase 3: Phone-only Samsung Health Data SDK 1.1.0 (strictly READ-ONLY; automatic HC fallback on 2003/unavailable)
     implementation(samsungDataSdkAars)
     implementation("com.google.code.gson:gson:2.13.2")
+
+    // NOTIF-01: Native Android Firebase Cloud Messaging (client runtime only; zero server secrets)
+    implementation(platform("com.google.firebase:firebase-bom:33.12.0"))
+    implementation("com.google.firebase:firebase-messaging-ktx")
 
     // JVM unit test dependencies
     testImplementation("junit:junit:4.13.2")

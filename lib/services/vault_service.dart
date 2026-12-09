@@ -1236,6 +1236,32 @@ class VaultService extends ChangeNotifier {
     return history != null && history.contains(normalizedMsg);
   }
 
+  /// NOTIF-01: Read-only snapshot of already-seen curator message IDs for [cycleId]
+  /// so native Android notification deduplication reuses VaultService directly
+  /// without creating any parallel seen-state registry.
+  Set<String> getSeenCuratorMessageIds(String? cycleId) {
+    final normalizedCycle = cycleId?.trim() ?? '';
+    if (normalizedCycle.isEmpty) return const <String>{};
+    final out = <String>{};
+    final primary = _seenCuratorMessageIdByCycle[normalizedCycle]?.trim();
+    if (primary != null && primary.isNotEmpty) {
+      out.add(primary);
+    }
+    final history = _seenCuratorMessageIdsHistoryByCycle[normalizedCycle];
+    if (history != null) {
+      for (final id in history) {
+        final clean = id.trim();
+        if (clean.isNotEmpty) out.add(clean);
+      }
+    }
+    return Set<String>.unmodifiable(out);
+  }
+
+  /// NOTIF-01: Optional observer notified strictly after [markCuratorMessagesSeen]
+  /// confirms displayed message IDs for `(patientId, cycleId)`.
+  void Function(String patientId, String cycleId, List<String> messageIds)?
+      onCuratorMessagesSeenCallback;
+
   void _recordSeenIdInBoundedHistory(
     Map<String, List<String>> map,
     String cycleId,
@@ -10452,6 +10478,21 @@ class VaultService extends ChangeNotifier {
     if (changed) {
       await _persist();
       notifyListeners();
+    }
+    final String? effectivePatientId =
+        (expectedPatientId?.trim().isNotEmpty == true)
+            ? expectedPatientId!.trim()
+            : _activePatientId?.trim();
+    if (effectivePatientId != null &&
+        effectivePatientId.isNotEmpty &&
+        cleanIds.isNotEmpty) {
+      try {
+        onCuratorMessagesSeenCallback?.call(
+          effectivePatientId,
+          normalizedCycle,
+          List<String>.unmodifiable(cleanIds),
+        );
+      } catch (_) {}
     }
     return true;
   }

@@ -4636,6 +4636,21 @@ class WeeklyConsiliumService:
                     self.db.rollback()
                     raise
 
+                # NOTIF-01: Emit one consolidated Weekly Medical Update notification strictly
+                # after committing all updated CLIENT_FACING medical system & overall reports.
+                if fresh_cycle is not None and fresh_cycle.patient_id:
+                    from app.services.user_notification_service import UserNotificationService
+
+                    UserNotificationService(
+                        db=self.db,
+                        now_provider=self.now_provider,
+                    ).emit_weekly_medical_update(
+                        patient_id=fresh_cycle.patient_id,
+                        cycle_id=cycle_id,
+                        sprint_id=resolved_sprint_id,
+                        sprint_number=resolved_sprint_number,
+                    )
+
                 return WeeklyConsiliumClientResponse(
                     cycle_id=cycle_id,
                     sprint_id=resolved_sprint_id,

@@ -37,6 +37,7 @@ import 'services/watch/health_connect_watch_provider.dart';
 import 'services/watch/health_connect_sync_service.dart';
 import 'services/watch/wear_sensor_sync_service.dart';
 import 'services/watch/watch_connection_state.dart';
+import 'services/notifications/user_notification_coordinator.dart';
 import 'services/api/aegis_api_client.dart';
 import 'services/api/vitals_api_models.dart';
 import 'services/api/medical_ai_api_models.dart';
@@ -206,6 +207,29 @@ void main() => runApp(
           return wearSync;
         },
       ),
+
+      // 🔔 UserNotificationCoordinator: NOTIF-01 FCM token lifecycle, read-state dismissal & deep-link routing
+      ChangeNotifierProvider<UserNotificationCoordinator>(
+        lazy: false,
+        create: (context) {
+          final healthProvider = context.read<HealthDataProvider>();
+          final hcWatchProvider = context.read<HealthConnectWatchProvider>();
+          final hcSyncService = context.read<HealthConnectSyncService>();
+          final wearSync = context.read<WearSensorSyncService>();
+          final notifCoord = UserNotificationCoordinator(
+            apiClient: context.read<AegisApiClient>(),
+            authSessionManager: context.read<AuthSessionManager>(),
+            vaultService: context.read<VaultService>(),
+          );
+          healthProvider.onPatientSessionReset = () {
+            hcWatchProvider.resetPatientScopedState();
+            unawaited(hcSyncService.resetForPatientSwitch());
+            unawaited(wearSync.resetForPatientSwitch());
+            unawaited(notifCoord.resetForPatientSwitchOrLogout());
+          };
+          return notifCoord;
+        },
+      ),
     ],
     child: const AegisApp(),
   ),
@@ -280,6 +304,8 @@ class _AegisAppState extends State<AegisApp> with WidgetsBindingObserver {
                   .catchError((_) {})
                   .then((_) => vitals.retryPendingMode2ResponseIfEligible().catchError((_) => null)),
             );
+            final notifCoord = context.read<UserNotificationCoordinator>();
+            unawaited(notifCoord.onAppResumed().catchError((_) {}));
           } catch (_) {}
           queue.startPeriodicSync();
           if (queue.isInitialized && !queue.isPaused && !queue.isSyncing && queue.hasPendingWork) {
@@ -1063,6 +1089,8 @@ class AtlasScreenState extends State<AtlasScreen>
   late final WellnessReadStateStore _wellnessReadStore;
   bool _ownsWellnessReadStore = false;
   bool _isWellnessHudOpen = false;
+  int? _wellnessHudInitialWeek;
+  int? _wellnessHudInitialDay;
   WellnessJournalResponse? _wellnessJournal;
   String? _wellnessJournalPatientId;
   WellnessSyncStatusResponse? _wellnessSyncStatus;
@@ -1159,6 +1187,137 @@ class AtlasScreenState extends State<AtlasScreen>
       _refreshWellnessJournalFromServer();
       _refreshWatchConnectionState();
       _attachWearScenarioDeepLinkHandler();
+      _attachUserNotificationDeepLinkHandler();
+    });
+  }
+
+  void _attachUserNotificationDeepLinkHandler() {
+    if (!mounted) return;
+    try {
+      final notifCoord = Provider.of<UserNotificationCoordinator>(context, listen: false);
+      notifCoord.onOpenUserNotificationLink = _handleUserNotificationNavigationLink;
+      final pending = notifCoord.takePendingLink();
+      if (pending != null) {
+        _handleUserNotificationNavigationLink(pending);
+      } else {
+        unawaited(notifCoord.checkPendingUserNotificationLink());
+      }
+      final activePatientId = _authSessionManager?.confirmedAttributionPatientId?.trim() ?? '';
+      final activeCycleId = (_vitalsService?.activeCycleId ??
+              Provider.of<VaultService>(context, listen: false).consiliumCycleId ??
+              '')
+          .trim();
+      if (activePatientId.isNotEmpty && activeCycleId.isNotEmpty) {
+        unawaited(
+          _wellnessReadStore.load().then((_) async {
+            if (!mounted) return;
+            await notifCoord.hydrateReadWellnessStateFromStore(
+              patientId: activePatientId,
+              cycleId: activeCycleId,
+              readStateStore: _wellnessReadStore,
+            );
+          }),
+        );
+      }
+    } catch (_) {}
+  }
+
+  String? _lastHandledUserNotifLinkKey;
+  DateTime? _lastHandledUserNotifLinkAt;
+
+  void _handleUserNotificationNavigationLink(UserNotificationNavigationRequest req) {
+    if (!mounted) return;
+    final auth = _authSessionManager;
+    if (auth == null || !auth.isAuthenticated) return;
+    final activePatientId = auth.confirmedAttributionPatientId?.trim();
+    if (activePatientId == null || activePatientId.isEmpty) return;
+
+    final dedupKey = '${req.notificationType}|${req.notificationId}|${req.chatId ?? ''}|${req.reportId ?? ''}';
+    final now = DateTime.now();
+    if (dedupKey.isNotEmpty &&
+        _lastHandledUserNotifLinkKey == dedupKey &&
+        _lastHandledUserNotifLinkAt != null &&
+        now.difference(_lastHandledUserNotifLinkAt!).inSeconds < 3) {
+      return;
+    }
+    _lastHandledUserNotifLinkKey = dedupKey;
+    _lastHandledUserNotifLinkAt = now;
+
+    final vault = Provider.of<VaultService>(context, listen: false);
+    final activeCycleId = (_vitalsService?.activeCycleId ??
+            vault.consiliumCycleId ??
+            vault.activeOnboardingCycleId ??
+            '')
+        .trim();
+    if (req.cycleId.isNotEmpty &&
+        activeCycleId.isNotEmpty &&
+        req.cycleId != activeCycleId) {
+      return;
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_authSessionManager?.confirmedAttributionPatientId?.trim() != activePatientId) {
+        return;
+      }
+
+      if (req.notificationType == 'athena_message') {
+        String? validatedChatId = req.chatId?.trim();
+        if (validatedChatId != null && validatedChatId.isNotEmpty && activeCycleId.isNotEmpty) {
+          if (!validatedChatId.contains(activeCycleId)) {
+            validatedChatId = null;
+          }
+        }
+        // Pop back to Dashboard root first so tapping an Athena notification from another chat/HUD
+        // cleanly opens the exact target chat thread without stacking duplicate CuratorChatScreens.
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        if (_isWellnessHudOpen || _isClinicalReportsHudOpen || _isUploadsLabsHudOpen) {
+          setState(() {
+            _isWellnessHudOpen = false;
+            _wellnessHudInitialWeek = null;
+            _wellnessHudInitialDay = null;
+            _isClinicalReportsHudOpen = false;
+            _isUploadsLabsHudOpen = false;
+          });
+        }
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => CuratorChatScreen(
+              initialChatId: validatedChatId,
+              initialEmergencyTrigger: false,
+            ),
+          ),
+        );
+      } else if (req.notificationType == 'wellness_daily') {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        setState(() {
+          _isClinicalReportsHudOpen = false;
+          _isUploadsLabsHudOpen = false;
+          _isNeoConfirmationHudOpen = false;
+          _isWellnessHudOpen = false;
+          _wellnessHudInitialWeek = req.calendarWeek;
+          _wellnessHudInitialDay = req.calendarDay;
+          _wellnessJournalError = null;
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          setState(() {
+            _isWellnessHudOpen = true;
+          });
+          _refreshWellnessJournalFromServer();
+        });
+      } else if (req.notificationType == 'weekly_medical_update') {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        setState(() {
+          _isClinicalReportsHudOpen = false;
+          _isUploadsLabsHudOpen = false;
+          _isWellnessHudOpen = false;
+          _wellnessHudInitialWeek = null;
+          _wellnessHudInitialDay = null;
+          _isNeoConfirmationHudOpen = false;
+        });
+        _fetchPrimaryConsiliumReports(force: true);
+      }
     });
   }
 
@@ -2592,6 +2751,10 @@ class AtlasScreenState extends State<AtlasScreen>
       Provider.of<WearSensorSyncService>(context, listen: false)
           .onOpenAthenaChatDeepLink = null;
     } catch (_) {}
+    try {
+      Provider.of<UserNotificationCoordinator>(context, listen: false)
+          .onOpenUserNotificationLink = null;
+    } catch (_) {}
     _athenaTriggerService.dispose();
     super.dispose();
   }
@@ -3138,17 +3301,25 @@ class AtlasScreenState extends State<AtlasScreen>
           if (_isWellnessHudOpen)
             Positioned.fill(
               child: SmartWatchWellnessHud(
-                key: const Key('atlas_smart_watch_wellness_hud'),
+                key: (_wellnessHudInitialWeek == null && _wellnessHudInitialDay == null)
+                    ? const Key('atlas_smart_watch_wellness_hud')
+                    : ValueKey<String>(
+                        'atlas_smart_watch_wellness_hud_${_wellnessHudInitialWeek}_${_wellnessHudInitialDay}',
+                      ),
                 patientId: activePatientId,
                 journal: scopedWellnessJournal,
                 syncStatus: scopedWellnessSyncStatus,
                 isLoadingJournal: _isLoadingWellnessJournal,
                 journalErrorMessage: _wellnessJournalError,
                 readStateStore: _wellnessReadStore,
+                initialCalendarWeek: _wellnessHudInitialWeek,
+                initialCalendarDay: _wellnessHudInitialDay,
                 onCloseComplete: () {
                   if (!mounted) return;
                   setState(() {
                     _isWellnessHudOpen = false;
+                    _wellnessHudInitialWeek = null;
+                    _wellnessHudInitialDay = null;
                   });
                 },
                 onRefreshJournal: _refreshWellnessJournalFromServer,
@@ -3394,6 +3565,8 @@ class AtlasScreenState extends State<AtlasScreen>
     if (!mounted || _isWellnessHudOpen) return;
     setState(() {
       _isWellnessHudOpen = true;
+      _wellnessHudInitialWeek = null;
+      _wellnessHudInitialDay = null;
       _wellnessJournalError = null;
     });
     _refreshWellnessJournalFromServer();
@@ -3549,6 +3722,16 @@ class AtlasScreenState extends State<AtlasScreen>
       reportId: reportId,
       updatedAtUtc: updatedAtUtc,
     );
+    try {
+      final notifCoord = Provider.of<UserNotificationCoordinator>(context, listen: false);
+      await notifCoord.onWellnessReportMarkedRead(
+        patientId: patientId,
+        cycleId: cycleId,
+        reportId: reportId,
+        calendarWeek: calendarWeek,
+        calendarDay: calendarDay,
+      );
+    } catch (_) {}
   }
 
   /// Opens the Uploads & Labs HUD without zooming the anatomical camera and

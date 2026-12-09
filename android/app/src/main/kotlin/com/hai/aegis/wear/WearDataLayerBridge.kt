@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import androidx.work.WorkManager
 import com.hai.aegis.auth.NativeAuthCoordinator
+import com.hai.aegis.notifications.UserNotificationManager
+import com.hai.aegis.notifications.UserNotificationSyncWorker
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +73,8 @@ class WearDataLayerBridge(context: Context) {
                         // notifications, and pass revoked target_patient_hash to Watch reset.
                         PhoneWatchFlushScheduler.cancelSchedule(appContext)
                         PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                        UserNotificationSyncWorker.cancelAll(appContext)
+                        UserNotificationManager.dismissAllUserNotifications(appContext)
                         PhoneDirectiveSyncWorker.cancelAll(appContext)
                         val wm = WorkManager.getInstance(appContext)
                         wm.cancelUniqueWork("aegis_wear_bg_upload_v1")
@@ -89,6 +93,7 @@ class WearDataLayerBridge(context: Context) {
                         // dismiss old notifications, and stop Watch HR before new cycle directive is synced.
                         PhoneWatchFlushScheduler.cancelSchedule(appContext)
                         PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                        UserNotificationManager.dismissAllUserNotifications(appContext)
                         PhoneDirectiveSyncWorker.cancelAwaitingAthenaCheck(appContext)
                         WorkManager.getInstance(appContext).cancelAllWorkByTag(PhoneWorkoutReplyWorker.WORK_TAG)
                         WorkManager.getInstance(appContext).cancelAllWorkByTag(PhoneWorkoutFinishWorker.WORK_TAG)
@@ -141,6 +146,10 @@ class WearDataLayerBridge(context: Context) {
                             )
                         }
                     }
+                    // NOTIF-01: Ensure any pending FCM token registers once authenticated relay session is bound
+                    if (accessToken.isNotEmpty()) {
+                        UserNotificationSyncWorker.enqueueTokenRegister(appContext)
+                    }
                     mainHandler.post {
                         result.success(
                             mapOf(
@@ -166,6 +175,8 @@ class WearDataLayerBridge(context: Context) {
                     wm.cancelAllWorkByTag(PhoneWorkoutFinishWorker.WORK_TAG)
                     PhoneWatchFlushScheduler.cancelSchedule(appContext)
                     PhoneNotificationManager.dismissAllScenarioNotifications(appContext)
+                    UserNotificationSyncWorker.cancelAll(appContext)
+                    UserNotificationManager.dismissAllUserNotifications(appContext)
                     // TECH-01A (R-A6a #2): On confirmed server-side revocation, preserve isolated
                     // unuploaded Watch telemetry in WearRelayStorage AND NativeAuthCoordinator's
                     // revocation proof (`lastRevokedRefreshTokenHash`), clear only cached access

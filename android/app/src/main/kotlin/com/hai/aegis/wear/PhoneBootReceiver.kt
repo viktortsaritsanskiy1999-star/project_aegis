@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.hai.aegis.notifications.UserNotificationSyncWorker
 
 /**
  * HR-03A Phone Reboot Recovery Receiver (G-10 / §5):
@@ -38,6 +39,8 @@ class PhoneBootReceiver : BroadcastReceiver() {
             reason = "phone_boot_$action",
             expectedCycleId = session.cycleId,
         )
+        // NOTIF-01: One-shot network-constrained sync to recover any user notifications missed offline/during reboot.
+        UserNotificationSyncWorker.enqueuePendingSync(appContext)
         // TECH-01A TASK B: Resume pending durable Wear upload queue if unuploaded batches survived reboot.
         val pendingUploads = WearRelayStorage.getPendingBackgroundUploadCount(appContext)
         if (pendingUploads > 0) {

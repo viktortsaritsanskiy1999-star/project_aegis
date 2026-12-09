@@ -9,6 +9,7 @@ import '../services/auth/auth_session_manager.dart';
 import '../services/vault_service.dart';
 import '../services/time_service.dart';
 import '../services/vitals_monitor_service.dart';
+import '../services/notifications/user_notification_coordinator.dart';
 import '../widgets/athena_design_system.dart';
 import '../widgets/emergency_medical_modal.dart';
 
@@ -127,6 +128,43 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
   VaultService? _vaultService;
   AuthSessionManager? _authSessionManager;
   VitalsMonitorService? _vitalsService;
+  UserNotificationCoordinator? _notificationCoordinator;
+  final Object _visibleChatOwnerToken = Object();
+  String? _lastReportedVisibleChatKey;
+
+  UserNotificationCoordinator? _resolveNotificationCoordinator() {
+    try {
+      return context.read<UserNotificationCoordinator>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _reportVisibleChatToNotificationCoordinator() {
+    final coord = _notificationCoordinator;
+    if (coord == null) return;
+    final pId = (_authSessionManager?.confirmedAttributionPatientId ??
+            _trackedPatientId ??
+            '')
+        .trim();
+    final cId = (_vaultService?.consiliumCycleId ??
+            _vaultService?.activeOnboardingCycleId ??
+            _trackedCycleId ??
+            '')
+        .trim();
+    final chId = (_selectedChatId ?? _activeWeeklyChatId ?? '').trim();
+    final key = '$pId|$cId|$chId';
+    if (_lastReportedVisibleChatKey == key) return;
+    _lastReportedVisibleChatKey = key;
+    unawaited(
+      coord.setActiveAthenaChat(
+        patientId: pId.isEmpty ? null : pId,
+        cycleId: cId.isEmpty ? null : cId,
+        chatId: chId.isEmpty ? null : chId,
+        ownerToken: _visibleChatOwnerToken,
+      ),
+    );
+  }
 
   bool get _isSelectedThreadReadOnly =>
       _selectedThreadStatus == 'archived_read_only';
@@ -218,6 +256,7 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
       _vaultService = _resolveVaultService();
       _authSessionManager = _resolveAuthManager();
       _vitalsService = _resolveVitalsService();
+      _notificationCoordinator = _resolveNotificationCoordinator();
 
       _trackedPatientId = _authSessionManager?.confirmedAttributionPatientId;
       _trackedCycleId = _vaultService?.consiliumCycleId?.trim();
@@ -2612,6 +2651,13 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
   @override
   void dispose() {
     // Safety contract: leaving the screen MUST NOT automatically close an active emergency episode.
+    _lastReportedVisibleChatKey = null;
+    unawaited(
+      _notificationCoordinator?.clearActiveAthenaChatIfOwner(
+            _visibleChatOwnerToken,
+          ) ??
+          Future<void>.value(),
+    );
     _cancelEmergencyTransitionCountdown();
     if (_vitalsService?.currentState == AlertState.inChatWithAthena) {
       _vitalsService?.resetToIdle();
@@ -2625,6 +2671,7 @@ class _CuratorChatScreenState extends State<CuratorChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _reportVisibleChatToNotificationCoordinator();
     final AthenaDesignTokens tokens = _themeTokens;
     final Color themeAccent = tokens.accent;
     final bool canNavigateBack =

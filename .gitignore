@@ -86,3 +86,9 @@ android/app/libs/*.jar
 android/app/libs/*.zip
 android/app/libs/*LICENSE*
 android/app/libs/*EULA*
+
+# Firebase / FCM client config & server service account credentials (never commit to Git)
+android/app/google-services.json
+backend/firebase-service-account.json
+*firebase-service-account*.json
+

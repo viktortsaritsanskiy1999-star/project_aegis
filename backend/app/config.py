@@ -531,6 +531,19 @@ class Settings(BaseSettings):
         le=300,
         alias="AEGIS_GOOGLE_TOKEN_CLOCK_SKEW_SECONDS",
     )
+    # NOTIF-01 Firebase Cloud Messaging (HTTP v1) Server Push Configuration
+    enable_fcm_push: bool = Field(
+        default=True,
+        alias="AEGIS_ENABLE_FCM_PUSH",
+    )
+    fcm_service_account_path: Optional[str] = Field(
+        default=None,
+        alias="AEGIS_FCM_SERVICE_ACCOUNT_PATH",
+    )
+    fcm_project_id: Optional[str] = Field(
+        default=None,
+        alias="AEGIS_FCM_PROJECT_ID",
+    )
     # Stage 3.2A Server Medical Data Encryption Foundation
     # Format: JSON object {"k1": "<base64-32B>", "k2": "<base64-32B>"}
     # or comma-separated pairs "k1:<base64-32B>,k2:<base64-32B>".

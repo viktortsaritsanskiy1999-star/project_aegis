@@ -14,6 +14,7 @@ from app.models.patient_google_identity import PatientGoogleIdentity
 from app.models.beta_whitelist import BetaAccessWhitelist
 from app.models.anamnesis_draft import AnamnesisDraft
 from app.models.telemetry_hr_chunk import TelemetryHrChunk, TelemetryHrChunkKey
+from app.models.user_notification import DevicePushToken, UserNotificationEvent
 
 __all__ = [
     "Base",
@@ -33,4 +34,6 @@ __all__ = [
     "AnamnesisDraft",
     "TelemetryHrChunk",
     "TelemetryHrChunkKey",
+    "DevicePushToken",
+    "UserNotificationEvent",
 ]

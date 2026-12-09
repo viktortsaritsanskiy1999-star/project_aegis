@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, update
 from app.models.device import Device
 from app.models.device_refresh_token import DeviceRefreshToken
+from app.models.user_notification import DevicePushToken
 
 
 class DeviceRepository:
@@ -126,6 +127,17 @@ class DeviceRepository:
                         DeviceRefreshToken.revoked_at.is_(None),
                     )
                     .values(revoked_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+
+                # NOTIF-01: Immediately deactivate any bound FCM push tokens for this revoked device.
+                self.db.execute(
+                    update(DevicePushToken)
+                    .where(
+                        DevicePushToken.device_id == clean_id,
+                        DevicePushToken.is_active.is_(True),
+                    )
+                    .values(is_active=False, updated_at=now)
                     .execution_options(synchronize_session=False)
                 )
 

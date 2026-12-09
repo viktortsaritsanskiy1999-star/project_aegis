@@ -10,6 +10,7 @@ from app.routers.client_referral import router as client_referral_router
 from app.routers.admin_audit import router as admin_audit_router
 from app.routers.client_anamnesis_draft import router as client_anamnesis_draft_router
 from app.routers.client_wellness import router as client_wellness_router
+from app.routers.client_notifications import router as client_notifications_router
 
 __all__ = [
     "auth_router",
@@ -25,4 +26,5 @@ __all__ = [
     "admin_audit_router",
     "client_anamnesis_draft_router",
     "client_wellness_router",
+    "client_notifications_router",
 ]

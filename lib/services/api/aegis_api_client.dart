@@ -2559,6 +2559,75 @@ class AegisApiClient {
     }
   }
 
+  // ------------------------------------------------------------------
+  // NOTIF-01: User Notification FCM Token Registration & Acknowledgement
+  // ------------------------------------------------------------------
+
+  Future<void> registerNotificationPushToken({
+    required String fcmToken,
+    String platform = 'android',
+    String? accessToken,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/notifications/device-token');
+    final body = json.encode({
+      'fcm_token': fcmToken.trim(),
+      'platform': platform.trim().isEmpty ? 'android' : platform.trim(),
+    });
+    final response = await _sendWithAuthRetry(
+      sendRequest: (token) async {
+        final headers = await _buildHeaders(accessToken: token);
+        return await _client
+            .post(uri, headers: headers, body: body)
+            .timeout(const Duration(seconds: 15));
+      },
+      explicitAccessToken: accessToken,
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _handleErrorResponse(response);
+    }
+  }
+
+  Future<void> unregisterNotificationPushToken({String? accessToken}) async {
+    final uri = Uri.parse('$baseUrl/api/v1/client/notifications/device-token');
+    final response = await _sendWithAuthRetry(
+      sendRequest: (token) async {
+        final headers = await _buildHeaders(accessToken: token);
+        return await _client
+            .delete(uri, headers: headers)
+            .timeout(const Duration(seconds: 10));
+      },
+      explicitAccessToken: accessToken,
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _handleErrorResponse(response);
+    }
+  }
+
+  Future<void> acknowledgeNotifications(
+    List<String> notificationIds, {
+    String? accessToken,
+  }) async {
+    final cleanIds = notificationIds
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+    if (cleanIds.isEmpty) return;
+    final uri = Uri.parse('$baseUrl/api/v1/client/notifications/ack');
+    final body = json.encode({'notification_ids': cleanIds});
+    final response = await _sendWithAuthRetry(
+      sendRequest: (token) async {
+        final headers = await _buildHeaders(accessToken: token);
+        return await _client
+            .post(uri, headers: headers, body: body)
+            .timeout(const Duration(seconds: 15));
+      },
+      explicitAccessToken: accessToken,
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _handleErrorResponse(response);
+    }
+  }
+
   void close() {
     _client.close();
   }

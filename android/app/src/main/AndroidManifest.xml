@@ -81,6 +81,24 @@
                     android:host="athena"
                     android:pathPrefix="/chat"/>
             </intent-filter>
+            <!-- NOTIF-01 Deep links for Wellness Daily report and Dashboard Weekly Medical Update -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="aegis"
+                    android:host="wellness"
+                    android:pathPrefix="/daily"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="aegis"
+                    android:host="dashboard"/>
+            </intent-filter>
         </activity>
         <!-- Health Connect permissions rationale alias (Android 14+) -->
         <activity-alias
@@ -118,6 +136,15 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- NOTIF-01 Firebase Cloud Messaging receiver (zero-PHI data-only pushes; works minimized & screen-off) -->
+        <service
+            android:name=".notifications.AegisFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
 
         <!-- S4-B Wear OS Data Layer listener (wakes natively even when screen is off / app backgrounded) -->
         <service

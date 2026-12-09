@@ -2960,6 +2960,23 @@ class WellnessDailyService:
             period_end_utc=user_report.period_end_utc,
             commit=commit,
         )
+        # NOTIF-01: Emit Wellness Daily notification strictly after committing a READY
+        # CLIENT_FACING user_wellness_daily_report (NEVER on internal SERVER_ONLY or NO_DATA).
+        if commit and user_report.status != "no_data":
+            target_cycle = cycle or self.cycle_repo.get_fresh(cycle_id)
+            if target_cycle is not None and target_cycle.patient_id:
+                from app.services.user_notification_service import UserNotificationService
+
+                UserNotificationService(
+                    db=self.db,
+                    now_provider=self.now_provider,
+                ).emit_wellness_daily_ready(
+                    patient_id=target_cycle.patient_id,
+                    cycle_id=cycle_id,
+                    report_id=row.report_id,
+                    calendar_week=user_report.calendar_week,
+                    calendar_day=user_report.calendar_day,
+                )
         return row
 
     def get_previous_daily_wellness_report(

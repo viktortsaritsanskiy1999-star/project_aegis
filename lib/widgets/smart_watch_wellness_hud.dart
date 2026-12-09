@@ -79,6 +79,8 @@ class SmartWatchWellnessHud extends StatefulWidget {
     required this.onRefreshJournal,
     required this.onFetchDailyReport,
     required this.onMarkReportRead,
+    this.initialCalendarWeek,
+    this.initialCalendarDay,
   });
 
   final String? patientId;
@@ -91,6 +93,8 @@ class SmartWatchWellnessHud extends StatefulWidget {
   final WellnessRefreshJournalCallback onRefreshJournal;
   final WellnessFetchDailyReportCallback onFetchDailyReport;
   final WellnessMarkReportReadCallback onMarkReportRead;
+  final int? initialCalendarWeek;
+  final int? initialCalendarDay;
 
   @override
   State<SmartWatchWellnessHud> createState() => _SmartWatchWellnessHudState();
@@ -202,6 +206,30 @@ class _SmartWatchWellnessHudState extends State<SmartWatchWellnessHud>
 
     widget.readStateStore.addListener(_onReadStateChanged);
     _shellController.forward();
+
+    // NOTIF-01: If opened from a Wellness Daily notification deep link, navigate directly
+    // to Level 3 for the requested `(initialCalendarWeek, initialCalendarDay)` report.
+    if (widget.initialCalendarWeek != null && widget.initialCalendarDay != null) {
+      final int targetW = widget.initialCalendarWeek!;
+      final int targetD = widget.initialCalendarDay!;
+      final existingDay = widget.journal != null
+          ? _findDayInJournal(widget.journal!, targetW, targetD)
+          : null;
+      final syntheticDay = existingDay ??
+          WellnessJournalDayEntry(
+            calendarWeek: targetW,
+            calendarDay: targetD,
+            status: WellnessDayStatus.ready,
+          );
+      _selectedWeekNumber = targetW;
+      _selectedDayEntry = syntheticDay;
+      _currentLevel = _WellnessHudLevel.report;
+      _isLoadingReportDetail = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isClosing) return;
+        unawaited(_fetchAndDisplayDayReport(syntheticDay));
+      });
+    }
   }
 
   @override

@@ -8,6 +8,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.hai.aegis.auth.NativeAuthCoordinator
 import com.hai.aegis.health.HealthConnectBridge
+import com.hai.aegis.notifications.UserNotificationBridge
+import com.hai.aegis.notifications.UserNotificationManager
+import com.hai.aegis.notifications.UserNotificationStorage
 import com.hai.aegis.wear.WearDataLayerBridge
 import com.hai.aegis.wear.WearRelayStorage
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -30,6 +33,10 @@ class MainActivity : FlutterFragmentActivity() {
         WearDataLayerBridge(this)
     }
 
+    private val userNotificationBridge: UserNotificationBridge by lazy {
+        UserNotificationBridge(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // P1-1: Register HealthConnectBridge & ActivityResultLauncher BEFORE super.onCreate()
         // because FlutterFragmentActivity.onCreate() may synchronously restore FlutterFragment
@@ -42,10 +49,12 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         WearDataLayerBridge.setForegroundResumed(true)
+        UserNotificationStorage.setActivityResumed(true)
     }
 
     override fun onPause() {
         WearDataLayerBridge.setForegroundResumed(false)
+        UserNotificationStorage.setActivityResumed(false)
         super.onPause()
     }
 
@@ -57,9 +66,56 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun handleIncomingDeepLinkIntent(intent: Intent?, fromOnCreate: Boolean) {
         val data = intent?.data ?: return
+        if (data.scheme != "aegis") return
+
+        // NOTIF-01 user notification deep links (strictly allowlisted hosts & sanitized params)
+        val rawSource = data.getQueryParameter("source")?.trim().orEmpty()
+        val isUserNotifAthena = data.host == "athena" && data.path == "/chat" && rawSource == "user_notif"
+        val isWellnessDaily = data.host == "wellness" && data.path == "/daily"
+        val isDashboardUpdate = data.host == "dashboard"
+        if (isUserNotifAthena || isWellnessDaily || isDashboardUpdate) {
+            val idPattern = Regex("^[A-Za-z0-9_\\-]{3,128}$")
+            fun safeId(raw: String?): String {
+                val clean = raw?.trim().orEmpty()
+                return if (idPattern.matches(clean)) clean else ""
+            }
+            val notifId = safeId(data.getQueryParameter("notification_id"))
+            if (notifId.isNotEmpty()) {
+                UserNotificationManager.cancelNotificationById(applicationContext, notifId)
+            }
+            val notifType = when {
+                isUserNotifAthena -> UserNotificationManager.TYPE_ATHENA_MESSAGE
+                isWellnessDaily -> UserNotificationManager.TYPE_WELLNESS_DAILY
+                else -> UserNotificationManager.TYPE_WEEKLY_MEDICAL_UPDATE
+            }
+            val navPayload = JSONObject().apply {
+                put("notification_type", notifType)
+                put("notification_id", notifId)
+                put("cycle_id", safeId(data.getQueryParameter("cycle_id")))
+                put("chat_id", safeId(data.getQueryParameter("chat_id")))
+                put("message_id", safeId(data.getQueryParameter("message_id")))
+                put("report_id", safeId(data.getQueryParameter("report_id")))
+                data.getQueryParameter("week")?.trim()?.toIntOrNull()?.let { put("calendar_week", it) }
+                data.getQueryParameter("day")?.trim()?.toIntOrNull()?.let { put("calendar_day", it) }
+                put("sprint_id", safeId(data.getQueryParameter("sprint_id")))
+                data.getQueryParameter("sprint_number")?.trim()?.toIntOrNull()?.let { put("sprint_number", it) }
+                put("source", rawSource.ifBlank { "user_notif" }.take(32))
+            }.toString()
+
+            val deliveredDirectly = if (fromOnCreate) {
+                false
+            } else {
+                UserNotificationBridge.notifyOpenUserNotificationLink(navPayload)
+            }
+            if (!deliveredDirectly) {
+                UserNotificationStorage.savePendingNavLink(applicationContext, navPayload)
+            }
+            return
+        }
+
         // P1-7: Strictly validate scheme, host, AND exact path `/chat`; never trust external
         // `emergency_trigger` query param (authentic emergency state is always derived server-side).
-        if (data.scheme != "aegis" || data.host != "athena" || data.path != "/chat") return
+        if (data.host != "athena" || data.path != "/chat") return
         val rawChatId = data.getQueryParameter("chat_id")?.trim().orEmpty()
         val rawEpisodeId = data.getQueryParameter("episode_id")?.trim().orEmpty()
         val rawRequestId = data.getQueryParameter("request_id")?.trim().orEmpty()
@@ -88,6 +144,7 @@ class MainActivity : FlutterFragmentActivity() {
         NativeAuthCoordinator.detachChannel()
         healthConnectBridge.dispose()
         wearDataLayerBridge.dispose()
+        userNotificationBridge.dispose()
         super.onDestroy()
     }
 
@@ -113,6 +170,13 @@ class MainActivity : FlutterFragmentActivity() {
             MethodChannel(
                 flutterEngine.dartExecutor.binaryMessenger,
                 WearDataLayerBridge.CHANNEL_NAME,
+            ),
+        )
+
+        userNotificationBridge.attachChannel(
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                UserNotificationBridge.CHANNEL_NAME,
             ),
         )
 

@@ -24,6 +24,7 @@ from app.routers import (
     admin_audit_router,
     client_anamnesis_draft_router,
     client_wellness_router,
+    client_notifications_router,
 )
 from app.routers.client_cascade import shutdown_active_primary_consilium_tasks
 from app.services.clinical_automation_service import ClinicalAutomationWorker
@@ -128,3 +129,4 @@ app.include_router(client_referral_router)
 app.include_router(admin_audit_router)
 app.include_router(client_anamnesis_draft_router)
 app.include_router(client_wellness_router)
+app.include_router(client_notifications_router)
