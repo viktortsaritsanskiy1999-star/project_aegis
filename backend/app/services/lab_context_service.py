@@ -17,6 +17,9 @@ Addresses audit remediation items:
 """
 
 from datetime import datetime, timezone
+from enum import Enum
+import math
+import re
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -33,6 +36,116 @@ class LaboratoryLedgerVersionNotFoundError(ConsiliumContextMissingError):
 
 LABORATORY_LEDGER_REPORT_TYPE = "laboratory_ledger"
 PREPARATORY_OCR_REPORT_TYPE = "preparatory_vision_ocr"
+
+class LabReferenceStatus(str, Enum):
+    """
+    Neutral mathematical classification of a laboratory result relative to its
+    own printed laboratory reference range (PROMPT-02/03 Section 5.2).
+    NOT a clinical severity, urgency, safety, or individual-optimum judgment.
+    """
+    WITHIN_RANGE = "WITHIN_RANGE"
+    BORDERLINE = "BORDERLINE"
+    OUT_OF_RANGE = "OUT_OF_RANGE"
+    UNDETERMINED = "UNDETERMINED"
+
+
+_OPERATOR_OR_AMBIGUOUS_VALUE_RE = re.compile(r"(?:<=|>=|<|>|≤|≥|~|≈|\?)")
+_TITER_VALUE_RE = re.compile(r"^\s*1\s*:\s*\d+\s*$")
+_BORDERLINE_DEVIATION_RATIO = 0.05
+_FLOAT_EPSILON = 1e-9
+
+
+def compute_lab_reference_status(
+    *,
+    raw_value: Any = None,
+    numeric_value: Optional[float] = None,
+    reference_range: Any = None,
+    is_recognition_ambiguous: bool = False,
+) -> str:
+    """
+    Computes neutral mathematical status against the study's printed laboratory
+    reference range without clinical interpretation:
+    - WITHIN_RANGE: inside [low, high] inclusive (or valid one-sided bound inclusive).
+    - BORDERLINE: exceeds the violated reference boundary by <= 5% of that violated boundary.
+    - OUT_OF_RANGE: exceeds the violated reference boundary by > 5% of that violated boundary.
+    - UNDETERMINED: insufficient/ambiguous/non-numeric/operator-bound data or zero violated boundary.
+    """
+    if is_recognition_ambiguous:
+        return LabReferenceStatus.UNDETERMINED.value
+
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return LabReferenceStatus.UNDETERMINED.value
+        if _OPERATOR_OR_AMBIGUOUS_VALUE_RE.search(stripped) or _TITER_VALUE_RE.match(stripped):
+            return LabReferenceStatus.UNDETERMINED.value
+
+    if numeric_value is None or isinstance(numeric_value, bool):
+        return LabReferenceStatus.UNDETERMINED.value
+    try:
+        num = float(numeric_value)
+    except (TypeError, ValueError):
+        return LabReferenceStatus.UNDETERMINED.value
+    if math.isnan(num) or math.isinf(num):
+        return LabReferenceStatus.UNDETERMINED.value
+
+    if reference_range is None:
+        return LabReferenceStatus.UNDETERMINED.value
+    if hasattr(reference_range, "model_dump"):
+        ref_dict = reference_range.model_dump()
+    elif isinstance(reference_range, dict):
+        ref_dict = reference_range
+    else:
+        return LabReferenceStatus.UNDETERMINED.value
+
+    raw_low = ref_dict.get("low")
+    raw_high = ref_dict.get("high")
+    low: Optional[float] = None
+    high: Optional[float] = None
+    if raw_low is not None and not isinstance(raw_low, bool):
+        try:
+            low = float(raw_low)
+        except (TypeError, ValueError):
+            low = None
+    if raw_high is not None and not isinstance(raw_high, bool):
+        try:
+            high = float(raw_high)
+        except (TypeError, ValueError):
+            high = None
+
+    if low is not None and (math.isnan(low) or math.isinf(low)):
+        return LabReferenceStatus.UNDETERMINED.value
+    if high is not None and (math.isnan(high) or math.isinf(high)):
+        return LabReferenceStatus.UNDETERMINED.value
+    if low is None and high is None:
+        return LabReferenceStatus.UNDETERMINED.value
+    if low is not None and high is not None and low > high:
+        return LabReferenceStatus.UNDETERMINED.value
+
+    # Violated lower bound
+    if low is not None and num < low:
+        if low <= 0.0:
+            return LabReferenceStatus.UNDETERMINED.value
+        deviation = (low - num) / low
+        return (
+            LabReferenceStatus.BORDERLINE.value
+            if deviation <= _BORDERLINE_DEVIATION_RATIO + _FLOAT_EPSILON
+            else LabReferenceStatus.OUT_OF_RANGE.value
+        )
+
+    # Violated upper bound
+    if high is not None and num > high:
+        if high <= 0.0:
+            return LabReferenceStatus.UNDETERMINED.value
+        deviation = (num - high) / high
+        return (
+            LabReferenceStatus.BORDERLINE.value
+            if deviation <= _BORDERLINE_DEVIATION_RATIO + _FLOAT_EPSILON
+            else LabReferenceStatus.OUT_OF_RANGE.value
+        )
+
+    return LabReferenceStatus.WITHIN_RANGE.value
+
 
 # Safe clinical reference range keys
 SAFE_REFERENCE_RANGE_FIELDS = {"low", "high", "text"}
@@ -54,6 +167,9 @@ SAFE_SHARED_MARKER_FIELDS = {
 }
 
 # Safe clinical observation keys for laboratory_history
+# NOTE: Backend does NOT expose computed medical severity/criticality labels (`is_critical_flag`)
+# to medical models; factual source-laboratory alerts are preserved neutrally as `source_lab_alert_flag`
+# alongside mathematical `reference_status`.
 SAFE_OBSERVATION_FIELDS = {
     "observation_id",
     "marker_key",
@@ -67,7 +183,6 @@ SAFE_OBSERVATION_FIELDS = {
     "supersedes_observation_id",
     "correction_reason",
     "is_active",
-    "is_critical_flag",
     "is_uncertain",
     "uncertainty_note",
     "is_recognition_ambiguous",
@@ -161,11 +276,13 @@ def _sanitize_shared_marker(marker_key: str, data: Any) -> Dict[str, Any]:
             "unit": None,
             "sample_date": None,
             "reference_range": None,
+            "reference_status": LabReferenceStatus.UNDETERMINED.value,
             "event_type": None,
             "observation_id": None,
             "is_uncertain": False,
             "uncertainty_note": None,
             "is_recognition_ambiguous": False,
+            "source_lab_alert_flag": False,
         }
 
     clean_marker: Dict[str, Any] = {}
@@ -196,6 +313,16 @@ def _sanitize_shared_marker(marker_key: str, data: Any) -> Dict[str, Any]:
     if "is_recognition_ambiguous" not in clean_marker:
         clean_marker["is_recognition_ambiguous"] = False
 
+    clean_marker["reference_status"] = compute_lab_reference_status(
+        raw_value=clean_marker.get("value"),
+        numeric_value=clean_marker.get("numeric_value"),
+        reference_range=clean_marker.get("reference_range"),
+        is_recognition_ambiguous=bool(clean_marker.get("is_recognition_ambiguous", False)),
+    )
+    # Never treat legacy unverified `is_critical_flag` as a factual laboratory alert.
+    # Only explicit provenance-verified `source_lab_alert_flag` is forwarded to medical models.
+    clean_marker["source_lab_alert_flag"] = bool(data.get("source_lab_alert_flag", False))
+
     return clean_marker
 
 
@@ -222,6 +349,15 @@ def _sanitize_observation(obs: Dict[str, Any]) -> Dict[str, Any]:
         clean_obs["uncertainty_note"] = None
     if "is_recognition_ambiguous" not in clean_obs:
         clean_obs["is_recognition_ambiguous"] = False
+
+    clean_obs["reference_status"] = compute_lab_reference_status(
+        raw_value=clean_obs.get("value"),
+        numeric_value=clean_obs.get("numeric_value"),
+        reference_range=clean_obs.get("reference_range"),
+        is_recognition_ambiguous=bool(clean_obs.get("is_recognition_ambiguous", False)),
+    )
+    # Never treat legacy unverified `is_critical_flag` as a factual laboratory alert.
+    clean_obs["source_lab_alert_flag"] = bool(obs.get("source_lab_alert_flag", False))
     return clean_obs
 
 
@@ -273,18 +409,33 @@ def assemble_consilium_laboratory_context(
         raw_history = content.get("observations_history") or []
         raw_active = content.get("active_markers") or {}
         shared_labs = content.get("shared_labs_table")
+        verified_alert_ids = set(content.get("source_lab_alert_observation_ids") or [])
 
         sanitized_shared_labs: Dict[str, Any] = {}
         if isinstance(shared_labs, dict) and shared_labs:
             for k, marker_data in shared_labs.items():
-                sanitized_shared_labs[k] = _sanitize_shared_marker(k, marker_data)
+                sanitized = _sanitize_shared_marker(k, marker_data)
+                obs_id = sanitized.get("observation_id") or (
+                    raw_active[k].get("observation_id")
+                    if isinstance(raw_active.get(k), dict)
+                    else None
+                )
+                sanitized["source_lab_alert_flag"] = bool(obs_id and obs_id in verified_alert_ids)
+                sanitized_shared_labs[k] = sanitized
         else:
             for k, obs in raw_active.items():
-                sanitized_shared_labs[k] = _sanitize_shared_marker(k, obs)
+                sanitized = _sanitize_shared_marker(k, obs)
+                obs_id = sanitized.get("observation_id")
+                sanitized["source_lab_alert_flag"] = bool(obs_id and obs_id in verified_alert_ids)
+                sanitized_shared_labs[k] = sanitized
 
-        sanitized_history = [
-            _sanitize_observation(item) for item in raw_history if isinstance(item, dict)
-        ]
+        sanitized_history = []
+        for item in raw_history:
+            if isinstance(item, dict):
+                sanitized_obs = _sanitize_observation(item)
+                obs_id = sanitized_obs.get("observation_id")
+                sanitized_obs["source_lab_alert_flag"] = bool(obs_id and obs_id in verified_alert_ids)
+                sanitized_history.append(sanitized_obs)
 
         return LaboratoryConsiliumContext(
             ledger_version=resolved_version,
@@ -324,6 +475,7 @@ def assemble_consilium_laboratory_context(
                 f"expected '{AegisAgentRole.VISION_OCR.value}'."
             )
         rec_at = rep.created_at.isoformat() if rep.created_at else datetime.now(timezone.utc).isoformat()
+        ocr_has_verified_source_provenance = c.get("critical_flag_provenance") == "source_only_v1"
         confirmed = c.get("confirmed_observations")
 
         if isinstance(confirmed, list) and confirmed:
@@ -357,7 +509,11 @@ def assemble_consilium_laboratory_context(
                     "supersedes_observation_id": marker.get("supersedes_observation_id"),
                     "correction_reason": marker.get("correction_reason"),
                     "is_active": True,
-                    "is_critical_flag": bool(marker.get("is_critical_flag", False)),
+                    "source_lab_alert_flag": (
+                        bool(marker.get("is_critical_flag", False))
+                        if ocr_has_verified_source_provenance
+                        else False
+                    ),
                     "is_uncertain": bool(marker.get("is_uncertain", False)),
                     "uncertainty_note": marker.get("uncertainty_note"),
                     "is_recognition_ambiguous": bool(marker.get("is_recognition_ambiguous", False)),
@@ -398,7 +554,11 @@ def assemble_consilium_laboratory_context(
                             "supersedes_observation_id": raw_val.get("supersedes_observation_id"),
                             "correction_reason": raw_val.get("correction_reason"),
                             "is_active": bool(raw_val.get("is_active", True)),
-                            "is_critical_flag": bool(raw_val.get("is_critical_flag", False)),
+                            "source_lab_alert_flag": (
+                                bool(raw_val.get("is_critical_flag", False))
+                                if ocr_has_verified_source_provenance
+                                else False
+                            ),
                             "is_uncertain": bool(raw_val.get("is_uncertain", False)),
                             "uncertainty_note": raw_val.get("uncertainty_note"),
                             "is_recognition_ambiguous": bool(raw_val.get("is_recognition_ambiguous", False)),
@@ -418,7 +578,7 @@ def assemble_consilium_laboratory_context(
                             "supersedes_observation_id": None,
                             "correction_reason": None,
                             "is_active": True,
-                            "is_critical_flag": False,
+                            "source_lab_alert_flag": False,
                             "is_uncertain": False,
                             "uncertainty_note": None,
                             "is_recognition_ambiguous": False,

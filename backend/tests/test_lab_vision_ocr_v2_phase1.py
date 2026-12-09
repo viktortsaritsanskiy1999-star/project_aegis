@@ -269,8 +269,9 @@ def test_prompt_builders_content_and_prohibitions():
     """Verifies that both prompt builders enforce mandatory clinical directives and prohibitions."""
     # 1. Stage 1 Page Prompt
     p1 = build_lab_vision_ocr_page_prompt(page_number=3, total_pages=10, filename="report_p3.pdf")
-    assert "Page 3 of 10" in p1
-    assert 'source: "report_p3.pdf"' in p1
+    assert '"page_number": 3' in p1
+    assert '"total_pages": 10' in p1
+    assert '"source_filename": "report_p3.pdf"' in p1
     # Prohibitions
     assert "NEVER hallucinate or guess missing values" in p1
     assert "NEVER alter printed laboratory references" in p1

@@ -186,9 +186,19 @@ class HistoricalContextService:
                 latest_ledger = ledgers[0]
                 l_content = latest_ledger.content or {}
                 active_markers = l_content.get("active_markers") or {}
+                from app.services.lab_context_service import (
+                    LabReferenceStatus,
+                    compute_lab_reference_status,
+                )
+
+                verified_alert_ids = set(l_content.get("source_lab_alert_observation_ids") or [])
+
                 for m_key, m_val in active_markers.items():
                     if isinstance(m_val, dict):
-                        is_crit = bool(m_val.get("is_critical_flag"))
+                        obs_id = m_val.get("observation_id")
+                        # Only treat as a factual laboratory alert when observation provenance is verified.
+                        # Legacy Backend-computed `is_critical_flag` values are never promoted to source alerts.
+                        source_lab_alert = bool(obs_id and obs_id in verified_alert_ids)
                         val = m_val.get("value")
                         num_val = m_val.get("numeric_value")
                         unit = m_val.get("unit") or ""
@@ -197,24 +207,35 @@ class HistoricalContextService:
                         ref_r = m_val.get("reference_range") or {}
                         ref_low = ref_r.get("low")
                         ref_high = ref_r.get("high")
-                        ref_str = f"{ref_low}-{ref_high}" if (ref_low is not None and ref_high is not None) else (ref_r.get("text_range") or "n/a")
+                        ref_str = (
+                            f"{ref_low}-{ref_high}"
+                            if (ref_low is not None and ref_high is not None)
+                            else (ref_r.get("text") or ref_r.get("text_range") or "n/a")
+                        )
 
-                        is_out_of_range = False
-                        if num_val is not None and ref_low is not None and num_val < ref_low:
-                            is_out_of_range = True
-                        if num_val is not None and ref_high is not None and num_val > ref_high:
-                            is_out_of_range = True
+                        ref_status = compute_lab_reference_status(
+                            raw_value=val,
+                            numeric_value=num_val,
+                            reference_range=ref_r if ref_r else None,
+                            is_recognition_ambiguous=bool(m_val.get("is_recognition_ambiguous", False)),
+                        )
+                        is_outside_ref = ref_status in (
+                            LabReferenceStatus.BORDERLINE.value,
+                            LabReferenceStatus.OUT_OF_RANGE.value,
+                        )
 
-                        if is_crit or is_out_of_range:
-                            flag_desc = (
-                                "CRITICAL"
-                                if is_crit
-                                else (
+                        if source_lab_alert or is_outside_ref:
+                            if is_outside_ref:
+                                direction = (
                                     "ABOVE_REF"
                                     if (num_val is not None and ref_high is not None and num_val > ref_high)
                                     else "BELOW_REF"
                                 )
-                            )
+                                flag_desc = f"{ref_status} ({direction})"
+                            else:
+                                flag_desc = ref_status
+                            if source_lab_alert:
+                                flag_desc = f"{flag_desc}; source_lab_alert"
                             abnormal_labs_lines.append(
                                 f"| `{cid}` | {sdate} | {disp_name} | **{val} {unit}** | {ref_str} {unit} | {flag_desc} |"
                             )

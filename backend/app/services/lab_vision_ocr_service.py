@@ -48,8 +48,10 @@ from app.schemas.privacy import PrivacyLevel
 from app.services.audit_trail_service import audit_scope
 from app.services.consilium_prompts import (
     build_lab_vision_ocr_page_prompt,
+    build_lab_vision_ocr_page_prompt_parts,
     build_lab_vision_ocr_prompt,
     build_lab_vision_ocr_reconciliation_prompt,
+    build_lab_vision_ocr_reconciliation_prompt_parts,
 )
 from app.services.gemini_gateway import (
     GeminiClinicalTask,
@@ -1423,7 +1425,7 @@ class LabVisionOcrService:
                 "mime_type": page.mime_type,
                 "data_base64": b64_str,
             }
-            prompt = build_lab_vision_ocr_page_prompt(
+            system_instruction, user_prompt = build_lab_vision_ocr_page_prompt_parts(
                 page_number=page.global_page_number,
                 total_pages=total_pages,
                 filename=page.source_filename,
@@ -1445,22 +1447,26 @@ class LabVisionOcrService:
                         cycle_id=parent_ctx.cycle_id,
                         sprint_id=parent_ctx.sprint_id,
                         stage=f"lab_ocr_stage1_p{page.global_page_number}",
-                        prompt_builder="consilium_prompts.build_lab_vision_ocr_page_prompt",
+                        prompt_builder="consilium_prompts.build_lab_vision_ocr_page_prompt_parts",
                         multimodal_refs=stage1_refs,
                         audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
                     ):
                         extracted: VisionOcrPageExtraction = await self.gateway.generate_structured(
-                            prompt=prompt,
+                            system_instruction=system_instruction,
+                            prompt=user_prompt,
                             response_schema=VisionOcrPageExtraction,
                             model=GeminiModelRole.FLASH_LITE,
+                            clinical_task=GeminiClinicalTask.LAB_OCR_STAGE1,
                             inline_images=[inline_image],
                             max_output_tokens=16384,
                         )
                 else:
                     extracted = await self.gateway.generate_structured(
-                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        prompt=user_prompt,
                         response_schema=VisionOcrPageExtraction,
                         model=GeminiModelRole.FLASH_LITE,
+                        clinical_task=GeminiClinicalTask.LAB_OCR_STAGE1,
                         inline_images=[inline_image],
                         max_output_tokens=16384,
                     )
@@ -1602,19 +1608,254 @@ class LabVisionOcrService:
 
         return batched_results
 
+    @staticmethod
+    def _references_materially_differ(
+        ref_a: Optional[LabReferenceRange],
+        ref_b: Optional[LabReferenceRange],
+    ) -> bool:
+        if ref_a is None and ref_b is None:
+            return False
+        if ref_a is None or ref_b is None:
+            return True
+
+        def _num_diff(x: Optional[float], y: Optional[float]) -> bool:
+            if x is None and y is None:
+                return False
+            if x is None or y is None:
+                return True
+            return abs(float(x) - float(y)) > 1e-9
+
+        if _num_diff(ref_a.low, ref_b.low) or _num_diff(ref_a.high, ref_b.high):
+            return True
+
+        norm_a = " ".join((ref_a.text or "").split()).lower()
+        norm_b = " ".join((ref_b.text or "").split()).lower()
+        if norm_a and norm_b and norm_a != norm_b:
+            return True
+        if bool(norm_a) != bool(norm_b) and ref_a.low is None and ref_a.high is None:
+            return True
+        return False
+
+    @staticmethod
+    def _numeric_values_differ(
+        val_a: Optional[float],
+        val_b: Optional[float],
+    ) -> bool:
+        if val_a is None and val_b is None:
+            return False
+        if val_a is None or val_b is None:
+            return True
+        return abs(float(val_a) - float(val_b)) > 1e-9
+
+    @staticmethod
+    def _norm_meta_token(val: Optional[str]) -> Optional[str]:
+        if not val or not isinstance(val, str):
+            return None
+        cleaned = " ".join(val.split()).strip().lower()
+        return cleaned or None
+
+    @classmethod
+    def _extract_page_stage1_dates(cls, pe: VisionOcrPageExtraction) -> set[str]:
+        dates: set[str] = set()
+        if pe.page_sample_date and pe.page_sample_date.strip():
+            norm_pd, ok_pd = normalize_lab_date(pe.page_sample_date)
+            if ok_pd and norm_pd:
+                dates.add(norm_pd)
+        for m in pe.markers:
+            if m.sample_date and m.sample_date.strip():
+                norm_md, ok_md = normalize_lab_date(m.sample_date)
+                if ok_md and norm_md:
+                    dates.add(norm_md)
+        return dates
+
+    @classmethod
+    def _pages_belong_to_same_source_file(
+        cls,
+        page_a: VisionOcrPageExtraction,
+        page_b: VisionOcrPageExtraction,
+    ) -> bool:
+        fid_a = cls._norm_meta_token(page_a.source_file_id)
+        fid_b = cls._norm_meta_token(page_b.source_file_id)
+        if fid_a and fid_b:
+            return fid_a == fid_b
+        fn_a = cls._norm_meta_token(page_a.source_filename)
+        fn_b = cls._norm_meta_token(page_b.source_filename)
+        if fn_a and fn_b:
+            return fn_a == fn_b
+        return False
+
+    @classmethod
+    def _pages_stage1_compatible_for_date_transfer(
+        cls,
+        src_pe: VisionOcrPageExtraction,
+        donor_pe: VisionOcrPageExtraction,
+    ) -> Tuple[bool, bool]:
+        """
+        Independent Stage 1 compatibility check for transferring a specimen date
+        from `donor_pe` to an undated marker on `src_pe`.
+        Never trusts P-03 `study_linkages` as standalone proof.
+        Returns `(is_compatible, has_confirmed_order_id_match)`.
+        """
+        if src_pe.page_number == donor_pe.page_number:
+            return True, False
+
+        src_order = cls._norm_meta_token(src_pe.order_id)
+        donor_order = cls._norm_meta_token(donor_pe.order_id)
+        src_lab = cls._norm_meta_token(src_pe.laboratory_name)
+        donor_lab = cls._norm_meta_token(donor_pe.laboratory_name)
+
+        # 1. Forbid transfer on conflicting known order_id
+        if src_order and donor_order and src_order != donor_order:
+            return False, False
+
+        # 2. Forbid transfer on conflicting known laboratory_name
+        if src_lab and donor_lab and src_lab != donor_lab:
+            return False, False
+
+        has_confirmed_order_match = bool(src_order and donor_order and src_order == donor_order)
+        same_file = cls._pages_belong_to_same_source_file(src_pe, donor_pe)
+
+        # 3. Forbid transfer across different uploaded files without confirmed matching order_id
+        if not same_file and not has_confirmed_order_match:
+            return False, False
+
+        return True, has_confirmed_order_match
+
+    @classmethod
+    def _resolve_stage1_provenance_dates_for_page(
+        cls,
+        src_page: Optional[int],
+        s1_pages_by_num: Dict[int, VisionOcrPageExtraction],
+    ) -> set[str]:
+        """
+        Determines unambiguous Stage 1 provenance-backed specimen collection date(s)
+        valid for an undated marker on `src_page`, relying strictly on Stage 1 metadata:
+        order_id, laboratory_name, source_file_id/source_filename, table/page continuity,
+        and printed Stage 1 dates — NEVER trusting P-03 `study_linkages` as standalone proof.
+
+        Returns a set of size 1 when a single unambiguous provenance-backed date exists,
+        or an empty set when provenance is missing or ambiguous (forcing `sample_date=None`).
+        """
+        if src_page is None or src_page not in s1_pages_by_num:
+            return set()
+
+        src_pe = s1_pages_by_num[src_page]
+
+        # 1. Same-page Stage 1 dates (header or rows on the exact same page)
+        src_own_dates = cls._extract_page_stage1_dates(src_pe)
+        if len(src_own_dates) == 1:
+            return src_own_dates
+        if len(src_own_dates) > 1:
+            # Multiple conflicting dates printed on the same page -> ambiguous
+            return set()
+
+        # 2. Cross-page transfer (src_page itself has zero Stage 1 dates)
+        same_file_pages = [
+            pe for pe in s1_pages_by_num.values()
+            if cls._pages_belong_to_same_source_file(src_pe, pe)
+        ]
+        same_file_all_dates: set[str] = set()
+        same_file_orders: set[str] = set()
+        for pe in same_file_pages:
+            same_file_all_dates.update(cls._extract_page_stage1_dates(pe))
+            norm_o = cls._norm_meta_token(pe.order_id)
+            if norm_o:
+                same_file_orders.add(norm_o)
+
+        confirmed_order_dates: set[str] = set()
+        same_file_structural_dates: set[str] = set()
+
+        for donor_num, donor_pe in s1_pages_by_num.items():
+            if donor_num == src_page:
+                continue
+            is_compat, has_order_match = cls._pages_stage1_compatible_for_date_transfer(
+                src_pe, donor_pe
+            )
+            if not is_compat:
+                continue
+
+            donor_dates = cls._extract_page_stage1_dates(donor_pe)
+            if len(donor_dates) != 1:
+                # Donor page has no date or multiple conflicting dates -> not unambiguous
+                continue
+
+            if has_order_match:
+                # Confirmed Stage 1 order_id match (valid within same file or across files)
+                confirmed_order_dates.update(donor_dates)
+                continue
+
+            # Same-file transfer WITHOUT matching order_id on both pages:
+            # Belonging to the same file alone NEVER proves same study!
+            # Reject if the file contains multiple conflicting dates or multiple distinct order_ids.
+            if len(same_file_all_dates) > 1 or len(same_file_orders) > 1:
+                continue
+
+            # Require positive Stage 1 structural continuity cue from an earlier/linked page
+            is_continuation = (
+                src_pe.table_state == "CONTINUATION"
+                and donor_num < src_page
+            )
+            is_cover_header = (
+                len(donor_pe.markers) == 0
+                and bool(donor_pe.page_sample_date and donor_pe.page_sample_date.strip())
+                and donor_num < src_page
+            )
+            is_printed_page_sequence = (
+                src_pe.total_printed_pages is not None
+                and donor_pe.total_printed_pages is not None
+                and src_pe.total_printed_pages == donor_pe.total_printed_pages
+                and src_pe.printed_page_num is not None
+                and donor_pe.printed_page_num is not None
+                and donor_pe.printed_page_num < src_pe.printed_page_num
+            )
+            src_lab = cls._norm_meta_token(src_pe.laboratory_name)
+            donor_lab = cls._norm_meta_token(donor_pe.laboratory_name)
+            is_same_lab_non_new_study = (
+                bool(src_lab and donor_lab and src_lab == donor_lab)
+                and src_pe.table_state != "START"
+                and donor_num < src_page
+            )
+
+            if (
+                is_continuation
+                or is_cover_header
+                or is_printed_page_sequence
+                or is_same_lab_non_new_study
+            ):
+                same_file_structural_dates.update(donor_dates)
+
+        if confirmed_order_dates:
+            return confirmed_order_dates if len(confirmed_order_dates) == 1 else set()
+        if same_file_structural_dates:
+            return same_file_structural_dates if len(same_file_structural_dates) == 1 else set()
+        return set()
+
     def validate_and_recover_reconciliation(
         self,
         stage1_extractions: List[VisionOcrPageExtraction],
         flash_reconciliation: VisionOcrReconciliationOutput,
     ) -> VisionOcrReconciliationOutput:
-        # 1. Index all Stage 1 markers by unique row_id (along with page section_name context)
+        # 1. Index all Stage 1 markers by unique row_id (along with page section_name, page_number, and Stage 1 page objects)
         s1_rows: Dict[str, VisionOcrMarkerItem] = {}
         s1_row_sections: Dict[str, Optional[str]] = {}
+        s1_row_pages: Dict[str, Optional[int]] = {}
+        s1_pages_by_num: Dict[int, VisionOcrPageExtraction] = {}
         for pe in stage1_extractions:
+            if pe.page_number is not None:
+                s1_pages_by_num[pe.page_number] = pe
             for m in pe.markers:
                 if m.row_id:
                     s1_rows[m.row_id] = m
                     s1_row_sections[m.row_id] = pe.section_name
+                    s1_row_pages[m.row_id] = m.page_number or pe.page_number
+
+        # Build same-study page membership from study_linkages so reference recovery stays strictly
+        # within the same study and never borrows references from unrelated studies.
+        page_to_study_pages: Dict[int, set[int]] = {}
+        for linkage in flash_reconciliation.study_linkages:
+            p_set = set(linkage.page_numbers or [])
+            for p_num in p_set:
+                page_to_study_pages[p_num] = p_set
 
         accounted_row_ids: set[str] = set()
         validated_markers: List[VisionOcrMarkerItem] = []
@@ -1652,24 +1893,127 @@ class LabVisionOcrService:
             if not rm.source_filename and primary_s1.source_filename:
                 rm.source_filename = primary_s1.source_filename
 
+            # 6.2 Protect raw_value, unit, AND numeric_value against silent mutation by P-03
             raw_val_altered = (rm.raw_value or "").strip() != (primary_s1.raw_value or "").strip()
             unit_altered = (rm.unit or "").strip() != (primary_s1.unit or "").strip()
+            numeric_val_altered = self._numeric_values_differ(primary_s1.numeric_value, rm.numeric_value)
 
-            if raw_val_altered or unit_altered:
+            if raw_val_altered or unit_altered or numeric_val_altered:
                 proposed_val = rm.raw_value
+                proposed_num = rm.numeric_value
                 rm.raw_value = primary_s1.raw_value
                 rm.numeric_value = primary_s1.numeric_value
                 rm.unit = primary_s1.unit
                 rm.requires_user_verification = True
                 rm.is_uncertain = True
-                subv_note = f"Preserved Stage 1 raw='{primary_s1.raw_value}' (Reconciler proposed='{proposed_val}')"
+                if raw_val_altered or unit_altered:
+                    subv_note = f"Preserved Stage 1 raw='{primary_s1.raw_value}' (Reconciler proposed='{proposed_val}')"
+                else:
+                    subv_note = (
+                        f"Preserved Stage 1 numeric_value={primary_s1.numeric_value} "
+                        f"(Reconciler proposed={proposed_num})"
+                    )
                 rm.uncertainty_note = f"{rm.uncertainty_note}; {subv_note}" if rm.uncertainty_note else subv_note
 
-            if primary_s1.sample_date and primary_s1.sample_date.strip():
-                rm.sample_date = primary_s1.sample_date
+            # 6.4 Independent Stage 1 date provenance enforcement:
+            # - Preserve authoritative Stage 1 row-level date when present.
+            # - When Stage 1 row had no date, accept or recover ONLY a single unambiguous
+            #   Stage 1 provenance-backed date (verified via order_id, laboratory_name,
+            #   source_file_id, page/table continuity — NEVER trusting P-03 study_linkages alone).
+            # - Otherwise force sample_date=None and requires_user_verification=True.
+            s1_source_dates: List[str] = []
+            for rid in valid_source_ids:
+                raw_s1_d = s1_rows[rid].sample_date
+                if raw_s1_d and raw_s1_d.strip():
+                    norm_s1_d, ok_s1_d = normalize_lab_date(raw_s1_d)
+                    if ok_s1_d and norm_s1_d:
+                        s1_source_dates.append(norm_s1_d)
 
-            if primary_s1.reference_range and not rm.reference_range:
-                rm.reference_range = primary_s1.reference_range
+            unique_s1_source_dates = list(dict.fromkeys(s1_source_dates))
+            if len(unique_s1_source_dates) == 1:
+                rm.sample_date = unique_s1_source_dates[0]
+            elif len(unique_s1_source_dates) > 1:
+                # Merged rows carried conflicting Stage 1 dates -> do not guess
+                rm.sample_date = None
+                rm.requires_user_verification = True
+            else:
+                src_page = s1_row_pages.get(valid_source_ids[0]) or rm.page_number
+                provenance_dates = self._resolve_stage1_provenance_dates_for_page(
+                    src_page=src_page,
+                    s1_pages_by_num=s1_pages_by_num,
+                )
+                if rm.sample_date and rm.sample_date.strip():
+                    proposed_d, ok_prop_d = normalize_lab_date(rm.sample_date)
+                    if ok_prop_d and proposed_d and proposed_d in provenance_dates:
+                        rm.sample_date = proposed_d
+                    else:
+                        rm.sample_date = None
+                        rm.requires_user_verification = True
+                elif len(provenance_dates) == 1:
+                    rm.sample_date = next(iter(provenance_dates))
+                else:
+                    rm.sample_date = None
+                    rm.requires_user_verification = True
+
+            # 6.1 Protect authentic Stage 1 reference_range from silent replacement by P-03,
+            # while allowing same-study provenance recovery when Stage 1 reference was missing.
+            s1_source_refs = [
+                s1_rows[rid].reference_range
+                for rid in valid_source_ids
+                if s1_rows[rid].reference_range is not None
+            ]
+            if s1_source_refs:
+                authoritative_s1_ref = primary_s1.reference_range or s1_source_refs[0]
+                if rm.reference_range is None:
+                    rm.reference_range = authoritative_s1_ref.model_copy(deep=True)
+                elif not any(
+                    not self._references_materially_differ(src_ref, rm.reference_range)
+                    for src_ref in s1_source_refs
+                ):
+                    rm.reference_range = authoritative_s1_ref.model_copy(deep=True)
+                    rm.requires_user_verification = True
+                    rm.is_uncertain = True
+                    ref_note = "Preserved Stage 1 reference_range (Reconciler proposed altered reference)"
+                    rm.uncertainty_note = (
+                        f"{rm.uncertainty_note}; {ref_note}" if rm.uncertainty_note else ref_note
+                    )
+            elif rm.reference_range is not None:
+                # Stage 1 source rows had no reference_range: permit recovery ONLY if backed by
+                # another Stage 1 row of the same marker within the confirmed same study.
+                src_page = s1_row_pages.get(valid_source_ids[0]) or rm.page_number
+                allowed_pages = (
+                    page_to_study_pages[src_page]
+                    if (src_page is not None and src_page in page_to_study_pages)
+                    else ({src_page} if src_page is not None else set())
+                )
+                provenance_backed = any(
+                    (
+                        other.marker_key == rm.marker_key
+                        and other.reference_range is not None
+                        and (
+                            not allowed_pages
+                            or (s1_row_pages.get(other_rid) in allowed_pages)
+                        )
+                        and not self._references_materially_differ(other.reference_range, rm.reference_range)
+                    )
+                    for other_rid, other in s1_rows.items()
+                )
+                if not provenance_backed:
+                    rm.reference_range = None
+
+            # 6.3 Prevent P-03 from silently clearing physical OCR recognition ambiguity set by P-02
+            s1_ambiguous_rows = [
+                s1_rows[rid] for rid in valid_source_ids if s1_rows[rid].is_recognition_ambiguous
+            ]
+            if s1_ambiguous_rows:
+                rm.is_recognition_ambiguous = True
+                rm.is_uncertain = True
+                rm.requires_user_verification = True
+                s1_note = next((r.uncertainty_note for r in s1_ambiguous_rows if r.uncertainty_note), None)
+                if s1_note and (not rm.uncertainty_note or s1_note not in rm.uncertainty_note):
+                    rm.uncertainty_note = (
+                        f"{s1_note}; {rm.uncertainty_note}" if rm.uncertainty_note else s1_note
+                    )
 
             # Preserve / recover canonical category_id (always apply specimen-first page_section check)
             from app.schemas.lab_categories import LabCategoryId, classify_lab_marker_category
@@ -1737,7 +2081,9 @@ class LabVisionOcrService:
                 f"Document page count ({total_pages}) exceeds maximum allowed intake limit of {max_allowed} pages."
             )
 
-        prompt = build_lab_vision_ocr_reconciliation_prompt(stage1_extractions)
+        system_instruction, user_prompt = build_lab_vision_ocr_reconciliation_prompt_parts(
+            stage1_extractions
+        )
 
         try:
             from app.services.audit_trail_service import get_current_audit_context
@@ -1749,21 +2095,25 @@ class LabVisionOcrService:
                     cycle_id=parent_ctx.cycle_id,
                     sprint_id=parent_ctx.sprint_id,
                     stage="lab_ocr_stage2_reconciliation",
-                    prompt_builder="consilium_prompts.build_lab_vision_ocr_reconciliation_prompt",
+                    prompt_builder="consilium_prompts.build_lab_vision_ocr_reconciliation_prompt_parts",
                     source_call_ids=list(parent_ctx.call_ids or []),
                     audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
                 ):
                     raw_reconciliation: VisionOcrReconciliationOutput = await self.gateway.generate_structured(
-                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        prompt=user_prompt,
                         response_schema=VisionOcrReconciliationOutput,
                         model=GeminiModelRole.FLASH,
+                        clinical_task=GeminiClinicalTask.LAB_RECONCILER,
                         max_output_tokens=32768,
                     )
             else:
                 raw_reconciliation = await self.gateway.generate_structured(
-                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    prompt=user_prompt,
                     response_schema=VisionOcrReconciliationOutput,
                     model=GeminiModelRole.FLASH,
+                    clinical_task=GeminiClinicalTask.LAB_RECONCILER,
                     max_output_tokens=32768,
                 )
         except Exception as exc:
@@ -1802,6 +2152,53 @@ class LabVisionOcrService:
         all_extractions: List[VisionOcrPageExtraction] = []
         for batch_list in batched_extractions:
             all_extractions.extend(batch_list)
+
+        # Short-circuit Stage 2 (P-03) when the entire batch contains zero extracted laboratory markers
+        # (PROMPT-02/03 Section 4). Cover/continuation pages alongside pages with markers proceed normally.
+        total_extracted_markers = sum(len(pe.markers) for pe in all_extractions)
+        if total_extracted_markers == 0:
+            unreadable_pages = [pe for pe in all_extractions if pe.has_unreadable_regions]
+            has_lab_document_cues = any(
+                bool(pe.laboratory_name or pe.section_name or pe.table_state or pe.order_id)
+                for pe in all_extractions
+            )
+            first_page = unreadable_pages[0] if unreadable_pages else (all_extractions[0] if all_extractions else None)
+            if unreadable_pages:
+                unreadable_note = next(
+                    (pe.unreadable_regions_note for pe in unreadable_pages if pe.unreadable_regions_note),
+                    None,
+                )
+                detail_suffix = f" ({unreadable_note})" if unreadable_note else ""
+                err = LabVisionValidationError(
+                    message=(
+                        "Unable to extract laboratory indicators: uploaded medical document is unreadable "
+                        f"or damaged{detail_suffix}."
+                    ),
+                    page_number=first_page.page_number if first_page else None,
+                    source_filename=first_page.source_filename if first_page else None,
+                )
+            elif has_lab_document_cues:
+                err = LabVisionValidationError(
+                    message=(
+                        "No laboratory indicators were found on the uploaded laboratory document page(s) "
+                        "(e.g., cover page or header without test results)."
+                    ),
+                    page_number=first_page.page_number if first_page else None,
+                    source_filename=first_page.source_filename if first_page else None,
+                )
+            else:
+                err = LabVisionValidationError(
+                    message=(
+                        "No laboratory indicators detected: uploaded file(s) do not contain recognizable "
+                        "laboratory test results."
+                    ),
+                    page_number=first_page.page_number if first_page else None,
+                    source_filename=first_page.source_filename if first_page else None,
+                )
+            unique_file_indices = {p.file_index for p in pages}
+            if len(unique_file_indices) == 1:
+                setattr(err, "file_index", next(iter(unique_file_indices)))
+            raise err
 
         reconciled_output = await self.reconcile_document_stage2_flash(all_extractions)
         return reconciled_output
@@ -2544,6 +2941,18 @@ class LabVisionOcrService:
             norm_doc_d, _ = normalize_lab_date(doc_metadata.sample_date)
             doc_metadata.sample_date = norm_doc_d
 
+        # Date assignment in _execute_process_lab_images_core:
+        # - Manual `sample_date_override` always applies explicitly.
+        # - Otherwise preserve ONLY Stage 1 provenance-verified `marker.sample_date`
+        #   already validated by `validate_and_recover_reconciliation()`.
+        # - NEVER auto-stamp `doc_metadata.sample_date` or P-03 `study_linkages.sample_date`
+        #   onto markers without confirmed Stage 1 provenance (PROMPT-02/03 FAIL #3 fix).
+        page_to_study_linkage: Dict[int, VisionOcrStudyLinkage] = {}
+        for linkage in reconciliation_output.study_linkages:
+            for p_num in linkage.page_numbers:
+                page_to_study_linkage[p_num] = linkage
+        has_multiple_studies = len(reconciliation_output.study_linkages) > 1
+
         newly_reconciled_markers: List[VisionOcrMarkerItem] = []
         for marker in reconciliation_output.reconciled_markers:
             if sample_date_override and sample_date_override.strip():
@@ -2551,8 +2960,6 @@ class LabVisionOcrService:
             elif marker.sample_date and marker.sample_date.strip():
                 norm_m_d, _ = normalize_lab_date(marker.sample_date)
                 marker_sample_date = norm_m_d
-            elif doc_metadata.sample_date and doc_metadata.sample_date.strip():
-                marker_sample_date = doc_metadata.sample_date
             else:
                 marker_sample_date = None
 
@@ -2718,6 +3125,17 @@ class LabVisionOcrService:
                                     supersedes_id = None
                                     corr_reason = None
 
+                                linked_study_for_mut = (
+                                    page_to_study_linkage.get(marker.page_number)
+                                    if marker.page_number is not None
+                                    else None
+                                )
+                                resolved_marker_study_id = (
+                                    linked_study_for_mut.study_id
+                                    if linked_study_for_mut is not None
+                                    else (None if has_multiple_studies else doc_metadata.order_id)
+                                )
+
                                 mutations.append(
                                     LabMarkerMutationItem(
                                         marker_key=marker.marker_key,
@@ -2733,13 +3151,23 @@ class LabVisionOcrService:
                                         is_uncertain=marker.is_uncertain,
                                         uncertainty_note=marker.uncertainty_note,
                                         is_recognition_ambiguous=marker.is_recognition_ambiguous,
-                                        study_id=doc_metadata.order_id,
+                                        study_id=resolved_marker_study_id,
                                         category_id=marker.category_id,
                                     )
                                 )
 
                         confirmed_observations: List[Dict[str, Any]] = []
                         for marker in sorted_confirmed:
+                            linked_study_for_obs = (
+                                page_to_study_linkage.get(marker.page_number)
+                                if marker.page_number is not None
+                                else None
+                            )
+                            resolved_obs_study_id = (
+                                linked_study_for_obs.study_id
+                                if linked_study_for_obs is not None
+                                else (None if has_multiple_studies else doc_metadata.order_id)
+                            )
                             confirmed_observations.append({
                                 "marker_key": marker.marker_key,
                                 "display_name": marker.original_name,
@@ -2758,7 +3186,7 @@ class LabVisionOcrService:
                                 "is_uncertain": marker.is_uncertain,
                                 "uncertainty_note": marker.uncertainty_note,
                                 "is_recognition_ambiguous": marker.is_recognition_ambiguous,
-                                "study_id": doc_metadata.order_id,
+                                "study_id": resolved_obs_study_id,
                                 "row_id": marker.row_id,
                                 "source_row_ids": marker.source_row_ids,
                                 "page_number": marker.page_number,
@@ -2815,6 +3243,7 @@ class LabVisionOcrService:
                         # 2. Persist server_only preparatory_vision_ocr report (flushed, NOT committed)
                         ocr_payload: Dict[str, Any] = {
                             "agent_role": AegisAgentRole.VISION_OCR.value,
+                            "critical_flag_provenance": "source_only_v1",
                             "operation_id": operation_id,
                             "operation_signature": operation_signature,
                             "document_fingerprint": document_fingerprint,

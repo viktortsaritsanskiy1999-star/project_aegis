@@ -2259,6 +2259,7 @@ QUALITATIVE_PATTERNS = {
 
 _TITRATION_RE = re.compile(r"^\s*1\s*:\s*\d+\s*$")
 _PLUS_SIGNS_RE = re.compile(r"^\s*(\+{1,4}|[1-4]\+)\s*$")
+_INEQUALITY_VALUE_RE = re.compile(r"^\s*(?:<=|>=|<|>|≤|≥)\s*[+-]?\d+(?:[.,]\d+)?(?:\s*\*)?\s*$")
 
 
 class VisionOcrMarkerItem(BaseModel):
@@ -2331,9 +2332,16 @@ class VisionOcrMarkerItem(BaseModel):
 
             raw_val = str(data.get("raw_value") or "").strip()
             num_val = data.get("numeric_value")
+            is_bound_or_titer = bool(
+                _INEQUALITY_VALUE_RE.match(raw_val) or _TITRATION_RE.match(raw_val)
+            )
+            if is_bound_or_titer:
+                # A measurement bound (e.g. "< 0.05", "> 100") or titer ("1:80") is NOT an exact measured value.
+                num_val = None
+                data["numeric_value"] = None
 
             # Try parsing numeric_value from raw_value if not explicitly provided (e.g. '5.5*')
-            if num_val is None and raw_val:
+            if num_val is None and raw_val and not is_bound_or_titer:
                 cleaned_num = raw_val.strip().replace(",", ".").rstrip("* \t")
                 try:
                     num_val = float(cleaned_num)
@@ -2371,6 +2379,7 @@ class VisionOcrMarkerItem(BaseModel):
                     or (bool(tokens) and all(t in QUALITATIVE_PATTERNS for t in tokens))
                     or bool(_TITRATION_RE.match(cleaned_raw))
                     or bool(_PLUS_SIGNS_RE.match(cleaned_raw))
+                    or bool(_INEQUALITY_VALUE_RE.match(raw_val))
                 )
                 if is_qual:
                     # Recognized qualitative finding (negative, trace, equivocal): clinical, NOT OCR error
@@ -2382,7 +2391,13 @@ class VisionOcrMarkerItem(BaseModel):
         elif hasattr(data, "is_uncertain"):
             raw_val = str(getattr(data, "raw_value", "") or "").strip()
             num_val = getattr(data, "numeric_value", None)
-            if num_val is None and raw_val:
+            is_bound_or_titer = bool(
+                _INEQUALITY_VALUE_RE.match(raw_val) or _TITRATION_RE.match(raw_val)
+            )
+            if is_bound_or_titer:
+                num_val = None
+                setattr(data, "numeric_value", None)
+            if num_val is None and raw_val and not is_bound_or_titer:
                 cleaned_num = raw_val.strip().replace(",", ".").rstrip("* \t")
                 try:
                     num_val = float(cleaned_num)
@@ -2412,6 +2427,7 @@ class VisionOcrMarkerItem(BaseModel):
                     or (bool(tokens) and all(t in QUALITATIVE_PATTERNS for t in tokens))
                     or bool(_TITRATION_RE.match(cleaned_raw))
                     or bool(_PLUS_SIGNS_RE.match(cleaned_raw))
+                    or bool(_INEQUALITY_VALUE_RE.match(raw_val))
                 )
                 if is_qual:
                     setattr(data, "is_recognition_ambiguous", False)
@@ -2503,7 +2519,11 @@ class VisionOcrMarkerItem(BaseModel):
                 parts = [p.strip() for p in self.uncertainty_note.split(";") if "Missing specimen collection date" not in p]
                 self.uncertainty_note = "; ".join(parts) if parts else None
 
-        # 3. Qualitative / semi-quantitative vs Numeric evaluation
+        # 3. Qualitative / semi-quantitative / measurement-bound vs Numeric evaluation
+        is_inequality_bound = bool(_INEQUALITY_VALUE_RE.match(str(self.raw_value or "").strip()))
+        if is_inequality_bound or bool(_TITRATION_RE.match(str(self.raw_value or "").strip())):
+            self.numeric_value = None
+
         if self.numeric_value is None:
             if not self.is_recognition_ambiguous:
                 cleaned_raw = self.raw_value.strip().lower()
@@ -2513,6 +2533,7 @@ class VisionOcrMarkerItem(BaseModel):
                     or (bool(tokens) and all(t in QUALITATIVE_PATTERNS for t in tokens))
                     or bool(_TITRATION_RE.match(cleaned_raw))
                     or bool(_PLUS_SIGNS_RE.match(cleaned_raw))
+                    or is_inequality_bound
                 )
                 if not is_recognized_qualitative:
                     self.requires_user_verification = True
@@ -2521,6 +2542,15 @@ class VisionOcrMarkerItem(BaseModel):
                         self.uncertainty_note = custom_note
                     elif custom_note not in self.uncertainty_note and "Non-standard text value" not in self.uncertainty_note:
                         self.uncertainty_note = f"{self.uncertainty_note}; {custom_note}"
+                elif is_inequality_bound:
+                    has_unit = bool(self.unit and self.unit.strip())
+                    if not has_unit and not is_dimensionless_marker(self.marker_key):
+                        self.is_uncertain = True
+                        unit_note = "Missing unit of measurement for numeric value on laboratory report"
+                        if not self.uncertainty_note:
+                            self.uncertainty_note = unit_note
+                        elif unit_note not in self.uncertainty_note and "Missing unit of measurement" not in self.uncertainty_note:
+                            self.uncertainty_note = f"{self.uncertainty_note}; {unit_note}"
                 else:
                     if any(w in cleaned_raw for w in ("сомнительно", "indeterminate", "equivocal", "borderline", "слабоположительно")):
                         self.is_uncertain = True
@@ -2548,13 +2578,10 @@ class VisionOcrMarkerItem(BaseModel):
         if (
             self.is_recognition_ambiguous
             or (not self.sample_date or not self.sample_date.strip())
-            or (self.uncertainty_note and any(sig in self.uncertainty_note for sig in ("Fabricated", "omitted", "Preserved Stage 1")))
+            or (self.uncertainty_note and any(sig in self.uncertainty_note for sig in ("Fabricated", "omitted", "Preserved Stage 1", "Non-standard text value")))
         ):
             self.requires_user_verification = True
             return True
-
-        if self.numeric_value is None:
-            return self.requires_user_verification
 
         self.requires_user_verification = False
         return False

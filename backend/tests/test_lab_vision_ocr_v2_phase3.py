@@ -71,12 +71,19 @@ class MockStage1Gateway:
         self.recorded_calls.append(call_record)
 
         try:
-            # Extract page number from prompt for testing
+            # Extract page number from JSON or text prompt for testing
             page_num = 1
-            for part in prompt.split():
-                if part.isdigit():
-                    page_num = int(part)
-                    break
+            try:
+                import json as _json
+                parsed_meta = _json.loads(prompt)
+                if isinstance(parsed_meta, dict) and parsed_meta.get("page_number") is not None:
+                    page_num = int(parsed_meta["page_number"])
+            except Exception:
+                for part in prompt.split():
+                    cleaned_part = part.strip(",{}:")
+                    if cleaned_part.isdigit():
+                        page_num = int(cleaned_part)
+                        break
 
             if page_num in self.failure_page_numbers:
                 raise GeminiGatewayError(f"Simulated Gemini API 500 error on Page {page_num}")

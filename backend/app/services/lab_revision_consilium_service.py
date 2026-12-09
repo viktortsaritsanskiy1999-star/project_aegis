@@ -98,6 +98,7 @@ from app.services.weekly_consilium_service import (
 
 
 LABORATORY_LEDGER_REPORT_TYPE = "laboratory_ledger"
+LAB_CRITICAL_FLAG_PROVENANCE_SOURCE_ONLY = "source_only_v1"
 LABORATORY_DIFF_AUDIT_REPORT_TYPE = "laboratory_diff_audit"
 LAB_REVISION_EXECUTION_LOG_REPORT_TYPE = "lab_revision_execution_log"
 BACKGROUND_LAB_REVISION_REPORT_TYPE = "background_lab_revision_report"
@@ -220,17 +221,12 @@ class LabRevisionConsiliumService:
         reference_range: Optional[LabReferenceRange],
         explicit_flag: bool = False,
     ) -> bool:
-        if explicit_flag:
-            return True
-        if numeric_value is None or reference_range is None:
-            return False
-        if reference_range.low is not None and reference_range.low > 0:
-            if numeric_value < reference_range.low * 0.5:
-                return True
-        if reference_range.high is not None and reference_range.high > 0:
-            if numeric_value > reference_range.high * 2.0:
-                return True
-        return False
+        """
+        Preserves only factual explicit source-laboratory alert flags.
+        Backend does NOT determine medical criticality using universal deviation formulas
+        (clinical significance is evaluated exclusively by medical AI models).
+        """
+        return bool(explicit_flag)
 
     # ==========================================================================
     # 1. VERSIONED LABORATORY LEDGER & UNREVIEWED STATUS
@@ -271,6 +267,11 @@ class LabRevisionConsiliumService:
 
         observations_history: List[Dict[str, Any]] = []
         active_markers: Dict[str, Dict[str, Any]] = {}
+        ocr_has_verified_source_provenance = (
+            (ocr_report.content or {}).get("critical_flag_provenance")
+            == LAB_CRITICAL_FLAG_PROVENANCE_SOURCE_ONLY
+        )
+        verified_source_alert_ids: List[str] = []
 
         if isinstance(raw_confirmed_list, list) and raw_confirmed_list:
             # Sort chronologically by valid sample_date ascending (undated entries preserve relative order last)
@@ -352,6 +353,8 @@ class LabRevisionConsiliumService:
                 )
                 dumped = entry.model_dump()
                 observations_history.append(dumped)
+                if ocr_has_verified_source_provenance and entry.is_critical_flag:
+                    verified_source_alert_ids.append(obs_id)
                 if (
                     prior_active is None
                     or prior_active.get("sample_date") is None
@@ -434,6 +437,8 @@ class LabRevisionConsiliumService:
                 )
                 dumped = entry.model_dump()
                 observations_history.append(dumped)
+                if ocr_has_verified_source_provenance and entry.is_critical_flag:
+                    verified_source_alert_ids.append(obs_id)
                 active_markers[marker_key] = dumped
 
         shared_labs_table = self._build_shared_labs_table_from_active(active_markers)
@@ -446,6 +451,8 @@ class LabRevisionConsiliumService:
                 content={
                     "ledger_version": 1,
                     "source": "preparatory_vision_ocr",
+                    "critical_flag_provenance": LAB_CRITICAL_FLAG_PROVENANCE_SOURCE_ONLY,
+                    "source_lab_alert_observation_ids": verified_source_alert_ids,
                     "recorded_at": self._now_utc().isoformat(),
                     "active_markers": active_markers,
                     "observations_history": observations_history,
@@ -721,10 +728,9 @@ class LabRevisionConsiliumService:
             evaluation_notice = (
                 f"New or updated laboratory results (ledger v{ledger_version}) are saved on the server "
                 f"but have NOT yet been evaluated by a new Full Consilium (last evaluated: v{last_evaluated_ver}). "
-                "Existing AI reports reflect only the previously evaluated laboratory state."
+                f"Existing AI reports reflect only the previously evaluated laboratory state. "
+                f"{MEDICAL_SAFETY_COOLDOWN_NOTICE}"
             )
-            if has_critical:
-                evaluation_notice += f" {MEDICAL_SAFETY_COOLDOWN_NOTICE}"
         else:
             evaluation_status = "evaluated"
             evaluation_notice = (
@@ -925,6 +931,15 @@ class LabRevisionConsiliumService:
                     active_map: Dict[str, Dict[str, Any]] = {
                         k: obs.model_dump() for k, obs in current_state.active_markers.items()
                     }
+                    prior_ledgers = self.report_repo.list_server_only(
+                        cycle_id=cycle_id,
+                        report_type=LABORATORY_LEDGER_REPORT_TYPE,
+                    )
+                    verified_source_alert_ids: set[str] = set(
+                        ((prior_ledgers[0].content or {}).get("source_lab_alert_observation_ids") or [])
+                        if prior_ledgers
+                        else []
+                    )
 
                     # Determine duplicate studies across validated_mutations as whole studies (Task 1):
                     study_groups: Dict[Tuple[Optional[str], Optional[str]], List[LabMarkerMutationItem]] = {}
@@ -1095,6 +1110,8 @@ class LabRevisionConsiliumService:
                             )
                             dumped_corr = corr_entry.model_dump()
                             history_list.append(dumped_corr)
+                            if crit:
+                                verified_source_alert_ids.add(obs_id)
                             active_map[marker_key] = dumped_corr
                             continue
 
@@ -1113,11 +1130,10 @@ class LabRevisionConsiliumService:
                                 LabEventType.NEW_STUDY if prior_active is not None else mut.event_type
                             )
                         )
-                        resolved_ref = mut.reference_range or (
-                            LabReferenceRange.model_validate(prior_active["reference_range"])
-                            if prior_active and prior_active.get("reference_range")
-                            else None
-                        )
+                        # Strictly forbid inheriting reference_range from prior_active for INITIAL/NEW_STUDY
+                        # solely based on marker_key match (PROMPT-02/03 Section 6.1).
+                        # If a new study has no printed reference range, preserve its absence as None.
+                        resolved_ref = mut.reference_range
                         crit = self._detect_critical_deviation(num_val, resolved_ref, mut.is_critical_flag)
 
                         is_unc = mut.is_uncertain or (resolved_date is None)
@@ -1199,6 +1215,8 @@ class LabRevisionConsiliumService:
                         )
                         dumped_new = new_entry.model_dump()
                         history_list.append(dumped_new)
+                        if crit:
+                            verified_source_alert_ids.add(obs_id)
                         if should_activate:
                             active_map[marker_key] = dumped_new
 
@@ -1215,6 +1233,8 @@ class LabRevisionConsiliumService:
                         content={
                             "ledger_version": next_ledger_ver,
                             "source": "user_or_clinical_update",
+                            "critical_flag_provenance": LAB_CRITICAL_FLAG_PROVENANCE_SOURCE_ONLY,
+                            "source_lab_alert_observation_ids": sorted(verified_source_alert_ids),
                             "recorded_at": self._now_utc().isoformat(),
                             "active_markers": active_map,
                             "observations_history": history_list,
