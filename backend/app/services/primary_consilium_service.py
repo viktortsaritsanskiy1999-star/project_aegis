@@ -38,6 +38,7 @@ from app.schemas.privacy import PrivacyLevel
 from app.schemas.reports import ClientReportContent, ClientModelReportResponse
 from app.services.consilium_prompts import (
     build_anamnesis_prompt,
+    build_anamnesis_prompt_parts,
     build_anamnesis_m1_context_from_answers,
     build_system_agent_prompt,
     build_flash_master_prompt,
@@ -2075,22 +2076,24 @@ class PrimaryConsiliumService:
         # so concurrent requests immediately observe the SQLite lease and fail fast with 409 m1_in_flight.
         try:
             blind_context = build_anamnesis_m1_context_from_answers(answers)
-            prompt = build_anamnesis_prompt(blind_context)
+            system_instruction, user_prompt = build_anamnesis_prompt_parts(blind_context)
 
             with audit_scope(
                 patient_id=cycle.patient_id or "unassigned_patient",
                 cycle_id=cycle_id,
                 stage="preparatory_anamnesis_m1",
-                prompt_builder="consilium_prompts.build_anamnesis_prompt",
+                prompt_builder="consilium_prompts.build_anamnesis_prompt_parts",
                 audit_service=getattr(self.gateway, "audit_service", None),
             ) as m1_audit_ctx:
                 parsed: AnamnesisModelOutput = await self._execute_m1_with_lease_renewal(
                     cycle_id=cycle_id,
                     lease_owner_id=lease_owner_id,
                     coro_factory=lambda: self.gateway.generate_structured(
-                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        prompt=user_prompt,
                         response_schema=AnamnesisModelOutput,
                         model=GeminiModelRole.FLASH,
+                        clinical_task=GeminiClinicalTask.ANAMNESIS_M1,
                     ),
                 )
                 m1_audit_call_id = (
@@ -2223,14 +2226,16 @@ class PrimaryConsiliumService:
             patient_id=cycle.patient_id,
             cycle_id=cycle_id,
             stage="preparatory_anamnesis_m1",
-            prompt_builder="consilium_prompts.build_anamnesis_prompt",
+            prompt_builder="consilium_prompts.build_anamnesis_prompt_parts",
             audit_service=getattr(self.gateway, "audit_service", None),
         ):
-            prompt = build_anamnesis_prompt(raw_anamnesis_context)
+            system_instruction, user_prompt = build_anamnesis_prompt_parts(raw_anamnesis_context)
             parsed: AnamnesisModelOutput = await self.gateway.generate_structured(
-                prompt=prompt,
+                system_instruction=system_instruction,
+                prompt=user_prompt,
                 response_schema=AnamnesisModelOutput,
                 model=GeminiModelRole.FLASH,
+                clinical_task=GeminiClinicalTask.ANAMNESIS_M1,
             )
             return self.save_preparatory_anamnesis_result(
                 cycle_id=cycle_id,

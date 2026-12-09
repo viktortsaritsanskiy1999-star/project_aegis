@@ -361,7 +361,7 @@ def test_a2_all_non_empty_stage1_to_5_values_preserved_in_context_and_prompt():
     prompt = build_anamnesis_prompt(m1_context)
 
     core = m1_context["core_data_log"]
-    sf = m1_context["system_folders"]
+    assert "system_folders" not in m1_context
 
     # Stage 2: Sleep (Card 6)
     assert core["sleep_duration"] == "5–6 hours"
@@ -369,9 +369,6 @@ def test_a2_all_non_empty_stage1_to_5_values_preserved_in_context_and_prompt():
     assert core["sleep_schedule"] == "Irregular / Shift schedule"
     assert core["sleep_schedule_notes"] == "Wake up at 3 AM with dry mouth"
     assert core["user_custom_notes"]["user_text_sleep"] == "Partner noticed snoring and pauses"
-    assert sf["respiratory"]["sleep_apnea_risk"] is True
-    assert sf["cvs"]["nocturnal_hypoxemia_risk"] is True
-    assert sf["nervous"]["glymphatic_clearance_disruption"] is True
 
     # Stage 2: Diet (Card 7)
     assert core["diet_custom_details"] == "Mediterranean anti-inflammatory protocol"
@@ -391,9 +388,6 @@ def test_a2_all_non_empty_stage1_to_5_values_preserved_in_context_and_prompt():
     assert core["drinks_caffeine_frequency"] == "1–2 times a week"
     assert core["drinks_day_description"] == "Two espressos in the morning, one glass of water at noon"
     assert core["user_custom_notes"]["user_text_drinks"] == "Forgets to drink plain water at work"
-    assert "urolithiasis" in sf["kidneys"]["hypersthenuria_urolithiasis_risk"]
-    assert "hemoconcentration" in sf["cvs"]["hemoconcentration_viscosity_load"].lower()
-    assert "adenosine" in sf["nervous"]["adenosine_receptor_blockade"]
 
     # Stage 3: GI Health (Card 9)
     assert core["gi_symptoms"] == ["Heartburn or acid reflux", "Bloating or abdominal fullness"]
@@ -401,15 +395,12 @@ def test_a2_all_non_empty_stage1_to_5_values_preserved_in_context_and_prompt():
         "frequency": "Several times a week",
         "duration": "More than 6 months",
     }
-    assert "Dyspepsia" in sf["gi_tract"]["symptoms_motility_sibr"]
 
     # Stage 3: Work & Routine (Card 10)
     assert core["work_occupation"] == "Senior Air Traffic Dispatcher"
     assert core["work_schedule"] == "Shift work (including night shifts)"
     assert core["work_stress"] == "Very high"
     assert core["user_custom_notes"]["user_text_work"] == "High cognitive load and radar screen monitoring"
-    assert "sympathicotonia" in sf["nervous"]["sympathicotonia_stress"]
-    assert "cortisol" in sf["endocrine"]["adrenal_distress_cortisol"]
 
     # Stage 3: Physical Activity (Card 11)
     assert core["activity_days_per_week"] == "3–4 days"
@@ -524,7 +515,7 @@ def test_a3_infectious_negative_tests_branch_and_active_nicotine_frequency_mappe
     answers = AnamnesisQuestionnaireAnswers(**payload)
     m1_context = build_anamnesis_m1_context_from_answers(answers)
     core = m1_context["core_data_log"]
-    sf = m1_context["system_folders"]
+    assert "system_folders" not in m1_context
 
     assert core["nicotine_current_frequency"] == "Daily (10–15 cigarettes)"
     assert core["infectious_history_status"] == "I have had negative test results"
@@ -532,9 +523,10 @@ def test_a3_infectious_negative_tests_branch_and_active_nicotine_frequency_mappe
     assert core["infectious_last_tested"] == "3 months ago"
 
     # Negative test results must NOT trigger positive infection pathology markers
-    assert "cd4_destruction_immunodeficiency" not in sf["immune"]
-    assert "hepatocyte_cytolysis_fibrosis" not in sf["gi_tract"]
-    assert "specific_treponema_antibodies" not in sf["immune"]
+    serialized = json.dumps(m1_context, ensure_ascii=False)
+    assert "cd4_destruction_immunodeficiency" not in serialized
+    assert "hepatocyte_cytolysis_fibrosis" not in serialized
+    assert "specific_treponema_antibodies" not in serialized
 
 
 # ==============================================================================
@@ -570,13 +562,14 @@ def test_b1_minimal_legacy_payload_with_none_optional_fields_runs_cleanly():
     ctx = build_anamnesis_m1_context_from_answers(minimal)
     prompt = build_anamnesis_prompt(ctx)
 
-    assert "system_folders" in ctx
+    assert "system_folders" not in ctx
     assert "core_data_log" in ctx
     assert "user_custom_notes" not in ctx["core_data_log"]
     assert ctx["core_data_log"]["sleep_duration"] is None
     assert ctx["core_data_log"]["family_history_details"] is None
     assert ctx["core_data_log"]["medication_details"] is None
-    assert "INPUT DATA PACKAGE FOR ANALYSIS:" in prompt
+    parsed_prompt = json.loads(prompt)
+    assert parsed_prompt == ctx
 
 
 def test_b2_legacy_stage0_and_stage1_system_folders_exact_invariance():
@@ -625,90 +618,35 @@ def test_b2_legacy_stage0_and_stage1_system_folders_exact_invariance():
         medications="med_stat",
     )
     ctx = build_anamnesis_m1_context_from_answers(legacy_stage0_1)
-    sf = ctx["system_folders"]
-
-    assert sf["cvs"] == {
-        "user_gender": "Female",
-        "load_height": 170,
-        "load_weight": 64,
-        "pregnancy_status": "pregnant",
-        "gestational_hemodynamic_shift": "Gestational hypervolemia & altered cardiac output",
-        "vessel_nicotine_status": "Active",
-        "vessel_status": "Active",
-        "vessel_nicotine_years": "1-3 years",
-        "vessel_years": "1-3 years",
-        "vessel_nicotine_freq": "Daily",
-        "vessel_freq": "Daily",
-        "vessel_nicotine_current_frequency": "Daily",
-        "vasoconstriction_tachy_response": "Vasoconstrictor potential",
-        "cannabis_tachycardia_orthostatic_risk": "Orthostatic / tachyarrhythmic risk",
-        "arrhythmogenic_potential_bp_fluctuation": "Catecholamine blood pressure shift (caffeine)",
-        "cardio_adaptation_index": "Physiological adaptation level: Sedentary | Sport: Moderate",
-        "chronic_cvs_pathology": "Arterial hypertension / Chronic cardiovascular pathology",
-        "lipid_management_pharmacology": "Pharmacological lipid profile control (statins)",
-    }
-    assert sf["gi_tract"] == {
-        "liver_tox_load": "Alcohol consumption recorded",
-        "alcohol_types": ["beer"],
-        "alcohol_volumes": {"beer": "0.5 L"},
-        "mucosal_ischemia_hyperacidity": "Risk of hyperacidity / mucosal ischemia",
-        "protease_load": "High protease demand (meat diet)",
-        "microbiome_substrate": "Sufficient dietary fiber",
-        "gastric_acid_stimulation": "Stimulation of HCl secretion by parietal cells",
-        "statin_liver_transaminase_control": "Transaminase monitoring (risk of drug-induced hepatitis)",
-    }
-    assert sf["respiratory"] == {
-        "smoking_nicotine_status": "Active",
-        "smoking_status": "Active",
-        "smoking_nicotine_years": "1-3 years",
-        "smoking_years": "1-3 years",
-        "smoking_nicotine_freq": "Daily",
-        "smoking_freq": "Daily",
-        "nicotine_products": ["vape"],
-        "inhalation_aerosol_stress": "Aerosol / thermal airway stress",
-        "nicotine_product_tenure": {"vape": "1-3 years"},
-    }
-    assert sf["nervous"] == {
-        "gaba_neuro_load": "Ethanol-induced GABA modulation",
-        "synaptic_overdrive": "Stimulation (caffeine, pre-workouts)",
-        "substance_types": ["cannabis"],
-        "substance_last_use": "<1 month",
-        "cannabinoid_system_modulation": "Cannabinoid exposure",
-        "adenosine_receptor_blockade": "Chronic adenosine receptor blockade",
-    }
-    assert sf["musculoskeletal"] == {
-        "axial_load_height": 170,
-        "axial_load_weight": 64,
-        "biomechanics_work_type": "Biomechanics specificity: Sedentary",
-        "biomechanics_work_schedule": "Biomechanics specificity: 5/2",
-        "biomechanics_sport_level": "Biomechanics specificity: Moderate",
-    }
-    assert sf["kidneys"] == {
-        "user_gender": "Female",
-        "pregnancy_status": "pregnant",
-        "gestational_gfr_elevation": "Physiological gestational hyperfiltration",
-        "uric_acid_risk": True,
-        "nitrogen_waste_load": "Increased nitrogen waste load",
-    }
-    assert sf["immune"] == {
-        "broncho_local_imm_disruption": True,
-    }
-    assert sf["endocrine"] == {
-        "user_gender": "Female",
-        "physical_height": 170,
-        "physical_weight": 64,
-        "pregnancy_status": "pregnant",
-        "gestational_metabolic_state": "Active gestation / pregnancy adaptations",
-        "pregnancy_trimester": "1st trimester",
-        "pregnancy_weeks": 10,
-        "breastfeeding_status": "No",
-        "weight_change_status": "lost",
-        "weight_dynamics": "Weight loss: 3 kg (intentional: No)",
-        "unintentional_weight_loss": "Unintentional weight loss reported (catabolic/endocrine risk)",
-        "visceral_adipose_trigger": True,
-        "circadian_desynchronosis": "Circadian desynchronosis (Sleep quality: Normal)",
-        "polygenic_diabetes_predisposition": "Polygenic predisposition to carbohydrate metabolism disorders",
-    }
+    assert "system_folders" not in ctx
+    core = ctx["core_data_log"]
+    assert core["gender"] == "Female"
+    assert core["height"] == 170
+    assert core["weight"] == 64
+    assert core["pregnancy_status"] == "pregnant"
+    assert core["pregnancy_trimester"] == "1st trimester"
+    assert core["pregnancy_weeks"] == 10
+    assert core["weight_change_status"] == "lost"
+    assert core["weight_change_amount"] == 3
+    assert core["weight_change_intentional"] == "No"
+    assert core["nicotine_status"] == "Active"
+    assert core["nicotine_products"] == ["vape"]
+    assert core["alcohol_types"] == ["beer"]
+    assert core["substance_types"] == ["cannabis"]
+    assert core["sleep_quality"] == "Normal"
+    assert core["chronic_diseases"] == "chr_heart"
+    assert core["heredity_risks"] == "her_diab"
+    assert core["medications"] == "med_stat"
+    serialized = json.dumps(ctx, ensure_ascii=False)
+    for forbidden_assumption in (
+        "circadian_desynchronosis",
+        "gestational_hemodynamic_shift",
+        "broncho_local_imm_disruption",
+        "adenosine_receptor_blockade",
+        "protease_load",
+        "nitrogen_waste_load",
+    ):
+        assert forbidden_assumption not in serialized
 
 
 # ==============================================================================
@@ -769,15 +707,15 @@ def test_c1_full_stage1_to_5_intake_route_intercepts_complete_m1_context_before_
     async def _mock_gemini_transport(request: httpx.Request) -> httpx.Response:
         raw_body = json.loads(request.content.decode("utf-8"))
         prompt_text = raw_body["contents"][0]["parts"][0]["text"]
-        marker = "INPUT DATA PACKAGE FOR ANALYSIS:\n"
-        assert marker in prompt_text
-        json_part = prompt_text.split(marker, 1)[1]
-        parsed_input_package = json.loads(json_part)
+        sys_text = raw_body["systemInstruction"]["parts"][0]["text"]
+        parsed_input_package = json.loads(prompt_text)
         intercepted_requests.append(
             {
                 "url": str(request.url),
+                "system_instruction": sys_text,
                 "prompt_text": prompt_text,
                 "input_package": parsed_input_package,
+                "thinking_config": raw_body.get("generationConfig", {}).get("thinkingConfig"),
             }
         )
         return httpx.Response(200, json=_gemini_envelope(_sample_anamnesis_output()))
@@ -812,11 +750,13 @@ def test_c1_full_stage1_to_5_intake_route_intercepts_complete_m1_context_before_
         )
         assert cross_patient_resp.status_code == 403
 
-        # Exactly 1 mocked Gemini Flash call was made
+        # Exactly 1 mocked Gemini Flash call was made with separated systemInstruction & Thinking MEDIUM
         assert len(intercepted_requests) == 1
+        assert "You are M1 (Anamnesis)" in intercepted_requests[0]["system_instruction"]
+        assert intercepted_requests[0]["thinking_config"] == {"thinkingLevel": "MEDIUM"}
         pkg = intercepted_requests[0]["input_package"]
         core = pkg["core_data_log"]
-        sf = pkg["system_folders"]
+        assert "system_folders" not in pkg
 
         # Verify Stage 1–5 structured values arrived at the gateway intact
         assert core["pregnancy_trimester"] == "2nd trimester"
@@ -849,12 +789,6 @@ def test_c1_full_stage1_to_5_intake_route_intercepts_complete_m1_context_before_
             "Methyldopa 250mg twice daily continuously; Levothyroxine 50mcg every morning fasting"
         )
         assert core["user_custom_notes"]["user_text_medications"] == "All medications coordinated with OB-GYN"
-
-        # Verify organ derivations arrived at gateway
-        assert sf["respiratory"]["sleep_apnea_risk"] is True
-        assert sf["cvs"]["nocturnal_hypoxemia_risk"] is True
-        assert "urolithiasis" in sf["kidneys"]["hypersthenuria_urolithiasis_risk"]
-        assert "sympathicotonia" in sf["nervous"]["sympathicotonia_stress"]
 
         # Verify persisted raw_user_anamnesis matches original answers.model_dump()
         report_repo = ModelReportRepository(db_session)

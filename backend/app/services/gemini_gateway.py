@@ -162,7 +162,7 @@ C5_3C_DEFAULT_TASK_MODELS: Dict[GeminiClinicalTask, str] = {
 C5_3D_DEFAULT_TASK_THINKING_LEVELS: Dict[GeminiClinicalTask, str] = {
     GeminiClinicalTask.ORGAN_SPECIALIST: "medium",
     GeminiClinicalTask.LAB_OCR_STAGE1: "minimal",
-    GeminiClinicalTask.ANAMNESIS_M1: "low",
+    GeminiClinicalTask.ANAMNESIS_M1: "medium",
     GeminiClinicalTask.ECG_VISION: "medium",
     GeminiClinicalTask.LAB_RECONCILER: "medium",
     GeminiClinicalTask.REFERRAL_EXTRACTOR: "medium",
@@ -206,7 +206,7 @@ C5_CANDIDATE_ROUTING_MATRIX: Dict[GeminiClinicalTask, Tuple[str, str]] = {
     GeminiClinicalTask.ECG_VISION: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.LAB_RECONCILER: ("gemini-4-hydrogen", "medium"),
     # 3. M1 Anamnesis, Deputies & Referral Extractor
-    GeminiClinicalTask.ANAMNESIS_M1: ("gemini-4-hydrogen", "low"),
+    GeminiClinicalTask.ANAMNESIS_M1: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.DEPUTY_SYNTHESIS: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.PRIMARY_DEPUTY: ("gemini-4-hydrogen", "medium"),
     GeminiClinicalTask.NEO_DEPUTY: ("gemini-4-hydrogen", "medium"),

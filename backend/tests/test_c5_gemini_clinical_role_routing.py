@@ -453,7 +453,7 @@ async def test_c5_03_all_json_contracts_and_thought_filtering_across_c5_candidat
     assert captured_requests[-1]["url_path"].endswith("/models/gemini-4-hydrogen:generateContent")
     assert captured_requests[-1]["thinking_level"] == "MEDIUM"
 
-    # 4. M1 Anamnesis -> gemini-4-hydrogen + LOW
+    # 4. M1 Anamnesis -> gemini-4-hydrogen + MEDIUM (PROMPT-01)
     m1 = await gw.generate_structured(
         prompt="TAG_ANAMNESIS_M1",
         response_schema=AnamnesisModelOutput,
@@ -461,7 +461,7 @@ async def test_c5_03_all_json_contracts_and_thought_filtering_across_c5_candidat
     )
     assert m1.user_view is not None
     assert captured_requests[-1]["url_path"].endswith("/models/gemini-4-hydrogen:generateContent")
-    assert captured_requests[-1]["thinking_level"] == "LOW"
+    assert captured_requests[-1]["thinking_level"] == "MEDIUM"
 
     # 5. Athena Weekly Plan -> gemini-4-hydrogen + MEDIUM
     plan = await gw.generate_structured(
@@ -1018,7 +1018,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
 
     assert default_s.gemini_organ_specialist_thinking_level == "medium"
     assert default_s.gemini_lab_ocr_stage1_thinking_level == "minimal"
-    assert default_s.gemini_anamnesis_m1_thinking_level == "low"
+    assert default_s.gemini_anamnesis_m1_thinking_level == "medium"
     assert default_s.gemini_ecg_vision_thinking_level == "medium"
     assert default_s.gemini_lab_reconciler_thinking_level == "medium"
     assert default_s.gemini_referral_extractor_thinking_level == "medium"
@@ -1416,6 +1416,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
         gen_cfg = body.get("generationConfig") or {}
         thinking_cfg = gen_cfg.get("thinkingConfig") or {}
         prompt_text = json.dumps(body.get("contents") or [], ensure_ascii=False)
+        sys_text = json.dumps(body.get("systemInstruction") or {}, ensure_ascii=False)
         http_trace.append(
             {
                 "url_path": url_path,
@@ -1452,7 +1453,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
                 "rhythm_regularity": "Regular",
                 "ecg_summary": "Normal sinus rhythm 64 bpm.",
             }
-        elif "Anamnesis" in prompt_text and "system_logic" in prompt_text and "user_view" in prompt_text:
+        elif "Anamnesis" in (sys_text + prompt_text) and "system_logic" in (sys_text + prompt_text) and "user_view" in (sys_text + prompt_text):
             payload = dict(_sample_anamnesis_output())
             payload.pop("agent_role", None)
         elif "weekly_deputy_analysis" in prompt_text:
@@ -1882,7 +1883,7 @@ async def test_c5_3c_default_target_matrix_precedence_generation_config_and_para
         (GeminiModelRole.FLASH_LITE, GeminiClinicalTask.ORGAN_SPECIALIST, "NeoSystemAgentOutput", "gemini-3.5-flash-lite", "MEDIUM"),
         (GeminiModelRole.FLASH_LITE, GeminiClinicalTask.LAB_OCR_STAGE1, "VisionOcrPageExtraction", "gemini-3.5-flash-lite", "MINIMAL"),
         # Hydrogen
-        (GeminiModelRole.FLASH, GeminiClinicalTask.ANAMNESIS_M1, "AnamnesisModelOutput", "gemini-4-hydrogen", "LOW"),
+        (GeminiModelRole.FLASH, GeminiClinicalTask.ANAMNESIS_M1, "AnamnesisModelOutput", "gemini-4-hydrogen", "MEDIUM"),
         (GeminiModelRole.VISION, GeminiClinicalTask.ECG_VISION, "VisionEcgModelOutput", "gemini-4-hydrogen", "MEDIUM"),
         (GeminiModelRole.FLASH, GeminiClinicalTask.LAB_RECONCILER, "VisionOcrReconciliationOutput", "gemini-4-hydrogen", "MEDIUM"),
         (GeminiModelRole.FLASH, GeminiClinicalTask.LAB_RECONCILER, "VisionOcrBatchReconciliationOutput", "gemini-4-hydrogen", "MEDIUM"),

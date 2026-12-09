@@ -371,31 +371,10 @@ def test_m1_context_extraction_full_stage1_flow():
     ))
 
     m1_context = build_anamnesis_m1_context_from_answers(ans)
-    assert "system_folders" in m1_context
+    assert "system_folders" not in m1_context
     assert "core_data_log" in m1_context
 
-    sys_folders = m1_context["system_folders"]
-    # Pregnancy in endocrine, cvs, kidneys
-    assert "pregnancy_status" in sys_folders["endocrine"]
-    assert "pregnancy_status" in sys_folders["cvs"]
-    assert "pregnancy_status" in sys_folders["kidneys"]
-
-    # Weight change in endocrine & cvs
-    assert "weight_dynamics" in sys_folders["endocrine"]
-    assert "weight_gain_hemodynamic_strain" in sys_folders["cvs"]
-
-    # Nicotine in respiratory & cvs
-    assert "nicotine_products" in sys_folders["respiratory"]
-    assert "vessel_nicotine_status" in sys_folders["cvs"]
-
-    # Alco-energy cardiac risk in cvs
-    assert "alco_energy_arrhythmic_risk" in sys_folders["cvs"]
-
-    # Cannabis in nervous & cvs
-    assert "substance_types" in sys_folders["nervous"]
-    assert "cannabis_tachycardia_orthostatic_risk" in sys_folders["cvs"]
-
-    # Core data log
+    # Strictly neutral factual preservation in core_data_log (PROMPT-01 SHARED-01)
     log = m1_context["core_data_log"]
     assert log["pregnancy_status"] == "pregnant"
     assert log["pregnancy_trimester"] == "2nd trimester"
@@ -403,7 +382,10 @@ def test_m1_context_extraction_full_stage1_flow():
     assert log["weight_change_status"] == "gained"
     assert log["nicotine_products"] == ["cigarettes", "vape"]
     assert log["alcohol_types"] == ["beer", "alco_energy"]
+    assert log["alcohol_volumes"] == {"beer": "0.5 л", "alco_energy": "500 мл"}
     assert log["substance_types"] == ["cannabis"]
+    assert log["substance_last_use"] == "<1 month"
+    assert log["substance_notes"] == "Mild use"
 
 
 def test_audit_localized_english_stage1_and_exact_statuses():
@@ -431,18 +413,21 @@ def test_audit_localized_english_stage1_and_exact_statuses():
     ))
 
     m1_context = build_anamnesis_m1_context_from_answers(ans)
-    sys_folders = m1_context["system_folders"]
+    assert "system_folders" not in m1_context
     log = m1_context["core_data_log"]
 
     assert log["pregnancy_status"] == "possible"
-    assert "pregnancy_status" in sys_folders["endocrine"]
+    assert log["pregnancy_trimester"] == "1st trimester"
+    assert log["pregnancy_weeks"] == 9
+    assert log["breastfeeding_status"] == "No"
     assert log["nicotine_status"] == "Quit"
-    assert "broncho_local_imm_disruption" not in sys_folders["immune"]
-    assert "inhalation_aerosol_stress" in sys_folders["respiratory"]
+    assert log["nicotine_products"] == ["E-cigarettes / vape", "Waterpipe / hookah"]
+    assert log["nicotine_quit_when"] == "6–12 months ago"
     assert log["alcohol_status"] == "1-2/week"
-    assert sys_folders["kidneys"]["uric_acid_risk"] is True
-    assert "alco_energy_arrhythmic_risk" in sys_folders["cvs"]
-    assert "cannabis_tachycardia_orthostatic_risk" in sys_folders["cvs"]
+    assert log["alcohol_type"] == "Beer"
+    assert log["alcohol_types"] == ["Beer", "Alcoholic energy drinks"]
+    assert log["substance_types"] == ["Cannabis / Marijuana"]
+    assert log["user_custom_notes"]["user_text_spec_factors"] == "Occasional evening use"
 
 
 def test_audit_prefer_not_to_answer_mutual_exclusion():

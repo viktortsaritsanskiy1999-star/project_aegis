@@ -264,12 +264,23 @@ def test_blind_mode_guarantee_no_labs_in_m1_prompt(client: TestClient, db_sessio
     assert "Female" in prompt
     assert "168" in prompt
     assert "62" in prompt
-    assert "system_folders" in prompt
-    for key in SYSTEM_KEYS:
-        assert f'"{key}"' in prompt
+    assert "core_data_log" in prompt
+    assert "system_folders" not in prompt
+    assert "diet_vegan" in prompt
+    assert "hab_coffee, hab_salt" in prompt
 
     prompt_lower = prompt.lower()
-    for forbidden in ("shared_labs", "isolated_labs", "shared_labs_shelf", "blood_count", "biochemistry", "coagulation"):
+    for forbidden in (
+        "shared_labs",
+        "isolated_labs",
+        "shared_labs_shelf",
+        "blood_count",
+        "biochemistry",
+        "coagulation",
+        "hyperhomocysteinemia",
+        "leukopoiesis_deficiency_risk",
+        "adenosine_receptor_blockade",
+    ):
         assert forbidden not in prompt_lower
 
 
@@ -551,111 +562,54 @@ def test_vault_service_comprehensive_system_mapping_accuracy():
     )
 
     context = build_anamnesis_m1_context_from_answers(answers)
-    sf = context["system_folders"]
+    assert "system_folders" not in context
     core = context["core_data_log"]
 
-    # 1. Biological profile checks
-    assert sf["endocrine"]["user_gender"] == "Female"
-    assert sf["kidneys"]["user_gender"] == "Female"
-    assert sf["cvs"]["user_gender"] == "Female"
-    assert sf["endocrine"]["physical_height"] == 165
-    assert sf["endocrine"]["physical_weight"] == 60
-    assert sf["cvs"]["load_height"] == 165
-    assert sf["cvs"]["load_weight"] == 60
-    assert sf["musculoskeletal"]["axial_load_height"] == 165
-    assert sf["musculoskeletal"]["axial_load_weight"] == 60
+    # Strictly neutral factual preservation of all answers & free-text notes (PROMPT-01 SHARED-01)
+    assert core["gender"] == "Female"
     assert core["age"] == 42
+    assert core["height"] == 165
+    assert core["weight"] == 60
+    assert core["nicotine_status"] == "Active"
+    assert core["nicotine_years"] == "5-10 years"
+    assert core["nicotine_freq"] == "Pack+"
+    assert core["alcohol_status"] == "Frequently"
+    assert core["alcohol_type"] == "Beer, Wine"
+    assert core["spec_factors"] == "spec_stim, spec_inhale"
+    assert core["sleep_quality"] == "Бессонница"
+    assert core["diet_types"] == "diet_meat, diet_junk, diet_fish, diet_milk"
+    assert core["diet_habits"] == "hab_sugar, hab_salt, hab_coffee, hab_night, hab_water"
+    assert core["gi_signals"] == "gi_bloat, gi_burn"
+    assert core["work_type"] == "Sedentary"
+    assert core["work_schedule"] == "Shift"
+    assert core["sport_level"] == "High"
+    assert core["chronic_diseases"] == "chr_heart, chr_diabetes, chr_asthma, chr_bones, chr_neuro"
+    assert core["onco_status"] == "Remission"
+    assert core["recent_illness"] == "ill_poison"
+    assert core["critical_infections"] == "safe_hep, safe_siph, safe_hiv, safe_tub"
+    assert core["heredity_risks"] == "her_heart, her_onco, her_diab, her_brain"
+    assert core["medications"] == "med_horm, med_stat, med_pain"
+    assert core["user_custom_notes"]["user_text_medications"] == "Metformin 500mg"
+    assert core["user_custom_notes"]["user_text_chronic_diseases"] == "Gastritis and lumbar osteochondrosis"
+    assert core["user_custom_notes"]["user_text_heredity_risks"] == "Father had myocardial infarction at 48"
 
-    # 2. Nicotine checks (simultaneous respiratory, cvs, immune)
-    assert sf["respiratory"]["smoking_nicotine_status"] == "Active"
-    assert sf["cvs"]["vessel_nicotine_status"] == "Active"
-    assert sf["immune"]["broncho_local_imm_disruption"] is True
-
-    # 3. Alcohol checks (simultaneous gi_tract, nervous, kidneys, endocrine, cvs)
-    assert sf["gi_tract"]["liver_tox_load"] == "Alcohol consumption recorded"
-    assert sf["nervous"]["gaba_neuro_load"] == "Ethanol-induced GABA modulation"
-    assert sf["kidneys"]["uric_acid_risk"] is True
-    assert sf["endocrine"]["visceral_adipose_trigger"] is True
-    assert sf["cvs"]["cardiomyopathy_risk"] is True
-
-    # 4. Spec factors (simultaneous nervous, cvs, gi_tract, respiratory)
-    assert "Stimulation" in sf["nervous"]["synaptic_overdrive"]
-    assert "Vasoconstrictor" in sf["cvs"]["vasoconstriction_tachy_response"]
-    assert "hyperacidity" in sf["gi_tract"]["mucosal_ischemia_hyperacidity"]
-    assert "alveolar" in sf["respiratory"]["alveolar_stress"]
-
-    # 5. Sleep checks
-    assert "Circadian" in sf["endocrine"]["circadian_desynchronosis"]
-    assert sf["nervous"]["glymphatic_clearance_disruption"] is True
-
-    # 6. Diet checks (protease in gi, nitrogen in kidneys, trans fats in cvs & endocrine, omega3 in cvs)
-    assert "protease" in sf["gi_tract"]["protease_load"].lower()
-    assert "nitrogen" in sf["kidneys"]["nitrogen_waste_load"].lower()
-    assert "glycemic" in sf["endocrine"]["insulin_spike_risk"].lower()
-    assert "omega-3" in sf["cvs"]["omega3_cardioprotection"].lower()
-    assert "calcium" in sf["musculoskeletal"]["minor_calcium_source"].lower()
-
-    # 7. Diet habits (sugar on endocrine, salt on cvs/kidneys, coffee on nervous/cvs/gi, night on gi/endocrine, water on kidneys/cvs)
-    assert "glycation" in sf["endocrine"]["carb_metabolism_glycation"]
-    assert "volemic" in sf["cvs"]["volemic_hypertension_load"]
-    assert "osmotic" in sf["kidneys"]["tubular_osmotic_load"]
-    assert "adenosine" in sf["nervous"]["adenosine_receptor_blockade"]
-    assert "catecholamine" in sf["cvs"]["arrhythmogenic_potential_bp_fluctuation"].lower()
-    assert "secretion" in sf["gi_tract"]["gastric_acid_stimulation"]
-    assert "reflux" in sf["gi_tract"]["nocturnal_reflux_risk"]
-    assert "suppressing" in sf["endocrine"]["nocturnal_sth_blockade"].lower()
-    assert "urolithiasis" in sf["kidneys"]["hypersthenuria_urolithiasis_risk"]
-    assert "hemoconcentration" in sf["cvs"]["hemoconcentration_viscosity_load"].lower()
-
-    # 8. Work & Sport
-    assert "Biomechanics" in sf["musculoskeletal"]["biomechanics_work_type"]
-    assert "Shift" in sf["musculoskeletal"]["biomechanics_work_schedule"]
-    assert "High" in sf["musculoskeletal"]["biomechanics_sport_level"]
-    assert "sympathicotonia" in sf["nervous"]["sympathicotonia_stress"]
-    assert "cortisol" in sf["endocrine"]["adrenal_distress_cortisol"]
-
-    # 9. Chronic diseases (diabetes on endocrine/cvs/kidneys, cvs pathology, asthma on respiratory/immune, bones, neuro, gi)
-    assert "diabetes" in sf["endocrine"]["primary_defect_db"].lower()
-    assert "atherosclerosis" in sf["cvs"]["macroangiopathy_accelerated_atherosclerosis"].lower()
-    assert "hyperfiltration" in sf["kidneys"]["diabetic_nephropathy_hyperfiltration"].lower()
-    assert "hyperreactivity" in sf["respiratory"]["bronchial_hyperreactivity"]
-    assert "atopic" in sf["immune"]["th2_atopic_shift_ige"].lower()
-    assert "degenerative" in sf["musculoskeletal"]["chronic_degradation_inflammation"]
-    assert "cns/pns" in sf["nervous"]["chronic_cns_pns_pathology"].lower()
-    assert "gastritis" in answers.user_text_chronic_diseases.lower()
-    assert "chronic_gi_pathology" in sf["gi_tract"]
-
-    # 10. Oncology
-    assert "oncological" in sf["immune"]["antitumor_surveillance_deficit"].lower()
-
-    # 11. Recent illness & poisoning (immune, respiratory, gi mucosal barrier, kidneys prerenal)
-    assert "post-viral" in sf["immune"]["postviral_exhaustion_formula_shift"].lower()
-    assert "residual" in sf["respiratory"]["residual_lung_markers"].lower()
-    assert "mucosal" in sf["gi_tract"]["mucosal_barrier_destruction_malabsorption"].lower()
-    assert sf["kidneys"]["prerenal_dehydration_risk"] is True
-
-    # 12. Critical infections (hepatitis on gi/immune, HIV on immune, TB on respiratory/immune, syphilis on immune/nervous/cvs/kidneys)
-    assert "fibrosis" in sf["gi_tract"]["hepatocyte_cytolysis_fibrosis"].lower()
-    assert "t-cell" in sf["immune"]["cd4_destruction_immunodeficiency"].lower()
-    assert "tuberculosis" in sf["respiratory"]["tbc_lung_lesions"].lower()
-    assert sf["nervous"]["neurosyphilis_organic_risk"] is True
-    assert sf["cvs"]["mesoaortitis_vascular_risk"] is True
-    assert sf["kidneys"]["membranous_nephropathy_immune_complex"] is True
-
-    # 13. Heredity (early CVD on cvs, onco on immune, diab on endocrine, alzheimer on nervous)
-    assert "cvd" in sf["cvs"]["genetic_dyslipidemia_atherosclerosis"].lower()
-    assert "oncological" in sf["immune"]["genetic_tumor_surveillance_weakness"].lower()
-    assert "predisposition" in sf["endocrine"]["polygenic_diabetes_predisposition"]
-    assert "neurodegeneration" in sf["nervous"]["tau_amyloidosis_genetic_risk"]
-
-    # 14. Medications (hormones on endocrine/cvs, statins on cvs/gi, nsaids on gi/kidneys/cvs)
-    assert "exogenous" in sf["endocrine"]["exogenous_hormonal_background"].lower()
-    assert "thrombosis" in sf["cvs"]["estrogen_hypercoagulation_thrombosis_risk"].lower()
-    assert "lipid" in sf["cvs"]["lipid_management_pharmacology"].lower()
-    assert "transaminase" in sf["gi_tract"]["statin_liver_transaminase_control"].lower()
-    assert "gastropathy" in sf["gi_tract"]["cox1_inhibition_gastropathy_erosion"].lower()
-    assert "arteriole" in sf["kidneys"]["prostaglandin_block_afferent_arteriole_spasm"].lower()
-    assert "prohypertensive" in sf["cvs"]["nsaid_hypertension_thrombotic_shift"].lower()
+    # Zero auto-generated hardcoded pathophysiological assumptions
+    serialized = json.dumps(context, ensure_ascii=False).lower()
+    for removed_marker in (
+        "broncho_local_imm_disruption",
+        "liver_tox_load",
+        "gaba_neuro_load",
+        "uric_acid_risk",
+        "cardiomyopathy_risk",
+        "circadian_desynchronosis",
+        "glymphatic_clearance_disruption",
+        "protease_load",
+        "adenosine_receptor_blockade",
+        "cox1_inhibition_gastropathy_erosion",
+        "antitumor_surveillance_deficit",
+        "tau_amyloidosis_genetic_risk",
+    ):
+        assert removed_marker not in serialized
 
     # 15. Custom notes preservation
     assert "user_custom_notes" in core

@@ -323,7 +323,7 @@ class Settings(BaseSettings):
         alias="AEGIS_GEMINI_LAB_RECONCILER_THINKING_LEVEL",
     )
     gemini_anamnesis_m1_thinking_level: Optional[str] = Field(
-        default="low",
+        default="medium",
         alias="AEGIS_GEMINI_ANAMNESIS_M1_THINKING_LEVEL",
     )
     gemini_deputy_thinking_level: Optional[str] = Field(
