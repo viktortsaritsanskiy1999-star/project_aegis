@@ -628,6 +628,9 @@ class ClientCascadeStatusResponse {
   final String? inFlightEcgImageHash;
   final String? inFlightEcgIdempotencyKey;
   final String? ecgLeaseExpiresAtUtc;
+  final int? telemetryEcgAttemptsUsed;
+  final int? telemetryEcgAttemptsMax;
+  final int? telemetryEcgAttemptsRemaining;
   final bool isLabOcrInFlight;
   final int? preparatoryLabsVersion;
   final String? preparatoryLabsReportId;
@@ -709,6 +712,9 @@ class ClientCascadeStatusResponse {
     this.inFlightEcgImageHash,
     this.inFlightEcgIdempotencyKey,
     this.ecgLeaseExpiresAtUtc,
+    this.telemetryEcgAttemptsUsed,
+    this.telemetryEcgAttemptsMax,
+    this.telemetryEcgAttemptsRemaining,
     this.isLabOcrInFlight = false,
     this.preparatoryLabsVersion,
     this.preparatoryLabsReportId,
@@ -853,6 +859,12 @@ class ClientCascadeStatusResponse {
       inFlightEcgIdempotencyKey:
           json['in_flight_ecg_idempotency_key'] as String?,
       ecgLeaseExpiresAtUtc: json['ecg_lease_expires_at_utc'] as String?,
+      telemetryEcgAttemptsUsed:
+          (json['telemetry_ecg_attempts_used'] as num?)?.toInt(),
+      telemetryEcgAttemptsMax:
+          (json['telemetry_ecg_attempts_max'] as num?)?.toInt(),
+      telemetryEcgAttemptsRemaining:
+          (json['telemetry_ecg_attempts_remaining'] as num?)?.toInt(),
       isLabOcrInFlight: json['is_lab_ocr_in_flight'] == true,
       preparatoryLabsVersion:
           (json['preparatory_labs_version'] as num?)?.toInt(),
@@ -3669,6 +3681,9 @@ class EcgVisionIntakeClientResponse {
   final bool idempotentReplay;
   final bool isInFlight;
   final bool primaryConsiliumConcluded;
+  final int? telemetryEcgAttemptsUsed;
+  final int? telemetryEcgAttemptsMax;
+  final int? telemetryEcgAttemptsRemaining;
   final String privacyNotice;
 
   const EcgVisionIntakeClientResponse({
@@ -3685,6 +3700,9 @@ class EcgVisionIntakeClientResponse {
     this.idempotentReplay = false,
     this.isInFlight = false,
     this.primaryConsiliumConcluded = false,
+    this.telemetryEcgAttemptsUsed,
+    this.telemetryEcgAttemptsMax,
+    this.telemetryEcgAttemptsRemaining,
     required this.privacyNotice,
   });
 
@@ -3703,6 +3721,12 @@ class EcgVisionIntakeClientResponse {
       idempotentReplay: json['idempotent_replay'] == true,
       isInFlight: json['is_in_flight'] == true,
       primaryConsiliumConcluded: json['primary_consilium_concluded'] == true,
+      telemetryEcgAttemptsUsed:
+          (json['telemetry_ecg_attempts_used'] as num?)?.toInt(),
+      telemetryEcgAttemptsMax:
+          (json['telemetry_ecg_attempts_max'] as num?)?.toInt(),
+      telemetryEcgAttemptsRemaining:
+          (json['telemetry_ecg_attempts_remaining'] as num?)?.toInt(),
       privacyNotice: json['privacy_notice'] as String? ?? '',
     );
   }
@@ -3721,6 +3745,12 @@ class EcgVisionIntakeClientResponse {
     'idempotent_replay': idempotentReplay,
     'is_in_flight': isInFlight,
     'primary_consilium_concluded': primaryConsiliumConcluded,
+    if (telemetryEcgAttemptsUsed != null)
+      'telemetry_ecg_attempts_used': telemetryEcgAttemptsUsed,
+    if (telemetryEcgAttemptsMax != null)
+      'telemetry_ecg_attempts_max': telemetryEcgAttemptsMax,
+    if (telemetryEcgAttemptsRemaining != null)
+      'telemetry_ecg_attempts_remaining': telemetryEcgAttemptsRemaining,
     'privacy_notice': privacyNotice,
   };
 

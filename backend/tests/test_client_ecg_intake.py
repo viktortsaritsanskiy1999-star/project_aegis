@@ -64,6 +64,7 @@ def _sample_smartwatch_ecg_output(
     quality: str = EcgRecordingQuality.GOOD.value,
 ) -> Dict[str, Any]:
     return {
+        "is_ecg_image": True,
         "recording_type": EcgRecordingType.SINGLE_LEAD_SMARTWATCH.value,
         "recording_quality": quality,
         "lead_name": "Lead I (Galaxy Watch)",
@@ -92,6 +93,7 @@ def _sample_smartwatch_ecg_output(
 
 def _sample_unreadable_ecg_output() -> Dict[str, Any]:
     return {
+        "is_ecg_image": True,
         "recording_type": EcgRecordingType.UNKNOWN.value,
         "recording_quality": EcgRecordingQuality.UNREADABLE.value,
         "lead_name": None,
@@ -769,6 +771,9 @@ def test_12_client_ecg_post_and_get_contract_alignment_and_uncertainty_preservat
         "idempotent_replay",
         "is_in_flight",
         "primary_consilium_concluded",
+        "telemetry_ecg_attempts_used",
+        "telemetry_ecg_attempts_max",
+        "telemetry_ecg_attempts_remaining",
         "privacy_notice",
     }
     assert set(post_data.keys()) == expected_keys

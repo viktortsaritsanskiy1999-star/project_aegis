@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
@@ -78,6 +79,7 @@ class SmartWatchImportScreen extends StatefulWidget {
   });
 
   static const Duration clinicalBaselineHrWindow = Duration(hours: 24);
+  static const int maxTelemetryEcgPhotos = 3;
 
   static bool isValidBloodPressure(int? sys, int? dia) {
     if (sys == null || dia == null) return false;
@@ -122,6 +124,12 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
   bool _isEcgStatusUncertain = false;
   bool _serverEcgInProgress = false;
   bool _isEcgMismatchBlocked = false;
+  int _serverTelemetryEcgAttemptsUsed = 0;
+  int _serverTelemetryEcgAttemptsMax =
+      SmartWatchImportScreen.maxTelemetryEcgPhotos;
+  bool _hasAuthoritativeServerEcgQuota = false;
+  bool _serverEcgLimitReached = false;
+  String? _ecgLimitNotice;
   PendingEcgOperation? _pendingEcgOp;
   String? _errorMessage;
   bool _isRetryable = false;
@@ -223,6 +231,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         _restoreSavedCycleVitalsAndEcgIfAny();
         _restorePendingEcgStateIfAny();
         unawaited(_hydrateAuthoritativeClinicalBaselineIfAny());
+        unawaited(_hydrateServerTelemetryEcgQuotaIfAny());
       });
     }
   }
@@ -305,6 +314,12 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         _isEcgStatusUncertain = false;
         _serverEcgInProgress = false;
         _isEcgMismatchBlocked = false;
+        _serverTelemetryEcgAttemptsUsed = 0;
+        _serverTelemetryEcgAttemptsMax =
+            SmartWatchImportScreen.maxTelemetryEcgPhotos;
+        _hasAuthoritativeServerEcgQuota = false;
+        _serverEcgLimitReached = false;
+        _ecgLimitNotice = null;
         _pendingEcgOp = null;
         _selectedImageFile = null;
         _latestEcgResponse = null;
@@ -520,17 +535,384 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
           );
           final bool isPoorOrUnreadable =
               restoredResponse.isUnreadable || restoredResponse.isPoorQuality;
+          final int attemptsUsed = _computeEffectiveEcgAttemptsUsed(
+            vault,
+            fallbackCount: restoredResponse.intakeVersion,
+          );
+          final bool limitReached =
+              attemptsUsed >= _serverTelemetryEcgAttemptsMax;
           setState(() {
             _isEcgUploaded = true;
             _isEcgInvalidOrRejected = isPoorOrUnreadable;
             _latestEcgResponse = restoredResponse;
+            _serverTelemetryEcgAttemptsUsed =
+                math.max(_serverTelemetryEcgAttemptsUsed, attemptsUsed);
+            _serverEcgLimitReached = _serverEcgLimitReached || limitReached;
+            if (limitReached) {
+              _ecgLimitNotice = _buildLimitReachedNotice(hasAcceptedEcg: true);
+            }
             _ecgStatusText = isPoorOrUnreadable
                 ? "ECG recorded (${restoredResponse.qualityDisplay}) ⚠️"
                 : "ECG recorded on server (v${restoredResponse.intakeVersion}) ✓";
           });
+        } else {
+          // Even when 0 valid ECGs are stored (e.g. 3 unrelated attempts), restore local cycle attempt count
+          final int persistedAttempts = _readPersistedCycleEcgAttempts(vault);
+          if (persistedAttempts > 0) {
+            final bool limitReached =
+                persistedAttempts >= _serverTelemetryEcgAttemptsMax;
+            setState(() {
+              _serverTelemetryEcgAttemptsUsed =
+                  math.max(_serverTelemetryEcgAttemptsUsed, persistedAttempts);
+              _serverEcgLimitReached = _serverEcgLimitReached || limitReached;
+              if (limitReached) {
+                _ecgLimitNotice =
+                    _buildLimitReachedNotice(hasAcceptedEcg: false);
+              }
+            });
+          }
         }
       }
     } catch (_) {}
+  }
+
+  String _buildLimitReachedNotice({required bool hasAcceptedEcg}) {
+    final int maxAttempts = _serverTelemetryEcgAttemptsMax;
+    if (hasAcceptedEcg) {
+      return 'All $maxAttempts ECG analysis attempts used for this cycle. Your uploaded ECG remains saved.';
+    }
+    return 'All $maxAttempts ECG analysis attempts used for this cycle. You can continue telemetry without ECG.';
+  }
+
+  String? _activeEcgCycleId(VaultService vault) {
+    final String? raw = vault.consiliumCycleId ?? vault.activeOnboardingCycleId;
+    if (raw == null) return null;
+    final String trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  int _readPersistedCycleEcgAttempts(VaultService vault) {
+    final String? activeCycle = _activeEcgCycleId(vault);
+    final global = vault.getSystemContext('global');
+    final String? savedCycle =
+        global['telemetry_ecg_attempts_cycle_id']?.toString().trim();
+    final bool cycleMatches =
+        (activeCycle == null && (savedCycle == null || savedCycle.isEmpty)) ||
+            (activeCycle != null && savedCycle == activeCycle);
+    if (!cycleMatches) return 0;
+    return (global['telemetry_ecg_attempts_used'] as num?)?.toInt() ?? 0;
+  }
+
+  void _persistCycleEcgAttemptsInVault(
+    VaultService vault, {
+    required int attemptsUsed,
+    int? attemptsMax,
+  }) {
+    try {
+      final String? activeCycle = _activeEcgCycleId(vault);
+      final global = vault.getSystemContext('global');
+      global['telemetry_ecg_attempts_cycle_id'] = activeCycle ?? '';
+      global['telemetry_ecg_attempts_used'] = attemptsUsed;
+      if (attemptsMax != null && attemptsMax > 0) {
+        global['telemetry_ecg_attempts_max'] = attemptsMax;
+      }
+    } catch (_) {}
+  }
+
+  ({int? used, int? max}) _extractAttemptQuotaFromBadRequest(
+    AegisBadRequestException e,
+  ) {
+    try {
+      final dynamic rawBody = e.responseBody;
+      final dynamic decoded =
+          rawBody is String ? json.decode(rawBody) : rawBody;
+      if (decoded is Map) {
+        final dynamic detail = decoded['detail'];
+        final Map structured = detail is Map ? detail : decoded;
+        final int? used =
+            (structured['attempts_used'] as num?)?.toInt() ??
+                (structured['accepted_count'] as num?)?.toInt();
+        final int? maxAttempts =
+            (structured['attempts_max'] as num?)?.toInt() ??
+                (structured['max_photos'] as num?)?.toInt();
+        return (used: used, max: maxAttempts);
+      }
+    } catch (_) {}
+    return (used: null, max: null);
+  }
+
+  int _computeEffectiveEcgAttemptsUsed(
+    VaultService vault, {
+    int fallbackCount = 0,
+  }) {
+    final String? activeCycle = _activeEcgCycleId(vault);
+    int cycleRecordCount = 0;
+    int maxObserved = math.max(
+      math.max(_serverTelemetryEcgAttemptsUsed, fallbackCount),
+      _readPersistedCycleEcgAttempts(vault),
+    );
+
+    for (final rec in vault.ecgRecords) {
+      final String? recCycle = rec['cycle_id']?.toString().trim();
+      final bool matchesCycle = activeCycle == null ||
+          recCycle == null ||
+          recCycle.isEmpty ||
+          recCycle == activeCycle;
+      if (!matchesCycle) continue;
+      cycleRecordCount++;
+      final int ver =
+          (rec['version'] as num?)?.toInt() ??
+              (rec['intake_version'] as num?)?.toInt() ??
+              0;
+      if (ver > maxObserved) {
+        maxObserved = ver;
+      }
+    }
+
+    final Map<String, dynamic>? latestRec = vault.latestEcgRecord;
+    if (latestRec != null) {
+      final String? latestCycle = latestRec['cycle_id']?.toString().trim();
+      final bool matchesCycle = activeCycle == null ||
+          latestCycle == null ||
+          latestCycle.isEmpty ||
+          latestCycle == activeCycle;
+      if (matchesCycle) {
+        final int latestVer =
+            (latestRec['intake_version'] as num?)?.toInt() ?? 0;
+        if (latestVer > maxObserved) {
+          maxObserved = latestVer;
+        }
+      }
+    }
+
+    final EcgVisionIntakeClientResponse? latestResp = _latestEcgResponse;
+    if (latestResp != null) {
+      final String respCycle = latestResp.cycleId.trim();
+      final bool matchesCycle = activeCycle == null ||
+          respCycle.isEmpty ||
+          respCycle == activeCycle;
+      if (matchesCycle) {
+        final int respCount = latestResp.telemetryEcgAttemptsUsed ??
+            latestResp.intakeVersion;
+        if (respCount > maxObserved) {
+          maxObserved = respCount;
+        }
+      }
+    }
+
+    return math.max(cycleRecordCount, maxObserved);
+  }
+
+  bool _isTelemetryEcgLimitReachedForVault(VaultService vault) {
+    return _serverEcgLimitReached ||
+        _computeEffectiveEcgAttemptsUsed(vault) >=
+            _serverTelemetryEcgAttemptsMax;
+  }
+
+  int _remainingTelemetryEcgAttemptsForVault(VaultService vault) {
+    final int used = _computeEffectiveEcgAttemptsUsed(vault);
+    return math.max(0, _serverTelemetryEcgAttemptsMax - used);
+  }
+
+  bool _hasAcceptedEcgHashInVault(VaultService vault, String sha256Hex) {
+    final String target = sha256Hex.trim().toLowerCase();
+    if (target.isEmpty) return false;
+    final String? activeCycle = _activeEcgCycleId(vault);
+
+    for (final rec in vault.ecgRecords) {
+      final String? recCycle = rec['cycle_id']?.toString().trim();
+      final bool matchesCycle = activeCycle == null ||
+          recCycle == null ||
+          recCycle.isEmpty ||
+          recCycle == activeCycle;
+      if (!matchesCycle) continue;
+      final String? hash = rec['image_hash']?.toString().trim().toLowerCase();
+      if (hash != null && hash == target) {
+        return true;
+      }
+    }
+
+    final Map<String, dynamic>? latestRec = vault.latestEcgRecord;
+    if (latestRec != null) {
+      final String? latestCycle = latestRec['cycle_id']?.toString().trim();
+      final bool matchesCycle = activeCycle == null ||
+          latestCycle == null ||
+          latestCycle.isEmpty ||
+          latestCycle == activeCycle;
+      if (matchesCycle) {
+        final String? hash =
+            latestRec['image_hash']?.toString().trim().toLowerCase();
+        if (hash != null && hash == target) {
+          return true;
+        }
+      }
+    }
+
+    final EcgVisionIntakeClientResponse? latestResp = _latestEcgResponse;
+    if (latestResp != null) {
+      final String respCycle = latestResp.cycleId.trim();
+      final bool matchesCycle = activeCycle == null ||
+          respCycle.isEmpty ||
+          respCycle == activeCycle;
+      final String? hash = latestResp.imageHash?.trim().toLowerCase();
+      if (matchesCycle && hash != null && hash == target) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  Future<void> _hydrateServerTelemetryEcgQuotaIfAny() async {
+    if (!mounted) return;
+    final apiClient = _tryReadApiClient();
+    if (apiClient == null) return;
+    final VaultService vault;
+    try {
+      vault = Provider.of<VaultService>(context, listen: false);
+    } catch (_) {
+      return;
+    }
+    if (vault.getPendingEcgOperationForCycle(vault.consiliumCycleId) != null) {
+      return;
+    }
+
+    final String? capturedPatientId = vault.activePatientId;
+    final int capturedEpoch = vault.sessionEpoch;
+    final String? expectedCycleId = _activeEcgCycleId(vault);
+
+    try {
+      final cascadeStatus = await apiClient.getCascadeStatus();
+      if (!mounted) return;
+      if (vault.activePatientId != capturedPatientId ||
+          vault.sessionEpoch != capturedEpoch) {
+        return;
+      }
+      final String statusPid = cascadeStatus.patientId.trim();
+      if (capturedPatientId != null &&
+          statusPid.isNotEmpty &&
+          statusPid != capturedPatientId) {
+        return;
+      }
+      final String? serverCycleId = cascadeStatus.activeCycleId?.trim();
+      if (expectedCycleId != null &&
+          serverCycleId != null &&
+          serverCycleId.isNotEmpty &&
+          serverCycleId != expectedCycleId) {
+        return;
+      }
+
+      final bool hasExplicitQuota =
+          cascadeStatus.telemetryEcgAttemptsUsed != null;
+      final int serverMax = (cascadeStatus.telemetryEcgAttemptsMax != null &&
+              cascadeStatus.telemetryEcgAttemptsMax! > 0)
+          ? cascadeStatus.telemetryEcgAttemptsMax!
+          : _serverTelemetryEcgAttemptsMax;
+      final int? serverUsed = cascadeStatus.telemetryEcgAttemptsUsed ??
+          (cascadeStatus.hasPreparatoryEcg
+              ? (cascadeStatus.preparatoryEcgVersion ?? 1)
+              : null);
+
+      if (serverUsed != null) {
+        final bool serverLimitReached = serverUsed >= serverMax;
+        _persistCycleEcgAttemptsInVault(
+          vault,
+          attemptsUsed: serverUsed,
+          attemptsMax: serverMax,
+        );
+        if (mounted) {
+          setState(() {
+            _serverTelemetryEcgAttemptsMax = serverMax;
+            _serverTelemetryEcgAttemptsUsed =
+                hasExplicitQuota ? serverUsed : math.max(_serverTelemetryEcgAttemptsUsed, serverUsed);
+            if (hasExplicitQuota) {
+              _hasAuthoritativeServerEcgQuota = true;
+            }
+            _serverEcgLimitReached = serverLimitReached;
+            if (serverLimitReached) {
+              _ecgLimitNotice = _buildLimitReachedNotice(
+                hasAcceptedEcg:
+                    cascadeStatus.hasPreparatoryEcg || _isEcgUploaded,
+              );
+            }
+          });
+        }
+      }
+
+      if (!cascadeStatus.hasPreparatoryEcg) {
+        return;
+      }
+
+      if (!_isEcgUploaded && _latestEcgResponse == null && !_isEcgAnalyzing) {
+        final latest = await apiClient.getLatestEcg();
+        if (!mounted) return;
+        if (vault.activePatientId != capturedPatientId ||
+            vault.sessionEpoch != capturedEpoch) {
+          return;
+        }
+        if (latest.createdAtUtc.trim().isEmpty) {
+          return;
+        }
+        if (capturedPatientId != null &&
+            latest.patientId != null &&
+            latest.patientId!.trim().isNotEmpty &&
+            latest.patientId!.trim() != capturedPatientId) {
+          return;
+        }
+        if (expectedCycleId != null &&
+            latest.cycleId.trim().isNotEmpty &&
+            latest.cycleId.trim() != expectedCycleId) {
+          return;
+        }
+        await vault.recordEcgIntake(
+          response: latest,
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+        if (!mounted) return;
+        if (vault.activePatientId != capturedPatientId ||
+            vault.sessionEpoch != capturedEpoch) {
+          return;
+        }
+        final bool isPoorOrUnreadable =
+            latest.isUnreadable || latest.isPoorQuality;
+        final int effectiveMax = (latest.telemetryEcgAttemptsMax != null &&
+                latest.telemetryEcgAttemptsMax! > 0)
+            ? latest.telemetryEcgAttemptsMax!
+            : serverMax;
+        final int effectiveUsed = _computeEffectiveEcgAttemptsUsed(
+          vault,
+          fallbackCount: latest.telemetryEcgAttemptsUsed ??
+              math.max(serverUsed ?? 0, latest.intakeVersion),
+        );
+        final bool limitReached = effectiveUsed >= effectiveMax;
+        _persistCycleEcgAttemptsInVault(
+          vault,
+          attemptsUsed: effectiveUsed,
+          attemptsMax: effectiveMax,
+        );
+        setState(() {
+          _isEcgUploaded = true;
+          _isEcgInvalidOrRejected = isPoorOrUnreadable;
+          _latestEcgResponse = latest;
+          _serverTelemetryEcgAttemptsMax = effectiveMax;
+          _serverTelemetryEcgAttemptsUsed =
+              math.max(_serverTelemetryEcgAttemptsUsed, effectiveUsed);
+          if (latest.telemetryEcgAttemptsUsed != null) {
+            _hasAuthoritativeServerEcgQuota = true;
+          }
+          _serverEcgLimitReached = _serverEcgLimitReached || limitReached;
+          if (limitReached) {
+            _ecgLimitNotice = _buildLimitReachedNotice(hasAcceptedEcg: true);
+          }
+          _ecgStatusText = isPoorOrUnreadable
+              ? "ECG recorded (${latest.qualityDisplay}) ⚠️"
+              : "ECG recorded on server (v${latest.intakeVersion}) ✓";
+        });
+      }
+    } catch (_) {
+      // Soft read-only hydration; local Vault + Backend intake remain authoritative.
+    }
   }
 
   void _restorePendingEcgStateIfAny() {
@@ -1683,8 +2065,28 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
     _navigateToAtlas();
   }
 
+  @visibleForTesting
+  Future<void> submitEcgFileForTesting(XFile image) =>
+      _processSelectedEcgFile(image);
+
   Future<void> _pickAndAnalyzeEcg() async {
     if (_isEcgAnalyzing) return;
+
+    try {
+      final vault = Provider.of<VaultService>(context, listen: false);
+      if (_isTelemetryEcgLimitReachedForVault(vault)) {
+        _restoreSavedCycleVitalsAndEcgIfAny();
+        if (!mounted) return;
+        setState(() {
+          _serverEcgLimitReached = true;
+          _isRetryable = false;
+          _ecgLimitNotice = _buildLimitReachedNotice(
+            hasAcceptedEcg: _isEcgUploaded && _latestEcgResponse != null,
+          );
+        });
+        return;
+      }
+    } catch (_) {}
 
     final ImagePicker picker = ImagePicker();
     final XFile? image = await picker.pickImage(source: ImageSource.gallery);
@@ -1697,6 +2099,10 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
   Future<void> _processSelectedEcgFile(XFile image) async {
     if (_isEcgAnalyzing) return;
 
+    final String previousEcgStatusText = _ecgStatusText;
+    final bool hadAcceptedEcgBefore =
+        _isEcgUploaded && _latestEcgResponse != null;
+
     _ecgInvalidFlashTimer?.cancel();
     _startEcgPulse();
     setState(() {
@@ -1707,6 +2113,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       _serverEcgInProgress = false;
       _ecgStatusText = "Analyzing ECG with server Vision...";
       _errorMessage = null;
+      _ecgLimitNotice = null;
       _isRetryable = false;
     });
 
@@ -1786,6 +2193,36 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         bytes: imageBytes,
       );
       final String fileSha256 = sha256BytesHex(ecgItem.bytes);
+
+      // 3b. PROMPT-04: Enforce max 3 ECG AI analysis attempts at telemetry intake stage before network/Gemini call,
+      // while preserving identical SHA-256 idempotent replay for already-accepted photos.
+      if (_isTelemetryEcgLimitReachedForVault(vault) &&
+          !_hasAcceptedEcgHashInVault(vault, fileSha256)) {
+        _stopEcgPulse();
+        if (!mounted) return;
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _isRetryable = false;
+          _serverEcgLimitReached = true;
+          _ecgLimitNotice = _buildLimitReachedNotice(
+            hasAcceptedEcg: hadAcceptedEcgBefore,
+          );
+          if (hadAcceptedEcgBefore) {
+            _ecgStatusText = previousEcgStatusText;
+            _isEcgInvalidOrRejected = _latestEcgResponse!.isUnreadable ||
+                _latestEcgResponse!.isPoorQuality;
+          } else {
+            _ecgStatusText = "ECG attempt limit reached";
+          }
+        });
+        if (!hadAcceptedEcgBefore) {
+          _restoreSavedCycleVitalsAndEcgIfAny();
+        }
+        return;
+      }
+
       String? resolvedIdempotencyKey;
 
       if (capturedPatientId != null && capturedPatientId.isNotEmpty) {
@@ -1933,6 +2370,21 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       if (savedLocally) {
         final bool isPoorOrUnreadable =
             response.isUnreadable || response.isPoorQuality;
+        final int effectiveMax = (response.telemetryEcgAttemptsMax != null &&
+                response.telemetryEcgAttemptsMax! > 0)
+            ? response.telemetryEcgAttemptsMax!
+            : _serverTelemetryEcgAttemptsMax;
+        final int attemptsUsed = response.telemetryEcgAttemptsUsed ??
+            _computeEffectiveEcgAttemptsUsed(
+              vault,
+              fallbackCount: response.intakeVersion,
+            );
+        final bool limitReached = attemptsUsed >= effectiveMax;
+        _persistCycleEcgAttemptsInVault(
+          vault,
+          attemptsUsed: attemptsUsed,
+          attemptsMax: effectiveMax,
+        );
         setState(() {
           _isEcgUploaded = true;
           _isEcgAnalyzing = false;
@@ -1943,6 +2395,16 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
           _isEcgMismatchBlocked = false;
           _pendingEcgOp = null;
           _latestEcgResponse = response;
+          _serverTelemetryEcgAttemptsMax = effectiveMax;
+          _serverTelemetryEcgAttemptsUsed =
+              math.max(_serverTelemetryEcgAttemptsUsed, attemptsUsed);
+          if (response.telemetryEcgAttemptsUsed != null) {
+            _hasAuthoritativeServerEcgQuota = true;
+          }
+          _serverEcgLimitReached = _serverEcgLimitReached || limitReached;
+          _ecgLimitNotice = limitReached
+              ? _buildLimitReachedNotice(hasAcceptedEcg: true)
+              : null;
           _errorMessage = null;
           _isRetryable = false;
           if (isPoorOrUnreadable) {
@@ -2051,17 +2513,143 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         });
         _triggerEcgInvalidFeedback();
       }
-    } on AegisValidationException catch (e) {
+    } on AegisBadRequestException catch (e) {
+      if (capturedVault != null && capturedPatientId != null) {
+        await capturedVault.clearPendingEcgOperation(
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
       if (!mounted) return;
+      _stopEcgPulse();
+      final parsedQuota = _extractAttemptQuotaFromBadRequest(e);
+      final int effectiveMax = (parsedQuota.max != null && parsedQuota.max! > 0)
+          ? parsedQuota.max!
+          : _serverTelemetryEcgAttemptsMax;
+      if (e.errorCode == 'ecg_upload_limit_exceeded') {
+        final int resolvedUsed = math.max(
+          _serverTelemetryEcgAttemptsUsed,
+          parsedQuota.used ?? effectiveMax,
+        );
+        if (capturedVault != null) {
+          _persistCycleEcgAttemptsInVault(
+            capturedVault,
+            attemptsUsed: resolvedUsed,
+            attemptsMax: effectiveMax,
+          );
+        }
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _pendingEcgOp = null;
+          _isRetryable = false;
+          _isLocalPersistenceFailed = false;
+          _serverTelemetryEcgAttemptsMax = effectiveMax;
+          _serverTelemetryEcgAttemptsUsed = resolvedUsed;
+          _hasAuthoritativeServerEcgQuota = true;
+          _serverEcgLimitReached = true;
+          _errorMessage = null;
+          _ecgLimitNotice = _buildLimitReachedNotice(
+            hasAcceptedEcg: hadAcceptedEcgBefore,
+          );
+          if (hadAcceptedEcgBefore) {
+            _ecgStatusText = previousEcgStatusText;
+            _isEcgInvalidOrRejected = _latestEcgResponse!.isUnreadable ||
+                _latestEcgResponse!.isPoorQuality;
+          } else {
+            _ecgStatusText = "ECG attempt limit reached";
+          }
+        });
+        if (!hadAcceptedEcgBefore) {
+          _restoreSavedCycleVitalsAndEcgIfAny();
+          unawaited(_hydrateServerTelemetryEcgQuotaIfAny());
+        }
+      } else {
+        final bool isUnrelatedImage = e.errorCode == 'ecg_unrelated_image';
+        final int resolvedUsed = parsedQuota.used != null
+            ? math.max(_serverTelemetryEcgAttemptsUsed, parsedQuota.used!)
+            : (isUnrelatedImage
+                ? math.min(effectiveMax, _serverTelemetryEcgAttemptsUsed + 1)
+                : _serverTelemetryEcgAttemptsUsed);
+        final bool limitReached =
+            isUnrelatedImage && resolvedUsed >= effectiveMax;
+        if (isUnrelatedImage && capturedVault != null) {
+          _persistCycleEcgAttemptsInVault(
+            capturedVault,
+            attemptsUsed: resolvedUsed,
+            attemptsMax: effectiveMax,
+          );
+        }
+        setState(() {
+          _isEcgAnalyzing = false;
+          _isEcgStatusUncertain = false;
+          _serverEcgInProgress = false;
+          _pendingEcgOp = null;
+          _errorMessage = e.message;
+          _isRetryable = false;
+          _isLocalPersistenceFailed = false;
+          if (isUnrelatedImage) {
+            _serverTelemetryEcgAttemptsMax = effectiveMax;
+            _serverTelemetryEcgAttemptsUsed = resolvedUsed;
+            if (parsedQuota.used != null) {
+              _hasAuthoritativeServerEcgQuota = true;
+            }
+            if (limitReached) {
+              _serverEcgLimitReached = true;
+              _ecgLimitNotice = _buildLimitReachedNotice(
+                hasAcceptedEcg: hadAcceptedEcgBefore,
+              );
+            }
+          }
+          if (hadAcceptedEcgBefore) {
+            _ecgStatusText = previousEcgStatusText;
+            _isEcgInvalidOrRejected = _latestEcgResponse!.isUnreadable ||
+                _latestEcgResponse!.isPoorQuality;
+          } else {
+            _ecgStatusText = limitReached
+                ? "ECG attempt limit reached"
+                : (isUnrelatedImage
+                    ? "Not an ECG image. Select an ECG recording."
+                    : "Invalid ECG image. Select another image.");
+          }
+        });
+        if (!hadAcceptedEcgBefore) {
+          _triggerEcgInvalidFeedback();
+        }
+        if (isUnrelatedImage && parsedQuota.used == null) {
+          unawaited(_hydrateServerTelemetryEcgQuotaIfAny());
+        }
+      }
+    } on AegisValidationException catch (e) {
+      if (capturedVault != null &&
+          capturedPatientId != null &&
+          activePendingOp != null) {
+        await capturedVault.clearPendingEcgOperation(
+          expectedPatientId: capturedPatientId,
+          expectedSessionEpoch: capturedEpoch,
+        );
+      }
+      if (!mounted) return;
+      _stopEcgPulse();
       setState(() {
         _isEcgAnalyzing = false;
         _isEcgStatusUncertain = false;
+        _pendingEcgOp = null;
         _errorMessage = e.message;
         _isRetryable = false;
         _isLocalPersistenceFailed = false;
-        _ecgStatusText = "Invalid file. Select another image.";
+        if (hadAcceptedEcgBefore) {
+          _ecgStatusText = previousEcgStatusText;
+          _isEcgInvalidOrRejected = _latestEcgResponse!.isUnreadable ||
+              _latestEcgResponse!.isPoorQuality;
+        } else {
+          _ecgStatusText = "Invalid file. Select another image.";
+        }
       });
-      _triggerEcgInvalidFeedback();
+      if (!hadAcceptedEcgBefore) {
+        _triggerEcgInvalidFeedback();
+      }
     } on AegisForbiddenException catch (e) {
       if (capturedVault != null && capturedPatientId != null) {
         await capturedVault.clearPendingEcgOperation(
@@ -2186,6 +2774,7 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
         _ecgStatusText = "Server error (${e.statusCode})";
       });
       _triggerEcgInvalidFeedback();
+      unawaited(_hydrateServerTelemetryEcgQuotaIfAny());
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -2447,6 +3036,22 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
       if (saved) {
         final bool isPoorOrUnreadable =
             latestResponse.isUnreadable || latestResponse.isPoorQuality;
+        final int effectiveMax =
+            (latestResponse.telemetryEcgAttemptsMax != null &&
+                    latestResponse.telemetryEcgAttemptsMax! > 0)
+                ? latestResponse.telemetryEcgAttemptsMax!
+                : _serverTelemetryEcgAttemptsMax;
+        final int attemptsUsed = latestResponse.telemetryEcgAttemptsUsed ??
+            _computeEffectiveEcgAttemptsUsed(
+              vault,
+              fallbackCount: latestResponse.intakeVersion,
+            );
+        final bool limitReached = attemptsUsed >= effectiveMax;
+        _persistCycleEcgAttemptsInVault(
+          vault,
+          attemptsUsed: attemptsUsed,
+          attemptsMax: effectiveMax,
+        );
         setState(() {
           _isEcgUploaded = true;
           _isEcgAnalyzing = false;
@@ -2457,6 +3062,16 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
           _isEcgMismatchBlocked = false;
           _pendingEcgOp = null;
           _latestEcgResponse = latestResponse;
+          _serverTelemetryEcgAttemptsMax = effectiveMax;
+          _serverTelemetryEcgAttemptsUsed =
+              math.max(_serverTelemetryEcgAttemptsUsed, attemptsUsed);
+          if (latestResponse.telemetryEcgAttemptsUsed != null) {
+            _hasAuthoritativeServerEcgQuota = true;
+          }
+          _serverEcgLimitReached = _serverEcgLimitReached || limitReached;
+          _ecgLimitNotice = limitReached
+              ? _buildLimitReachedNotice(hasAcceptedEcg: true)
+              : null;
           _errorMessage = null;
           _isRetryable = false;
           if (isPoorOrUnreadable) {
@@ -3784,8 +4399,23 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
             ? BaselineVitalsDesignTokens.errorRed
             : BaselineVitalsDesignTokens.accentCyan;
 
+        final VaultService? vaultForQuota = _observedVault;
+        final int effectiveAttemptsUsed = vaultForQuota != null
+            ? _computeEffectiveEcgAttemptsUsed(vaultForQuota)
+            : _serverTelemetryEcgAttemptsUsed;
+        final int remainingAttempts = vaultForQuota != null
+            ? _remainingTelemetryEcgAttemptsForVault(vaultForQuota)
+            : math.max(0, _serverTelemetryEcgAttemptsMax - effectiveAttemptsUsed);
+        final bool showRemainingAttemptsIndicator =
+            _hasAuthoritativeServerEcgQuota &&
+                remainingAttempts > 0 &&
+                _ecgLimitNotice == null;
+
         final bool hasExpandedDetails =
-            _latestEcgResponse != null || _errorMessage != null;
+            _latestEcgResponse != null ||
+                _errorMessage != null ||
+                _ecgLimitNotice != null ||
+                showRemainingAttemptsIndicator;
         final Widget innerCard = Container(
           padding: EdgeInsets.symmetric(
             horizontal: 16,
@@ -4021,6 +4651,40 @@ class SmartWatchImportScreenState extends State<SmartWatchImportScreen>
                         ),
                       ],
                     ],
+                  ),
+                ),
+              ],
+
+              // AUTHORITATIVE TELEMETRY ECG REMAINING ATTEMPTS INDICATOR
+              if (showRemainingAttemptsIndicator) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'ECG analysis attempts left: $remainingAttempts of $_serverTelemetryEcgAttemptsMax',
+                    key: const Key('baseline_ecg_attempts_remaining_text'),
+                    style: const TextStyle(
+                      color: BaselineVitalsDesignTokens.textMuted,
+                      fontSize: 10.5,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+              ],
+
+              // TELEMETRY ECG 3-ATTEMPT LIMIT NOTICE (NON-DESTRUCTIVE; PRESERVES ACCEPTED ECG)
+              if (_ecgLimitNotice != null) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    _ecgLimitNotice!,
+                    key: const Key('baseline_ecg_limit_notice'),
+                    style: const TextStyle(
+                      color: BaselineVitalsDesignTokens.warningAmber,
+                      fontSize: 11,
+                      height: 1.2,
+                    ),
                   ),
                 ),
               ],

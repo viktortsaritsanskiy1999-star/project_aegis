@@ -78,6 +78,7 @@ def _sample_smartwatch_ecg_output(
     electrical_axis_attempt: Optional[str] = "normal",  # Should be forced to None by validator!
 ) -> Dict[str, Any]:
     return {
+        "is_ecg_image": True,
         "recording_type": EcgRecordingType.SINGLE_LEAD_SMARTWATCH.value,
         "recording_quality": EcgRecordingQuality.GOOD.value,
         "lead_name": "Lead I (Samsung Galaxy Watch)",
@@ -107,6 +108,7 @@ def _sample_smartwatch_ecg_output(
 
 def _sample_12_lead_ecg_output() -> Dict[str, Any]:
     return {
+        "is_ecg_image": True,
         "recording_type": EcgRecordingType.STANDARD_12_LEAD.value,
         "recording_quality": EcgRecordingQuality.GOOD.value,
         "lead_name": "Standard 12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -262,6 +264,7 @@ def test_missing_or_unmeasurable_intervals(client: TestClient, db_session: Sessi
     cycle = cycle_repo.create(cycle_id=cycle_id, status="active")
 
     afib_output = {
+        "is_ecg_image": True,
         "recording_type": "single_lead_smartwatch",
         "recording_quality": "moderate",
         "lead_name": "Lead I",
@@ -328,6 +331,7 @@ def test_low_image_quality_and_unreadable_ecg(client: TestClient, db_session: Se
 
     # The model raw output attempts to hallucinate intervals on an unreadable tracing
     unreadable_raw = {
+        "is_ecg_image": True,
         "recording_type": "unknown",
         "recording_quality": "unreadable",
         "lead_name": None,
@@ -726,14 +730,21 @@ def test_multimodal_gemini_gateway_inline_images_payload(client: TestClient, db_
 
     assert len(recorded_calls) == 1
     req_body = recorded_calls[0]["body"]
+
+    # Trusted systemInstruction contains full P-04 ECG Vision prompt
+    sys_instruction = req_body.get("systemInstruction", {})
+    sys_parts = sys_instruction.get("parts", [])
+    assert len(sys_parts) >= 1
+    assert "Electrocardiogram Vision Digitization & Recognition Engine" in sys_parts[0]["text"]
+
     contents = req_body.get("contents", [])
     assert len(contents) >= 1
     parts = contents[0].get("parts", [])
 
-    # Text prompt part
+    # User content text prompt part
     text_part = next((p for p in parts if "text" in p), None)
     assert text_part is not None
-    assert "Electrocardiogram Vision Digitization & Recognition Engine" in text_part["text"]
+    assert "trusted system instructions" in text_part["text"]
 
     # Inline image part
     image_part = next((p for p in parts if "inlineData" in p or "inline_data" in p), None)
@@ -754,6 +765,7 @@ def test_medical_safety_urgent_warning_and_forbidding_fabricated_measurements(cl
     cycle = cycle_repo.create(cycle_id=cycle_id, status="active")
 
     acute_ecg_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead standard",
@@ -974,6 +986,7 @@ def test_c10_single_lead_classification_variations(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": rec_type,
         "recording_quality": "good",
         "lead_name": lead_name,
@@ -1026,6 +1039,7 @@ def test_c10_unknown_recording_type_preserves_uncertainty(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "unknown",
         "recording_quality": "moderate",
         "lead_name": "unknown",
@@ -1072,6 +1086,7 @@ def test_c10_genuine_12_lead_preserves_axis_and_features(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -1135,6 +1150,7 @@ def test_c10_heart_rate_unusual_values_handling(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -1201,6 +1217,7 @@ def test_c10_intervals_out_of_range_handling(
     recorded_calls: List[Dict[str, Any]] = []
     # PR too short (15 ms < 40), QRS too wide (450 ms > 400), QTc extremely prolonged (850 ms > 800)
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -1265,6 +1282,7 @@ def test_c10_absence_of_false_diagnostic_claims(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "single_lead_smartwatch",
         "recording_quality": "good",
         "lead_name": "Lead I",
@@ -1319,6 +1337,7 @@ def test_c10_genuine_12_lead_with_lead_i_preserves_axis(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "Lead I",
@@ -1388,6 +1407,7 @@ def test_c10_contradictory_lead_metadata_blocks_axis(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": rec_type,
         "recording_quality": "good",
         "lead_name": lead_name,
@@ -1447,6 +1467,7 @@ def test_c10_urgent_warning_preservation_and_no_synthetic_threshold_generation(
     recorded_calls: List[Dict[str, Any]] = []
     model_urgent = "Critical observation from Vision ECG: acute ST elevation in anterior leads."
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -1492,6 +1513,7 @@ def test_c10_numeric_parsing_mismatched_units_and_conversions(
 
     recorded_calls: List[Dict[str, Any]] = []
     sample_output = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",
@@ -1547,6 +1569,7 @@ def test_c10_fractional_heart_rate_and_revalidation_idempotency():
     from app.schemas.consilium import VisionEcgModelOutput
 
     data = {
+        "is_ecg_image": True,
         "recording_type": "standard_12_lead",
         "recording_quality": "good",
         "lead_name": "12-lead (I, II, III, aVR, aVL, aVF, V1-V6)",

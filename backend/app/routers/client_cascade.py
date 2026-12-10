@@ -92,8 +92,11 @@ from app.services.lab_vision_ocr_service import (
 from app.services.ecg_vision_service import (
     EcgVisionService,
     EcgVisionValidationError,
+    EcgUnrelatedImageError,
+    EcgUploadLimitExceededError,
     EcgVisionInFlightError,
     EcgIdempotencyKeyConflictError,
+    TELEMETRY_ECG_MAX_PHOTOS,
 )
 from app.services.clinical_automation_service import ClinicalAutomationService
 from app.services.athena_chat_service import AthenaChatService
@@ -218,6 +221,9 @@ class ClientCascadeStatusResponse(BaseModel):
     in_flight_ecg_image_hash: Optional[str] = None
     in_flight_ecg_idempotency_key: Optional[str] = None
     ecg_lease_expires_at_utc: Optional[str] = None
+    telemetry_ecg_attempts_used: int = 0
+    telemetry_ecg_attempts_max: int = TELEMETRY_ECG_MAX_PHOTOS
+    telemetry_ecg_attempts_remaining: int = TELEMETRY_ECG_MAX_PHOTOS
     is_lab_ocr_in_flight: bool = False
     preparatory_labs_version: Optional[int] = None
     preparatory_labs_report_id: Optional[str] = None
@@ -485,6 +491,10 @@ def get_client_cascade_status(
     in_flight_ecg_hash = ecg_lock_content.get("image_hash") if is_ecg_in_flight else None
     in_flight_ecg_idem = ecg_lock_content.get("idempotency_key") if is_ecg_in_flight else None
     ecg_lease_expires = ecg_lock_content.get("expires_at_utc") if is_ecg_in_flight else None
+    ecg_attempt_quota = ecg_service.get_telemetry_ecg_attempt_quota(
+        cycle_id,
+        max_attempts=TELEMETRY_ECG_MAX_PHOTOS,
+    )
     lab_ocr_service = LabVisionOcrService(db=db, gateway=gateway, now_provider=now_provider)
     ocr_reports = report_repo.list_server_only(cycle_id=cycle_id, report_type=PREPARATORY_OCR_REPORT_TYPE)
     readiness = primary_service.evaluate_consilium_clinical_readiness(
@@ -612,6 +622,9 @@ def get_client_cascade_status(
         in_flight_ecg_image_hash=in_flight_ecg_hash,
         in_flight_ecg_idempotency_key=in_flight_ecg_idem,
         ecg_lease_expires_at_utc=ecg_lease_expires,
+        telemetry_ecg_attempts_used=ecg_attempt_quota["attempts_used"],
+        telemetry_ecg_attempts_max=ecg_attempt_quota["attempts_max"],
+        telemetry_ecg_attempts_remaining=ecg_attempt_quota["attempts_remaining"],
         is_lab_ocr_in_flight=is_lab_ocr_in_flight,
         preparatory_labs_version=labs_ocr_version,
         preparatory_labs_report_id=labs_ocr_report_id,
@@ -879,6 +892,7 @@ async def submit_client_ecg_document_intake(
             file=target_file,
             record_date_override=record_date,
             idempotency_key=idempotency_key,
+            max_uploads_for_stage=TELEMETRY_ECG_MAX_PHOTOS,
         )
         if ecg_result.idempotent_replay:
             response.headers["X-Aegis-Idempotent-Replay"] = "true"
@@ -909,6 +923,18 @@ async def submit_client_ecg_document_intake(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
+        ) from exc
+    except EcgUploadLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=exc.to_error_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
+        ) from exc
+    except EcgUnrelatedImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=exc.to_error_detail(),
+            headers={"X-Aegis-Error-Code": exc.code},
         ) from exc
     except EcgVisionValidationError as exc:
         raise HTTPException(
@@ -1008,11 +1034,17 @@ def get_client_latest_ecg(
             detail=f"No electrocardiogram report found for active cycle '{cycle.cycle_id}'.",
         )
 
+    ecg_quota = ecg_service.get_telemetry_ecg_attempt_quota(
+        cycle.cycle_id,
+        max_attempts=TELEMETRY_ECG_MAX_PHOTOS,
+    )
     return ecg_service.build_client_response_from_report(
         matched_report,
         patient_id=cycle.patient_id,
         idempotent_replay=False,
         is_in_flight=is_in_flight,
+        attempts_used=ecg_quota["attempts_used"],
+        attempts_max=ecg_quota["attempts_max"],
     )
 
 

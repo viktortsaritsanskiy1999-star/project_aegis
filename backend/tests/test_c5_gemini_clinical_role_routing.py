@@ -325,6 +325,7 @@ async def test_c5_03_all_json_contracts_and_thought_filtering_across_c5_candidat
             }
         elif "TAG_ECG_VISION" in prompt_text:
             payload = {
+                "is_ecg_image": True,
                 "recording_type": "single_lead_smartwatch",
                 "recording_quality": "good",
                 "lead_name": "Lead I",
@@ -1443,8 +1444,9 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
                 "system_logic": {"system_general_shelf": "Organ specialist analysis."},
                 "training_sandbox": {"system_training_shelf": "Specialist sandbox."},
             }
-        elif "Electrocardiogram Vision" in prompt_text:
+        elif "Electrocardiogram Vision" in (sys_text + prompt_text):
             payload = {
+                "is_ecg_image": True,
                 "recording_type": "single_lead_smartwatch",
                 "recording_quality": "good",
                 "lead_name": "Lead I",

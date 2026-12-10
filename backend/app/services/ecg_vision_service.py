@@ -20,7 +20,10 @@ from app.schemas.consilium import (
 )
 from app.schemas.privacy import PrivacyLevel
 from app.services.audit_trail_service import audit_scope
-from app.services.consilium_prompts import build_vision_ecg_prompt
+from app.services.consilium_prompts import (
+    build_vision_ecg_prompt,
+    build_vision_ecg_prompt_parts,
+)
 from app.services.gemini_gateway import (
     GeminiClinicalTask,
     GeminiGateway,
@@ -40,6 +43,9 @@ from app.services.primary_consilium_service import (
 logger = logging.getLogger("aegis.vision_ecg")
 
 MAX_ECG_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB per ECG image
+TELEMETRY_ECG_MAX_PHOTOS = 3
+TELEMETRY_ECG_MAX_ATTEMPTS = TELEMETRY_ECG_MAX_PHOTOS
+TELEMETRY_ECG_ATTEMPT_REPORT_TYPE = "telemetry_ecg_analysis_attempt"
 ECG_VISION_IN_FLIGHT_LOCK_REPORT_TYPE = "ecg_vision_in_flight_lock"
 ECG_VISION_LOCK_TTL_SECONDS = 120
 ECG_VISION_LOCK_HEARTBEAT_SECONDS = 2.0
@@ -47,7 +53,74 @@ ECG_VISION_RETRY_AFTER_SECONDS = 3
 
 
 class EcgVisionValidationError(ConsiliumError):
-    """Raised when uploaded electrocardiogram image fails file format, size, or magic bytes validation."""
+    """Raised when uploaded electrocardiogram image fails file format, size, magic bytes, or content validation."""
+
+
+class EcgUnrelatedImageError(EcgVisionValidationError):
+    """Raised when P-04 determines the uploaded image does not contain an electrocardiogram recording."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: Optional[str] = None,
+        attempts_used: Optional[int] = None,
+        attempts_max: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = "ecg_unrelated_image"
+        self.cycle_id = cycle_id
+        self.attempts_used = attempts_used
+        self.attempts_max = attempts_max
+
+    def to_error_detail(self) -> Dict[str, Any]:
+        detail: Dict[str, Any] = {
+            "code": self.code,
+            "error": self.code,
+            "reason": self.code,
+            "message": str(self),
+        }
+        if self.cycle_id is not None:
+            detail["cycle_id"] = self.cycle_id
+        if self.attempts_max is not None and self.attempts_used is not None:
+            detail["attempts_used"] = self.attempts_used
+            detail["attempts_max"] = self.attempts_max
+            detail["attempts_remaining"] = max(0, self.attempts_max - self.attempts_used)
+        return detail
+
+
+class EcgUploadLimitExceededError(EcgVisionValidationError):
+    """Raised when the telemetry ECG intake stage has reached its maximum allowed AI analysis attempts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_id: str,
+        max_photos: int = TELEMETRY_ECG_MAX_PHOTOS,
+        accepted_count: int = 0,
+        attempts_used: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = "ecg_upload_limit_exceeded"
+        self.cycle_id = cycle_id
+        self.max_photos = max_photos
+        self.accepted_count = accepted_count
+        self.attempts_used = attempts_used if attempts_used is not None else max(accepted_count, max_photos)
+
+    def to_error_detail(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "error": self.code,
+            "reason": self.code,
+            "message": str(self),
+            "cycle_id": self.cycle_id,
+            "max_photos": self.max_photos,
+            "accepted_count": self.accepted_count,
+            "attempts_used": self.attempts_used,
+            "attempts_max": self.max_photos,
+            "attempts_remaining": max(0, self.max_photos - self.attempts_used),
+        }
 
 
 class EcgVisionInFlightError(ConsiliumConcurrencyConflictError):
@@ -640,6 +713,119 @@ class EcgVisionService:
                     return rep
         return None
 
+    def _list_telemetry_ecg_attempts_fresh(self, cycle_id: str) -> List[ModelReport]:
+        """Lists persistent non-medical telemetry ECG AI-analysis attempt rows for `cycle_id`."""
+        return (
+            self.db.query(ModelReport)
+            .filter(
+                ModelReport.cycle_id == cycle_id,
+                ModelReport.report_type == TELEMETRY_ECG_ATTEMPT_REPORT_TYPE,
+                ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+            )
+            .order_by(ModelReport.version.desc())
+            .populate_existing()
+            .all()
+        )
+
+    def get_telemetry_ecg_attempt_quota(
+        self,
+        cycle_id: str,
+        *,
+        max_attempts: int = TELEMETRY_ECG_MAX_ATTEMPTS,
+    ) -> Dict[str, int]:
+        """
+        Returns authoritative cycle-scoped telemetry ECG AI-analysis attempt counts.
+        Counts persistent attempt reservations (genuine ECGs, rejected unrelated images,
+        and post-dispatch invalid model outputs), and falls back to existing accepted
+        `preparatory_vision_ecg` rows for backward compatibility with pre-existing cycles.
+        """
+        attempt_rows = self._list_telemetry_ecg_attempts_fresh(cycle_id)
+        ecg_reports = self._list_ecg_reports_fresh(cycle_id)
+        max_attempt_version = max((r.version for r in attempt_rows), default=0)
+        attempts_used = max(max_attempt_version, len(attempt_rows), len(ecg_reports))
+        return {
+            "attempts_used": attempts_used,
+            "attempts_max": max_attempts,
+            "attempts_remaining": max(0, max_attempts - attempts_used),
+            "accepted_count": len(ecg_reports),
+        }
+
+    def _reserve_telemetry_ecg_attempt_atomic(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        image_hash: str,
+        idempotency_key: Optional[str],
+        max_attempts: int,
+        accepted_reports_count: int,
+    ) -> int:
+        """
+        Atomically reserves 1 telemetry ECG AI-analysis attempt slot (version 1..max_attempts)
+        in SQLite BEFORE invoking Gemini. Uses the existing `model_reports` table and its
+        `UNIQUE(cycle_id, report_type, privacy_level, version)` constraint (zero DB migrations).
+        Committed before network I/O so accepted ECGs, rejected unrelated images, and invalid
+        model outputs after AI dispatch all permanently consume the reserved attempt.
+        """
+        for _ in range(max_attempts + 1):
+            attempt_rows = self._list_telemetry_ecg_attempts_fresh(cycle_id)
+            max_attempt_version = max((r.version for r in attempt_rows), default=0)
+            current_used = max(max_attempt_version, len(attempt_rows), accepted_reports_count)
+            if current_used >= max_attempts:
+                raise EcgUploadLimitExceededError(
+                    f"Maximum of {max_attempts} ECG AI analysis attempts reached for this telemetry intake stage "
+                    f"({current_used}/{max_attempts} used). Existing accepted ECG records remain available, "
+                    "and you may continue telemetry without uploading another ECG.",
+                    cycle_id=cycle_id,
+                    max_photos=max_attempts,
+                    accepted_count=accepted_reports_count,
+                    attempts_used=current_used,
+                )
+
+            next_attempt = current_used + 1
+            now_dt = self._now_utc()
+            deterministic_suffix = hashlib.sha256(
+                f"{cycle_id}:{next_attempt}".encode("utf-8")
+            ).hexdigest()[:24]
+            attempt_report = ModelReport(
+                report_id=f"ecg_att_{deterministic_suffix}",
+                cycle_id=cycle_id,
+                sprint_id=None,
+                session_id=None,
+                model="aegis-telemetry-ecg-quota",
+                report_type=TELEMETRY_ECG_ATTEMPT_REPORT_TYPE,
+                privacy_level=PrivacyLevel.SERVER_ONLY.value,
+                version=next_attempt,
+                content={
+                    "attempt_number": next_attempt,
+                    "cycle_id": cycle_id,
+                    "patient_id": patient_id,
+                    "image_hash": image_hash,
+                    "idempotency_key": idempotency_key,
+                    "reserved_at_utc": now_dt.isoformat(),
+                },
+                created_at=now_dt,
+            )
+            try:
+                self.db.add(attempt_report)
+                self.db.commit()
+                return next_attempt
+            except IntegrityError:
+                self.db.rollback()
+                continue
+
+        # Exhausted retries due to concurrent reservations filling all slots
+        quota = self.get_telemetry_ecg_attempt_quota(cycle_id, max_attempts=max_attempts)
+        raise EcgUploadLimitExceededError(
+            f"Maximum of {max_attempts} ECG AI analysis attempts reached for this telemetry intake stage "
+            f"({quota['attempts_used']}/{max_attempts} used). Existing accepted ECG records remain available, "
+            "and you may continue telemetry without uploading another ECG.",
+            cycle_id=cycle_id,
+            max_photos=max_attempts,
+            accepted_count=quota["accepted_count"],
+            attempts_used=quota["attempts_used"],
+        )
+
     def build_client_response_from_report(
         self,
         report: ModelReport,
@@ -649,6 +835,8 @@ class EcgVisionService:
         idempotent_replay: bool = False,
         is_in_flight: bool = False,
         override_idempotency_key: Optional[str] = None,
+        attempts_used: Optional[int] = None,
+        attempts_max: Optional[int] = None,
     ) -> EcgVisionIntakeClientResponse:
         content = report.content or {}
         now_iso = self._now_utc().isoformat()
@@ -674,6 +862,12 @@ class EcgVisionService:
         stored_hash = content.get("image_hash")
         stored_idem = content.get("idempotency_key") or override_idempotency_key
 
+        attempts_remaining = (
+            max(0, attempts_max - attempts_used)
+            if attempts_max is not None and attempts_used is not None
+            else None
+        )
+
         return EcgVisionIntakeClientResponse(
             cycle_id=report.cycle_id,
             patient_id=resolved_patient_id,
@@ -688,6 +882,9 @@ class EcgVisionService:
             idempotent_replay=idempotent_replay,
             is_in_flight=is_in_flight,
             primary_consilium_concluded=resolved_primary,
+            telemetry_ecg_attempts_used=attempts_used,
+            telemetry_ecg_attempts_max=attempts_max,
+            telemetry_ecg_attempts_remaining=attempts_remaining,
         )
 
     async def validate_and_read_image_file(self, file: UploadFile) -> Tuple[str, bytes]:
@@ -728,6 +925,7 @@ class EcgVisionService:
         file: UploadFile,
         record_date_override: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        max_uploads_for_stage: Optional[int] = None,
     ) -> EcgVisionIntakeClientResponse:
         """
         Executes end-to-end server-side ECG vision intake with cross-process SQLite lease:
@@ -770,7 +968,7 @@ class EcgVisionService:
                 reports=existing_reports,
             )
 
-            # 2b. Check for idempotent re-upload of identical ECG image
+            # 2b. Check for idempotent re-upload of identical ECG image (never consumes a new attempt)
             for report in existing_reports:
                 report_content = report.content or {}
                 if report_content.get("image_hash") == image_hash:
@@ -780,12 +978,36 @@ class EcgVisionService:
                         report.version,
                         image_hash,
                     )
+                    quota = (
+                        self.get_telemetry_ecg_attempt_quota(cycle_id, max_attempts=max_uploads_for_stage)
+                        if max_uploads_for_stage is not None
+                        else None
+                    )
                     return self.build_client_response_from_report(
                         report,
                         patient_id=cycle.patient_id,
                         primary_concluded=primary_concluded,
                         idempotent_replay=True,
                         override_idempotency_key=clean_idempotency_key,
+                        attempts_used=quota["attempts_used"] if quota else None,
+                        attempts_max=quota["attempts_max"] if quota else None,
+                    )
+
+            # 2c. Enforce stage-scoped 3-attempt limit BEFORE lease / Gemini (idempotent replays handled in 2b above)
+            if max_uploads_for_stage is not None:
+                pre_quota = self.get_telemetry_ecg_attempt_quota(
+                    cycle_id,
+                    max_attempts=max_uploads_for_stage,
+                )
+                if pre_quota["attempts_used"] >= max_uploads_for_stage:
+                    raise EcgUploadLimitExceededError(
+                        f"Maximum of {max_uploads_for_stage} ECG AI analysis attempts reached for this telemetry intake stage "
+                        f"({pre_quota['attempts_used']}/{max_uploads_for_stage} used). Existing accepted ECG records remain available, "
+                        "and you may continue telemetry without uploading another ECG.",
+                        cycle_id=cycle_id,
+                        max_photos=max_uploads_for_stage,
+                        accepted_count=pre_quota["accepted_count"],
+                        attempts_used=pre_quota["attempts_used"],
                     )
 
             base_version = max((r.version for r in existing_reports), default=0)
@@ -817,13 +1039,35 @@ class EcgVisionService:
                 report_content = report.content or {}
                 if report_content.get("image_hash") == image_hash:
                     self._release_ecg_cross_process_lease_safe(cycle_id, lease_owner_id)
+                    quota = (
+                        self.get_telemetry_ecg_attempt_quota(cycle_id, max_attempts=max_uploads_for_stage)
+                        if max_uploads_for_stage is not None
+                        else None
+                    )
                     return self.build_client_response_from_report(
                         report,
                         patient_id=cycle.patient_id,
                         primary_concluded=primary_concluded,
                         idempotent_replay=True,
                         override_idempotency_key=clean_idempotency_key,
+                        attempts_used=quota["attempts_used"] if quota else None,
+                        attempts_max=quota["attempts_max"] if quota else None,
                     )
+
+            reserved_attempt_number: Optional[int] = None
+            if max_uploads_for_stage is not None:
+                try:
+                    reserved_attempt_number = self._reserve_telemetry_ecg_attempt_atomic(
+                        cycle_id=cycle_id,
+                        patient_id=cycle.patient_id,
+                        image_hash=image_hash,
+                        idempotency_key=clean_idempotency_key,
+                        max_attempts=max_uploads_for_stage,
+                        accepted_reports_count=len(post_lock_reports),
+                    )
+                except Exception:
+                    self._release_ecg_cross_process_lease_safe(cycle_id, lease_owner_id)
+                    raise
 
             post_base_version = max((r.version for r in post_lock_reports), default=0)
             if post_base_version != base_version:
@@ -840,12 +1084,12 @@ class EcgVisionService:
                 "mime_type": mime_type,
                 "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
             }]
-            prompt = build_vision_ecg_prompt()
+            system_instruction, user_prompt = build_vision_ecg_prompt_parts()
             with audit_scope(
                 patient_id=cycle.patient_id or "unassigned_patient",
                 cycle_id=cycle_id,
                 stage="preparatory_vision_ecg",
-                prompt_builder="consilium_prompts.build_vision_ecg_prompt",
+                prompt_builder="consilium_prompts.build_vision_ecg_prompt_parts",
                 multimodal_refs=[
                     {
                         "source_reference": f"preparatory_vision_ecg:sha256:{image_hash}",
@@ -862,9 +1106,11 @@ class EcgVisionService:
                     cycle_id=cycle_id,
                     lease_owner_id=lease_owner_id,
                     coro_factory=lambda: self.gateway.generate_structured(
-                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        prompt=user_prompt,
                         response_schema=VisionEcgModelOutput,
                         model=GeminiModelRole.VISION,
+                        clinical_task=GeminiClinicalTask.ECG_VISION,
                         inline_images=inline_images,
                     ),
                 )
@@ -872,6 +1118,17 @@ class EcgVisionService:
                     ecg_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
                 )
                 ecg_audit_svc = ecg_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
+
+            # Reject unrelated non-ECG images before persisting any preparatory_vision_ecg report
+            # (the reserved AI-analysis attempt remains permanently consumed)
+            if not parsed_output.is_ecg_image:
+                raise EcgUnrelatedImageError(
+                    "The uploaded image does not appear to contain an electrocardiogram (ECG) recording. "
+                    "Please upload a valid ECG tracing image.",
+                    cycle_id=cycle_id,
+                    attempts_used=reserved_attempt_number,
+                    attempts_max=max_uploads_for_stage,
+                )
         except Exception:
             self._release_ecg_cross_process_lease_safe(cycle_id, lease_owner_id)
             raise
@@ -954,4 +1211,6 @@ class EcgVisionService:
                 patient_id=cycle.patient_id,
                 primary_concluded=primary_concluded,
                 idempotent_replay=False,
+                attempts_used=reserved_attempt_number,
+                attempts_max=max_uploads_for_stage,
             )

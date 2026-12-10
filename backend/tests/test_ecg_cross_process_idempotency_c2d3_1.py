@@ -68,6 +68,7 @@ def _sample_ecg_output(
     quality: str = "good",
 ) -> VisionEcgModelOutput:
     return VisionEcgModelOutput(
+        is_ecg_image=True,
         ecg_summary=summary,
         recording_type="single_lead_smartwatch",
         recording_quality=quality,
@@ -358,6 +359,7 @@ class SubprocessMockGateway:
         marker.write_text(proc_name, encoding="utf-8")
         await asyncio.sleep(0.35)
         return VisionEcgModelOutput(
+            is_ecg_image=True,
             ecg_summary="Multi-process ECG synthesis",
             recording_type="single_lead_smartwatch",
             recording_quality="good",

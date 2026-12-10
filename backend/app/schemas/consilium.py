@@ -3159,6 +3159,10 @@ class VisionEcgModelOutput(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
 
+    is_ecg_image: bool = Field(
+        ...,
+        description="Mandatory boolean: True when image contains a genuine ECG tracing (even if poor/unreadable); False for unrelated non-ECG images.",
+    )
     recording_type: str = "unknown"
     recording_quality: str = "moderate"
     lead_name: Optional[str] = None
@@ -3177,6 +3181,21 @@ class VisionEcgModelOutput(BaseModel):
     raw_unresolved_metrics: Dict[str, Any] = Field(default_factory=dict)
     ecg_summary: str = Field(..., min_length=5)
     potential_urgent_warning: Optional[str] = None
+
+    @field_validator("is_ecg_image", mode="before")
+    @classmethod
+    def parse_is_ecg_image(cls, v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            cleaned = v.strip().lower()
+            if cleaned == "true":
+                return True
+            if cleaned == "false":
+                return False
+        raise ValueError(
+            "is_ecg_image is required and must be an explicit boolean (true or false)."
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -3251,6 +3270,25 @@ class VisionEcgModelOutput(BaseModel):
 
     @model_validator(mode="after")
     def enforce_clinical_safety_rules(self) -> "VisionEcgModelOutput":
+        # 0. If image does not contain an ECG recording, strip all clinical fields immediately
+        if not self.is_ecg_image:
+            self.recording_type = "unknown"
+            self.recording_quality = EcgRecordingQuality.UNREADABLE.value
+            self.lead_name = None
+            self.heart_rate_bpm = None
+            self.rhythm_type = None
+            self.rhythm_regularity = None
+            self.pr_interval_ms = None
+            self.qrs_duration_ms = None
+            self.qt_interval_ms = None
+            self.qtc_interval_ms = None
+            self.electrical_axis = None
+            self.st_segment_findings = None
+            self.t_wave_findings = None
+            self.potential_urgent_warning = None
+            self.raw_unresolved_metrics = {}
+            return self
+
         lead_classification = classify_lead_setup(self.recording_type, self.lead_name)
 
         if lead_classification["category"] == "conflict":
@@ -3332,6 +3370,9 @@ class EcgVisionIntakeClientResponse(BaseModel):
     idempotent_replay: bool = Field(default=False)
     is_in_flight: bool = Field(default=False)
     primary_consilium_concluded: bool = False
+    telemetry_ecg_attempts_used: Optional[int] = Field(default=None, ge=0)
+    telemetry_ecg_attempts_max: Optional[int] = Field(default=None, ge=1)
+    telemetry_ecg_attempts_remaining: Optional[int] = Field(default=None, ge=0)
     privacy_notice: str = (
         "Electrocardiogram securely accepted and analyzed on the server under server_only privacy level. "
         "Clinical interpretation, rhythm evaluation, and cardiac findings are synthesized exclusively "
