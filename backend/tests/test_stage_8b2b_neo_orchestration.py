@@ -146,11 +146,15 @@ class MockGeminiGateway(GeminiGateway):
         response_schema: Any,
         model: GeminiModelRole = GeminiModelRole.FLASH,
         temperature: float = 0.0,
+        system_instruction: Optional[str] = None,
+        clinical_task: Any = None,
+        **kwargs: Any,
     ) -> Any:
         call_info = {
             "model_role": model,
             "response_schema": response_schema.__name__ if hasattr(response_schema, "__name__") else str(response_schema),
             "prompt": prompt,
+            "system_instruction": system_instruction,
         }
         self.recorded_calls.append(call_info)
 

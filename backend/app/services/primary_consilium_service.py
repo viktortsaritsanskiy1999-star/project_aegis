@@ -40,7 +40,7 @@ from app.services.consilium_prompts import (
     build_anamnesis_prompt,
     build_anamnesis_prompt_parts,
     build_anamnesis_m1_context_from_answers,
-    build_system_agent_prompt,
+    build_primary_system_agent_prompt_parts,
     build_flash_master_prompt,
     build_pro_master_prompt,
     build_neo_system_agent_prompt,
@@ -3030,8 +3030,8 @@ class PrimaryConsiliumService:
 
         Shared orchestration mechanism for both ConsiliumMode.INITIAL and ConsiliumMode.NEO_REASSESSMENT,
         preserving each mode's distinct prompt builder and Pydantic response schema:
-        - INITIAL: `build_system_agent_prompt` -> `SystemAgentOutput`
-        - NEO_REASSESSMENT: `self.build_neo_system_prompt` -> `NeoSystemAgentOutput`
+        - INITIAL (P-05): `build_primary_system_agent_prompt_parts` (`systemInstruction` + `contents`) -> `SystemAgentOutput`
+        - NEO_REASSESSMENT (P-38): `self.build_neo_system_prompt` -> `NeoSystemAgentOutput`
 
         Guarantees:
         - Deterministic mapping of responses to `system_key` regardless of task completion order.
@@ -3064,13 +3064,17 @@ class PrimaryConsiliumService:
                 "ecg_context": dict(ecg_context_dict),
             }
             if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
-                system_prompt = self.build_neo_system_prompt(
+                system_instruction: Optional[str] = None
+                user_prompt = self.build_neo_system_prompt(
                     system_key=system_key,
                     input_package=input_package,
                     historical_context=historical_markdown,
                 )
             else:
-                system_prompt = build_system_agent_prompt(system_key, input_package)
+                system_instruction, user_prompt = build_primary_system_agent_prompt_parts(
+                    system_key,
+                    input_package,
+                )
 
             async with semaphore:
                 if aborting["flag"]:
@@ -3082,7 +3086,7 @@ class PrimaryConsiliumService:
                 organ_prompt_builder = (
                     "consilium_prompts.build_neo_system_agent_prompt"
                     if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
-                    else "consilium_prompts.build_system_agent_prompt"
+                    else "consilium_prompts.build_primary_system_agent_prompt_parts"
                 )
                 if parent_ctx is not None:
                     with audit_scope(
@@ -3094,17 +3098,35 @@ class PrimaryConsiliumService:
                         source_report_ids=list(parent_ctx.source_report_ids or []),
                         audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
                     ):
+                        if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
+                            res = await self.gateway.generate_structured(
+                                prompt=user_prompt,
+                                response_schema=response_schema,
+                                model=GeminiModelRole.FLASH_LITE,
+                            )
+                        else:
+                            res = await self.gateway.generate_structured(
+                                system_instruction=system_instruction,
+                                prompt=user_prompt,
+                                response_schema=response_schema,
+                                model=GeminiModelRole.FLASH_LITE,
+                                clinical_task=GeminiClinicalTask.ORGAN_SPECIALIST,
+                            )
+                else:
+                    if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
                         res = await self.gateway.generate_structured(
-                            prompt=system_prompt,
+                            prompt=user_prompt,
                             response_schema=response_schema,
                             model=GeminiModelRole.FLASH_LITE,
                         )
-                else:
-                    res = await self.gateway.generate_structured(
-                        prompt=system_prompt,
-                        response_schema=response_schema,
-                        model=GeminiModelRole.FLASH_LITE,
-                    )
+                    else:
+                        res = await self.gateway.generate_structured(
+                            system_instruction=system_instruction,
+                            prompt=user_prompt,
+                            response_schema=response_schema,
+                            model=GeminiModelRole.FLASH_LITE,
+                            clinical_task=GeminiClinicalTask.ORGAN_SPECIALIST,
+                        )
                 task_call_id = get_current_task_call_id() or assigned_call_id
                 task_model_id = resolve_gateway_report_model(
                     self.gateway,
