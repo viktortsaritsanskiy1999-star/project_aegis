@@ -391,11 +391,9 @@ async def test_c5_4_b1_checks_a_b_c_d_e_h_weekly_plan_m1_labs_ecg_simulated_and_
         assert "УСТАРЕВШАЯ СВОДКА V1" not in joined_facts
         assert "УСТАРЕВШИЙ ФАКТ ССС V1" not in joined_facts
 
-        # Check C: M1 hypotheses are explicitly tagged as non-confirmed hypotheses, and data gaps flow to gaps
-        hyp_entries = [f for f in known_facts if "циркадное утомление и латентный дефицит железа" in f]
-        assert len(hyp_entries) == 1
-        assert "НЕ подтверждённый диагноз" in hyp_entries[0]
-        assert any("Отсутствуют данные о переносимости вечерней кардионагрузки" in g for g in gaps)
+        # Check C (P-09): M1 analytical hypotheses and M1 data_gap_analysis are EXCLUDED from P-09 context
+        assert not any("циркадное утомление и латентный дефицит железа" in f for f in known_facts)
+        assert not any("Отсутствуют данные о переносимости вечерней кардионагрузки" in g for g in gaps)
 
         # Check D: Active lab value (24.5) and ECG summary are present; superseded lab value (999.0) is absent
         assert "Ферритин = 24.5 ng/mL" in joined_facts

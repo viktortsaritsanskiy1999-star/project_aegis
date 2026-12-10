@@ -583,7 +583,7 @@ def _build_full_weekly_mock_gateway(
             )
 
         # 4) ATHENA Weekly Plan
-        if "summary_for_curator" in parts_text and "target_clarification" in parts_text:
+        if "summary_for_curator" in (sys_inst + parts_text) and "target_clarification" in (sys_inst + parts_text):
             call_rec["scenario"] = "athena_weekly_plan"
             recorded_calls.append(call_rec)
             return httpx.Response(

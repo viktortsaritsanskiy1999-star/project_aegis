@@ -1495,7 +1495,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
                     "corrected_user_system_reports": {},
                 },
             }
-        elif "summary_for_curator" in prompt_text or "goals" in prompt_text:
+        elif "summary_for_curator" in (sys_text + prompt_text) or "goals" in (sys_text + prompt_text):
             payload = {
                 "plan_id": "plan_c5_3b_w1",
                 "cycle_id": "cyc_c5_3b",

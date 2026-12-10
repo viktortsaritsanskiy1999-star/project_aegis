@@ -358,12 +358,13 @@ async def test_03_weekly_plan_known_facts_excluded_from_questions(tmp_path: Path
 
         assert len(calls) == 1
         prompt = calls[0]["prompt"]
+        system_instruction = calls[0]["kwargs"].get("system_instruction") or ""
         # Known facts must be in the prompt
         assert "Не курит" in prompt
         assert "Аллергических реакций не отмечает" in prompt
         assert "Возраст: 42" in prompt
-        # Explicit instruction not to repeat
-        assert "Запрещено ставить целью выяснение того, что уже однозначно известно" in prompt
+        # Explicit trusted instruction not to repeat already known facts (isolated in systemInstruction per P-09)
+        assert "Do not create goals that merely seek information already provided by the user." in system_instruction
     engine.dispose()
 
 

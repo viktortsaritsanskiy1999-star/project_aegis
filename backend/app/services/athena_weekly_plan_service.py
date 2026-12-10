@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 import uuid
@@ -21,7 +22,10 @@ from app.schemas.chat import (
     AthenaWeeklyPlanRecord,
 )
 from app.schemas.privacy import PrivacyLevel
-from app.services.consilium_prompts import build_athena_weekly_plan_prompt
+from app.services.consilium_prompts import (
+    build_athena_weekly_plan_prompt,
+    build_athena_weekly_plan_prompt_parts,
+)
 from app.services.gemini_gateway import (
     GeminiClinicalTask,
     GeminiGateway,
@@ -218,15 +222,453 @@ class AthenaWeeklyPlanService:
         )
         return default_strat, None, None
 
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (ValueError, TypeError):
+            return True
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
+
+    @staticmethod
+    def _clean_questionnaire_value(value: Any) -> Any:
+        """
+        Recursively compacts questionnaire structures while STRICTLY preserving:
+        - boolean `False` (never dropped by truthiness checks),
+        - numeric `0` and `0.0` (never dropped by truthiness checks),
+        - explicit negative answers (e.g. 'None', 'No', 'Нет', 'Never'),
+        - non-empty strings, lists, and nested dicts.
+        Drops only `None`, whitespace-only strings, and empty containers.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped if stripped else None
+        if isinstance(value, list):
+            cleaned_items = []
+            for item in value:
+                cleaned = AthenaWeeklyPlanService._clean_questionnaire_value(item)
+                if cleaned is not None:
+                    cleaned_items.append(cleaned)
+            return cleaned_items if cleaned_items else None
+        if isinstance(value, dict):
+            cleaned_dict: Dict[str, Any] = {}
+            for k, v in value.items():
+                cleaned = AthenaWeeklyPlanService._clean_questionnaire_value(v)
+                if cleaned is not None:
+                    cleaned_dict[str(k)] = cleaned
+            return cleaned_dict if cleaned_dict else None
+        return value
+
+    @classmethod
+    def extract_active_questionnaire_answers(
+        cls, raw_answers: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """
+        Produces a complete, authoritative dictionary of active user questionnaire
+        answers from `raw_user_anamnesis.content['answers']` without AI calls:
+        - Preserves ALL filled fields across all 16 cards, nested structures, follow-ups,
+          custom free-text notes (`user_text_*`), explicit negative answers, boolean `False`,
+          and numeric `0`.
+        - Excludes UI-only navigation keys (`anamnesis_last_page`).
+        - Deterministically prunes stale answers from cancelled / hidden conditional branches
+          consistent with `AnamnesisQuestionnaireAnswers.validate_clinical_consistency` so
+          inactive branch leftovers (e.g., after switching answers or NEO prefill edits)
+          are never presented as active facts.
+        """
+        if not isinstance(raw_answers, dict) or not raw_answers:
+            return {}
+
+        cleaned: Dict[str, Any] = {}
+        for key, raw_val in raw_answers.items():
+            key_str = str(key)
+            if key_str == "anamnesis_last_page":
+                continue
+            val = cls._clean_questionnaire_value(raw_val)
+            if val is not None:
+                cleaned[key_str] = val
+
+        if not cleaned:
+            return {}
+
+        def _norm(v: Any) -> str:
+            return str(v).strip().lower() if v is not None else ""
+
+        def _drop(*keys: str) -> None:
+            for k in keys:
+                cleaned.pop(k, None)
+
+        # Card 1: Biological profile & pregnancy branch
+        gender_low = _norm(cleaned.get("gender"))
+        if gender_low in ("male", "m", "мужской", "м"):
+            _drop("pregnancy_status", "pregnancy_trimester", "pregnancy_weeks", "breastfeeding_status")
+        else:
+            preg_low = _norm(cleaned.get("pregnancy_status"))
+            if preg_low in (
+                "нет",
+                "no",
+                "not pregnant",
+                "предпочитаю не отвечать",
+                "prefer_not_to_say",
+                "prefer not to say",
+                "prefer not to answer",
+                "declined",
+            ):
+                _drop("pregnancy_trimester", "pregnancy_weeks")
+
+        # Card 2: Weight change branch
+        wc_low = _norm(cleaned.get("weight_change_status"))
+        if wc_low in (
+            "вес примерно одинаковый",
+            "stable",
+            "weight is approximately the same",
+            "не знаю / не отслеживаю",
+            "unknown",
+            "i don't know / don't track",
+        ):
+            _drop("weight_change_amount", "weight_change_intentional")
+
+        # Card 3: Nicotine branch
+        nic_low = _norm(cleaned.get("nicotine_status"))
+        if nic_low in (
+            "никогда",
+            "never",
+            "non-user",
+            "не курю",
+            "no",
+            "none",
+            "предпочитаю не отвечать",
+            "prefer_not_to_say",
+            "prefer not to say",
+            "prefer not to answer",
+            "declined",
+        ):
+            _drop(
+                "nicotine_years",
+                "nicotine_freq",
+                "nicotine_products",
+                "nicotine_product_tenure",
+                "nicotine_current_frequency",
+                "nicotine_quantities",
+                "nicotine_quit_when",
+            )
+        else:
+            is_former_nic = nic_low in (
+                "употреблял(а) раньше, сейчас нет",
+                "former",
+                "former smoker / user",
+                "quit",
+                "used before, not now",
+            )
+            if is_former_nic:
+                _drop("nicotine_current_frequency", "nicotine_quantities", "nicotine_freq")
+            elif nic_low:
+                _drop("nicotine_quit_when")
+
+            if isinstance(cleaned.get("nicotine_products"), list):
+                active_prods = set(cleaned["nicotine_products"])
+                active_prods_low = {_norm(p) for p in active_prods}
+
+                # nicotine_product_tenure is keyed by product display label
+                if isinstance(cleaned.get("nicotine_product_tenure"), dict):
+                    pruned_tenure = {
+                        k: v for k, v in cleaned["nicotine_product_tenure"].items() if k in active_prods
+                    }
+                    if pruned_tenure:
+                        cleaned["nicotine_product_tenure"] = pruned_tenure
+                    else:
+                        cleaned.pop("nicotine_product_tenure", None)
+
+                # nicotine_quantities is keyed by metric identifiers (not product names):
+                #   cigarettes_per_day -> Conventional cigarettes (and NOT Occasional)
+                #   sticks_per_day     -> Heated tobacco (IQOS, etc.)
+                #   vape_nicotine_type -> E-cigarettes / vape
+                # Unknown keys are preserved intact (never dropped for not matching product names).
+                if not is_former_nic and isinstance(cleaned.get("nicotine_quantities"), dict):
+                    is_occasional_nic = nic_low in (
+                        "occasional",
+                        "occasionally",
+                        "редко / иногда",
+                        "эпизодически",
+                        "иногда",
+                    )
+                    pruned_quantities: Dict[str, Any] = {}
+                    for qk, qv in cleaned["nicotine_quantities"].items():
+                        if qk == "cigarettes_per_day":
+                            if "conventional cigarettes" in active_prods_low and not is_occasional_nic:
+                                pruned_quantities[qk] = qv
+                        elif qk == "sticks_per_day":
+                            if "heated tobacco (iqos, etc.)" in active_prods_low:
+                                pruned_quantities[qk] = qv
+                        elif qk == "vape_nicotine_type":
+                            if "e-cigarettes / vape" in active_prods_low:
+                                pruned_quantities[qk] = qv
+                        else:
+                            pruned_quantities[qk] = qv
+                    if pruned_quantities:
+                        cleaned["nicotine_quantities"] = pruned_quantities
+                    else:
+                        cleaned.pop("nicotine_quantities", None)
+
+        # Card 4: Alcohol branch
+        alc_low = _norm(cleaned.get("alcohol_status"))
+        if alc_low in (
+            "не употребляю",
+            "none",
+            "non-drinker",
+            "non-user",
+            "не пью",
+            "no",
+            "0",
+            "предпочитаю не отвечать",
+            "prefer_not_to_say",
+            "prefer not to say",
+            "prefer not to answer",
+            "declined",
+        ):
+            _drop("alcohol_type", "alcohol_types", "alcohol_volumes")
+        elif isinstance(cleaned.get("alcohol_types"), list) and isinstance(cleaned.get("alcohol_volumes"), dict):
+            active_alc = set(cleaned["alcohol_types"])
+            pruned = {k: v for k, v in cleaned["alcohol_volumes"].items() if k in active_alc}
+            if pruned:
+                cleaned["alcohol_volumes"] = pruned
+            else:
+                cleaned.pop("alcohol_volumes", None)
+
+        # Card 5: Substances branch
+        if isinstance(cleaned.get("substance_types"), list):
+            sub_neg = {
+                "не употребляю",
+                "предпочитаю не отвечать",
+                "none",
+                "no",
+                "prefer_not_to_say",
+                "prefer not to say",
+                "prefer not to answer",
+                "declined",
+            }
+            if any(_norm(s) in sub_neg for s in cleaned["substance_types"]):
+                _drop("substance_last_use")
+
+        # Card 7: Diet branch
+        dt_low = _norm(cleaned.get("diet_types"))
+        if dt_low and not any(w in dt_low for w in ("other", "другое", "special diet")):
+            _drop("diet_custom_details")
+        if isinstance(cleaned.get("diet_occasional_foods"), list):
+            has_none_occ = any(
+                _norm(s) in ("none of the above", "ничего из перечисленного", "none")
+                for s in cleaned["diet_occasional_foods"]
+            )
+            if has_none_occ:
+                _drop("diet_food_frequencies")
+            elif isinstance(cleaned.get("diet_food_frequencies"), dict):
+                active_occ = set(cleaned["diet_occasional_foods"])
+                pruned = {k: v for k, v in cleaned["diet_food_frequencies"].items() if k in active_occ}
+                if pruned:
+                    cleaned["diet_food_frequencies"] = pruned
+                else:
+                    cleaned.pop("diet_food_frequencies", None)
+
+        # Card 8: Drinks / coffee branch
+        if isinstance(cleaned.get("drinks_types"), list):
+            dt_types_low = [_norm(d) for d in cleaned["drinks_types"]]
+            has_coffee = any(
+                "coffee and coffee beverages" in d
+                or "кофе и кофейные напитки" in d
+                or (d.startswith("coffee") and "decaf" not in d)
+                for d in dt_types_low
+            )
+            if not has_coffee:
+                _drop("drinks_coffee_types", "drinks_coffee_frequency")
+
+        # Card 9: GI symptoms branch
+        if isinstance(cleaned.get("gi_symptoms"), list):
+            has_none_gi = any(
+                _norm(s) in ("none of the above", "ничего из перечисленного", "none", "no discomfort")
+                for s in cleaned["gi_symptoms"]
+            )
+            if has_none_gi:
+                _drop("gi_symptom_details")
+            elif isinstance(cleaned.get("gi_symptom_details"), dict):
+                active_gi = set(cleaned["gi_symptoms"])
+                pruned = {k: v for k, v in cleaned["gi_symptom_details"].items() if k in active_gi}
+                if pruned:
+                    cleaned["gi_symptom_details"] = pruned
+                else:
+                    cleaned.pop("gi_symptom_details", None)
+
+        # Card 11: Physical activity branch
+        sl_low = _norm(cleaned.get("sport_level"))
+        if sl_low and any(w in sl_low for w in ("almost no", "нет активности", "couch", "none")):
+            _drop(
+                "activity_days_per_week",
+                "activity_duration_minutes",
+                "activity_types",
+                "activity_other_details",
+            )
+        elif isinstance(cleaned.get("activity_types"), list):
+            has_other_act = any(
+                _norm(t) == "other" or "другое" in _norm(t) for t in cleaned["activity_types"]
+            )
+            if not has_other_act:
+                _drop("activity_other_details")
+
+        # Card 12: Chronic conditions branch
+        if isinstance(cleaned.get("chronic_categories"), list):
+            neg_cats = {"no diagnosed chronic conditions", "not sure / haven't been evaluated"}
+            if any(_norm(c) in neg_cats for c in cleaned["chronic_categories"]):
+                _drop("chronic_condition_details", "onco_status")
+            else:
+                active_cats = set(cleaned["chronic_categories"])
+                if "Cancer or oncological history" not in active_cats:
+                    _drop("onco_status")
+                if isinstance(cleaned.get("chronic_condition_details"), dict):
+                    pruned_chronic: Dict[str, Any] = {}
+                    no_sym_bothers = {"No, it doesn't currently bother me", "Not sure"}
+                    for cat, details in cleaned["chronic_condition_details"].items():
+                        if cat not in active_cats:
+                            continue
+                        if isinstance(details, dict):
+                            entry = dict(details)
+                            if entry.get("currently_bothers") in no_sym_bothers:
+                                entry.pop("current_symptoms_text", None)
+                            pruned_chronic[cat] = entry
+                        else:
+                            pruned_chronic[cat] = details
+                    if pruned_chronic:
+                        cleaned["chronic_condition_details"] = pruned_chronic
+                    else:
+                        cleaned.pop("chronic_condition_details", None)
+
+        # Card 13: Recent health events branch
+        if isinstance(cleaned.get("recent_events"), list):
+            has_none_ev = any(_norm(e) in ("none of the above", "none") for e in cleaned["recent_events"])
+            if has_none_ev:
+                _drop("recent_event_details")
+            elif isinstance(cleaned.get("recent_event_details"), dict):
+                active_ev = set(cleaned["recent_events"])
+                pruned = {k: v for k, v in cleaned["recent_event_details"].items() if k in active_ev}
+                if pruned:
+                    cleaned["recent_event_details"] = pruned
+                else:
+                    cleaned.pop("recent_event_details", None)
+
+        # Card 14: Infectious history branch
+        inf_status = cleaned.get("infectious_history_status")
+        if inf_status is not None:
+            if inf_status == "I have been diagnosed with one or more of these infections":
+                _drop("infectious_tested_negative", "infectious_last_tested")
+            elif inf_status == "I have had negative test results":
+                _drop("infectious_diagnosed", "user_text_critical_infections")
+            else:
+                _drop(
+                    "infectious_diagnosed",
+                    "infectious_tested_negative",
+                    "infectious_last_tested",
+                    "user_text_critical_infections",
+                )
+
+        # Card 15: Family history branch
+        fh_status = cleaned.get("family_history_status")
+        if fh_status is not None:
+            if fh_status != "Yes":
+                _drop("family_history_relatives", "family_history_details")
+            elif isinstance(cleaned.get("family_history_relatives"), list) and isinstance(
+                cleaned.get("family_history_details"), dict
+            ):
+                active_rels = set(cleaned["family_history_relatives"])
+                pruned_fh: Dict[str, Any] = {}
+                for rel, rel_detail in cleaned["family_history_details"].items():
+                    if rel not in active_rels:
+                        continue
+                    if isinstance(rel_detail, dict):
+                        entry = dict(rel_detail)
+                        if rel != "Other blood relatives":
+                            entry.pop("relationship_detail", None)
+                        pruned_fh[rel] = entry
+                    else:
+                        pruned_fh[rel] = rel_detail
+                if pruned_fh:
+                    cleaned["family_history_details"] = pruned_fh
+                else:
+                    cleaned.pop("family_history_details", None)
+
+        # Card 16: Medications & supplements branch
+        med_status = cleaned.get("medications_status")
+        if med_status is not None:
+            if med_status != "Yes":
+                _drop("medication_categories", "medication_details")
+            elif isinstance(cleaned.get("medication_categories"), list) and isinstance(
+                cleaned.get("medication_details"), dict
+            ):
+                active_meds = set(cleaned["medication_categories"])
+                pruned = {k: v for k, v in cleaned["medication_details"].items() if k in active_meds}
+                if pruned:
+                    cleaned["medication_details"] = pruned
+                else:
+                    cleaned.pop("medication_details", None)
+
+        return cleaned
+
+    def _gather_complete_questionnaire(self, cycle_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Loads the latest authoritative `raw_user_anamnesis` for the current cycle
+        and returns a structured self-reported questionnaire payload preserving all
+        active filled answers, units, nested follow-ups, negative answers, `false`, and `0`.
+        """
+        raw_reports = self.report_repo.list_server_only(
+            cycle_id=cycle_id,
+            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
+        )
+        if not raw_reports:
+            return None
+
+        latest = raw_reports[0]
+        content = latest.content or {}
+        raw_answers = content.get("answers")
+        if not isinstance(raw_answers, dict):
+            return None
+
+        active_answers = self.extract_active_questionnaire_answers(raw_answers)
+        if not active_answers:
+            return None
+
+        unit_map = {
+            "age": "years",
+            "height": "cm",
+            "weight": "kg",
+            "weight_change_amount": "kg",
+            "pregnancy_weeks": "weeks",
+            "activity_duration_minutes": "minutes",
+        }
+        present_units = {k: u for k, u in unit_map.items() if k in active_answers}
+
+        payload: Dict[str, Any] = {
+            "source": "patient_self_reported_questionnaire",
+            "questionnaire_version": latest.version,
+            "answers": active_answers,
+        }
+        if present_units:
+            payload["field_units"] = present_units
+        return payload
+
     def _gather_known_facts(self, cycle_id: str) -> List[str]:
         """
-        Extracts established facts from the latest preparatory Anamnesis M1 (AnamnesisModelOutput),
-        raw questionnaire fallback, active laboratory ledger, and conducted ECG context to prevent
-        redundant weekly plan goals.
-        Strictly preserves epistemic distinction between:
-        - confirmed objective findings (labs, ECG),
-        - patient-reported anamnesis facts (M1 user_view.summary, system_logic.<system>.data, raw answers),
-        - preliminary AI hypotheses (M1 internal_comment, raw_diagnostic_hypothesis — never framed as confirmed diagnoses).
+        Extracts established factual information from:
+        - Latest preparatory Anamnesis M1 (`user_view.summary` and `system_logic.<system>.data` ONLY;
+          strictly EXCLUDES M1 `internal_comment` and `training_sandbox` hypotheses/data_gap_analysis),
+        - Active authoritative questionnaire answers (`raw_user_anamnesis`, preserving explicit
+          negative answers, `false`, `0`, and units, while pruning cancelled branches),
+        - Active laboratory ledger (or OCR fallback), excluding superseded entries,
+        - Authoritative ECG examination context (if conducted).
         Reads only the latest version of each report type so superseded/stale records are never duplicated.
         """
         from app.schemas.consilium import SYSTEM_KEYS, SYSTEM_TITLES
@@ -235,7 +677,7 @@ class AthenaWeeklyPlanService:
 
         facts: List[str] = []
 
-        # 1. Latest preparatory_anamnesis_m1 (authoritative AnamnesisModelOutput + legacy fallback keys)
+        # 1. Latest preparatory_anamnesis_m1 (FACTUAL M1 outputs ONLY — zero M1 hypotheses/comments)
         m1_reports = self.report_repo.list_server_only(
             cycle_id=cycle_id,
             report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
@@ -250,7 +692,8 @@ class AthenaWeeklyPlanService:
                 if isinstance(uv_summary, str) and uv_summary.strip():
                     facts.append(f"Сводка анамнеза (M1): {uv_summary.strip()}")
 
-            # 1b. Authoritative AnamnesisModelOutput: system_logic.<system>.data & internal_comment
+            # 1b. Authoritative AnamnesisModelOutput: system_logic.<system>.data ONLY
+            # (internal_comment and training_sandbox hypotheses are strictly excluded for P-09)
             system_logic = content.get("system_logic")
             if isinstance(system_logic, dict):
                 ordered_sys_keys = list(SYSTEM_KEYS) + [
@@ -264,24 +707,8 @@ class AthenaWeeklyPlanService:
                     data_val = organ_entry.get("data")
                     if isinstance(data_val, str) and data_val.strip():
                         facts.append(f"Анамнез [{sys_title} ({sys_key})]: {data_val.strip()}")
-                    comment_val = organ_entry.get("internal_comment")
-                    if isinstance(comment_val, str) and comment_val.strip():
-                        facts.append(
-                            f"Предварительный комментарий-гипотеза M1 [{sys_key}] (не подтверждённый диагноз): "
-                            f"{comment_val.strip()}"
-                        )
 
-            # 1c. Authoritative AnamnesisModelOutput: training_sandbox.raw_diagnostic_hypothesis
-            training_sandbox = content.get("training_sandbox")
-            if isinstance(training_sandbox, dict):
-                raw_hyp = training_sandbox.get("raw_diagnostic_hypothesis")
-                if isinstance(raw_hyp, str) and raw_hyp.strip():
-                    facts.append(
-                        "Предварительная рабочая гипотеза M1 (НЕ подтверждённый диагноз, требует проверки): "
-                        f"{raw_hyp.strip()}"
-                    )
-
-            # 1d. Legacy / partial M1 fallback keys
+            # 1c. Legacy / partial factual M1 fallback keys (strictly excluding hypotheses/training_sandbox)
             extracted = content.get("extracted_facts") or []
             if isinstance(extracted, list):
                 facts.extend(str(f).strip() for f in extracted if str(f).strip())
@@ -291,56 +718,67 @@ class AthenaWeeklyPlanService:
             lifestyle = content.get("lifestyle") or {}
             if isinstance(lifestyle, dict):
                 for k, v in lifestyle.items():
-                    if v:
+                    if v is not None and (not isinstance(v, str) or v.strip()):
                         facts.append(f"{k}: {v}")
             allergies = content.get("allergies")
-            if allergies:
+            if allergies is not None and (not isinstance(allergies, str) or allergies.strip()):
                 facts.append(f"Аллергии: {allergies}")
             complaints = content.get("complaints")
             if isinstance(complaints, list):
                 facts.extend(f"Жалоба: {c}" for c in complaints if c)
 
-        # 2. Latest raw_user_anamnesis (patient self-reported questionnaire answers)
-        raw_reports = self.report_repo.list_server_only(
-            cycle_id=cycle_id,
-            report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
-        )
-        if raw_reports:
-            content = raw_reports[0].content or {}
-            answers = content.get("answers") or {}
-            if isinstance(answers, dict):
-                if answers.get("age"):
-                    facts.append(f"Возраст: {answers.get('age')}")
-                if answers.get("gender"):
-                    facts.append(f"Пол: {answers.get('gender')}")
-                if answers.get("height") and answers.get("weight"):
+        # 2. Latest raw_user_anamnesis (complete active questionnaire summary lines)
+        questionnaire = self._gather_complete_questionnaire(cycle_id)
+        if questionnaire and isinstance(questionnaire.get("answers"), dict):
+            answers = questionnaire["answers"]
+            if "age" in answers:
+                facts.append(f"Возраст: {answers['age']}")
+            if "gender" in answers:
+                facts.append(f"Пол: {answers['gender']}")
+            if "height" in answers and "weight" in answers:
+                facts.append(
+                    f"Антропометрия (со слов пациента): рост {answers['height']} см, вес {answers['weight']} кг"
+                )
+            if "chronic_diseases" in answers:
+                cd_str = str(answers["chronic_diseases"]).strip()
+                cd_low = cd_str.lower()
+                if cd_low in (
+                    "none",
+                    "no",
+                    "нет",
+                    "no diagnosed chronic conditions",
+                    "нет диагностированных хронических заболеваний",
+                ):
+                    facts.append(f"Хронические заболевания (со слов пациента): отрицает ({cd_str})")
+                elif cd_low in (
+                    "not sure / haven't been evaluated",
+                    "not sure",
+                    "не уверен / не обследовался",
+                    "не знаю",
+                ):
                     facts.append(
-                        f"Антропометрия (со слов пациента): рост {answers.get('height')} см, вес {answers.get('weight')} кг"
+                        f"Хронические заболевания (со слов пациента): не уверен / не обследован ({cd_str})"
                     )
-                if answers.get("chronic_diseases") and str(answers.get("chronic_diseases")).strip().lower() not in (
-                    "none",
-                    "no",
-                    "нет",
-                ):
-                    facts.append(f"Указанные хронические особенности: {answers.get('chronic_diseases')}")
-                if answers.get("medications") and str(answers.get("medications")).strip().lower() not in (
-                    "none",
-                    "no",
-                    "нет",
-                ):
-                    facts.append(f"Принимаемые препараты: {answers.get('medications')}")
-                if answers.get("nicotine_status"):
-                    facts.append(f"Статус курения/никотина (со слов пациента): {answers.get('nicotine_status')}")
-                if answers.get("alcohol_status"):
-                    facts.append(f"Употребление алкоголя (со слов пациента): {answers.get('alcohol_status')}")
-                if answers.get("sleep_quality"):
-                    facts.append(f"Качество сна (со слов пациента): {answers.get('sleep_quality')}")
-                if answers.get("diet_types"):
-                    facts.append(f"Питание (со слов пациента): {answers.get('diet_types')}")
-                if answers.get("work_type"):
-                    facts.append(f"Характер работы (со слов пациента): {answers.get('work_type')}")
-                if answers.get("sport_level"):
-                    facts.append(f"Физическая активность (со слов пациента): {answers.get('sport_level')}")
+                else:
+                    facts.append(f"Указанные хронические особенности: {cd_str}")
+            if "medications" in answers:
+                med_str = str(answers["medications"]).strip()
+                if med_str.lower() in ("none", "no", "нет"):
+                    facts.append(f"Принимаемые препараты (со слов пациента): не принимает ({med_str})")
+                else:
+                    facts.append(f"Принимаемые препараты: {med_str}")
+            if "nicotine_status" in answers:
+                facts.append(f"Статус курения/никотина (со слов пациента): {answers['nicotine_status']}")
+            if "alcohol_status" in answers:
+                facts.append(f"Употребление алкоголя (со слов пациента): {answers['alcohol_status']}")
+            if "sleep_quality" in answers:
+                facts.append(f"Качество сна (со слов пациента): {answers['sleep_quality']}")
+            if "diet_types" in answers:
+                facts.append(f"Питание (со слов пациента): {answers['diet_types']}")
+            if "work_type" in answers:
+                facts.append(f"Характер работы (со слов пациента): {answers['work_type']}")
+            if "sport_level" in answers:
+                facts.append(f"Физическая активность (со слов пациента): {answers['sport_level']}")
 
         # 3. Active Laboratory Results from authoritative ledger (or OCR fallback), excluding superseded entries
         try:
@@ -450,7 +888,10 @@ class AthenaWeeklyPlanService:
         return "; ".join(parts)
 
     def _gather_identified_gaps(self, cycle_id: str, measurements_summary: str) -> List[str]:
-        """Collects explicit data gaps from missing vitals, M1 data_gap_analysis, labs, and ECG."""
+        """
+        Collects strictly factual objective data gaps (missing real vitals, missing anamnesis,
+        missing labs, missing ECG). Strictly excludes M1 `training_sandbox.data_gap_analysis`.
+        """
         from app.repositories.measurement_repository import HealthMeasurementRepository
         from app.services.ecg_context_service import assemble_consilium_ecg_context
         from app.services.lab_context_service import assemble_consilium_laboratory_context
@@ -475,13 +916,7 @@ class AthenaWeeklyPlanService:
             cycle_id=cycle_id,
             report_type=RAW_USER_ANAMNESIS_REPORT_TYPE,
         )
-        if m1_reports:
-            ts = (m1_reports[0].content or {}).get("training_sandbox")
-            if isinstance(ts, dict):
-                gap_analysis = ts.get("data_gap_analysis")
-                if isinstance(gap_analysis, str) and gap_analysis.strip():
-                    gaps.append(f"Дефицит данных по оценке M1: {gap_analysis.strip()}")
-        elif not raw_reports:
+        if not m1_reports and not raw_reports:
             gaps.append("Анамнез пациента (M1 и анкета) не заполнен")
 
         try:
@@ -515,6 +950,7 @@ class AthenaWeeklyPlanService:
 
         strategy_text, rep_id, rep_ver = self._gather_pro_strategy(clean_cycle)
         known_facts = self._gather_known_facts(clean_cycle)
+        questionnaire_data = self._gather_complete_questionnaire(clean_cycle)
         measurements_summary = self._gather_objective_measurements(clean_cycle)
         identified_gaps = self._gather_identified_gaps(clean_cycle, measurements_summary)
 
@@ -524,6 +960,8 @@ class AthenaWeeklyPlanService:
         # data and ARGON strategy strictly take precedence over historical memory).
         memory_report_id: Optional[str] = None
         lifetime_memory_report_id: Optional[str] = None
+        weekly_memory_facts: List[str] = []
+        lifetime_memory_facts: List[str] = []
         pre_cycle = self.cycle_repo.get(clean_cycle)
         try:
             from app.services.athena_archivist_service import (
@@ -539,7 +977,7 @@ class AthenaWeeklyPlanService:
             )
             memory_fact_lines = format_consolidated_memory_for_weekly_plan(latest_memory)
             if memory_fact_lines:
-                known_facts = list(known_facts) + memory_fact_lines
+                weekly_memory_facts = list(memory_fact_lines)
         except Exception:
             memory_report_id = None
 
@@ -560,7 +998,7 @@ class AthenaWeeklyPlanService:
                     latest_lifetime_memory
                 )
                 if lifetime_fact_lines:
-                    known_facts = list(known_facts) + lifetime_fact_lines
+                    lifetime_memory_facts = list(lifetime_fact_lines)
             except Exception:
                 lifetime_memory_report_id = None
 
@@ -585,7 +1023,7 @@ class AthenaWeeklyPlanService:
                     )
                 prev_goals_summary = "\n".join(summary_lines)
 
-        prompt = build_athena_weekly_plan_prompt(
+        system_instruction, user_prompt = build_athena_weekly_plan_prompt_parts(
             cycle_id=clean_cycle,
             week_number=week_number,
             pro_strategy_text=strategy_text,
@@ -593,6 +1031,9 @@ class AthenaWeeklyPlanService:
             objective_measurements_summary=measurements_summary,
             identified_gaps=identified_gaps,
             previous_goals_summary=prev_goals_summary,
+            questionnaire_data=questionnaire_data,
+            weekly_memory_facts=weekly_memory_facts,
+            lifetime_memory_facts=lifetime_memory_facts,
         )
 
         from app.services.audit_trail_service import audit_scope
@@ -609,19 +1050,25 @@ class AthenaWeeklyPlanService:
             if isinstance(rid, str) and rid
         ]
 
+        plan_gen_kwargs: Dict[str, Any] = {}
+        if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+            plan_gen_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_WEEKLY_PLAN
+
         with audit_scope(
             patient_id=eff_patient_id,
             cycle_id=clean_cycle,
             sprint_id=pre_sprint_id or cand_sprint,
             stage="athena_weekly_plan",
-            prompt_builder="consilium_prompts.build_athena_weekly_plan_prompt",
+            prompt_builder="consilium_prompts.build_athena_weekly_plan_prompt_parts",
             source_report_ids=plan_source_report_ids,
             audit_service=getattr(self.gateway, "audit_service", None),
         ) as plan_audit_ctx:
             plan = await self.gateway.generate_structured(
-                prompt=prompt,
+                system_instruction=system_instruction,
+                prompt=user_prompt,
                 response_schema=AthenaWeeklyPlanRecord,
                 model=GeminiModelRole.FLASH,
+                **plan_gen_kwargs,
             )
             plan_audit_call_id = (
                 plan_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)

@@ -110,7 +110,7 @@ def _classify_ai_call(url_path: str, prompt: str) -> Dict[str, str]:
         or "weekly_deputy" in prompt.lower()
     ):
         step = "weekly_step_a_flash"
-    elif "Internal Weekly Plan Formulation Scenario" in prompt:
+    elif "<WEEKLY_PLAN_INPUT_DATA>" in prompt or "Internal Weekly Plan Formulation Scenario" in prompt:
         step = "weekly_step_b_plan"
     elif "Internal Athena Weekly Wrap-up Message Formulation" in prompt:
         step = "weekly_step_c_wrapup"
@@ -170,7 +170,7 @@ def _build_c1c2_mock_gateway(
             if fail_on_step_b_once and failures["b"] == 0:
                 failures["b"] += 1
                 return httpx.Response(503, json={"error": {"message": "Transient Step B Plan failure"}})
-            w_num = 2 if "Неделя №2" in prompt else 1
+            w_num = 2 if ('"week_number": 2' in prompt or "Неделя №2" in prompt) else 1
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_plan("cyc_c1c2", week_number=w_num)))
 
         if info["step"] == "weekly_step_c_wrapup":

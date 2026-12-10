@@ -292,13 +292,13 @@ def _build_stage_4_mock_gateway(
             return httpx.Response(200, json=_gemini_envelope(wrapup_resp))
 
         # 4. Step B: Athena Autonomous Weekly Plan Formulation (Gemini Flash role -> gemini-4-hydrogen)
-        if "Internal Weekly Plan Formulation Scenario" in prompt:
+        if "<WEEKLY_PLAN_INPUT_DATA>" in prompt or "Internal Weekly Plan Formulation Scenario" in prompt:
             assert "gemini-4-hydrogen" in url_path
             if fail_on_step_b and step_b_failures["count"] == 0:
                 step_b_failures["count"] += 1
                 return httpx.Response(503, json={"error": {"message": "Transient Athena weekly plan overload"}})
             # Determine target week number from prompt
-            w_num = 2 if "Неделя №2" in prompt else 1
+            w_num = 2 if ('"week_number": 2' in prompt or "Неделя №2" in prompt) else 1
             plan_payload = weekly_plan_override or _sample_weekly_plan("cyc_test", week_number=w_num)
             return httpx.Response(200, json=_gemini_envelope(plan_payload))
 
@@ -1164,7 +1164,7 @@ async def test_20_new_plan_based_on_new_pro_strategy(tmp_path: Path):
     await worker.run_once(discover=True)  # Step B
 
     # Find the prompt that generated Week 2 plan
-    plan_calls = [c for c in calls if "Internal Weekly Plan Formulation Scenario" in c["prompt"]]
+    plan_calls = [c for c in calls if "<WEEKLY_PLAN_INPUT_DATA>" in c["prompt"] or "Internal Weekly Plan Formulation Scenario" in c["prompt"]]
     assert len(plan_calls) >= 1
     assert custom_strat in plan_calls[-1]["prompt"]
 
@@ -1462,7 +1462,7 @@ async def test_28b_wrapup_message_honest_about_no_data_and_missing_telemetry(tmp
                 )
             }
             return httpx.Response(200, json=_gemini_envelope(honest_resp))
-        if "Internal Weekly Plan Formulation Scenario" in prompt:
+        if "<WEEKLY_PLAN_INPUT_DATA>" in prompt or "Internal Weekly Plan Formulation Scenario" in prompt:
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_plan("cyc_28b", week_number=2)))
         return httpx.Response(200, json=_gemini_envelope({"status": "ok"}))
 
@@ -1646,7 +1646,7 @@ async def test_31_step_c_failure_does_not_repeat_step_a_or_b(tmp_path: Path):
 
     # Verify Step A was called exactly 2 times (Flash + Pro) and Step B exactly 1 time
     step_a_calls = len([c for c in calls if ("Deputy Chief Physician" in c["prompt"] or "Head of Department" in c["prompt"]) or "Chief Physician" in c["prompt"]])
-    step_b_calls = len([c for c in calls if "Internal Weekly Plan Formulation Scenario" in c["prompt"]])
+    step_b_calls = len([c for c in calls if "<WEEKLY_PLAN_INPUT_DATA>" in c["prompt"] or "Internal Weekly Plan Formulation Scenario" in c["prompt"]])
     assert step_a_calls == 2
     assert step_b_calls == 1
 
