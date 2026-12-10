@@ -42,6 +42,7 @@ from app.services.consilium_prompts import (
     build_anamnesis_m1_context_from_answers,
     build_primary_system_agent_prompt_parts,
     build_primary_deputy_prompt_parts,
+    build_primary_chief_prompt_parts,
     build_flash_master_prompt,
     build_pro_master_prompt,
     build_neo_system_agent_prompt,
@@ -76,6 +77,7 @@ PRIMARY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "primary_consilium_execution_log"
 PRIMARY_CONSILIUM_LOCK_TTL_SECONDS = 300
 PRIMARY_CONSILIUM_LOCK_HEARTBEAT_SECONDS = 2.0
 PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS = 65536
+PRIMARY_CHIEF_MAX_OUTPUT_TOKENS = 32768
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lock"
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
@@ -3519,7 +3521,9 @@ class PrimaryConsiliumService:
                         initial_master_context=initial_master_context,
                         flash_output=flash_output,
                     )
-                    pro_prompt = build_pro_master_prompt(full_master_context)
+                    pro_system_instruction, pro_user_prompt = build_primary_chief_prompt_parts(
+                        full_master_context
+                    )
 
                     async def _run_initial_chief() -> tuple[ProMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
@@ -3527,7 +3531,7 @@ class PrimaryConsiliumService:
                             patient_id=primary_audit_ctx.patient_id,
                             cycle_id=cycle_id,
                             stage="primary_consilium_chief",
-                            prompt_builder="consilium_prompts.build_pro_master_prompt",
+                            prompt_builder="consilium_prompts.build_primary_chief_prompt_parts",
                             source_report_ids=list(primary_audit_ctx.source_report_ids or []),
                             source_call_ids=[
                                 *list(organ_call_ids.values()),
@@ -3536,9 +3540,12 @@ class PrimaryConsiliumService:
                             audit_service=primary_audit_ctx.audit_service,
                         ):
                             out: ProMasterOutput = await self.gateway.generate_structured(
-                                prompt=pro_prompt,
+                                system_instruction=pro_system_instruction,
+                                prompt=pro_user_prompt,
                                 response_schema=ProMasterOutput,
                                 model=GeminiModelRole.PRO,
+                                clinical_task=GeminiClinicalTask.PRIMARY_CHIEF,
+                                max_output_tokens=PRIMARY_CHIEF_MAX_OUTPUT_TOKENS,
                             )
                         return out, (get_current_task_call_id() or assigned_cid)
 

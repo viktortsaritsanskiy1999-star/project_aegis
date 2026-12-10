@@ -712,11 +712,11 @@ async def test_p06_primary_consilium_rest_payload_tokens_audit_and_quality_gate(
     assert "M1_SYSTEM_LOGIC_SECRET_DATA_cvs" not in deputy_req["user_text"]
     assert "ISOLATED_LAB_ONLY_cvs" not in deputy_req["user_text"]
 
-    # Verify other tasks kept default maxOutputTokens=16384
+    # Verify specialists kept default 16384 and Primary Chief uses its own approved 32768 budget (never P-06's 65536)
     for sp_req in specialist_reqs:
         assert sp_req["generation_config"]["maxOutputTokens"] == 16384
         assert sp_req["generation_config"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
-    assert chief_reqs[0]["generation_config"]["maxOutputTokens"] == 16384
+    assert chief_reqs[0]["generation_config"]["maxOutputTokens"] == 32768
     assert chief_reqs[0]["generation_config"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
 
     # Verify Chief Physician (Argon) received Deputy's full General Shelf, Training Shelf, and 8 draft reports

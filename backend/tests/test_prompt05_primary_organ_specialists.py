@@ -495,7 +495,7 @@ async def test_p05_full_primary_consilium_persists_server_only_and_routes_to_dep
     assert len(recorded_calls) == 10
     specialist_calls = [c for c in recorded_calls if "gemini-3.5-flash-lite" in c["path"]]
     deputy_calls = [c for c in recorded_calls if "flash_general_shelf" in (c["sys_text"] + c["user_text"])]
-    chief_calls = [c for c in recorded_calls if "pro_general_shelf" in c["user_text"]]
+    chief_calls = [c for c in recorded_calls if "pro_general_shelf" in (c["sys_text"] + c["user_text"])]
     assert len(specialist_calls) == 8
     assert len(deputy_calls) == 1
     assert len(chief_calls) == 1

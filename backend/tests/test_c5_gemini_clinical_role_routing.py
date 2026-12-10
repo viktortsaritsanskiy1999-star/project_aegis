@@ -1474,7 +1474,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
                 "flash_training_shelf": "Deputy sandbox.",
                 "user_system_reports": {k: f"Summary for {SYSTEM_TITLES[k]}." for k in SYSTEM_KEYS},
             }
-        elif "pro_general_shelf" in prompt_text:
+        elif "pro_general_shelf" in (sys_text + prompt_text):
             payload = {
                 "vitals_thresholds": {
                     "min_pessimum_bpm": 48,

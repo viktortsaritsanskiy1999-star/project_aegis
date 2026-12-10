@@ -357,7 +357,12 @@ async def test_primary_consilium_sequence_context_and_role_separation(db_session
     # Call 9: Chief Physician (Pro) receives 8 organ conclusions + Flash shelves + Flash's 8 draft user reports
     pro_call = recorded_calls[9]
     assert gateway.pro_model in pro_call["url_path"]
-    assert 'supreme clinical expert "Chief Physician"' in pro_call["prompt"]
+    assert (
+        "You are the Chief Physician of the internal analytical medical consilium of AEGIS"
+        in (pro_call["system_instruction"] or "")
+    )
+    assert "FULL MEDICAL CONTEXT FOR CHIEF PHYSICIAN ANALYSIS:" in pro_call["prompt"]
+    assert pro_call["generation_config"].get("maxOutputTokens") == 32768
     assert "INTERNAL FLASH GENERAL SHELF" in pro_call["prompt"]
     assert "INTERNAL FLASH TRAINING SANDBOX" in pro_call["prompt"]
     assert "DRAFT 8 USER SYSTEM REPORTS FROM DEPUTY FLASH" in pro_call["prompt"]
