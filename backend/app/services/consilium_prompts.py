@@ -2435,41 +2435,62 @@ def build_athena_first_question_prompt(
     goal_id: str = "goal_1",
 ) -> str:
     """
-    Constructs the prompt for Athena's first planned question (at T0 + 30s).
-    Formulates a targeted, friendly question matching the selected goal.
-    Avoids medical jargon.
-    Optional response options may be offered.
-    Does NOT repeat known facts.
+    Constructs the prompt for Athena's first planned question (at T0 + 30s)
+    following the initial greeting in the current medical cycle (Cycle 1 or NEO).
+    Uses existing P-08 systemInstruction, receives the complete active questionnaire
+    via ATHENA-CONTEXT-01 in contents, and routes to `GeminiClinicalTask.ATHENA_GREETING`
+    (`gemini-4-hydrogen`, Thinking LOW, `maxOutputTokens=16384`, `text/plain`).
+    Hidden [CLINICAL_REPORT] uses status="NORMAL" and neutral values compatible
+    with both P-08 and `AthenaClinicalLogEntry`, with JSON-escaped dynamic fields.
     """
-    facts_str = ", ".join(known_facts) if known_facts else "нет подтверждённых фактов"
+    facts_str = ", ".join(known_facts) if known_facts else "No confirmed facts yet"
+    clinical_report_template = json.dumps(
+        {
+            "status": "NORMAL",
+            "symptoms_mentioned": [],
+            "subjective_wellbeing_score": None,
+            "adherence_to_plan": "UNKNOWN",
+            "red_flags": False,
+            "emergency_transition_required": False,
+            "symptom_temporality": "none",
+            "emergency_reason": None,
+            "message_intents": [],
+            "answers_pending_question": False,
+            "has_independent_question": False,
+            "summary_for_master": f"First planned question asked for goal {goal_id}: {goal_title}",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
     return f"""Service pulse: FIRST PLANNED QUESTION (T0 + 30 SECONDS).
-Вы — Афина. Первичное приветствие уже было отправлено пользователю 30 секунд назад.
-Сейчас настало время задать ПЕРВЫЙ запланированный вопрос по вашей актуальной цели наблюдения.
 
-ТЕКУЩАЯ ЦЕЛЬ НАБЛЮДЕНИЯ:
-- Идентификатор цели (goal_id): {goal_id}
-- Название цели: {goal_title}
-- Что необходимо выяснить: {target_clarification}
-- Клиническое обоснование: {clinical_rationale}
-- Уже известные факты (О НИХ ЗАПРЕЩЕНО СПРАШИВАТЬ ПОВТОРНО!): {facts_str}
-- Общий фокус недели от Pro: {pro_strategy_focus}
+The user has already been greeted. Ask the first planned question related to the current observation goal.
 
-ИНСТРУКЦИЯ ПО ФОРМУЛИРОВАНИЮ ВОПРОСА:
-1. Задайте ровно ОДИН конкретный, понятный, тактичный вопрос, направленный на достижение этой цели ({goal_id}: {goal_title}).
-2. Говорите просто и естественно, без сложной медицинской терминологии и пугающих формулировок.
-3. Вы можете предложить 2-3 удобных варианта ответа, если это уместно для лёгкости ответа, но это не строго обязательно.
-4. НЕ здоровайтесь повторно — вы уже поприветствовали пользователя только что.
-5. НЕ предполагайте, что у пользователя есть болезнь или патология.
-6. В самом конце ответа с новой строки обязательно добавьте скрытый тег:
+CURRENT OBSERVATION GOAL:
+
+- Goal ID: {goal_id}
+- Goal title: {goal_title}
+- Target clarification: {target_clarification}
+- Clinical rationale: {clinical_rationale}
+- Known facts: {facts_str}
+- Current medical strategy focus: {pro_strategy_focus}
+
+INSTRUCTIONS:
+
+1. Formulate exactly one specific, clear, and considerate question directed toward the current observation goal.
+2. Base your question on the user's anamnesis, established facts, and conversation history.
+3. When appropriate, naturally connect your question to previously provided information and briefly explain why it is relevant. Make the interaction feel like a personal conversation rather than a medical questionnaire.
+4. Do not ask for information the user has already provided. Revisit an established topic only to obtain new information, clarify uncertainty, or assess changes over time.
+5. Do not attempt to resolve the entire observation goal in a single question.
+6. Communicate naturally, without medical jargon, formal explanations, or repetitive phrases. Offer 2–3 convenient response options when helpful.
+7. Do not greet the user again or assume the presence of illness or pathology.
+
+Write your message in English.
+
+At the end of your response, generate the hidden [CLINICAL_REPORT] according to the established output contract, with the status set to NORMAL.
+
 [CLINICAL_REPORT]
-{{
-  "status": "NORMAL",
-  "symptoms_mentioned": [],
-  "subjective_wellbeing_score": null,
-  "adherence_to_plan": "UNKNOWN",
-  "red_flags": false,
-  "summary_for_master": "Задан 1-й плановый вопрос по цели {goal_id}: {goal_title}"
-}}
+{clinical_report_template}
 [/CLINICAL_REPORT]"""
 
 
