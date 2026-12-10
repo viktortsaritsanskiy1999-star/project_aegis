@@ -320,30 +320,21 @@ async def test_a_and_b_day1_first_question_and_max_3_questions_per_session(tmp_p
     calls: List[Dict[str, Any]] = []
 
     prog_queue = [
-        # Reply to Q1 -> completes Goal 1, asks Goal 2 (Question #2)
+        # Reply to Q1 -> needs clarification on Goal 1 (Question #2, same goal per single-goal-per-day rule)
         {
             "goal_id": "w1_goal_1",
-            "is_sufficient": True,
-            "decision": "completed",
-            "reasoning": "Цель 1 закрыта",
-            "next_action": "ask_next_goal",
-            "_reply_text": "Отлично! Вопрос №2 по цели 2: как вы перенесли вчерашнюю прогулку?",
-        },
-        # Reply to Q2 -> needs clarification on Goal 2 (Question #3)
-        {
-            "goal_id": "w1_goal_2",
             "is_sufficient": False,
             "decision": "clarify",
-            "reasoning": "Требуется уточнение пульса",
+            "reasoning": "Требуется уточнение по цели 1",
             "next_action": "ask_clarification",
-            "_reply_text": "Вопрос №3 (уточнение по цели 2): поднимался ли пульс выше 110?",
+            "_reply_text": "Спасибо! Уточните, пожалуйста, в какое время вы делали замер?",
         },
-        # Reply to Q3 -> model tries to ask another question, but budget_remaining == 0 forces conclude_day!
+        # Reply to Q2 -> model tries to ask another clarification, but 2-question goal limit forces UNRESOLVED + conclude_day!
         {
-            "goal_id": "w1_goal_2",
+            "goal_id": "w1_goal_1",
             "is_sufficient": False,
             "decision": "clarify",
-            "reasoning": "Попытка 4-го вопроса",
+            "reasoning": "Попытка 3-го вопроса по цели 1",
             "next_action": "ask_clarification",
             "_reply_text": "Спасибо за ответы, на сегодня всё! До завтра.",
         },
@@ -377,47 +368,34 @@ async def test_a_and_b_day1_first_question_and_max_3_questions_per_session(tmp_p
         assert active_q1["is_session_first_question"] is True
         assert plan_svc.get_daily_planned_questions_count("cyc_ab", as_of=clock.now()) == 1
 
-        # Answer Q1 -> triggers Q2
+        # Answer Q1 -> triggers Q2 (clarification on Goal 1)
         clock.advance(minutes=10)
         resp_ans1 = await chat_svc.handle_turn(
             patient_id="pat_ab",
             cycle_id="cyc_ab",
             request=AthenaChatRequest(
                 event_type="routine_answer",
-                message="Утреннее давление 120/80, пульс 64.",
+                message="Утреннее давление около 120/80.",
             ),
         )
         assert resp_ans1.routine_question_status == "unanswered"
         assert plan_svc.get_daily_planned_questions_count("cyc_ab", as_of=clock.now()) == 2
 
-        # Answer Q2 -> triggers Q3 (clarification)
+        # Answer Q2 -> 2-question goal limit reached, 3rd question blocked, session concludes
         clock.advance(minutes=10)
         resp_ans2 = await chat_svc.handle_turn(
             patient_id="pat_ab",
             cycle_id="cyc_ab",
             request=AthenaChatRequest(
                 event_type="routine_answer",
-                message="Гулял около получаса.",
+                message="Точное время замера не запомнил.",
             ),
         )
-        assert resp_ans2.routine_question_status == "unanswered"
-        assert plan_svc.get_daily_planned_questions_count("cyc_ab", as_of=clock.now()) == 3
-
-        # Answer Q3 -> 3-question limit reached, 4th question blocked, session concludes
-        clock.advance(minutes=10)
-        resp_ans3 = await chat_svc.handle_turn(
-            patient_id="pat_ab",
-            cycle_id="cyc_ab",
-            request=AthenaChatRequest(
-                event_type="routine_answer",
-                message="Точно не замерял во время ходьбы.",
-            ),
-        )
-        assert resp_ans3.routine_question_status == "answered"
+        assert resp_ans2.routine_question_status == "answered"
         assert chat_svc.get_active_routine_question("cyc_ab") is None
-        assert plan_svc.get_daily_planned_questions_count("cyc_ab", as_of=clock.now()) == 3
+        assert plan_svc.get_daily_planned_questions_count("cyc_ab", as_of=clock.now()) == 2
 
-        # Running worker again inside Day 1 does NOT create a 4th question
+        # Running worker again inside Day 1 does NOT create another question
         calls_before = len(calls)
         await worker.run_once(discover=True)
         assert len(calls) == calls_before

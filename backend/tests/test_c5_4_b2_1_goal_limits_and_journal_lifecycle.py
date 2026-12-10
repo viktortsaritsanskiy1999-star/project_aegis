@@ -270,6 +270,7 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
     cid = "cyc_c54_b21_a"
 
     next_decision: Dict[str, Any] = {
+        "goal_id": "goal_1",
         "decision": "clarify",
         "is_sufficient": False,
         "reasoning": "Ответ неполный, требуется уточнение.",
@@ -279,7 +280,7 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
 
     def mock_handler(request: httpx.Request) -> httpx.Response:
         reply_text = (
-            "Спасибо за ответ. Уточните, пожалуйста, показатели.\n"
+            "Спасибо за ответ. Уточните, пожалуйста, какие были показатели?\n"
             "[CLINICAL_REPORT]\n"
             '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Routine turn"}\n'
             "[/CLINICAL_REPORT]\n"
@@ -393,14 +394,15 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
         )
         assert d2_q1.question_id is not None
 
-        # Answer to Day 2 Q1 completes Goal 2 and asks Day 2 Q2 on Goal 3 (daily_count = 2, Goal 3 questions_asked_count = 1)
+        # Answer to Day 2 Q1 completes Goal 2 and concludes Day 2 (single-goal-per-day rule)
         clock.advance(minutes=20)
         next_decision = {
+            "goal_id": "goal_2",
             "decision": "completed",
             "is_sufficient": True,
             "reasoning": "Режим сна полностью уточнён.",
             "unresolved_points": [],
-            "next_action": "ask_next_goal",
+            "next_action": "conclude_day",
         }
         d2_ans1 = await chat_svc.handle_turn(
             patient_id=pid,
@@ -411,14 +413,29 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
                 idempotency_key="a_d2_ans1",
             ),
         )
-        assert d2_ans1.routine_question_status == "unanswered"
+        assert d2_ans1.routine_question_status == "answered"
+
+        # Day 3 Q1 asks Goal 3 (Goal 3 questions_asked_count = 1)
+        clock.set(t0 + timedelta(days=2, hours=1))
+        d3_q1 = await chat_svc.handle_turn(
+            patient_id=pid,
+            cycle_id=cid,
+            request=AthenaChatRequest(
+                event_type="daily_pulse",
+                message="",
+                sprint_number=1,
+                sprint_day=3,
+                idempotency_key="a_d3_q1",
+            ),
+        )
+        assert d3_q1.question_id is not None
         g3_after_q1 = next(g for g in plan_svc.get_active_weekly_plan(cid).goals if g.goal_id == "goal_3")
         assert g3_after_q1.questions_asked_count == 1
 
-        # Answer to Day 2 Q2 (insufficient) -> asks Day 2 Q3 clarification on Goal 3
-        # Now Goal 3 has questions_asked_count == 2 AND daily_count == 3 (budget_remaining == 0)!
+        # Answer to Day 3 Q1 (insufficient) -> asks Day 3 Q2 clarification on Goal 3 (questions_asked_count == 2)
         clock.advance(minutes=20)
         next_decision = {
+            "goal_id": "goal_3",
             "decision": "clarify",
             "is_sufficient": False,
             "reasoning": "Нужно уточнить пульс после прогулки.",
@@ -435,12 +452,11 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
             ),
         )
         assert d2_ans2.routine_question_status == "unanswered"
-        assert plan_svc.get_daily_planned_questions_count(cid, as_of=clock.now()) == 3
-        assert plan_svc.get_remaining_daily_budget(cid, as_of=clock.now()) == 0
+        assert plan_svc.get_daily_planned_questions_count(cid, as_of=clock.now()) == 2
         g3_after_q2 = next(g for g in plan_svc.get_active_weekly_plan(cid).goals if g.goal_id == "goal_3")
         assert g3_after_q2.questions_asked_count == 2
 
-        # Answer to Day 2 Q3 (still insufficient while questions_asked_count == 2 AND budget_remaining == 0)
+        # Answer to Day 3 Q2 (still insufficient while questions_asked_count == 2)
         # MUST transition Goal 3 to UNRESOLVED (NOT DEFERRED)!
         clock.advance(minutes=20)
         d2_ans3 = await chat_svc.handle_turn(
@@ -460,8 +476,8 @@ async def test_a_goal_limit_2_questions_becomes_unresolved_including_when_daily_
         assert g3_final.status == AthenaGoalStatus.UNRESOLVED
         assert g3_final.questions_asked_count == 2
 
-        # On Day 3, Goal 3 must NEVER receive a 3rd question; get_current_active_goal() returns None
-        clock.set(t0 + timedelta(days=2, hours=2))
+        # On Day 4, Goal 3 must NEVER receive a 3rd question; get_current_active_goal() returns None
+        clock.set(t0 + timedelta(days=3, hours=2))
         assert plan_svc.get_current_active_goal(cid, as_of=clock.now()) is None
 
     engine.dispose()
@@ -493,11 +509,12 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
     cid = "cyc_c54_b21_b"
 
     next_decision: Dict[str, Any] = {
+        "goal_id": "goal_1",
         "decision": "completed",
         "is_sufficient": True,
         "reasoning": "Достаточно.",
         "unresolved_points": [],
-        "next_action": "ask_next_goal",
+        "next_action": "conclude_day",
     }
 
     def mock_handler(request: httpx.Request) -> httpx.Response:
@@ -566,7 +583,7 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
             ),
         )
 
-        # Answer 1 completes Goal 1 -> asks Q2 on Goal 2
+        # Answer 1 completes Goal 1 and concludes Day 1 (single-goal-per-day rule)
         clock.advance(minutes=10)
         await chat_svc.handle_turn(
             patient_id=pid,
@@ -578,8 +595,28 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
             ),
         )
 
-        # Answer 2 completes Goal 2 -> asks Q3 on Goal 3 (Goal 3 questions_asked_count = 1, daily_count = 3)
+        # Day 2 daily_pulse asks Goal 2 -> Answer completes Goal 2 and concludes Day 2
+        clock.set(t0 + timedelta(days=1, hours=1))
+        await chat_svc.handle_turn(
+            patient_id=pid,
+            cycle_id=cid,
+            request=AthenaChatRequest(
+                event_type="daily_pulse",
+                message="",
+                sprint_number=1,
+                sprint_day=2,
+                idempotency_key="b_d2_q1",
+            ),
+        )
         clock.advance(minutes=10)
+        next_decision = {
+            "goal_id": "goal_2",
+            "decision": "completed",
+            "is_sufficient": True,
+            "reasoning": "Достаточно.",
+            "unresolved_points": [],
+            "next_action": "conclude_day",
+        }
         await chat_svc.handle_turn(
             patient_id=pid,
             cycle_id=cid,
@@ -589,19 +626,32 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
                 idempotency_key="b_d1_a2",
             ),
         )
+
+        # Day 3 daily_pulse asks Goal 3 (Goal 3 questions_asked_count = 1)
+        clock.set(t0 + timedelta(days=2, hours=1))
+        await chat_svc.handle_turn(
+            patient_id=pid,
+            cycle_id=cid,
+            request=AthenaChatRequest(
+                event_type="daily_pulse",
+                message="",
+                sprint_number=1,
+                sprint_day=3,
+                idempotency_key="b_d3_q1",
+            ),
+        )
         g3_asked = next(g for g in plan_svc.get_active_weekly_plan(cid).goals if g.goal_id == "goal_3")
         assert g3_asked.questions_asked_count == 1
-        assert plan_svc.get_daily_planned_questions_count(cid, as_of=clock.now()) == 3
 
-        # Answer 3 to Goal 3 is insufficient (clarify), while questions_asked_count == 1 and budget_remaining == 0
-        # -> Goal 3 becomes DEFERRED!
+        # Answer 3 to Goal 3 is deferred (questions_asked_count == 1) -> Goal 3 becomes DEFERRED!
         clock.advance(minutes=10)
         next_decision = {
-            "decision": "clarify",
+            "goal_id": "goal_3",
+            "decision": "deferred",
             "is_sufficient": False,
-            "reasoning": "Нужно уточнить детали по цели 3.",
+            "reasoning": "Нужно уточнить детали по цели 3 позже.",
             "unresolved_points": ["Детали по цели 3"],
-            "next_action": "ask_clarification",
+            "next_action": "conclude_day",
         }
         r_defer = await chat_svc.handle_turn(
             patient_id=pid,
@@ -618,18 +668,18 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
         assert g3_deferred.status == AthenaGoalStatus.DEFERRED
         assert g3_deferred.questions_asked_count == 1
 
-        # Same observation day (Day 1 evening, T0 + 10h): Goal 3 MUST NOT be returned by get_current_active_goal
-        clock.set(t0 + timedelta(hours=10))
+        # Same observation day (Day 3 evening, T0 + 2d 10h): Goal 3 MUST NOT be returned by get_current_active_goal
+        clock.set(t0 + timedelta(days=2, hours=10))
         assert plan_svc.get_current_active_goal(cid, as_of=clock.now()) is None
 
-        # Next observation day (Day 2 morning, T0 + 25h): Goal 3 IS eligible and returned!
-        clock.set(t0 + timedelta(hours=25))
+        # Next observation day (Day 4 morning, T0 + 3d 1h): Goal 3 IS eligible and returned!
+        clock.set(t0 + timedelta(days=3, hours=1))
         resumed_goal = plan_svc.get_current_active_goal(cid, as_of=clock.now())
         assert resumed_goal is not None
         assert resumed_goal.goal_id == "goal_3"
         assert resumed_goal.questions_asked_count == 1
 
-        # Day 2 daily_pulse asks the 2nd question on Goal 3 (questions_asked_count becomes 2)
+        # Day 4 daily_pulse asks the 2nd question on Goal 3 (questions_asked_count becomes 2)
         d2_pulse = await chat_svc.handle_turn(
             patient_id=pid,
             cycle_id=cid,
@@ -637,7 +687,7 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
                 event_type="daily_pulse",
                 message="",
                 sprint_number=1,
-                sprint_day=2,
+                sprint_day=4,
                 idempotency_key="b_d2_pulse",
             ),
         )
@@ -648,6 +698,14 @@ async def test_b_deferred_after_1_question_cannot_resume_same_day_resumes_next_d
 
         # If patient's 2nd answer on Goal 3 is still insufficient -> UNRESOLVED (never 3rd question)
         clock.advance(minutes=15)
+        next_decision = {
+            "goal_id": "goal_3",
+            "decision": "clarify",
+            "is_sufficient": False,
+            "reasoning": "По-прежнему не хватает деталей по цели 3.",
+            "unresolved_points": ["Детали по цели 3"],
+            "next_action": "ask_clarification",
+        }
         d2_ans = await chat_svc.handle_turn(
             patient_id=pid,
             cycle_id=cid,

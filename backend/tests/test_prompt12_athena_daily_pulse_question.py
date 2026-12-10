@@ -550,7 +550,7 @@ At the end of your response, generate the hidden [CLINICAL_REPORT] according to 
     assert "DAILY PULSE (ALL WEEKLY GOALS COMPLETED)" in build_athena_daily_pulse_all_completed_prompt(
         cycle_id="cyc_1", sprint_day=2
     )
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in build_athena_routine_answer_progression_prompt(
+    assert "The user has replied to a planned observation question:" in build_athena_routine_answer_progression_prompt(
         patient_answer="Ok",
         goal_id="goal_1",
         goal_title="G",
@@ -646,7 +646,7 @@ async def test_p12_continuity_context_runtime_unanswered_p14_notifications_and_e
                     "[/CLINICAL_REPORT]"
                 ),
             )
-        if "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in last_user_text and "goal_1" in last_user_text:
+        if "The user has replied to a planned observation question:" in last_user_text and "goal_1" in last_user_text:
             return httpx.Response(
                 200,
                 json=_gemini_text_envelope(
@@ -705,7 +705,7 @@ async def test_p12_continuity_context_runtime_unanswered_p14_notifications_and_e
                     "[/CLINICAL_REPORT]"
                 ),
             )
-        if "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in last_user_text and "goal_2" in last_user_text:
+        if "The user has replied to a planned observation question:" in last_user_text and "goal_2" in last_user_text:
             return httpx.Response(
                 200,
                 json=_gemini_text_envelope(
@@ -715,10 +715,10 @@ async def test_p12_continuity_context_runtime_unanswered_p14_notifications_and_e
                     '"adherence_to_plan":"HIGH","red_flags":false,"emergency_transition_required":false,'
                     '"symptom_temporality":"none","emergency_reason":null,"message_intents":["routine_answer"],'
                     '"answers_pending_question":true,"has_independent_question":false,'
-                    '"summary_for_master":"Goal 2 afternoon hydration drop noted; goal remains active for follow-up."}\n'
+                    '"summary_for_master":"Goal 2 afternoon hydration drop noted; goal deferred for follow-up."}\n'
                     "[/CLINICAL_REPORT]\n"
                     "[GOAL_PROGRESSION]\n"
-                    '{"goal_id":"goal_2","is_sufficient":false,"decision":"continue",'
+                    '{"goal_id":"goal_2","is_sufficient":false,"decision":"deferred",'
                     '"reasoning":"Need one more follow-up on whether evening catch-up affects sleep.","unresolved_points":["Evening catch-up fluids"],'
                     '"next_action":"conclude_day","clarifying_question":null}\n'
                     "[/GOAL_PROGRESSION]"
@@ -906,7 +906,7 @@ async def test_p12_continuity_context_runtime_unanswered_p14_notifications_and_e
         ),
     )
     assert len(recorded_http) == 4
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in recorded_http[3]["last_user_text"]
+    assert "The user has replied to a planned observation question:" in recorded_http[3]["last_user_text"]
     assert p14_resp.routine_question_status == "answered"
 
     # Day 3: Now that Day 2 was answered (and goal_2 remains active with updated known_facts from P-14),

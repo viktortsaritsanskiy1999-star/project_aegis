@@ -612,8 +612,9 @@ async def test_c5_4_b1_checks_f_and_g_daily_pulse_goal_alignment_and_stage2_prog
         assert active_q1 is not None
         assert active_q1["goal_id"] == "goal_w1_1"
 
-        # Patient answers Q1 -> suppose model returns a mismatched goal_id ("goal_w1_2") in [GOAL_PROGRESSION],
-        # server MUST still evaluate and complete the authoritative asked goal ("goal_w1_1")!
+        # Patient answers Q1 -> suppose model returns a mismatched goal_id ("goal_w1_2") in [GOAL_PROGRESSION]:
+        # Under strict P-14 goal-progression validation, the server MUST reject the mismatched goal_id,
+        # keep goal_w1_2 untouched (ACTIVE), and apply a safe non-completing fallback (DEFERRED) to goal_w1_1!
         clock.advance(minutes=10)
 
         def ans1_handler(request: httpx.Request) -> httpx.Response:
@@ -646,13 +647,14 @@ async def test_c5_4_b1_checks_f_and_g_daily_pulse_goal_alignment_and_stage2_prog
                 message="Сегодня утром давление 118/76, пульс 64.",
             ),
         )
-        # Verify the evaluation prompt sent to Gemini had goal_w1_1, AND goal_w1_1 (NOT goal_w1_2) was completed!
-        assert "- Идентификатор цели: goal_w1_1" in captured_prompts[-1]
+        # Verify the evaluation prompt sent to Gemini had goal_w1_1, goal_w1_2 stayed untouched (ACTIVE),
+        # and goal_w1_1 safely fell back to DEFERRED instead of being erroneously completed on mismatched goal_id.
+        assert "- Goal ID: goal_w1_1" in captured_prompts[-1]
         plan_svc = AthenaWeeklyPlanService(db=session, now_provider=clock.now)
         updated_plan = plan_svc.get_active_weekly_plan("cyc_dp")
         g1 = next(g for g in updated_plan.goals if g.goal_id == "goal_w1_1")
         g2 = next(g for g in updated_plan.goals if g.goal_id == "goal_w1_2")
-        assert g1.status == AthenaGoalStatus.COMPLETED
+        assert g1.status == AthenaGoalStatus.DEFERRED
         assert g2.status == AthenaGoalStatus.ACTIVE
 
         # ---------------------------------------------------------------------
@@ -728,7 +730,74 @@ async def test_c5_4_b1_checks_f_and_g_daily_pulse_goal_alignment_and_stage2_prog
                 message="Вчера лёг в 23:15, спал крепко до утра без пробуждений.",
             ),
         )
-        assert "- Идентификатор цели: goal_w1_2" in captured_prompts[-1]
+        assert "- Goal ID: goal_w1_2" in captured_prompts[-1]
+        updated_plan_d2 = plan_svc.get_active_weekly_plan("cyc_dp")
+        assert next(g for g in updated_plan_d2.goals if g.goal_id == "goal_w1_2").status == AthenaGoalStatus.COMPLETED
+        assert next(g for g in updated_plan_d2.goals if g.goal_id == "goal_w1_1").status == AthenaGoalStatus.DEFERRED
+
+        # ---------------------------------------------------------------------
+        # Day 3 (T0 + 50h): daily_pulse -> re-engages DEFERRED goal_w1_1 and completes it with matching goal_id!
+        # ---------------------------------------------------------------------
+        clock.advance(hours=25)
+
+        def dp_day3_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_prompts.append(body["contents"][-1]["parts"][0]["text"])
+            reply = (
+                "Доброе утро! Подскажите ещё раз, какие у вас сегодня утром давление и пульс?\n"
+                "[CLINICAL_REPORT]\n"
+                '{"status":"NORMAL","symptoms_mentioned":[],"subjective_wellbeing_score":8,'
+                '"adherence_to_plan":"HIGH","red_flags":false,"summary_for_master":"Вопрос дня 3 по отложенной goal_w1_1"}\n'
+                "[/CLINICAL_REPORT]"
+            )
+            return httpx.Response(200, json=_gemini_envelope(reply))
+
+        chat_svc_dp3 = AthenaChatService(
+            db=session,
+            gateway=GeminiGateway(api_key="k", transport=httpx.MockTransport(dp_day3_handler)),
+            now_provider=clock.now,
+        )
+        resp_dp3 = await chat_svc_dp3.handle_turn(
+            patient_id="pat_dp",
+            cycle_id="cyc_dp",
+            request=AthenaChatRequest(event_type="daily_pulse", sprint_day=3),
+        )
+        assert resp_dp3.routine_question_status == "unanswered"
+        assert "goal_w1_1" in captured_prompts[-1]
+
+        clock.advance(minutes=10)
+
+        def ans3_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_prompts.append(body["contents"][-1]["parts"][0]["text"])
+            reply = (
+                "Спасибо, давление 118/76 и пульс 64 подтверждены!\n"
+                "[CLINICAL_REPORT]\n"
+                '{"status":"NORMAL","symptoms_mentioned":[],"subjective_wellbeing_score":8,'
+                '"adherence_to_plan":"HIGH","red_flags":false,"summary_for_master":"Цель goal_w1_1 закрыта"}\n'
+                "[/CLINICAL_REPORT]\n"
+                "[GOAL_PROGRESSION]\n"
+                '{"goal_id":"goal_w1_1","is_sufficient":true,"decision":"completed",'
+                '"reasoning":"Точные цифры АД и пульса получены","unresolved_points":[],'
+                '"next_action":"conclude_day","clarifying_question":null}\n'
+                "[/GOAL_PROGRESSION]"
+            )
+            return httpx.Response(200, json=_gemini_envelope(reply))
+
+        chat_svc_ans3 = AthenaChatService(
+            db=session,
+            gateway=GeminiGateway(api_key="k", transport=httpx.MockTransport(ans3_handler)),
+            now_provider=clock.now,
+        )
+        await chat_svc_ans3.handle_turn(
+            patient_id="pat_dp",
+            cycle_id="cyc_dp",
+            request=AthenaChatRequest(
+                event_type="routine_answer",
+                message="Сегодня утром давление 118/76, пульс 64.",
+            ),
+        )
+        assert "- Goal ID: goal_w1_1" in captured_prompts[-1]
         assert plan_svc.are_all_goals_completed("cyc_dp") is True
 
     engine.dispose()

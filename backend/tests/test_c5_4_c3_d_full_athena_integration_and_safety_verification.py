@@ -400,6 +400,8 @@ class UnifiedC3DMockGeminiGateway(GeminiGateway):
         goal_id = "goal_1"
         if "[ID: " in last_text:
             goal_id = last_text.split("[ID: ", 1)[1].split("]", 1)[0].strip()
+        elif "- Goal ID: " in last_text:
+            goal_id = last_text.split("- Goal ID: ", 1)[1].splitlines()[0].strip()
 
         # Mixed-intent turn instruction check
         if "MIXED-INTENT TURN INSTRUCTION:" in last_text:
@@ -466,9 +468,9 @@ class UnifiedC3DMockGeminiGateway(GeminiGateway):
             )
 
         # Default routine / user message reply (let AthenaChatService._split_and_classify_turn_intents classify intents from text)
-        next_act = "ask_next_goal" if "23:00" in user_replied_part else "conclude_day"
+        ask_clarify = "23:00" in user_replied_part
         return (
-            "Я зафиксировала ваш ответ и обновила дневник наблюдения. А удалось ли сегодня пройти 30 минут пешком?\n\n"
+            "Я зафиксировала ваш ответ и обновила дневник наблюдения. А как вы чувствуете себя утром после такого сна?\n\n"
             "[CLINICAL_REPORT]\n"
             + json.dumps(
                 {
@@ -484,11 +486,11 @@ class UnifiedC3DMockGeminiGateway(GeminiGateway):
             + json.dumps(
                 {
                     "goal_id": goal_id,
-                    "is_sufficient": True,
-                    "decision": "completed",
-                    "reasoning": "Patient provided substantive answer.",
-                    "unresolved_points": [],
-                    "next_action": next_act,
+                    "is_sufficient": not ask_clarify,
+                    "decision": "clarify" if ask_clarify else "completed",
+                    "reasoning": "Need morning energy clarification." if ask_clarify else "Patient provided substantive answer.",
+                    "unresolved_points": ["Morning energy"] if ask_clarify else [],
+                    "next_action": "ask_clarification" if ask_clarify else "conclude_day",
                 }
             )
             + "\n[/GOAL_PROGRESSION]"
@@ -891,7 +893,7 @@ async def test_01_two_full_clinical_weeks_end_to_end_virtual_simulation_all_five
     assert free_ans_resp.daily_messages_used == 1
     assert free_ans_resp.daily_messages_remaining == 4
     assert free_ans_resp.related_question_id == q1_resp.question_id
-    # Athena automatically transitions to Goal 2 (`next_action="ask_next_goal"`) and asks Q2 of Day 1
+    # Athena asks a clarifying follow-up on Goal 1 (`next_action="ask_clarification"`) within the same day (single-goal-per-day rule)
     q2_question_id = free_ans_resp.question_id
     assert q2_question_id is not None
     assert q2_question_id != q1_resp.question_id

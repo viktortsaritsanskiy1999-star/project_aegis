@@ -1,6 +1,7 @@
 import inspect
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -40,6 +41,256 @@ from app.services.questionnaire_context_service import (
 )
 
 logger = logging.getLogger("aegis.athena_weekly_plan")
+
+_GOAL_FACT_CONTROL_TAG_RE = re.compile(
+    r"\[/?(?:CLINICAL_REPORT|GOAL_PROGRESSION|EMERGENCY_TRIGGER)\]",
+    re.IGNORECASE,
+)
+_GOAL_FACT_HISTORICAL_PREFIX_RE = re.compile(
+    r"^\[(?:Prior|Earlier)(?:\s+(?P<date>\d{4}-\d{2}-\d{2}))?\]:\s*",
+    re.IGNORECASE,
+)
+_GOAL_FACT_UPDATED_PREFIX_RE = re.compile(
+    r"^\[Updated(?:\s+(?P<date>\d{4}-\d{2}-\d{2}))?\]:\s*",
+    re.IGNORECASE,
+)
+_GOAL_FACT_TEMPORAL_PREFIX_RE = re.compile(
+    r"^\[(?:Prior|Earlier|Updated)(?:\s+\d{4}-\d{2}-\d{2})?\]:\s*",
+    re.IGNORECASE,
+)
+_GOAL_FACT_NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,:/-]\d+)*")
+_GOAL_FACT_INJECTION_PATTERNS = (
+    "ignore previous instructions",
+    "ignore all instructions",
+    "disregard previous",
+    "system prompt",
+    "developer instruction",
+    "you are now ",
+    "set status to",
+    "emit [emergency_trigger]",
+)
+_GOAL_FACT_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of",
+        "in", "on", "at", "for", "per", "by", "as", "it", "its", "or", "and",
+        "that", "this", "with", "from", "have", "has", "had", "about", "user",
+        "patient", "reported", "reports", "stated", "states", "around", "usually",
+        "currently", "still", "very", "more", "less", "than", "into", "during",
+        "after", "before", "their", "they", "them", "there", "when", "does",
+        "did", "will", "would", "could", "should", "some", "most", "much", "many",
+        "every", "each", "only", "also", "just", "over", "under", "now", "updated",
+        "changed", "anymore",
+    }
+)
+_GOAL_FACT_SHORT_DOMAIN_TOKENS = frozenset(
+    {"hr", "bp", "bed", "tea", "nap", "run", "gym", "mg", "ml", "iu", "bpm", "ecg", "lab"}
+)
+_GOAL_FACT_NEGATIVE_TOKENS = frozenset(
+    {"no", "not", "never", "none", "without", "stopped", "quit", "denies", "denied"}
+)
+_GOAL_FACT_POLARITY_STRIP_TOKENS = _GOAL_FACT_NEGATIVE_TOKENS | frozenset({"longer"})
+_GOAL_FACT_CONTRASTIVE_GROUPS = (
+    frozenset({"morning", "afternoon", "evening", "night", "bedtime", "overnight", "noon", "midnight"}),
+    frozenset({"weekday", "weekdays", "weekend", "weekends", "workday", "workdays"}),
+    frozenset({"rest", "resting", "exercise", "exercising", "workout", "walking", "running"}),
+)
+
+
+def _is_historical_goal_fact(text: str) -> bool:
+    return bool(_GOAL_FACT_HISTORICAL_PREFIX_RE.match(text.strip()))
+
+
+def _demote_goal_fact_to_prior(text: str) -> str:
+    """
+    Transitions a currently active fact entry to historical `[Prior]` / `[Prior YYYY-MM-DD]`
+    without ever stacking temporal prefixes and while preserving any existing update date.
+    """
+    stripped = text.strip()
+    if _GOAL_FACT_HISTORICAL_PREFIX_RE.match(stripped):
+        return stripped
+    m_upd = _GOAL_FACT_UPDATED_PREFIX_RE.match(stripped)
+    if m_upd:
+        body = stripped[m_upd.end():].strip()
+        upd_date = m_upd.group("date")
+        return f"[Prior {upd_date}]: {body}" if upd_date else f"[Prior]: {body}"
+    return f"[Prior]: {stripped}"
+
+
+def _normalize_goal_fact_key(text: str) -> str:
+    stripped = _GOAL_FACT_TEMPORAL_PREFIX_RE.sub("", text).strip()
+    collapsed = re.sub(r"\s+", " ", stripped).lower()
+    return collapsed.rstrip(".,;:!? ")
+
+
+def _extract_fact_numbers(text: str) -> List[str]:
+    base = _normalize_goal_fact_key(text)
+    return _GOAL_FACT_NUMBER_TOKEN_RE.findall(base)
+
+
+def _fact_has_negative_polarity(text: str) -> bool:
+    base = _normalize_goal_fact_key(text)
+    tokens = set(re.findall(r"[a-zа-яё0-9]+", base))
+    return bool(tokens & _GOAL_FACT_NEGATIVE_TOKENS) or ("no longer" in base)
+
+
+def _extract_fact_content_tokens(text: str, *, strip_numbers: bool = True) -> set[str]:
+    base = _normalize_goal_fact_key(text)
+    if strip_numbers:
+        base = _GOAL_FACT_NUMBER_TOKEN_RE.sub(" ", base)
+    raw_tokens = re.findall(r"[a-zа-яё0-9]+", base)
+    return {
+        t
+        for t in raw_tokens
+        if not t.isdigit()
+        and t not in _GOAL_FACT_STOPWORDS
+        and t not in _GOAL_FACT_POLARITY_STRIP_TOKENS
+        and (len(t) >= 3 or t in _GOAL_FACT_SHORT_DOMAIN_TOKENS)
+    }
+
+
+def _extract_fact_numeric_skeleton(text: str) -> str:
+    base = _normalize_goal_fact_key(text)
+    skeleton = _GOAL_FACT_NUMBER_TOKEN_RE.sub("<NUM>", base)
+    tokens = [
+        t
+        for t in re.findall(r"<num>|[a-zа-яё0-9]+", skeleton)
+        if t not in ("now", "currently", "updated", "changed")
+    ]
+    return " ".join(tokens)
+
+
+def _has_contrastive_context_qualifiers(existing_fact: str, new_fact: str) -> bool:
+    existing_all = set(re.findall(r"[a-zа-яё0-9]+", _normalize_goal_fact_key(existing_fact)))
+    new_all = set(re.findall(r"[a-zа-яё0-9]+", _normalize_goal_fact_key(new_fact)))
+    for group in _GOAL_FACT_CONTRASTIVE_GROUPS:
+        e_q = existing_all & group
+        n_q = new_all & group
+        if e_q and n_q and e_q.isdisjoint(n_q):
+            return True
+    return False
+
+
+def _facts_represent_update_or_conflict(existing_fact: str, new_fact: str) -> bool:
+    """
+    Conservative update/conflict detector:
+    - Never treats single-word overlap, differing numbers alone, or polarity alone as conflict.
+    - Preserves complementary facts with distinct context qualifiers (e.g., morning vs evening,
+      weekdays vs weekends, magnesium vs vitamin D, sleep hours vs night awakenings).
+    - Marks an update ONLY when subject, metric, and context unambiguously match.
+    """
+    if _has_contrastive_context_qualifiers(existing_fact, new_fact):
+        return False
+
+    existing_tokens = _extract_fact_content_tokens(existing_fact, strip_numbers=True)
+    new_tokens = _extract_fact_content_tokens(new_fact, strip_numbers=True)
+    if not existing_tokens or not new_tokens:
+        return False
+
+    shared = existing_tokens & new_tokens
+    union = existing_tokens | new_tokens
+    jaccard = len(shared) / len(union) if union else 0.0
+
+    # 1. Unambiguous numeric value update on the exact same subject/metric template
+    existing_nums = _extract_fact_numbers(existing_fact)
+    new_nums = _extract_fact_numbers(new_fact)
+    if existing_nums and new_nums and existing_nums != new_nums:
+        if _extract_fact_numeric_skeleton(existing_fact) == _extract_fact_numeric_skeleton(new_fact):
+            return True
+        if len(shared) >= 2 and jaccard >= 0.75:
+            return True
+        return False
+
+    # 2. Unambiguous polarity reversal on the exact same subject/context
+    if _fact_has_negative_polarity(existing_fact) != _fact_has_negative_polarity(new_fact):
+        if len(shared) >= 2 and jaccard >= 0.75:
+            return True
+        return False
+
+    return False
+
+
+def merge_goal_known_facts(
+    existing_facts: Optional[List[str]],
+    extracted_facts: Any,
+    *,
+    observed_at_date: Optional[str] = None,
+    max_facts: int = 25,
+) -> List[str]:
+    """
+    Deterministically and conservatively merges newly extracted P-14 observation facts into a goal's `known_facts`:
+    - Backward-compatible: `None` or empty input leaves existing facts untouched.
+    - Strictly rejects non-list inputs and non-string items (never iterates a raw string).
+    - Strips control tags, rejects empty/whitespace strings and prompt-injection artifacts.
+    - Preserves quantities, units, frequency, timing, explicit negative answers, and uncertainty.
+    - Deduplicates exact and normalized duplicates against currently ACTIVE facts (not historical `[Prior]` records),
+      so re-processing the same event produces zero duplicates while reverting to an earlier state works cleanly.
+    - Demotes superseded active entries (`plain` -> `[Prior]:`, `[Updated YYYY-MM-DD]:` -> `[Prior YYYY-MM-DD]:`)
+      without stacking temporal prefixes and while preserving historical dates.
+    - Keeps complementary/ambiguous facts separate without falsely marking earlier independent facts as `[Prior]`.
+    """
+    merged: List[str] = [
+        str(f).strip()
+        for f in (existing_facts or [])
+        if isinstance(f, str) and f.strip()
+    ]
+    if extracted_facts is None:
+        return merged
+    if not isinstance(extracted_facts, list):
+        logger.warning(
+            "Ignoring invalid extracted_facts payload of type %s (expected list[str]).",
+            type(extracted_facts).__name__,
+        )
+        return merged
+
+    active_keys = {
+        _normalize_goal_fact_key(f)
+        for f in merged
+        if not _is_historical_goal_fact(f) and _normalize_goal_fact_key(f)
+    }
+    date_tag = f"[Updated {observed_at_date}]: " if observed_at_date else "[Updated]: "
+
+    for raw_item in extracted_facts:
+        if not isinstance(raw_item, str):
+            continue
+        cleaned = _GOAL_FACT_CONTROL_TAG_RE.sub("", raw_item)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        lower_cleaned = cleaned.lower()
+        if any(pat in lower_cleaned for pat in _GOAL_FACT_INJECTION_PATTERNS):
+            logger.warning("Skipped instruction-like item in extracted_facts.")
+            continue
+        if len(cleaned) > 280:
+            cleaned = cleaned[:277].rstrip() + "..."
+
+        norm_key = _normalize_goal_fact_key(cleaned)
+        if not norm_key or norm_key in active_keys:
+            continue
+
+        conflict_indices = [
+            idx
+            for idx, existing in enumerate(merged)
+            if not _is_historical_goal_fact(existing)
+            and _facts_represent_update_or_conflict(existing, cleaned)
+        ]
+        if conflict_indices:
+            for idx in conflict_indices:
+                old_key = _normalize_goal_fact_key(merged[idx])
+                merged[idx] = _demote_goal_fact_to_prior(merged[idx])
+                active_keys.discard(old_key)
+            body_no_prefix = _GOAL_FACT_TEMPORAL_PREFIX_RE.sub("", cleaned).strip()
+            entry_to_add = f"{date_tag}{body_no_prefix}" if body_no_prefix else cleaned
+        else:
+            entry_to_add = cleaned
+
+        if len(merged) >= max_facts:
+            logger.warning("Goal known_facts reached max capacity (%d); skipping overflow fact.", max_facts)
+            break
+
+        merged.append(entry_to_add)
+        active_keys.add(norm_key)
+
+    return merged
 
 ATHENA_WEEKLY_PLAN_REPORT_TYPE: str = "athena_weekly_plan"
 ATHENA_WEEKLY_PLAN_MODEL: str = "aegis-athena-weekly-plan"
@@ -794,16 +1045,45 @@ class AthenaWeeklyPlanService:
         )
         return matched_goal
 
-    def update_goal_status(
+    def _verify_cycle_patient_isolation(
+        self,
+        clean_cycle: str,
+        expected_patient_id: Optional[str],
+    ) -> bool:
+        if expected_patient_id is None:
+            return True
+        clean_patient = expected_patient_id.strip()
+        cycle_row = self.cycle_repo.get(clean_cycle)
+        if cycle_row is None or cycle_row.patient_id != clean_patient:
+            logger.warning(
+                "Weekly plan goal update blocked due to cycle/patient mismatch: "
+                "cycle_id=%s expected_patient_id=%s actual_patient_id=%s",
+                clean_cycle,
+                clean_patient,
+                getattr(cycle_row, "patient_id", None),
+            )
+            return False
+        return True
+
+    def update_goal_known_facts(
         self,
         cycle_id: str,
         goal_id: str,
-        status: AthenaGoalStatus,
-        progress_notes: Optional[str] = None,
+        extracted_facts: Any,
+        *,
+        expected_patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
         commit: bool = True,
     ) -> Optional[AthenaGoalItem]:
-        """Updates status and progress notes for a goal."""
+        """
+        Safely merges newly extracted observation facts into `known_facts` of ONLY
+        the specified `goal_id` within the active weekly plan of `cycle_id`.
+        Enforces cycle/patient ownership when `expected_patient_id` is provided.
+        """
         clean_cycle = cycle_id.strip()
+        if not self._verify_cycle_patient_isolation(clean_cycle, expected_patient_id):
+            return None
+
         reports = self.report_repo.list_server_only(
             cycle_id=clean_cycle,
             report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
@@ -818,6 +1098,76 @@ class AthenaWeeklyPlanService:
         except Exception:
             return None
 
+        obs_date = (as_of or self._now_utc()).strftime("%Y-%m-%d")
+        matched_goal: Optional[AthenaGoalItem] = None
+        updated_goals: List[AthenaGoalItem] = []
+        changed = False
+        for g in plan.goals:
+            if g.goal_id == goal_id:
+                merged_facts = merge_goal_known_facts(
+                    g.known_facts,
+                    extracted_facts,
+                    observed_at_date=obs_date,
+                )
+                if merged_facts != list(g.known_facts or []):
+                    changed = True
+                    updated_g = g.model_copy(update={"known_facts": merged_facts})
+                else:
+                    updated_g = g
+                matched_goal = updated_g
+                updated_goals.append(updated_g)
+            else:
+                updated_goals.append(g)
+
+        if matched_goal is None or not changed:
+            return matched_goal
+
+        updated_plan = plan.model_copy(update={"goals": updated_goals})
+        self.report_repo.create_next_version(
+            cycle_id=clean_cycle,
+            model=resolve_gateway_report_model(
+                self.gateway,
+                GeminiModelRole.FLASH,
+                GeminiClinicalTask.ATHENA_WEEKLY_PLAN,
+            ),
+            report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content=updated_plan.model_dump(),
+            commit=commit,
+        )
+        return matched_goal
+
+    def update_goal_status(
+        self,
+        cycle_id: str,
+        goal_id: str,
+        status: AthenaGoalStatus,
+        progress_notes: Optional[str] = None,
+        extracted_facts: Optional[Any] = None,
+        expected_patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+        commit: bool = True,
+    ) -> Optional[AthenaGoalItem]:
+        """Updates status, progress notes, and optionally merges new `known_facts` for a goal."""
+        clean_cycle = cycle_id.strip()
+        if not self._verify_cycle_patient_isolation(clean_cycle, expected_patient_id):
+            return None
+
+        reports = self.report_repo.list_server_only(
+            cycle_id=clean_cycle,
+            report_type=ATHENA_WEEKLY_PLAN_REPORT_TYPE,
+        )
+        if not reports:
+            return None
+
+        latest_rep = reports[0]
+        content = dict(latest_rep.content or {})
+        try:
+            plan = AthenaWeeklyPlanRecord.model_validate(content)
+        except Exception:
+            return None
+
+        obs_date = (as_of or self._now_utc()).strftime("%Y-%m-%d")
         matched_goal: Optional[AthenaGoalItem] = None
         updated_goals: List[AthenaGoalItem] = []
         for g in plan.goals:
@@ -825,6 +1175,14 @@ class AthenaWeeklyPlanService:
                 updates: Dict[str, Any] = {"status": status}
                 if progress_notes is not None:
                     updates["progress_notes"] = progress_notes
+                if extracted_facts is not None:
+                    merged_facts = merge_goal_known_facts(
+                        g.known_facts,
+                        extracted_facts,
+                        observed_at_date=obs_date,
+                    )
+                    if merged_facts != list(g.known_facts or []):
+                        updates["known_facts"] = merged_facts
                 updated_g = g.model_copy(update=updates)
                 matched_goal = updated_g
                 updated_goals.append(updated_g)
@@ -1245,24 +1603,42 @@ class AthenaWeeklyPlanService:
         return entries
 
     def mark_goal_completed(
-        self, cycle_id: str, goal_id: str, notes: Optional[str] = None, commit: bool = True
+        self,
+        cycle_id: str,
+        goal_id: str,
+        notes: Optional[str] = None,
+        extracted_facts: Optional[Any] = None,
+        expected_patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+        commit: bool = True,
     ) -> Optional[AthenaGoalItem]:
-        """Marks goal as COMPLETED."""
+        """Marks goal as COMPLETED and optionally merges newly extracted known_facts."""
         return self.update_goal_status(
             cycle_id=cycle_id,
             goal_id=goal_id,
             status=AthenaGoalStatus.COMPLETED,
             progress_notes=notes,
+            extracted_facts=extracted_facts,
+            expected_patient_id=expected_patient_id,
+            as_of=as_of,
             commit=commit,
         )
 
     def defer_goal(
-        self, cycle_id: str, goal_id: str, reason: Optional[str] = None, commit: bool = True
+        self,
+        cycle_id: str,
+        goal_id: str,
+        reason: Optional[str] = None,
+        extracted_facts: Optional[Any] = None,
+        expected_patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+        commit: bool = True,
     ) -> Optional[AthenaGoalItem]:
         """
         Postpones goal to next day (DEFERRED) ONLY if it can still legally receive a question
         (questions_asked_count < 2). If 2 questions have already been asked on this goal,
         transitions it to UNRESOLVED instead of DEFERRED.
+        Optionally merges newly extracted `known_facts` into the target goal.
         """
         plan = self.get_active_weekly_plan(cycle_id)
         if plan and plan.goals:
@@ -1276,6 +1652,9 @@ class AthenaWeeklyPlanService:
                         reason
                         or "Maximum clarification attempts (2 questions per goal) reached without meeting sufficiency criteria."
                     ),
+                    extracted_facts=extracted_facts,
+                    expected_patient_id=expected_patient_id,
+                    as_of=as_of,
                     commit=commit,
                 )
         return self.update_goal_status(
@@ -1283,11 +1662,21 @@ class AthenaWeeklyPlanService:
             goal_id=goal_id,
             status=AthenaGoalStatus.DEFERRED,
             progress_notes=reason,
+            extracted_facts=extracted_facts,
+            expected_patient_id=expected_patient_id,
+            as_of=as_of,
             commit=commit,
         )
 
     def mark_goal_unresolved(
-        self, cycle_id: str, goal_id: str, reason: Optional[str] = None, commit: bool = True
+        self,
+        cycle_id: str,
+        goal_id: str,
+        reason: Optional[str] = None,
+        extracted_facts: Optional[Any] = None,
+        expected_patient_id: Optional[str] = None,
+        as_of: Optional[datetime] = None,
+        commit: bool = True,
     ) -> Optional[AthenaGoalItem]:
         """Marks goal as UNRESOLVED when further questioning is clinically inappropriate."""
         return self.update_goal_status(
@@ -1295,6 +1684,9 @@ class AthenaWeeklyPlanService:
             goal_id=goal_id,
             status=AthenaGoalStatus.UNRESOLVED,
             progress_notes=reason,
+            extracted_facts=extracted_facts,
+            expected_patient_id=expected_patient_id,
+            as_of=as_of,
             commit=commit,
         )
 

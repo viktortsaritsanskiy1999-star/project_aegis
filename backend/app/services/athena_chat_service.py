@@ -235,6 +235,11 @@ IMMEDIATE_LIFE_THREAT_EMERGENCY_GUIDANCE = (
     "without waiting for the chat transition."
 )
 
+UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY = (
+    "Thank you for sharing your update. I have noted your response for today's observation, "
+    "and we can continue next time."
+)
+
 PATIENT_EXIT_EMERGENCY_SAFETY_WARNING = (
     "Важно: выход из экстренного чата по вашей просьбе не означает, что медицинская проблема решена. "
     "Если опасные симптомы сохраняются или усиливаются, пожалуйста, немедленно обратитесь в местную "
@@ -4446,7 +4451,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                             event_type=effective_event_type,
                             commit=False,
                         )
-                    self.weekly_service.save_athena_chat_message(
+                    saved_curator_msg_obj = self.weekly_service.save_athena_chat_message(
                         cycle_id=resolved_cycle_id,
                         sender="curator",
                         text=clean_reply,
@@ -4625,34 +4630,152 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                             target_goal = plan_svc.get_current_active_goal(resolved_cycle_id)
 
                         if target_goal is not None:
-                            raw_decision = (parsed_prog.get("decision") if parsed_prog else "completed") or "completed"
-                            is_sufficient = bool(parsed_prog.get("is_sufficient", True)) if parsed_prog else True
-                            reasoning = str((parsed_prog.get("reasoning") if parsed_prog else "") or "Response evaluated against sufficiency criteria.")
-                            unresolved_pts = list((parsed_prog.get("unresolved_points") if parsed_prog else []) or [])
-                            next_act = str((parsed_prog.get("next_action") if parsed_prog else "conclude_day") or "conclude_day")
-
+                            prog_valid, valid_prog, prog_err = self._validate_goal_progression_payload(
+                                parsed_prog,
+                                expected_goal_id=target_goal.goal_id,
+                                visible_reply=clean_reply,
+                            )
                             daily_questions_count = plan_svc.get_daily_planned_questions_count(
                                 resolved_cycle_id, as_of=turn_dt
                             )
                             budget_remaining = max(0, 3 - daily_questions_count)
 
-                            if raw_decision == "completed" or (is_sufficient and raw_decision not in ("deferred", "unresolved")):
-                                plan_svc.mark_goal_completed(
-                                    resolved_cycle_id, target_goal.goal_id, notes=reasoning, commit=False
+                            def _sync_sanitized_reply(sanitized_text: str) -> None:
+                                nonlocal clean_reply
+                                if sanitized_text and sanitized_text != clean_reply:
+                                    clean_reply = sanitized_text
+                                    if (
+                                        saved_curator_msg_obj is not None
+                                        and isinstance(saved_curator_msg_obj.content, dict)
+                                    ):
+                                        updated_msg_content = dict(saved_curator_msg_obj.content)
+                                        msgs_list = list(updated_msg_content.get("messages") or [])
+                                        if msgs_list and isinstance(msgs_list[0], dict):
+                                            first_msg = dict(msgs_list[0])
+                                            first_msg["text"] = clean_reply
+                                            msgs_list[0] = first_msg
+                                            updated_msg_content["messages"] = msgs_list
+                                            saved_curator_msg_obj.content = updated_msg_content
+
+                            if not prog_valid or valid_prog is None:
+                                # Safe non-completing fallback: NEVER auto-complete a goal, NEVER
+                                # create a new routine question, NEVER increment question counts,
+                                # NEVER leave an unregistered planned question in the visible reply,
+                                # and respect the 2-question limit (UNRESOLVED if >= 2, else DEFERRED).
+                                logger.warning(
+                                    "Invalid/missing [GOAL_PROGRESSION] for cycle='%s' goal='%s': %s. "
+                                    "Preserving conversation & applying safe non-completing fallback.",
+                                    resolved_cycle_id,
+                                    target_goal.goal_id,
+                                    prog_err,
                                 )
-                                if next_act == "ask_next_goal" and budget_remaining > 0:
-                                    next_g = plan_svc.get_next_active_goal(
-                                        resolved_cycle_id,
-                                        current_goal_id=target_goal.goal_id,
-                                        as_of=turn_dt,
+                                raw_next_act = (
+                                    str(parsed_prog.get("next_action") or "").strip().lower()
+                                    if isinstance(parsed_prog, dict)
+                                    else None
+                                )
+                                raw_clarifying_q = (
+                                    parsed_prog.get("clarifying_question")
+                                    if isinstance(parsed_prog, dict) and isinstance(parsed_prog.get("clarifying_question"), str)
+                                    else None
+                                )
+                                _sync_sanitized_reply(
+                                    self._sanitize_unregistered_planned_question_reply(
+                                        clean_reply,
+                                        is_mixed_intent=bool(turn_has_independent_q),
+                                        independent_question_component=turn_independent_component,
+                                        planned_clarifying_question=raw_clarifying_q,
+                                        disallowed_next_action=raw_next_act,
                                     )
-                                    if next_g is not None and next_g.questions_asked_count < 2:
+                                )
+                                fallback_reason = (
+                                    f"Safe fallback applied due to invalid/missing GOAL_PROGRESSION ({prog_err}); "
+                                    "goal was not marked completed."
+                                )
+                                fallback_goal = plan_svc.defer_goal(
+                                    resolved_cycle_id,
+                                    target_goal.goal_id,
+                                    reason=fallback_reason,
+                                    expected_patient_id=clean_patient_id,
+                                    as_of=turn_dt,
+                                    commit=False,
+                                )
+                                fallback_status = (
+                                    fallback_goal.status
+                                    if fallback_goal is not None
+                                    else (
+                                        AthenaGoalStatus.UNRESOLVED
+                                        if target_goal.questions_asked_count >= 2
+                                        else AthenaGoalStatus.DEFERRED
+                                    )
+                                )
+                                plan_svc.record_plan_execution_log(
+                                    cycle_id=resolved_cycle_id,
+                                    goal_id=target_goal.goal_id,
+                                    goal_title=target_goal.title,
+                                    goal_status=fallback_status,
+                                    questions_asked_count=target_goal.questions_asked_count,
+                                    transition_reason=fallback_reason,
+                                    unresolved_points=[],
+                                    next_action="conclude_day",
+                                    sprint_number=effective_sprint_number or 1,
+                                    sprint_day=effective_sprint_day or 1,
+                                    question_id=pre_question_id or turn_question_id,
+                                    user_message_id=user_message_id,
+                                    curator_message_id=message_id,
+                                    clinical_log_report_id=turn_clinical_log_report_id,
+                                    chat_id=resolved_chat_id,
+                                    as_of=turn_dt,
+                                    commit=False,
+                                )
+                            else:
+                                raw_decision = valid_prog["decision"]
+                                reasoning = valid_prog["reasoning"]
+                                unresolved_pts = valid_prog["unresolved_points"]
+                                extracted_facts = valid_prog["extracted_facts"]
+
+                                if raw_decision == "completed":
+                                    plan_svc.mark_goal_completed(
+                                        resolved_cycle_id,
+                                        target_goal.goal_id,
+                                        notes=reasoning,
+                                        extracted_facts=extracted_facts,
+                                        expected_patient_id=clean_patient_id,
+                                        as_of=turn_dt,
+                                        commit=False,
+                                    )
+                                    plan_svc.record_plan_execution_log(
+                                        cycle_id=resolved_cycle_id,
+                                        goal_id=target_goal.goal_id,
+                                        goal_title=target_goal.title,
+                                        goal_status=AthenaGoalStatus.COMPLETED,
+                                        questions_asked_count=target_goal.questions_asked_count,
+                                        transition_reason=reasoning,
+                                        unresolved_points=unresolved_pts,
+                                        next_action="conclude_day",
+                                        sprint_number=effective_sprint_number or 1,
+                                        sprint_day=effective_sprint_day or 1,
+                                        question_id=pre_question_id or turn_question_id,
+                                        user_message_id=user_message_id,
+                                        curator_message_id=message_id,
+                                        clinical_log_report_id=turn_clinical_log_report_id,
+                                        chat_id=resolved_chat_id,
+                                        as_of=turn_dt,
+                                        commit=False,
+                                    )
+
+                                elif raw_decision == "clarify":
+                                    # Enforce invariants: max 2 questions per goal across the weekly program,
+                                    # and max 3 planned questions per observation day.
+                                    # If 2 questions have already been asked on target_goal, an insufficient answer
+                                    # MUST transition the goal to UNRESOLVED even if the daily budget is also exhausted.
+                                    if target_goal.questions_asked_count < 2 and budget_remaining > 0:
                                         turn_question_id = f"rq_{resolved_cycle_id}_s{effective_sprint_number or 1}_d{effective_sprint_day or 1}_{uuid.uuid4().hex[:8]}"
                                         turn_routine_status = "unanswered"
                                         turn_reminders_count = 0
                                         new_routine_q = {
                                             "question_id": turn_question_id,
-                                            "goal_id": next_g.goal_id,
+                                            "goal_id": target_goal.goal_id,
                                             "cycle_id": resolved_cycle_id,
                                             "patient_id": clean_patient_id,
                                             "sprint_number": effective_sprint_number or 1,
@@ -4679,16 +4802,64 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                             content=new_routine_q,
                                             commit=False,
                                         )
-                                        plan_svc.record_goal_question_asked(resolved_cycle_id, next_g.goal_id, commit=False)
+                                        up_g = plan_svc.record_goal_question_asked(
+                                            resolved_cycle_id, target_goal.goal_id, commit=False
+                                        )
+                                        if extracted_facts is not None:
+                                            plan_svc.update_goal_known_facts(
+                                                resolved_cycle_id,
+                                                target_goal.goal_id,
+                                                extracted_facts,
+                                                expected_patient_id=clean_patient_id,
+                                                as_of=turn_dt,
+                                                commit=False,
+                                            )
                                         plan_svc.record_plan_execution_log(
                                             cycle_id=resolved_cycle_id,
                                             goal_id=target_goal.goal_id,
                                             goal_title=target_goal.title,
-                                            goal_status=AthenaGoalStatus.COMPLETED,
-                                            questions_asked_count=target_goal.questions_asked_count,
-                                            transition_reason=reasoning,
+                                            goal_status=AthenaGoalStatus.ACTIVE,
+                                            questions_asked_count=up_g.questions_asked_count if up_g else target_goal.questions_asked_count + 1,
+                                            transition_reason=reasoning or "Clarification requested for active goal.",
                                             unresolved_points=unresolved_pts,
-                                            next_action="ask_next_goal",
+                                            next_action="ask_clarification",
+                                            sprint_number=effective_sprint_number or 1,
+                                            sprint_day=effective_sprint_day or 1,
+                                            question_id=turn_question_id or pre_question_id,
+                                            user_message_id=user_message_id,
+                                            curator_message_id=message_id,
+                                            clinical_log_report_id=turn_clinical_log_report_id,
+                                            chat_id=resolved_chat_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+                                    elif target_goal.questions_asked_count >= 2:
+                                        _sync_sanitized_reply(
+                                            self._sanitize_unregistered_planned_question_reply(
+                                                clean_reply,
+                                                is_mixed_intent=bool(turn_has_independent_q),
+                                                independent_question_component=turn_independent_component,
+                                                planned_clarifying_question=valid_prog.get("clarifying_question"),
+                                            )
+                                        )
+                                        plan_svc.mark_goal_unresolved(
+                                            resolved_cycle_id,
+                                            target_goal.goal_id,
+                                            reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                            extracted_facts=extracted_facts,
+                                            expected_patient_id=clean_patient_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+                                        plan_svc.record_plan_execution_log(
+                                            cycle_id=resolved_cycle_id,
+                                            goal_id=target_goal.goal_id,
+                                            goal_title=target_goal.title,
+                                            goal_status=AthenaGoalStatus.UNRESOLVED,
+                                            questions_asked_count=target_goal.questions_asked_count,
+                                            transition_reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                            unresolved_points=unresolved_pts,
+                                            next_action="conclude_day",
                                             sprint_number=effective_sprint_number or 1,
                                             sprint_day=effective_sprint_day or 1,
                                             question_id=pre_question_id or turn_question_id,
@@ -4700,15 +4871,32 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                             commit=False,
                                         )
                                     else:
+                                        _sync_sanitized_reply(
+                                            self._sanitize_unregistered_planned_question_reply(
+                                                clean_reply,
+                                                is_mixed_intent=bool(turn_has_independent_q),
+                                                independent_question_component=turn_independent_component,
+                                                planned_clarifying_question=valid_prog.get("clarifying_question"),
+                                            )
+                                        )
+                                        plan_svc.defer_goal(
+                                            resolved_cycle_id,
+                                            target_goal.goal_id,
+                                            reason="Daily planned question limit (3) reached; deferred to next observation day.",
+                                            extracted_facts=extracted_facts,
+                                            expected_patient_id=clean_patient_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
                                         plan_svc.record_plan_execution_log(
                                             cycle_id=resolved_cycle_id,
                                             goal_id=target_goal.goal_id,
                                             goal_title=target_goal.title,
-                                            goal_status=AthenaGoalStatus.COMPLETED,
+                                            goal_status=AthenaGoalStatus.DEFERRED,
                                             questions_asked_count=target_goal.questions_asked_count,
-                                            transition_reason=reasoning,
+                                            transition_reason="Daily planned question limit (3) reached; deferred to next observation day.",
                                             unresolved_points=unresolved_pts,
-                                            next_action="no_active_goals",
+                                            next_action="conclude_day",
                                             sprint_number=effective_sprint_number or 1,
                                             sprint_day=effective_sprint_day or 1,
                                             question_id=pre_question_id or turn_question_id,
@@ -4719,92 +4907,75 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                             as_of=turn_dt,
                                             commit=False,
                                         )
-                                else:
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.COMPLETED,
-                                        questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason=reasoning,
-                                        unresolved_points=unresolved_pts,
-                                        next_action="conclude_day",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        question_id=pre_question_id or turn_question_id,
-                                        user_message_id=user_message_id,
-                                        curator_message_id=message_id,
-                                        clinical_log_report_id=turn_clinical_log_report_id,
-                                        chat_id=resolved_chat_id,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
 
-                            elif raw_decision == "clarify":
-                                # Enforce invariants: max 2 questions per goal across the weekly program,
-                                # and max 3 planned questions per observation day.
-                                # If 2 questions have already been asked on target_goal, an insufficient answer
-                                # MUST transition the goal to UNRESOLVED even if the daily budget is also exhausted.
-                                if target_goal.questions_asked_count < 2 and budget_remaining > 0:
-                                    turn_question_id = f"rq_{resolved_cycle_id}_s{effective_sprint_number or 1}_d{effective_sprint_day or 1}_{uuid.uuid4().hex[:8]}"
-                                    turn_routine_status = "unanswered"
-                                    turn_reminders_count = 0
-                                    new_routine_q = {
-                                        "question_id": turn_question_id,
-                                        "goal_id": target_goal.goal_id,
-                                        "cycle_id": resolved_cycle_id,
-                                        "patient_id": clean_patient_id,
-                                        "sprint_number": effective_sprint_number or 1,
-                                        "sprint_day": effective_sprint_day or 1,
-                                        "status": "unanswered",
-                                        "question_text": clean_reply,
-                                        "message_id": message_id,
-                                        "asked_at_utc": turn_now_iso,
-                                        "is_session_first_question": False,
-                                        "source_event_type": request.event_type,
-                                        "reminders_count": 0,
-                                        "max_reminders": DEFAULT_MAX_ROUTINE_REMINDERS,
-                                        "last_reminded_at_utc": None,
-                                        "answered_at_utc": None,
-                                        "answer_text": None,
-                                        "answer_message_id": None,
-                                    }
-                                    self.report_repo.create_next_version(
-                                        cycle_id=resolved_cycle_id,
-                                        sprint_id=active_sprint_id,
-                                        model=turn_model_id,
-                                        report_type=ATHENA_ROUTINE_QUESTION_REPORT_TYPE,
-                                        privacy_level=PrivacyLevel.SERVER_ONLY,
-                                        content=new_routine_q,
-                                        commit=False,
-                                    )
-                                    up_g = plan_svc.record_goal_question_asked(
-                                        resolved_cycle_id, target_goal.goal_id, commit=False
-                                    )
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.ACTIVE,
-                                        questions_asked_count=up_g.questions_asked_count if up_g else target_goal.questions_asked_count + 1,
-                                        transition_reason=reasoning or "Clarification requested for active goal.",
-                                        unresolved_points=unresolved_pts,
-                                        next_action="ask_clarification",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        question_id=turn_question_id or pre_question_id,
-                                        user_message_id=user_message_id,
-                                        curator_message_id=message_id,
-                                        clinical_log_report_id=turn_clinical_log_report_id,
-                                        chat_id=resolved_chat_id,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
-                                elif target_goal.questions_asked_count >= 2:
+                                elif raw_decision == "deferred":
+                                    if target_goal.questions_asked_count >= 2:
+                                        plan_svc.mark_goal_unresolved(
+                                            resolved_cycle_id,
+                                            target_goal.goal_id,
+                                            reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                            extracted_facts=extracted_facts,
+                                            expected_patient_id=clean_patient_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+                                        plan_svc.record_plan_execution_log(
+                                            cycle_id=resolved_cycle_id,
+                                            goal_id=target_goal.goal_id,
+                                            goal_title=target_goal.title,
+                                            goal_status=AthenaGoalStatus.UNRESOLVED,
+                                            questions_asked_count=target_goal.questions_asked_count,
+                                            transition_reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                            unresolved_points=unresolved_pts,
+                                            next_action="conclude_day",
+                                            sprint_number=effective_sprint_number or 1,
+                                            sprint_day=effective_sprint_day or 1,
+                                            question_id=pre_question_id or turn_question_id,
+                                            user_message_id=user_message_id,
+                                            curator_message_id=message_id,
+                                            clinical_log_report_id=turn_clinical_log_report_id,
+                                            chat_id=resolved_chat_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+                                    else:
+                                        plan_svc.defer_goal(
+                                            resolved_cycle_id,
+                                            target_goal.goal_id,
+                                            reason=reasoning,
+                                            extracted_facts=extracted_facts,
+                                            expected_patient_id=clean_patient_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+                                        plan_svc.record_plan_execution_log(
+                                            cycle_id=resolved_cycle_id,
+                                            goal_id=target_goal.goal_id,
+                                            goal_title=target_goal.title,
+                                            goal_status=AthenaGoalStatus.DEFERRED,
+                                            questions_asked_count=target_goal.questions_asked_count,
+                                            transition_reason=reasoning or "Goal deferred to next day.",
+                                            unresolved_points=unresolved_pts,
+                                            next_action="conclude_day",
+                                            sprint_number=effective_sprint_number or 1,
+                                            sprint_day=effective_sprint_day or 1,
+                                            question_id=pre_question_id or turn_question_id,
+                                            user_message_id=user_message_id,
+                                            curator_message_id=message_id,
+                                            clinical_log_report_id=turn_clinical_log_report_id,
+                                            chat_id=resolved_chat_id,
+                                            as_of=turn_dt,
+                                            commit=False,
+                                        )
+
+                                elif raw_decision == "unresolved":
                                     plan_svc.mark_goal_unresolved(
                                         resolved_cycle_id,
                                         target_goal.goal_id,
-                                        reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                        reason=reasoning,
+                                        extracted_facts=extracted_facts,
+                                        expected_patient_id=clean_patient_id,
+                                        as_of=turn_dt,
                                         commit=False,
                                     )
                                     plan_svc.record_plan_execution_log(
@@ -4813,7 +4984,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                         goal_title=target_goal.title,
                                         goal_status=AthenaGoalStatus.UNRESOLVED,
                                         questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
+                                        transition_reason=reasoning or "Goal marked unresolved.",
                                         unresolved_points=unresolved_pts,
                                         next_action="conclude_day",
                                         sprint_number=effective_sprint_number or 1,
@@ -4826,103 +4997,6 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                                         as_of=turn_dt,
                                         commit=False,
                                     )
-                                else:
-                                    plan_svc.defer_goal(
-                                        resolved_cycle_id,
-                                        target_goal.goal_id,
-                                        reason="Daily planned question limit (3) reached; deferred to next observation day.",
-                                        commit=False,
-                                    )
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.DEFERRED,
-                                        questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason="Daily planned question limit (3) reached; deferred to next observation day.",
-                                        unresolved_points=unresolved_pts,
-                                        next_action="conclude_day",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        question_id=pre_question_id or turn_question_id,
-                                        user_message_id=user_message_id,
-                                        curator_message_id=message_id,
-                                        clinical_log_report_id=turn_clinical_log_report_id,
-                                        chat_id=resolved_chat_id,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
-
-                            elif raw_decision == "deferred":
-                                if target_goal.questions_asked_count >= 2:
-                                    plan_svc.mark_goal_unresolved(
-                                        resolved_cycle_id,
-                                        target_goal.goal_id,
-                                        reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
-                                        commit=False,
-                                    )
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.UNRESOLVED,
-                                        questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason="Maximum clarification attempts reached without meeting sufficiency criteria.",
-                                        unresolved_points=unresolved_pts,
-                                        next_action="conclude_day",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        question_id=pre_question_id or turn_question_id,
-                                        user_message_id=user_message_id,
-                                        curator_message_id=message_id,
-                                        clinical_log_report_id=turn_clinical_log_report_id,
-                                        chat_id=resolved_chat_id,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
-                                else:
-                                    plan_svc.defer_goal(resolved_cycle_id, target_goal.goal_id, reason=reasoning, commit=False)
-                                    plan_svc.record_plan_execution_log(
-                                        cycle_id=resolved_cycle_id,
-                                        goal_id=target_goal.goal_id,
-                                        goal_title=target_goal.title,
-                                        goal_status=AthenaGoalStatus.DEFERRED,
-                                        questions_asked_count=target_goal.questions_asked_count,
-                                        transition_reason=reasoning or "Goal deferred to next day.",
-                                        unresolved_points=unresolved_pts,
-                                        next_action="conclude_day",
-                                        sprint_number=effective_sprint_number or 1,
-                                        sprint_day=effective_sprint_day or 1,
-                                        question_id=pre_question_id or turn_question_id,
-                                        user_message_id=user_message_id,
-                                        curator_message_id=message_id,
-                                        clinical_log_report_id=turn_clinical_log_report_id,
-                                        chat_id=resolved_chat_id,
-                                        as_of=turn_dt,
-                                        commit=False,
-                                    )
-
-                            elif raw_decision == "unresolved":
-                                plan_svc.mark_goal_unresolved(resolved_cycle_id, target_goal.goal_id, reason=reasoning, commit=False)
-                                plan_svc.record_plan_execution_log(
-                                    cycle_id=resolved_cycle_id,
-                                    goal_id=target_goal.goal_id,
-                                    goal_title=target_goal.title,
-                                    goal_status=AthenaGoalStatus.UNRESOLVED,
-                                    questions_asked_count=target_goal.questions_asked_count,
-                                    transition_reason=reasoning or "Goal marked unresolved.",
-                                    unresolved_points=unresolved_pts,
-                                    next_action="conclude_day",
-                                    sprint_number=effective_sprint_number or 1,
-                                    sprint_day=effective_sprint_day or 1,
-                                    question_id=pre_question_id or turn_question_id,
-                                    user_message_id=user_message_id,
-                                    curator_message_id=message_id,
-                                    clinical_log_report_id=turn_clinical_log_report_id,
-                                    chat_id=resolved_chat_id,
-                                    as_of=turn_dt,
-                                    commit=False,
-                                )
 
                     # If this turn formulates a new routine question, record it as unanswered
                     if request.event_type in ("first_planned_question", "daily_pulse"):
@@ -6750,6 +6824,270 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
         return False, "", False
 
     @staticmethod
+    def _normalize_question_for_match(text: str) -> str:
+        collapsed = re.sub(r"\s+", " ", (text or "").strip()).lower()
+        return collapsed.strip(" \t\r\n?!.,;:\"'«»()[]—–-")
+
+    @staticmethod
+    def _split_reply_sentences(text: str) -> List[str]:
+        """Splits a reply into ordered sentence segments while preserving terminal punctuation."""
+        if not text or not text.strip():
+            return []
+        segments: List[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = re.split(r"(?<=[.!?])\s+", line)
+            for part in parts:
+                cleaned = part.strip()
+                if cleaned:
+                    segments.append(cleaned)
+        return segments
+
+    @classmethod
+    def _extract_visible_questions(cls, text: str) -> List[str]:
+        return [seg for seg in cls._split_reply_sentences(text) if seg.rstrip().endswith("?")]
+
+    @classmethod
+    def _sanitize_unregistered_planned_question_reply(
+        cls,
+        clean_reply: str,
+        *,
+        is_mixed_intent: bool = False,
+        independent_question_component: Optional[str] = None,
+        planned_clarifying_question: Optional[str] = None,
+        disallowed_next_action: Optional[str] = None,
+    ) -> str:
+        """
+        Prevents an unregistered planned question (or disallowed next-goal transition) from
+        remaining visible in the user's reply when Backend does NOT register a new routine
+        question (invalid/missing GOAL_PROGRESSION, disallowed `ask_next_goal`, or server-limit
+        downgrade of `clarify`).
+        - Preserves declarative acknowledgments and substantive answers to independent user
+          questions on mixed-intent turns whenever they can be cleanly separated.
+        - Falls back to `UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY` if safe separation is
+          not possible, without inventing medical content.
+        """
+        if not clean_reply or not clean_reply.strip():
+            return UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY
+
+        # On a pure routine turn where the model attempted disallowed `ask_next_goal`,
+        # replace with neutral wrap-up so no next-goal prompt leaks to the user.
+        if disallowed_next_action == "ask_next_goal" and not is_mixed_intent:
+            return UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY
+
+        sentences = cls._split_reply_sentences(clean_reply)
+        if not sentences:
+            return UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY
+
+        has_any_question = any(s.rstrip().endswith("?") for s in sentences)
+        if not has_any_question and disallowed_next_action != "ask_next_goal":
+            return clean_reply
+
+        norm_planned_cq = (
+            cls._normalize_question_for_match(planned_clarifying_question)
+            if isinstance(planned_clarifying_question, str) and planned_clarifying_question.strip()
+            else ""
+        )
+
+        # Extract topic tokens from the independent user question (if mixed-intent) so we don't
+        # blindly strip an independent-question-related sentence while removing planned follow-ups.
+        indep_tokens: set[str] = set()
+        if is_mixed_intent and isinstance(independent_question_component, str) and independent_question_component.strip():
+            indep_tokens = {
+                t
+                for t in re.findall(r"[a-zа-яё0-9]+", independent_question_component.lower())
+                if len(t) >= 4
+            }
+
+        kept: List[str] = []
+        for idx, sent in enumerate(sentences):
+            is_q = sent.rstrip().endswith("?")
+            if not is_q:
+                kept.append(sent)
+                continue
+
+            norm_s = cls._normalize_question_for_match(sent)
+            matches_planned_cq = bool(
+                norm_planned_cq
+                and (
+                    norm_planned_cq == norm_s
+                    or (len(norm_planned_cq) >= 8 and norm_planned_cq in norm_s)
+                    or (len(norm_s) >= 8 and norm_s in norm_planned_cq)
+                )
+            )
+            if matches_planned_cq:
+                # Drop any immediately preceding dangling colon intro (e.g. "Next question:")
+                if kept and kept[-1].rstrip().endswith(":"):
+                    kept.pop()
+                continue
+
+            if is_mixed_intent:
+                is_trailing_q = idx == len(sentences) - 1
+                sent_tokens = {
+                    t for t in re.findall(r"[a-zа-яё0-9]+", sent.lower()) if len(t) >= 4
+                }
+                relates_to_indep = bool(indep_tokens and (sent_tokens & indep_tokens))
+                # On mixed-intent turns, keep non-trailing questions that directly relate to
+                # the independent question; drop trailing/unrelated unregistered planned questions.
+                if relates_to_indep and not is_trailing_q and disallowed_next_action != "ask_next_goal":
+                    kept.append(sent)
+                else:
+                    if kept and kept[-1].rstrip().endswith(":"):
+                        kept.pop()
+                continue
+
+            # Non-mixed-intent turn: drop unregistered question sentences and dangling colon intros
+            if kept and kept[-1].rstrip().endswith(":"):
+                kept.pop()
+
+        rejoined = " ".join(kept).strip()
+        if len(rejoined) >= 15 and not rejoined.rstrip().endswith(":"):
+            return rejoined
+        return UNREGISTERED_GOAL_PROGRESSION_FALLBACK_REPLY
+
+    @classmethod
+    def _validate_goal_progression_payload(
+        cls,
+        parsed_prog: Any,
+        expected_goal_id: str,
+        *,
+        visible_reply: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Strictly validates parsed `[GOAL_PROGRESSION]` JSON before any state transition.
+        Prevents false goal completion on missing, corrupted, non-boolean, mismatched, or
+        contradictory payloads, blocks disallowed `ask_next_goal` transitions in P-14, and
+        verifies consistency between `clarifying_question` and the actual question in
+        `visible_reply` when `decision == "clarify"`.
+        """
+        if not isinstance(parsed_prog, dict) or not parsed_prog:
+            return False, None, "missing_or_empty_goal_progression"
+
+        raw_goal_id = parsed_prog.get("goal_id")
+        if not isinstance(raw_goal_id, str) or raw_goal_id.strip() != expected_goal_id.strip():
+            return (
+                False,
+                None,
+                f"goal_id_mismatch(expected={expected_goal_id!r}, got={raw_goal_id!r})",
+            )
+
+        if "is_sufficient" not in parsed_prog:
+            return False, None, "missing_is_sufficient"
+        raw_is_sufficient = parsed_prog.get("is_sufficient")
+        if type(raw_is_sufficient) is not bool:
+            return (
+                False,
+                None,
+                f"invalid_is_sufficient_type({type(raw_is_sufficient).__name__})",
+            )
+
+        raw_decision = parsed_prog.get("decision")
+        if not isinstance(raw_decision, str):
+            return False, None, "missing_or_invalid_decision"
+        decision = raw_decision.strip().lower()
+        if decision not in ("completed", "clarify", "deferred", "unresolved"):
+            return False, None, f"unsupported_decision({decision!r})"
+
+        raw_next_action = parsed_prog.get("next_action")
+        if not isinstance(raw_next_action, str):
+            return False, None, "missing_or_invalid_next_action"
+        next_action = raw_next_action.strip().lower()
+        if next_action not in ("ask_clarification", "conclude_day"):
+            return False, None, f"disallowed_next_action({next_action!r})"
+
+        # Strict consistency between decision, is_sufficient, and next_action
+        if decision == "completed":
+            if raw_is_sufficient is not True or next_action != "conclude_day":
+                return (
+                    False,
+                    None,
+                    f"inconsistent_completed_decision(is_sufficient={raw_is_sufficient}, next_action={next_action!r})",
+                )
+        elif decision == "clarify":
+            if raw_is_sufficient is not False or next_action != "ask_clarification":
+                return (
+                    False,
+                    None,
+                    f"inconsistent_clarify_decision(is_sufficient={raw_is_sufficient}, next_action={next_action!r})",
+                )
+        elif decision in ("deferred", "unresolved"):
+            if raw_is_sufficient is not False or next_action != "conclude_day":
+                return (
+                    False,
+                    None,
+                    f"inconsistent_{decision}_decision(is_sufficient={raw_is_sufficient}, next_action={next_action!r})",
+                )
+
+        raw_reasoning = parsed_prog.get("reasoning")
+        if raw_reasoning is not None and not isinstance(raw_reasoning, str):
+            return False, None, f"invalid_reasoning_type({type(raw_reasoning).__name__})"
+        reasoning = (raw_reasoning or "").strip() or "Response evaluated against sufficiency criteria."
+
+        raw_unresolved = parsed_prog.get("unresolved_points")
+        if raw_unresolved is None:
+            unresolved_pts: List[str] = []
+        elif isinstance(raw_unresolved, list) and all(isinstance(x, str) for x in raw_unresolved):
+            unresolved_pts = [x.strip() for x in raw_unresolved if x.strip()]
+        else:
+            return False, None, "invalid_unresolved_points"
+
+        raw_clarifying = parsed_prog.get("clarifying_question")
+        if raw_clarifying is not None and not isinstance(raw_clarifying, str):
+            return False, None, f"invalid_clarifying_question_type({type(raw_clarifying).__name__})"
+        clean_clarifying = (
+            raw_clarifying.strip()
+            if isinstance(raw_clarifying, str) and raw_clarifying.strip()
+            else None
+        )
+
+        # Consistency check for `clarify` against the actual user-facing reply:
+        if decision == "clarify" and visible_reply is not None:
+            visible_questions = cls._extract_visible_questions(visible_reply)
+            if not visible_questions:
+                return False, None, "clarify_missing_visible_question"
+
+            if clean_clarifying is not None:
+                norm_cq = cls._normalize_question_for_match(clean_clarifying)
+                norm_visible_qs = [cls._normalize_question_for_match(q) for q in visible_questions]
+                matched = bool(
+                    norm_cq
+                    and any(
+                        norm_cq == nq
+                        or (len(norm_cq) >= 8 and norm_cq in nq)
+                        or (len(nq) >= 8 and nq in norm_cq)
+                        for nq in norm_visible_qs
+                    )
+                )
+                if not matched:
+                    return False, None, "clarifying_question_mismatch_with_reply"
+            else:
+                # Legacy compatibility when clarifying_question is omitted:
+                # allow ONLY when there is a single unambiguous question in visible_reply.
+                if len(visible_questions) != 1:
+                    return (
+                        False,
+                        None,
+                        f"ambiguous_legacy_clarify_questions(count={len(visible_questions)})",
+                    )
+
+        return (
+            True,
+            {
+                "goal_id": expected_goal_id.strip(),
+                "is_sufficient": raw_is_sufficient,
+                "decision": decision,
+                "next_action": next_action,
+                "reasoning": reasoning,
+                "unresolved_points": unresolved_pts,
+                "clarifying_question": clean_clarifying,
+                "extracted_facts": parsed_prog.get("extracted_facts"),
+            },
+            None,
+        )
+
+    @staticmethod
     def _evaluate_pre_emergency(request: AthenaChatRequest) -> Tuple[bool, Optional[str]]:
         """
         Deterministic, rule-based emergency detection before calling Gemini:
@@ -7564,11 +7902,11 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — ACTIVE EPISODE {active_episode_id or 'EME
 YOUR INSTRUCTION:
 1. Address the patient's specific question or statement directly, warmly, and empathetically.
 2. Note that this is an out-of-turn inquiry, separate from routine daily check-in questions.
-3. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
-   - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
-   - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
-   - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
+3. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
+   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
+   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
 4. Otherwise, fill in [CLINICAL_REPORT] with "NORMAL" status and answer the patient's inquiry supportively.
 """
             user_record = f"[Out-of-turn]: {msg}"
@@ -7653,11 +7991,11 @@ YOUR INSTRUCTION:
    - If daily check-in is complete, say goodbye until tomorrow; if asking a clarifying question, do not say goodbye.
    {teaser_phrase}   - Fill in [CLINICAL_REPORT] with "NORMAL" or "ALERT" status (depending on plan adherence).
 
-2. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
-   - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
-   - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
-   - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
+2. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
+   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
+   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
 """
             self._last_selected_prompt_scenario = "P-15"
             return prompt, msg
@@ -7872,11 +8210,11 @@ YOUR INSTRUCTION:
    - If daily check-in is complete, say goodbye until tomorrow; if asking a clarifying question, do not say goodbye.
    {teaser_phrase}   - Fill in [CLINICAL_REPORT] with "NORMAL" or "ALERT" status (depending on plan adherence).
 
-2. If the user reported POOR WELL-BEING (pain, weakness, nausea, anxiety):
-   - DO NOT SAY GOODBYE! Activate Mode 2 (Force Majeure).
-   - Ask about symptoms, reassure, help ground.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
-   - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
+2. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
+   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
+   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
+   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
 """
         self._last_selected_prompt_scenario = "P-15"
         return prompt, msg

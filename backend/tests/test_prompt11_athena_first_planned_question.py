@@ -456,7 +456,7 @@ At the end of your response, generate the hidden [CLINICAL_REPORT] according to 
         questions_asked_today=1,
         daily_budget_remaining=2,
     )
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in p14
+    assert "The user has replied to a planned observation question:" in p14
     p41 = build_athena_neo_greeting_prompt()
     assert "NEO REASSESSMENT INTRODUCTION (T0)" in p41
 
@@ -554,7 +554,7 @@ async def test_p11_end_to_end_context_routing_contract_gate_quota_p14_and_emerge
                     "[/CLINICAL_REPORT]"
                 ),
             )
-        if "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in last_user_text:
+        if "The user has replied to a planned observation question:" in last_user_text:
             return httpx.Response(
                 200,
                 json=_gemini_text_envelope(
@@ -567,9 +567,10 @@ async def test_p11_end_to_end_context_routing_contract_gate_quota_p14_and_emerge
                     '"summary_for_master":"User reported consistent bedtime around 11 PM and steady morning energy."}\n'
                     "[/CLINICAL_REPORT]\n"
                     "[GOAL_PROGRESSION]\n"
-                    '{"goal_id":"goal_sleep_1","new_facts_extracted":["Consistent 11 PM bedtime"],'
-                    '"is_goal_sufficient":true,"recommended_status":"completed",'
-                    '"next_action":"complete_and_end_today","rationale":"Sufficiency criteria met."}\n'
+                    '{"goal_id":"goal_sleep_1","is_sufficient":true,"decision":"completed",'
+                    '"reasoning":"Sufficiency criteria met.","unresolved_points":[],'
+                    '"next_action":"conclude_day","clarifying_question":null,'
+                    '"extracted_facts":["Consistent 11 PM bedtime"]}\n'
                     "[/GOAL_PROGRESSION]"
                 ),
             )
@@ -748,7 +749,7 @@ async def test_p11_end_to_end_context_routing_contract_gate_quota_p14_and_emerge
         ),
     )
     assert len(recorded_http) == 3
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in recorded_http[2]["last_user_text"]
+    assert "The user has replied to a planned observation question:" in recorded_http[2]["last_user_text"]
     assert p14_resp.routine_question_status == "answered"
 
     # C. Emergency mechanism completely intact after P-11

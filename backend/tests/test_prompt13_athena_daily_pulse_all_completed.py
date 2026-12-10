@@ -489,7 +489,7 @@ At the end of your response, generate the hidden [CLINICAL_REPORT] according to 
         known_facts=["F"],
         pro_strategy_focus="S",
     )
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" in build_athena_routine_answer_progression_prompt(
+    assert "The user has replied to a planned observation question:" in build_athena_routine_answer_progression_prompt(
         patient_answer="Ok",
         goal_id="goal_1",
         goal_title="G",
@@ -712,7 +712,7 @@ async def test_p13_completed_goals_informal_question_standard_chat_routing_quota
     )
     assert len(recorded_http) == 2
     # Must use Standard Chat (P-15), NEVER Goal Progression (P-14)
-    assert "АКТУАЛЬНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ ATHENA:" not in recorded_http[1]["last_user_text"]
+    assert "The user has replied to a planned observation question:" not in recorded_http[1]["last_user_text"]
     assert 'User replied: "Yes, really looking forward to the bike ride on Saturday!"' in recorded_http[1]["last_user_text"]
     assert casual_resp.routine_question_status is None
     assert svc_reply.get_active_routine_question(cycle_id) is None

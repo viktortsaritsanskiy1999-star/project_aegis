@@ -665,14 +665,14 @@ def test_03_second_and_third_planned_question_answers_and_independent_messages_c
     )
     assert q1_resp.question_id is not None
 
-    # Answer Q1 and have Athena ask Q2 (next goal)
+    # Answer Q1 and have Athena ask Q2 (clarification on same goal_1 per P-14 single-goal-per-day)
     gw.custom_raw_response = (
-        "Отлично! А сколько часов вы спали прошлой ночью?\n\n"
+        "Отлично! А как вы себя чувствовали сразу после этой прогулки?\n\n"
         "[CLINICAL_REPORT]\n"
-        '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Goal 1 done, asking Goal 2."}\n'
+        '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Goal 1 walk noted, asking clarification."}\n'
         "[/CLINICAL_REPORT]\n"
         "[GOAL_PROGRESSION]\n"
-        '{"goal_id": "goal_1", "is_sufficient": true, "decision": "completed", "reasoning": "Walk completed", "unresolved_points": [], "next_action": "ask_next_goal"}\n'
+        '{"goal_id": "goal_1", "is_sufficient": false, "decision": "clarify", "reasoning": "Need post-walk feel", "unresolved_points": ["Post-walk feel"], "next_action": "ask_clarification"}\n'
         "[/GOAL_PROGRESSION]"
     )
     curr_time[0] = t0 + timedelta(minutes=10)
@@ -689,20 +689,20 @@ def test_03_second_and_third_planned_question_answers_and_independent_messages_c
     assert ans1.message_counted is False
     assert ans1.daily_messages_used == 0
     assert ans1.daily_messages_remaining == 5
-    # New question Q2 was formulated in the same turn
+    # Clarifying question Q2 was formulated in the same turn on goal_1
     q2_active = svc.get_active_routine_question("cycle_c3c_q23")
     assert q2_active is not None
     assert q2_active.get("is_session_first_question") is False
     q2_id = q2_active["question_id"]
 
-    # Answer Q2 and have Athena ask Q3 (next goal) -> MUST consume 1 quota (1/5)
+    # Answer Q2 (completing goal_1) -> MUST consume 1 quota (1/5)
     gw.custom_raw_response = (
-        "Поняла. А сколько чашек кофе и воды вы выпили сегодня?\n\n"
+        "Поняла, спасибо! Отметила это в дневнике.\n\n"
         "[CLINICAL_REPORT]\n"
-        '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Goal 2 done, asking Goal 3."}\n'
+        '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Goal 1 completed."}\n'
         "[/CLINICAL_REPORT]\n"
         "[GOAL_PROGRESSION]\n"
-        '{"goal_id": "goal_2", "is_sufficient": true, "decision": "completed", "reasoning": "Sleep reported", "unresolved_points": [], "next_action": "ask_next_goal"}\n'
+        '{"goal_id": "goal_1", "is_sufficient": true, "decision": "completed", "reasoning": "Walk and post-walk feel reported", "unresolved_points": [], "next_action": "conclude_day"}\n'
         "[/GOAL_PROGRESSION]"
     )
     curr_time[0] = t0 + timedelta(minutes=20)
@@ -711,7 +711,7 @@ def test_03_second_and_third_planned_question_answers_and_independent_messages_c
             patient_id="patient_c3c_q23",
             request=AthenaChatRequest(
                 event_type="routine_answer",
-                message="I slept 7.5 hours without waking up.",
+                message="I felt energized with no fatigue after the walk.",
             ),
         )
     )
@@ -721,16 +721,19 @@ def test_03_second_and_third_planned_question_answers_and_independent_messages_c
     assert ans2.daily_messages_remaining == 4
     assert ans2.related_question_id == q2_id
 
-    # Answer Q3 -> MUST consume 1 quota (2/5)
-    q3_active = svc.get_active_routine_question("cycle_c3c_q23")
-    assert q3_active is not None
-    assert q3_active.get("is_session_first_question") is False
+    # Independent user message later the same day -> MUST consume 1 quota (2/5)
+    gw.custom_raw_response = (
+        "Хорошая идея, 6 стаканов воды — отличный ориентир!\n\n"
+        "[CLINICAL_REPORT]\n"
+        '{"status": "NORMAL", "symptoms_mentioned": [], "red_flags": false, "summary_for_master": "Independent hydration note."}\n'
+        "[/CLINICAL_REPORT]"
+    )
     curr_time[0] = t0 + timedelta(minutes=30)
     ans3 = asyncio.run(
         svc.handle_turn(
             patient_id="patient_c3c_q23",
             request=AthenaChatRequest(
-                event_type="routine_answer",
+                event_type="user_message",
                 message="I drank 6 glasses of water and 1 cup of coffee.",
             ),
         )

@@ -508,7 +508,7 @@ async def test_clarification_answered_completes_goal(test_setup):
 
     # 2. Vague answer -> clarification
     def clarify_handler(_):
-        reply = "Подскажите точные цифры, пожалуйста."
+        reply = "Подскажите, какие были точные цифры?"
         prog = {
             "goal_id": "goal_1",
             "is_sufficient": False,
@@ -575,27 +575,27 @@ async def test_goal_transition_to_next_active_goal(test_setup):
         patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="first_planned_question", message="Ask")
     )
 
-    # 2. Patient answers completely, Athena transitions to Goal 2 (ask_next_goal)
-    def transition_handler(_):
-        reply = "Давление 120/80 зафиксировала! А как вы обычно переносите подъем по лестнице или быструю ходьбу?"
+    # 2. Patient answers completely -> Goal 1 completes and concludes the day (P-14 single-goal-per-day)
+    def complete_handler(_):
+        reply = "Давление 120/80 зафиксировала! Спасибо, на сегодня плановых вопросов больше нет."
         prog = {
             "goal_id": "goal_1",
             "is_sufficient": True,
             "decision": "completed",
             "reasoning": "АД и ЧСС полностью указаны",
-            "next_action": "ask_next_goal",
+            "next_action": "conclude_day",
         }
         return httpx.Response(200, json=_gemini_text_envelope(_format_gemini_raw_reply(reply, progression=prog)))
 
-    chat_svc_2 = AthenaChatService(db=s, gateway=_make_gateway(transition_handler), now_provider=clock.now)
+    chat_svc_2 = AthenaChatService(db=s, gateway=_make_gateway(complete_handler), now_provider=clock.now)
     resp2 = await chat_svc_2.handle_turn(
         patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="120/80, пульс 68")
     )
 
-    assert resp2.routine_question_status == "unanswered"
-    assert "как вы обычно переносите" in resp2.reply
+    assert resp2.routine_question_status == "answered"
+    assert chat_svc_2.get_active_routine_question(cid) is None
 
-    # Check database state
+    # Check database state: Goal 1 COMPLETED, Goal 2 remains untouched until next observation day
     plan_svc = AthenaWeeklyPlanService(db=s, gateway=gw1, now_provider=clock.now)
     plan = plan_svc.get_active_weekly_plan(cid)
     g1 = next(g for g in plan.goals if g.goal_id == "goal_1")
@@ -603,17 +603,40 @@ async def test_goal_transition_to_next_active_goal(test_setup):
 
     assert g1.status == AthenaGoalStatus.COMPLETED
     assert g2.status == AthenaGoalStatus.ACTIVE
-    assert g2.questions_asked_count == 1
-
-    active_q = chat_svc_2.get_active_routine_question(cid)
-    assert active_q is not None
-    assert active_q.get("goal_id") == "goal_2"
+    assert g2.questions_asked_count == 0
 
     logs = plan_svc.list_plan_execution_logs(cid)
     assert len(logs) == 1
     assert logs[0].goal_id == "goal_1"
-    assert logs[0].next_action == "ask_next_goal"
+    assert logs[0].next_action == "conclude_day"
     assert logs[0].goal_status == AthenaGoalStatus.COMPLETED
+
+    # 3. Next observation day (Day 2 daily_pulse) cleanly transitions to Goal 2
+    clock.advance(days=1)
+    chat_svc_d2 = AthenaChatService(
+        db=s,
+        gateway=_make_gateway(
+            lambda _: httpx.Response(
+                200,
+                json=_gemini_text_envelope(
+                    _format_gemini_raw_reply("А как вы обычно переносите подъем по лестнице или быструю ходьбу?")
+                ),
+            )
+        ),
+        now_provider=clock.now,
+    )
+    resp_d2 = await chat_svc_d2.handle_turn(
+        patient_id=pid,
+        cycle_id=cid,
+        request=AthenaChatRequest(event_type="daily_pulse", sprint_day=2, message=""),
+    )
+    assert resp_d2.routine_question_status == "unanswered"
+    active_q = chat_svc_d2.get_active_routine_question(cid)
+    assert active_q is not None
+    assert active_q.get("goal_id") == "goal_2"
+    plan_d2 = plan_svc.get_active_weekly_plan(cid)
+    g2_d2 = next(g for g in plan_d2.goals if g.goal_id == "goal_2")
+    assert g2_d2.questions_asked_count == 1
 
 
 @pytest.mark.anyio
@@ -638,46 +661,38 @@ async def test_daily_question_budget_max_3_questions(test_setup):
     await chat_1.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="first_planned_question", message="Ask"))
     assert plan_svc.get_daily_planned_questions_count(cid) == 1
 
-    # 2. Answer Q1 -> Transition to Goal 2 (Question 2)
-    def trans_handler(_):
+    # 2. Answer Q1 vaguely -> Ask Clarification on Goal 1 (Question 2; single goal per day)
+    def clarify_handler(_):
         return httpx.Response(200, json=_gemini_text_envelope(_format_gemini_raw_reply(
-            "Вопрос 2 (Goal 2)", progression={"goal_id": "goal_1", "is_sufficient": True, "decision": "completed", "next_action": "ask_next_goal"}
+            "Уточните, пожалуйста, показатели по Goal 1?", progression={"goal_id": "goal_1", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
         )))
-    chat_2 = AthenaChatService(db=s, gateway=_make_gateway(trans_handler), now_provider=clock.now)
+    chat_2 = AthenaChatService(db=s, gateway=_make_gateway(clarify_handler), now_provider=clock.now)
     await chat_2.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="Ответ 1"))
     assert plan_svc.get_daily_planned_questions_count(cid) == 2
 
-    # 3. Answer Q2 vaguely -> Ask Clarification on Goal 2 (Question 3)
-    def clarify_handler(_):
+    # 3. Goal 1 now has 2 questions asked; patient answers vaguely again, model attempts decision='clarify'
+    def third_clarify_attempt(_):
         return httpx.Response(200, json=_gemini_text_envelope(_format_gemini_raw_reply(
-            "Вопрос 3: Уточнение по Goal 2", progression={"goal_id": "goal_2", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
+            "Попытка задать 3-й вопрос по Goal 1?", progression={"goal_id": "goal_1", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
         )))
-    chat_3 = AthenaChatService(db=s, gateway=_make_gateway(clarify_handler), now_provider=clock.now)
+    chat_3 = AthenaChatService(db=s, gateway=_make_gateway(third_clarify_attempt), now_provider=clock.now)
     await chat_3.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="Ответ 2"))
-    assert plan_svc.get_daily_planned_questions_count(cid) == 3
 
-    # 4. Now budget = 0 remaining. Patient answers vaguely again, model attempts decision='clarify'
-    def fourth_clarify_attempt(_):
-        return httpx.Response(200, json=_gemini_text_envelope(_format_gemini_raw_reply(
-            "Попытка задать 4-й вопрос", progression={"goal_id": "goal_2", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
-        )))
-    chat_4 = AthenaChatService(db=s, gateway=_make_gateway(fourth_clarify_attempt), now_provider=clock.now)
-    resp4 = await chat_4.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="Ответ 3"))
-
-    # Server INVARIANT: 4th question is blocked; because goal_2 already had 2 questions asked
-    # (questions_asked_count == 2), an insufficient answer transitions goal_2 to UNRESOLVED
-    # even when the daily 3-question budget is simultaneously exhausted (C5.4-B2.1).
-    assert plan_svc.get_daily_planned_questions_count(cid) == 3
-    assert chat_4.get_active_routine_question(cid) is None  # No pending question!
+    # Server INVARIANT: 3rd question on Goal 1 is blocked (max 2 questions per goal);
+    # transitions Goal 1 to UNRESOLVED and concludes the day without opening another goal same day.
+    assert plan_svc.get_daily_planned_questions_count(cid) == 2
+    assert chat_3.get_active_routine_question(cid) is None  # No pending question!
 
     plan = plan_svc.get_active_weekly_plan(cid)
+    g1 = next(g for g in plan.goals if g.goal_id == "goal_1")
     g2 = next(g for g in plan.goals if g.goal_id == "goal_2")
-    assert g2.status == AthenaGoalStatus.UNRESOLVED
-    assert g2.questions_asked_count == 2
+    assert g1.status == AthenaGoalStatus.UNRESOLVED
+    assert g1.questions_asked_count == 2
+    assert g2.questions_asked_count == 0
 
     logs = plan_svc.list_plan_execution_logs(cid)
     last_log = logs[-1]
-    assert last_log.goal_id == "goal_2"
+    assert last_log.goal_id == "goal_1"
     assert last_log.goal_status == AthenaGoalStatus.UNRESOLVED
     assert "Maximum clarification attempts" in last_log.transition_reason
 
@@ -767,7 +782,7 @@ async def test_single_pending_question_invariant(test_setup):
     # Clarification
     def clarify_handler(_):
         return httpx.Response(200, json=_gemini_text_envelope(_format_gemini_raw_reply(
-            "Уточняющий вопрос", progression={"goal_id": "goal_1", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
+            "Уточняющий вопрос по показателям?", progression={"goal_id": "goal_1", "is_sufficient": False, "decision": "clarify", "next_action": "ask_clarification"}
         )))
     chat_2 = AthenaChatService(db=s, gateway=_make_gateway(clarify_handler), now_provider=clock.now)
     await chat_2.handle_turn(patient_id=pid, cycle_id=cid, request=AthenaChatRequest(event_type="routine_answer", message="Ответ 1"))
