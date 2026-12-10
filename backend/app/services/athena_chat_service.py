@@ -76,6 +76,12 @@ from app.services.primary_consilium_service import (
     PREPARATORY_ANAMNESIS_REPORT_TYPE,
     RAW_USER_ANAMNESIS_REPORT_TYPE,
 )
+from app.services.questionnaire_context_service import (
+    format_questionnaire_data_envelope,
+    gather_complete_questionnaire,
+    is_emergency_questionnaire_scenario,
+    should_include_questionnaire_for_scenario,
+)
 from app.services.weekly_consilium_service import (
     AthenaChatArchivedError,
     ConsiliumCycleInactiveError,
@@ -2450,7 +2456,16 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
 """
                 user_record_text = "[Manual SOS Activated]: Patient confirmed and opened Emergency Athena Chat."
 
-            contents = self._build_gemini_contents(chat_history, sos_prompt)
+            sos_questionnaire_block = self._build_questionnaire_context_block_for_scenario(
+                cycle_id=resolved_cycle_id,
+                patient_id=clean_patient_id,
+                scenario_id="P-20",
+            )
+            contents = self._build_gemini_contents(
+                chat_history,
+                sos_prompt,
+                questionnaire_context_block=sos_questionnaire_block,
+            )
             with audit_scope(
                 patient_id=clean_patient_id,
                 cycle_id=resolved_cycle_id,
@@ -3883,7 +3898,11 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             )
 
             # 5. Formulate Prompt & Clean Record Text based on event_type and resolved_chat_type
-            prompt_text, user_record_text = self._build_turn_prompt_and_record(
+            (
+                prompt_text,
+                user_record_text,
+                selected_scenario_id,
+            ) = self._build_turn_prompt_record_and_scenario(
                 request,
                 resolved_cycle_id,
                 effective_sprint_day=effective_sprint_day,
@@ -3893,8 +3912,17 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                 user_display_text=user_display_text,
             )
 
-            # 6. Build Multi-Turn Conversation Contents for Gemini
-            contents = self._build_gemini_contents(chat_history, prompt_text)
+            # 6. Build Multi-Turn Conversation Contents for Gemini (with scenario-gated complete questionnaire in contents)
+            questionnaire_context_block = self._build_questionnaire_context_block_for_scenario(
+                cycle_id=resolved_cycle_id,
+                patient_id=clean_patient_id,
+                scenario_id=selected_scenario_id,
+            )
+            contents = self._build_gemini_contents(
+                chat_history,
+                prompt_text,
+                questionnaire_context_block=questionnaire_context_block,
+            )
             turn_clinical_task = self._resolve_athena_turn_clinical_task(
                 request,
                 resolved_cycle_id,
@@ -7300,6 +7328,64 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
             )
             return system_prompt, bounded_chat_history, None
 
+    def _build_questionnaire_context_block_for_scenario(
+        self,
+        *,
+        cycle_id: str,
+        patient_id: Optional[str],
+        scenario_id: Optional[str],
+    ) -> Optional[str]:
+        """
+        ATHENA-CONTEXT-01: Centrally resolves whether the selected authoritative
+        Athena scenario requires the complete active user questionnaire and returns
+        the safely delimited `<USER_QUESTIONNAIRE_DATA>` block for Gemini `contents`
+        (strictly never `systemInstruction`). Non-blocking on missing data or errors.
+        """
+        if not should_include_questionnaire_for_scenario(scenario_id):
+            return None
+        try:
+            payload = gather_complete_questionnaire(
+                self.db,
+                cycle_id,
+                expected_patient_id=patient_id,
+                report_repo=self.report_repo,
+            )
+            return format_questionnaire_data_envelope(
+                payload,
+                emergency_mode=is_emergency_questionnaire_scenario(scenario_id),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Non-blocking failure loading complete questionnaire context "
+                "for cycle=%s scenario=%s: %s",
+                cycle_id,
+                scenario_id,
+                exc,
+            )
+            return None
+
+    def _build_turn_prompt_record_and_scenario(
+        self,
+        request: AthenaChatRequest,
+        cycle_id: str,
+        effective_sprint_day: Optional[int] = None,
+        chat_history: Optional[List[Dict[str, str]]] = None,
+        resolved_chat_type: Optional[str] = None,
+        active_episode_id: Optional[str] = None,
+        user_display_text: Optional[str] = None,
+    ) -> Tuple[str, str, Optional[str]]:
+        self._last_selected_prompt_scenario = None
+        prompt, user_record = self._build_turn_prompt_and_record(
+            request=request,
+            cycle_id=cycle_id,
+            effective_sprint_day=effective_sprint_day,
+            chat_history=chat_history,
+            resolved_chat_type=resolved_chat_type,
+            active_episode_id=active_episode_id,
+            user_display_text=user_display_text,
+        )
+        return prompt, user_record, getattr(self, "_last_selected_prompt_scenario", None)
+
     def _build_turn_prompt_and_record(
         self,
         request: AthenaChatRequest,
@@ -7374,6 +7460,7 @@ YOUR INSTRUCTION (MODE 2: ATTENTION AND SUPPORT):
 10. If the condition is critical, add to the very end of the response (after [CLINICAL_REPORT]): [EMERGENCY_TRIGGER].
 """
             user_record = ""
+            self._last_selected_prompt_scenario = "P-17"
             return prompt, user_record
 
         if event_type == "mode2_update":
@@ -7403,6 +7490,7 @@ YOUR INSTRUCTION (MODE 2 OPERATIONAL ACCOMPANIMENT):
                 if (user_display_text is not None and user_display_text.strip())
                 else ""
             )
+            self._last_selected_prompt_scenario = "P-18"
             return prompt, user_record
 
         if event_type == "wearable_event":
@@ -7418,6 +7506,7 @@ YOUR INSTRUCTION (MODE 2: WEARABLE ALERT EVALUATION):
 5. If the condition is critical, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
                 user_record = f"[Wearable Event]: Heart rate peak {va.current_pulse} bpm (baseline {va.baseline_pulse} bpm)"
+                self._last_selected_prompt_scenario = "P-19"
                 return prompt, user_record
             else:
                 msg = self._sanitize_patient_message_input(request.message or "Smartwatch biometric event")
@@ -7430,6 +7519,7 @@ YOUR INSTRUCTION (MODE 2: WEARABLE EVENT EVALUATION):
 4. If acute danger or critical symptoms are reported, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
                 user_record = f"[Wearable Event]: {msg}"
+                self._last_selected_prompt_scenario = "P-19"
                 return prompt, user_record
 
         if resolved_chat_type == "emergency" and event_type in (
@@ -7458,6 +7548,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — ACTIVE EPISODE {active_episode_id or 'EME
 5. Always include a valid [CLINICAL_REPORT] JSON block.
 """
             user_record = f"[Out-of-turn]: {msg}" if event_type == "out_of_turn_message" else msg
+            self._last_selected_prompt_scenario = "P-20"
             return prompt, user_record
 
         if event_type == "out_of_turn_message":
@@ -7481,6 +7572,7 @@ YOUR INSTRUCTION:
 4. Otherwise, fill in [CLINICAL_REPORT] with "NORMAL" status and answer the patient's inquiry supportively.
 """
             user_record = f"[Out-of-turn]: {msg}"
+            self._last_selected_prompt_scenario = "P-16"
             return prompt, user_record
 
         if event_type == "routine_answer":
@@ -7544,6 +7636,7 @@ YOUR INSTRUCTION:
                             "In [CLINICAL_REPORT], set \"message_intents\": [\"routine_answer\", \"independent_question\"], "
                             "\"answers_pending_question\": true, and \"has_independent_question\": true."
                         )
+                    self._last_selected_prompt_scenario = "P-14"
                     return prompt, msg
 
             teaser_phrase = (
@@ -7566,6 +7659,7 @@ YOUR INSTRUCTION:
    - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
    - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
+            self._last_selected_prompt_scenario = "P-15"
             return prompt, msg
 
         if event_type == "daily_pulse":
@@ -7594,6 +7688,7 @@ YOUR INSTRUCTION:
                     sprint_day=s_day,
                 )
                 user_record = f"[Daily Pulse]: Day {s_day} check-in (all goals completed)"
+                self._last_selected_prompt_scenario = "P-13"
                 return prompt, user_record
 
             if active_goal is not None:
@@ -7615,6 +7710,7 @@ YOUR INSTRUCTION:
                     pro_strategy_focus=pro_focus,
                 )
                 user_record = f"[Daily Pulse]: Day {s_day} check-in"
+                self._last_selected_prompt_scenario = "P-12"
                 return prompt, user_record
 
             prompt = f"""Service pulse: A NEW DAY HAS COME (ROUTINE MODE). Current sprint day: {s_day} of 7.
@@ -7624,6 +7720,7 @@ Study the history of past answers and the current step of the Pro route.
 3. Generate the current [CLINICAL_REPORT].
 """
             user_record = f"[Daily Pulse]: Day {s_day} check-in"
+            self._last_selected_prompt_scenario = "P-15"
             return prompt, user_record
 
         if event_type == "initial_greeting":
@@ -7631,10 +7728,12 @@ Study the history of past answers and the current step of the Pro route.
                 from app.services.consilium_prompts import build_athena_neo_greeting_prompt
                 prompt = build_athena_neo_greeting_prompt()
                 user_record = "[Initialization]: Neo reassessment introduction"
+                self._last_selected_prompt_scenario = "P-41"
             else:
                 from app.services.consilium_prompts import build_athena_initial_greeting_prompt
                 prompt = build_athena_initial_greeting_prompt()
                 user_record = "[Initialization]: First introduction"
+                self._last_selected_prompt_scenario = "P-10"
             return prompt, user_record
 
         if event_type == "first_planned_question":
@@ -7656,6 +7755,7 @@ Study the history of past answers and the current step of the Pro route.
                     sprint_day=s_day,
                 )
                 user_record = f"[First Question]: Day {s_day} check-in (no active goals)"
+                self._last_selected_prompt_scenario = "P-13"
                 return prompt, user_record
 
             if active_goal is not None:
@@ -7688,6 +7788,7 @@ Study the history of past answers and the current step of the Pro route.
                 goal_id=goal_id,
             )
             user_record = f"[First Question]: Goal {goal_id}"
+            self._last_selected_prompt_scenario = "P-11"
             return prompt, user_record
 
         # Default: user_message
@@ -7753,6 +7854,7 @@ Study the history of past answers and the current step of the Pro route.
                             "In [CLINICAL_REPORT], set \"message_intents\": [\"routine_answer\", \"independent_question\"], "
                             "\"answers_pending_question\": true, and \"has_independent_question\": true."
                         )
+                    self._last_selected_prompt_scenario = "P-14"
                     return prompt, msg
 
         teaser_phrase = (
@@ -7776,12 +7878,15 @@ YOUR INSTRUCTION:
    - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required", and "symptom_temporality".
    - In case of a real life-threatening situation, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
 """
+        self._last_selected_prompt_scenario = "P-15"
         return prompt, msg
 
     @staticmethod
     def _build_gemini_contents(
         chat_history: List[Dict[str, str]],
         current_prompt: str,
+        *,
+        questionnaire_context_block: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         contents: List[Dict[str, Any]] = []
 
@@ -7806,8 +7911,13 @@ YOUR INSTRUCTION:
         if contents and contents[0]["role"] == "model":
             contents.insert(0, {"role": "user", "parts": [{"text": "Athena chat initialization."}]})
 
-        # Append current user prompt as final turn
-        contents.append({"role": "user", "parts": [{"text": current_prompt}]})
+        # Append current user prompt as final turn; attach optional structured questionnaire data
+        # strictly as an additional part inside the current user Content item (zero synthetic turns,
+        # zero fake model replies, zero pollution of systemInstruction or persisted chat history).
+        current_parts: List[Dict[str, Any]] = [{"text": current_prompt}]
+        if questionnaire_context_block and questionnaire_context_block.strip():
+            current_parts.append({"text": questionnaire_context_block})
+        contents.append({"role": "user", "parts": current_parts})
         return contents
 
     @staticmethod

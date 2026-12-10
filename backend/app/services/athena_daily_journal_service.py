@@ -52,6 +52,7 @@ from app.services.gemini_gateway import (
     GeminiModelRole,
     resolve_gateway_report_model,
 )
+from app.services.questionnaire_context_service import gather_complete_questionnaire
 from app.services.weekly_consilium_service import (
     WeeklyConsiliumService,
     ConsiliumCycleInactiveError,
@@ -1321,6 +1322,30 @@ class AthenaDailyJournalService:
                 bio_dict["records"] = recs[-60:]
                 bio_dict["records_truncated_for_bulk_hr"] = True
 
+        cycle_obj = self.cycle_repo.get(cycle_id)
+        eff_patient_id = (
+            (cycle_obj.patient_id if cycle_obj is not None and cycle_obj.patient_id else None)
+            or "unassigned_patient"
+        )
+        complete_questionnaire: Optional[Dict[str, Any]] = None
+        try:
+            complete_questionnaire = gather_complete_questionnaire(
+                self.db,
+                cycle_id,
+                expected_patient_id=(
+                    cycle_obj.patient_id
+                    if cycle_obj is not None and cycle_obj.patient_id
+                    else None
+                ),
+                report_repo=self.report_repo,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Non-blocking failure loading complete questionnaire for daily journal cycle=%s: %s",
+                cycle_id,
+                exc,
+            )
+
         daily_evidence_payload: Dict[str, Any] = {
             "cycle_id": journal_record.cycle_id,
             "calendar_week": journal_record.calendar_week,
@@ -1339,14 +1364,11 @@ class AthenaDailyJournalService:
                 journal_record.wellness_evidence.missing_data_declarations
             ),
         }
+        if complete_questionnaire is not None:
+            daily_evidence_payload["complete_user_questionnaire"] = complete_questionnaire
 
         prompt = build_athena_daily_assessment_prompt(daily_evidence_payload)
 
-        cycle_obj = self.cycle_repo.get(cycle_id)
-        eff_patient_id = (
-            (cycle_obj.patient_id if cycle_obj is not None and cycle_obj.patient_id else None)
-            or "unassigned_patient"
-        )
         eff_sprint_id = f"sprint_{cycle_id}_w{journal_record.calendar_week}"[:64]
         source_refs = self._collect_source_references(cycle_id, journal_record)
         journal_source_report_ids: List[str] = []
