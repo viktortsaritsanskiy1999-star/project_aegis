@@ -41,6 +41,7 @@ from app.services.consilium_prompts import (
     build_anamnesis_prompt_parts,
     build_anamnesis_m1_context_from_answers,
     build_primary_system_agent_prompt_parts,
+    build_primary_deputy_prompt_parts,
     build_flash_master_prompt,
     build_pro_master_prompt,
     build_neo_system_agent_prompt,
@@ -74,6 +75,7 @@ PRIMARY_CONSILIUM_IN_FLIGHT_LOCK_REPORT_TYPE = "primary_consilium_in_flight_lock
 PRIMARY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "primary_consilium_execution_log"
 PRIMARY_CONSILIUM_LOCK_TTL_SECONDS = 300
 PRIMARY_CONSILIUM_LOCK_HEARTBEAT_SECONDS = 2.0
+PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS = 65536
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lock"
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
@@ -3475,7 +3477,9 @@ class PrimaryConsiliumService:
                         laboratory_history=laboratory_history,
                         ecg_context=ecg_context,
                     )
-                    flash_prompt = build_flash_master_prompt(initial_master_context)
+                    flash_system_instruction, flash_user_prompt = build_primary_deputy_prompt_parts(
+                        initial_master_context
+                    )
 
                     async def _run_initial_deputy() -> tuple[FlashMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
@@ -3483,15 +3487,18 @@ class PrimaryConsiliumService:
                             patient_id=primary_audit_ctx.patient_id,
                             cycle_id=cycle_id,
                             stage="primary_consilium_deputy",
-                            prompt_builder="consilium_prompts.build_flash_master_prompt",
+                            prompt_builder="consilium_prompts.build_primary_deputy_prompt_parts",
                             source_report_ids=list(primary_audit_ctx.source_report_ids or []),
                             source_call_ids=list(organ_call_ids.values()),
                             audit_service=primary_audit_ctx.audit_service,
                         ):
                             out: FlashMasterOutput = await self.gateway.generate_structured(
-                                prompt=flash_prompt,
+                                system_instruction=flash_system_instruction,
+                                prompt=flash_user_prompt,
                                 response_schema=FlashMasterOutput,
                                 model=GeminiModelRole.FLASH,
+                                clinical_task=GeminiClinicalTask.PRIMARY_DEPUTY,
+                                max_output_tokens=PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS,
                             )
                         return out, (get_current_task_call_id() or assigned_cid)
 

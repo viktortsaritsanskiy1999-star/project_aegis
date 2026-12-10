@@ -1468,7 +1468,7 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
             payload = _sample_referral_flash_extraction()
         elif "[Doctor Observation Summary Authoring Scenario" in prompt_text:
             payload = _sample_referral_pro_document()
-        elif "flash_general_shelf" in prompt_text:
+        elif "flash_general_shelf" in (sys_text + prompt_text):
             payload = {
                 "flash_general_shelf": "Deputy synthesis.",
                 "flash_training_shelf": "Deputy sandbox.",

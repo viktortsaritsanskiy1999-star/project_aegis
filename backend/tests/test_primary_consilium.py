@@ -195,6 +195,9 @@ def _build_consilium_mock_gateway(
 
         body = json.loads(request.content.decode("utf-8"))
         prompt_text = body["contents"][0]["parts"][0]["text"]
+        sys_instruction_text = (
+            ((body.get("systemInstruction") or {}).get("parts") or [{}])[0].get("text")
+        )
         url_path = request.url.path
 
         recorded_calls.append(
@@ -202,6 +205,8 @@ def _build_consilium_mock_gateway(
                 "index": idx,
                 "url_path": url_path,
                 "prompt": prompt_text,
+                "system_instruction": sys_instruction_text,
+                "generation_config": dict(body.get("generationConfig") or {}),
             }
         )
 
@@ -338,7 +343,12 @@ async def test_primary_consilium_sequence_context_and_role_separation(db_session
     # Call 8: Deputy Chief Physician (Flash role -> gemini-4-neon) receives all 8 organ conclusions
     flash_call = recorded_calls[8]
     assert "gemini-4-neon" in flash_call["url_path"]
-    assert 'senior analytical module "Synthesis and Control"' in flash_call["prompt"]
+    assert (
+        "You are the Deputy Chief Physician of the internal analytical medical consilium of AEGIS."
+        in (flash_call["system_instruction"] or "")
+    )
+    assert "INPUT MEDICAL CONTEXT FOR ANALYSIS:" in flash_call["prompt"]
+    assert flash_call["generation_config"].get("maxOutputTokens") == 65536
     for system_key in SYSTEM_KEYS:
         assert f"--- BLOCK: {system_key.upper()} ---" in flash_call["prompt"]
         assert f"Academic pathophysiological conclusion for {system_key}." in flash_call["prompt"]

@@ -241,7 +241,7 @@ def _build_primary_consilium_mock_gateway(
                 },
             }
         # Deputy Flash / Neon
-        elif "flash_general_shelf" in user_text:
+        elif "flash_general_shelf" in (sys_text + user_text):
             payload = {
                 "flash_general_shelf": "Deputy synthesis complete.",
                 "flash_training_shelf": "Deputy sandbox audit complete.",
@@ -494,7 +494,7 @@ async def test_p05_full_primary_consilium_persists_server_only_and_routes_to_dep
     # 8 specialists + 1 Deputy + 1 Chief = 10 calls
     assert len(recorded_calls) == 10
     specialist_calls = [c for c in recorded_calls if "gemini-3.5-flash-lite" in c["path"]]
-    deputy_calls = [c for c in recorded_calls if "flash_general_shelf" in c["user_text"]]
+    deputy_calls = [c for c in recorded_calls if "flash_general_shelf" in (c["sys_text"] + c["user_text"])]
     chief_calls = [c for c in recorded_calls if "pro_general_shelf" in c["user_text"]]
     assert len(specialist_calls) == 8
     assert len(deputy_calls) == 1
