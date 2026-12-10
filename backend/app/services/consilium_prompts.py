@@ -2508,36 +2508,73 @@ def build_athena_daily_pulse_question_prompt(
     Constructs the prompt for Athena's daily planned question (daily_pulse on Days 2-7 and Week 2+).
     Explicitly passes the current active goal from Athena's weekly plan so the question asked
     is strictly aligned with the goal_id persisted in athena_routine_question and evaluated in Stage 2.
+    Uses existing P-08 systemInstruction, receives the complete active questionnaire via
+    ATHENA-CONTEXT-01 in contents, preserves conversation history across P-11/P-12/P-14, and
+    routes to `GeminiClinicalTask.ATHENA_GREETING` (`gemini-4-hydrogen`, Thinking LOW,
+    `maxOutputTokens=16384`, `text/plain`).
+    Hidden [CLINICAL_REPORT] uses status="NORMAL" and neutral values compatible with both
+    P-08 and `AthenaClinicalLogEntry`, with JSON-escaped dynamic fields.
     """
-    facts_str = ", ".join(known_facts) if known_facts else "нет подтверждённых фактов"
+    facts_str = ", ".join(known_facts) if known_facts else "No confirmed facts yet"
+    clinical_report_template = json.dumps(
+        {
+            "status": "NORMAL",
+            "symptoms_mentioned": [],
+            "subjective_wellbeing_score": None,
+            "adherence_to_plan": "UNKNOWN",
+            "red_flags": False,
+            "emergency_transition_required": False,
+            "symptom_temporality": "none",
+            "emergency_reason": None,
+            "message_intents": [],
+            "answers_pending_question": False,
+            "has_independent_question": False,
+            "summary_for_master": f"Daily planned question asked (day {sprint_day}) for goal {goal_id}: {goal_title}",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
     return f"""Service pulse: A NEW DAY HAS COME (ROUTINE MODE). Current sprint day: {sprint_day} of 7.
-Вы — Афина, персональный AI-помощник в Aegis. Наступил новый день наблюдения (день {sprint_day} из 7).
-Изучите историю предыдущих ответов пользователя и сформулируйте сегодняшний плановый вопрос строго по текущей активной цели вашего недельного плана.
 
-ТЕКУЩАЯ АКТИВНАЯ ЦЕЛЬ НАБЛЮДЕНИЯ:
-- Идентификатор цели (goal_id): {goal_id}
-- Название цели: {goal_title}
-- Что необходимо выяснить: {target_clarification}
-- Клиническое обоснование: {clinical_rationale}
-- Уже известные факты (О НИХ ЗАПРЕЩЕНО СПРАШИВАТЬ ПОВТОРНО!): {facts_str}
-- Общий фокус стратегии от Pro: {pro_strategy_focus}
+A new day of observation has begun. Continue the user's personalized health accompaniment and formulate today's planned question based on the current active goal of the weekly plan.
 
-ИНСТРУКЦИЯ ПО ФОРМУЛИРОВАНИЮ ЕЖЕДНЕВНОГО ВОПРОСА:
-1. Тепло и естественно поприветствуйте пользователя в начале нового дня на русском языке.
-2. Самостоятельно сформулируйте ровно ОДИН конкретный, понятный и тактичный вопрос, направленный на выяснение '{target_clarification}' по активной цели '{goal_title}' ({goal_id}).
-3. При необходимости предложите 2-3 удобных варианта ответа.
-4. НЕ спрашивайте заново о фактах, которые уже перечислены в 'Уже известные факты' или на которые пользователь уже дал полный ответ в истории чата (обращаться к известной теме допустимо только для уточнения пробела, проверки динамики/изменения состояния или получения нового клинически значимого сведения).
-5. Говорите без больничного канцелярита, НЕ используйте врачебные титулы и НЕ ставьте диагнозов.
-6. В самом конце ответа с новой строки обязательно добавьте скрытый тег:
+CURRENT ACTIVE OBSERVATION GOAL:
+
+- Goal ID: {goal_id}
+- Goal title: {goal_title}
+- Target clarification: {target_clarification}
+- Clinical rationale: {clinical_rationale}
+- Known facts: {facts_str}
+- Current medical strategy focus: {pro_strategy_focus}
+
+INSTRUCTIONS:
+
+1. Greet the user warmly and naturally. Avoid repetitive greetings and formulaic opening phrases.
+
+2. Before formulating today's question, review Athena's previous questions and the user's responses. Identify what is already known about the current active goal and what information is still missing. Continue from the current level of understanding rather than restarting the observation process.
+
+3. Formulate exactly one specific, clear, and considerate question directed toward the current active goal.
+
+4. Base your question on the available anamnesis, established facts, objective health data, previous answers, and conversation history.
+
+5. When appropriate, naturally connect your question to previously provided information, earlier conversations, or documented changes. Briefly explain why the question is relevant without making the interaction feel like a medical questionnaire.
+
+6. Do not ask for information the user has already provided. Revisit an established topic only to clarify uncertainty, assess changes over time, or obtain new meaningful information. Give precedence to more recent reliable information when it conflicts with earlier questionnaire answers.
+
+7. If the user did not answer a previous question, do not criticize, pressure, or assume an answer. Revisit the unanswered topic naturally if it remains relevant to the current goal.
+
+8. Do not attempt to resolve the entire observation goal in a single question. Respect the long-term nature of health accompaniment.
+
+9. Communicate naturally, warmly, and without medical jargon. Offer 2–3 convenient response options when helpful.
+
+10. Do not assume or invent symptoms, illnesses, habits, or changes in the user's condition. Do not use physician titles or make diagnoses.
+
+Write your message in English.
+
+At the end of your response, generate the hidden [CLINICAL_REPORT] according to the established output contract, with the status set to NORMAL.
+
 [CLINICAL_REPORT]
-{{
-  "status": "NORMAL",
-  "symptoms_mentioned": [],
-  "subjective_wellbeing_score": null,
-  "adherence_to_plan": "UNKNOWN",
-  "red_flags": false,
-  "summary_for_master": "Задан ежедневный плановый вопрос (день {sprint_day}) по цели {goal_id}: {goal_title}"
-}}
+{clinical_report_template}
 [/CLINICAL_REPORT]"""
 
 
