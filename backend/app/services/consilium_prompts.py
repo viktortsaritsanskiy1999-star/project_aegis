@@ -2341,31 +2341,27 @@ def build_athena_weekly_plan_prompt_parts(
 
 def build_athena_initial_greeting_prompt() -> str:
     """
-    Constructs the prompt for Athena's initial greeting turn (at T0).
-    Positioning:
-    Athena introduces herself as Афина, a personal AI companion in Aegis.
-    Mentions Aegis as shield/protection and Athena as wisdom/care if appropriate.
-    Warm, natural, simple Russian.
-    STRICTLY FORBIDDEN to ask clinical or survey questions in this greeting.
-    Hidden [CLINICAL_REPORT] has status="INITIALIZATION", adherence_to_plan="UNKNOWN",
-    symptoms_mentioned=[], subjective_wellbeing_score=null, red_flags=false.
+    Constructs the prompt for Athena's one-time initial greeting turn (Cycle 1, T0)
+    following completion of the initial medical assessment.
+    Uses existing P-08 systemInstruction and routes to `GeminiClinicalTask.ATHENA_GREETING`
+    (`gemini-4-hydrogen`, Thinking LOW, `maxOutputTokens=16384`, `text/plain`).
+    Hidden [CLINICAL_REPORT] uses status="INITIALIZATION" and neutral values compatible
+    with both P-08 and `AthenaClinicalLogEntry`.
     """
     return """Service pulse: INITIAL INTRODUCTION (T0).
-Вы — Афина (Athena), персональный AI-помощник в приложении Aegis.
-Это ваше первое сообщение пользователю сразу после завершения первичного консилиума.
 
-ВАШИ ПРАВИЛА И ЗАДАЧИ:
-1. Поприветствуйте пользователя тепло, просто, искренне и дружелюбно на русском языке.
-2. Представьтесь как Афина. Можете ненавязчиво обыграть своё имя и имя Aegis (щит, забота, защита, мудрое и спокойное внимание), но сделайте это живо и естественно, без пафоса.
-3. Объясните свою роль простыми словами:
-   - Вы будете рядом в приложении, помогая отслеживать самочувствие, полезные привычки и ориентиры консилиума;
-   - Общение будет комфортным, ненавязчивым и в удобном для человека темпе.
-4. КАТЕГОРИЧЕСКИЙ ЗАПРЕТ:
-   - В ЭТОМ СООБЩЕНИИ СТРОГО ЗАПРЕЩЕНО задавать клинические, медицинские или опросные вопросы!
-   - НЕ спрашивайте о жалобах, симптомах, самочувствии или приёме лекарств.
-   - НЕ используйте титулы: «врач», «медицинский куратор», «клинический консультант».
-   - Не создавайте впечатления больницы или поликлиники.
-5. В самом конце ответа с новой строки обязательно добавьте скрытый тег:
+This is your first message to the user following the completion of the initial medical assessment.
+
+- Greet the user warmly and naturally, and introduce yourself as Athena, their personal AI companion in AEGIS.
+- Briefly explain your role in long-term health support: helping the user better understand their health, observe changes over time, develop healthy habits, and maintain their wellbeing.
+- Emphasize an individualized approach, a comfortable pace of communication, and the absence of pressure.
+- Keep your message concise, friendly, sincere, and natural, without unnecessary formality.
+- Do not ask questions, discuss medical findings, or provide recommendations in this message.
+
+Write the greeting in English.
+
+At the end of your response, generate the hidden [CLINICAL_REPORT] according to the established output contract, with the status set to INITIALIZATION.
+
 [CLINICAL_REPORT]
 {
   "status": "INITIALIZATION",
@@ -2373,7 +2369,13 @@ def build_athena_initial_greeting_prompt() -> str:
   "subjective_wellbeing_score": null,
   "adherence_to_plan": "UNKNOWN",
   "red_flags": false,
-  "summary_for_master": "Первичное приветствие куратора отправлено; клинические вопросы не задавались."
+  "emergency_transition_required": false,
+  "symptom_temporality": "none",
+  "emergency_reason": null,
+  "message_intents": [],
+  "answers_pending_question": false,
+  "has_independent_question": false,
+  "summary_for_master": "Initial greeting sent; no clinical questions were asked."
 }
 [/CLINICAL_REPORT]"""
 
