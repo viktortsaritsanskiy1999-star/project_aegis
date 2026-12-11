@@ -43,6 +43,7 @@ from app.schemas.chat import (
 from app.schemas.consilium import (
     AegisAgentRole,
     AthenaClinicalLogEntry,
+    SYSTEM_KEYS,
 )
 from app.schemas.mode2 import (
     Mode2AthenaEvent,
@@ -64,6 +65,7 @@ from app.services.consilium_prompts import (
     build_athena_system_prompt,
     build_athena_turn_referral_addendum,
     build_athena_weekly_wrapup_prompt,
+    build_athena_weekly_wrapup_prompt_parts,
 )
 from app.services.gemini_gateway import (
     GeminiClinicalTask,
@@ -5403,7 +5405,9 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     turn_dt = self._now_utc()
                     turn_now_iso = turn_dt.isoformat()
 
-                    # 1. Fetch published client-facing weekly overall report
+                    wrapup_sprint_id = f"sprint_{clean_cycle_id}_w{sprint_number}"
+
+                    # 1. Fetch published client-facing weekly overall report for this exact week
                     overall_reports = self.report_repo.list_client_facing(
                         cycle_id=clean_cycle_id,
                         report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE,
@@ -5411,26 +5415,56 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     target_report = None
                     for r in overall_reports:
                         c = r.content or {}
-                        metrics = c.get("metrics") or {}
-                        if metrics.get("sprint_number") == sprint_number:
+                        metrics = c.get("metrics") if isinstance(c.get("metrics"), dict) else {}
+                        if (
+                            metrics.get("sprint_number") == sprint_number
+                            or r.sprint_id == wrapup_sprint_id
+                        ):
                             target_report = r
                             break
-                    if target_report is None and overall_reports:
-                        target_report = overall_reports[-1]
+                    if target_report is None and sprint_number == 1:
+                        for r in reversed(overall_reports):
+                            c = r.content or {}
+                            metrics = c.get("metrics") if isinstance(c.get("metrics"), dict) else {}
+                            if metrics.get("sprint_number") is None and r.sprint_id is None:
+                                target_report = r
+                                break
 
-                    if target_report is not None and target_report.content:
-                        user_summary = (
-                            target_report.content.get("summary")
-                            or target_report.content.get("title")
-                            or "Weekly health summary completed."
+                    if target_report is not None and isinstance(target_report.content, dict):
+                        raw_summary = str(target_report.content.get("summary") or "").strip()
+                        raw_title = str(target_report.content.get("title") or "").strip() or None
+                        published_overall_confirmed = bool(raw_summary)
+                        user_summary: Optional[str] = raw_summary if published_overall_confirmed else None
+                        user_title: Optional[str] = raw_title if published_overall_confirmed else None
+                        raw_highlights = target_report.content.get("highlights")
+                        highlights = (
+                            [str(h).strip() for h in raw_highlights if str(h).strip()]
+                            if (published_overall_confirmed and isinstance(raw_highlights, list))
+                            else []
                         )
-                        highlights = target_report.content.get("highlights") or []
                     else:
-                        user_summary = (
-                            f"Week {sprint_number} of health accompaniment has concluded. "
-                            "Available objective indicators have been processed and recorded in the medical vault (Safe)."
-                        )
+                        published_overall_confirmed = False
+                        user_summary = None
+                        user_title = None
                         highlights = []
+
+                    # 1a. Confirm whether all 8 weekly CLIENT_FACING organ-system reports are published for this sprint
+                    published_sys_count = 0
+                    for sys_key in SYSTEM_KEYS:
+                        sys_reps = self.report_repo.list_client_facing(
+                            cycle_id=clean_cycle_id,
+                            report_type=f"system_user_report_{sys_key}",
+                        )
+                        if any(
+                            s.sprint_id == wrapup_sprint_id
+                            or (
+                                isinstance(s.content, dict)
+                                and s.content.get("sprint_number") == sprint_number
+                            )
+                            for s in sys_reps
+                        ):
+                            published_sys_count += 1
+                    published_system_reports_confirmed = published_sys_count == len(SYSTEM_KEYS)
 
                     # 1b. Stage 8A.4: Determine whether an active referral should be announced/followed up in this Weekly Summary
                     wrapup_ref_plan = self.weekly_service.should_include_referral_in_weekly_wrapup(
@@ -5440,26 +5474,54 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     )
                     include_referral = bool(wrapup_ref_plan.get("include_referral"))
                     ref_state_for_wrapup = wrapup_ref_plan.get("referral_state")
+                    referral_notification_mode = (
+                        str(wrapup_ref_plan.get("mode"))
+                        if (include_referral and wrapup_ref_plan.get("mode"))
+                        else None
+                    )
 
-                    # 2. Build prompt for Gemini Flash
-                    prompt = build_athena_weekly_wrapup_prompt(
+                    # Authoritative server-side NEO Cycle availability (mirrors NeoCycleUiStateStore.resolveOffer:
+                    # active non-pending source cycle + verified published CLIENT_FACING doctor document)
+                    neo_cycle_available = False
+                    if (
+                        isinstance(ref_state_for_wrapup, dict)
+                        and fresh_cycle.status == "active"
+                    ):
+                        ref_doc_id = str(ref_state_for_wrapup.get("document_report_id") or "").strip()
+                        ref_doc_gen = str(ref_state_for_wrapup.get("document_generation_state") or "").strip().lower()
+                        ref_lifecycle = str(ref_state_for_wrapup.get("lifecycle_status") or "").strip().lower()
+                        neo_cycle_available = (
+                            bool(ref_doc_id)
+                            and ref_doc_gen in ("ready", "document_ready")
+                            and ref_lifecycle in ("document_ready", "visit_confirmed")
+                        )
+
+                    # 2. Build strictly separated trusted systemInstruction + dynamic contents for P-32
+                    wrapup_system_instruction, prompt = build_athena_weekly_wrapup_prompt_parts(
                         user_overall_summary=user_summary,
                         highlights=highlights,
                         week_number=sprint_number,
                         referral_state=ref_state_for_wrapup,
                         include_referral_followup=include_referral,
+                        user_overall_title=user_title,
+                        published_overall_report_confirmed=published_overall_confirmed,
+                        published_system_reports_confirmed=published_system_reports_confirmed,
+                        published_system_reports_count=published_sys_count,
+                        referral_notification_mode=referral_notification_mode,
+                        neo_cycle_available=neo_cycle_available,
                     )
 
-                    # 3. Call Gemini Flash with lease renewal under explicit AuditContext
+                    # 3. Call Gemini Flash (Hydrogen LOW / ATHENA_GREETING) with lease renewal under explicit AuditContext
                     wrapup_kwargs: Dict[str, Any] = {}
                     if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
                         wrapup_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "system_instruction"):
+                        wrapup_kwargs["system_instruction"] = wrapup_system_instruction
                     wrapup_cycle = self.cycle_repo.get(clean_cycle_id)
                     wrapup_patient_id = (
                         (wrapup_cycle.patient_id if wrapup_cycle is not None and wrapup_cycle.patient_id else None)
                         or "unassigned_patient"
                     )
-                    wrapup_sprint_id = f"sprint_{clean_cycle_id}_w{sprint_number}"
                     wrapup_chat_id_pre = self.weekly_service.build_weekly_chat_id(clean_cycle_id, sprint_number)
                     wrapup_src_reports = (
                         [target_report.report_id]
@@ -5472,7 +5534,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         sprint_id=wrapup_sprint_id,
                         thread_id=wrapup_chat_id_pre,
                         stage="athena_weekly_wrapup",
-                        prompt_builder="consilium_prompts.build_athena_weekly_wrapup_prompt",
+                        prompt_builder="consilium_prompts.build_athena_weekly_wrapup_prompt_parts",
                         source_report_ids=wrapup_src_reports,
                         audit_service=getattr(self.gateway, "audit_service", None),
                     ) as wrapup_audit_ctx:

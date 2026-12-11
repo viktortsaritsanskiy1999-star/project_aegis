@@ -242,38 +242,39 @@ class Stage8A4MockHarness:
             # 3. Athena Weekly Wrap-up (Step C)
             if "[Internal Athena Weekly Wrap-up Message Formulation]:" in full_text:
                 self.weekly_wrapup_prompts.append(full_text)
-                if "DOCUMENT STATUS: READY IN SAFE" in full_text:
+                if '"document_status": "document_ready"' in full_text or "DOCUMENT STATUS: READY IN SAFE" in full_text:
                     doc_sentence = (
-                        "Your Health Observation Summary is ready right now in the Safe so you can review it "
-                        "or show it to your doctor during the appointment."
+                        "Your Health Observation Summary is ready right now in the Summary folder so you can view, "
+                        "download, or show it to your doctor during the appointment."
                     )
-                elif "DOCUMENT STATUS: TEMPORARILY DELAYED (NOT READY)" in full_text:
+                elif '"document_status": "generation_temporarily_failed"' in full_text or "DOCUMENT STATUS: TEMPORARILY DELAYED (NOT READY)" in full_text:
                     doc_sentence = (
                         "Your Health Observation Summary is experiencing a brief preparation delay and is "
-                        "not ready in the Safe yet—we are retrying automatically in the background."
+                        "not ready yet—we are retrying automatically in the background."
                     )
-                elif "DOCUMENT STATUS: CURRENTLY BEING PREPARED (NOT READY YET)" in full_text:
+                elif '"document_status": "referral_accepted_generating_document"' in full_text or "DOCUMENT STATUS: CURRENTLY BEING PREPARED (NOT READY YET)" in full_text:
                     doc_sentence = (
                         "Your Health Observation Summary for the doctor is currently being prepared in the "
-                        "background and will appear in the Safe once ready."
+                        "background and will be available once ready."
                     )
                 else:
-                    doc_sentence = "Your detailed weekly reports are available in the Safe."
+                    doc_sentence = "Your detailed weekly reports are available in the Summary folder."
 
-                if "ACTIVE IN-PERSON MEDICAL CONSULTATION RECOMMENDATION" in full_text:
+                if '"referral_context": {' in full_text or "ACTIVE IN-PERSON MEDICAL CONSULTATION RECOMMENDATION" in full_text:
                     msg = (
                         "Hello! Week 1 of your health accompaniment is complete. Over the past week, we noticed "
                         "recurring resting heart rate elevations alongside your elevated TSH level and afternoon "
                         "fatigue. Because these patterns deserve a closer look in person, we gently recommend "
                         "scheduling a consultation with a cardiologist and an endocrinologist. "
-                        f"{doc_sentence} After you visit the doctor and receive any new lab results or clinical "
-                        "conclusions, you can use Update Health Information in the app whenever you are ready. "
-                        "Tap the human silhouette to open the Safe and view your updated weekly reports."
+                        f"{doc_sentence} When the NEO Cycle option is available, you can minimize it into the Summary "
+                        "folder and start a new cycle whenever you are ready to provide updated health information. "
+                        "You can view your detailed overall report in the Summary folder and weekly updates in the "
+                        "eight organ-system folders."
                     )
                 else:
                     msg = (
                         "Hello! Your weekly summary is ready. Key observations for the week have been saved—"
-                        "tap the human silhouette to view your detailed reports in the Safe."
+                        "you can view your detailed report in the Summary folder."
                     )
                 return httpx.Response(200, json=_gemini_envelope({"message": msg}))
 
@@ -606,17 +607,18 @@ async def test_01_referral_in_weekly_summary_plain_english_and_no_raw_json(test_
 
     assert len(harness.weekly_wrapup_prompts) == 1
     wrapup_prompt = harness.weekly_wrapup_prompts[0]
-    assert "ACTIVE IN-PERSON MEDICAL CONSULTATION RECOMMENDATION" in wrapup_prompt
-    assert "cardiologist, endocrinologist" in wrapup_prompt
-    assert "DOCUMENT STATUS: READY IN SAFE" in wrapup_prompt
-    assert "Update Health Information" in wrapup_prompt
+    assert '"referral_context": {' in wrapup_prompt
+    assert "cardiologist" in wrapup_prompt.lower()
+    assert "endocrinologist" in wrapup_prompt.lower()
+    assert '"document_status": "document_ready"' in wrapup_prompt
+    assert '"neo_cycle_available": true' in wrapup_prompt
 
     # User-facing chat message must be calm plain English with zero raw JSON or internal labels
     reply = resp.reply
     assert "cardiologist" in reply.lower()
     assert "endocrinologist" in reply.lower()
-    assert "Safe" in reply
-    assert "Update Health Information" in reply
+    assert "Summary" in reply
+    assert "NEO Cycle" in reply
     for forbidden in ("referral_decision", "clinical_reason_for_referral", "SERVER_ONLY", "{", "}"):
         assert forbidden not in reply
 
@@ -658,7 +660,8 @@ async def test_02_athena_distinguishes_ready_generating_and_failed_document_with
     resp_generating = await athena_svc.send_weekly_wrapup_message(
         cycle_id=cycle_id, sprint_number=1, idempotency_key="wrapup_gen_state"
     )
-    assert "DOCUMENT STATUS: CURRENTLY BEING PREPARED (NOT READY YET)" in harness.weekly_wrapup_prompts[-1]
+    assert '"document_status": "referral_accepted_generating_document"' in harness.weekly_wrapup_prompts[-1]
+    assert '"document_ready_for_view_and_download": false' in harness.weekly_wrapup_prompts[-1]
     assert "being prepared" in resp_generating.reply.lower()
     assert "ready right now" not in resp_generating.reply.lower()
 
@@ -914,7 +917,8 @@ async def test_05_anti_duplication_weekly_summary_and_168h_reminder_plus_no_time
     # Execute Step C -> delivers referral follow-up for Interval 1
     claimed_c = auto_svc.claim_job(step_c_job.job_id)
     await auto_svc.execute_claimed_job(claimed_c)
-    assert "ACTIVE IN-PERSON MEDICAL CONSULTATION RECOMMENDATION" in harness.weekly_wrapup_prompts[-1]
+    assert '"referral_context": {' in harness.weekly_wrapup_prompts[-1]
+    assert '"notification_mode": "periodic_followup"' in harness.weekly_wrapup_prompts[-1]
 
     state_after_w2_wrapup = weekly_svc.get_referral_lifecycle_state(cycle_id)
     assert state_after_w2_wrapup["covered_up_to_interval"] == 1
@@ -946,7 +950,7 @@ async def test_05_anti_duplication_weekly_summary_and_168h_reminder_plus_no_time
 
     now_box[0] = ctx_b["t_ref"] + timedelta(hours=172)
     await athena_svc.send_weekly_wrapup_message(cycle_id=cycle_b, sprint_number=2)
-    assert "ACTIVE IN-PERSON MEDICAL CONSULTATION RECOMMENDATION" not in harness.weekly_wrapup_prompts[-1]
+    assert '"referral_context": null' in harness.weekly_wrapup_prompts[-1]
 
 
 @pytest.mark.anyio
@@ -1598,7 +1602,7 @@ async def test_13_full_15_step_e2e_referral_lifecycle_and_api_contracts(test_db)
     athena_svc = AthenaChatService(db=db, gateway=gateway, now_provider=lambda: now_box[0])
     wrapup_resp = await athena_svc.send_weekly_wrapup_message(cycle_id=cycle_id, sprint_number=1)
     assert "cardiologist" in wrapup_resp.reply.lower()
-    assert "Safe" in wrapup_resp.reply
+    assert "Summary" in wrapup_resp.reply
 
     # Mount FastAPI TestClient with authenticated DeviceSession
     session = DeviceSession(
