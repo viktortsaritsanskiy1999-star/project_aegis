@@ -343,7 +343,10 @@ async def test_c5_4_b2_checks_f_g_h_i_j_athena_live_chat_context_isolation_downs
                 }
             )
             if gen_cfg.get("responseMimeType") == "application/json":
-                if "Referral Document Cascade Step 1 of 2" in user_text:
+                if (
+                    "Referral Document Cascade Step 1 of 2" in user_text
+                    or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in user_text
+                ):
                     return httpx.Response(200, json=_gemini_envelope(_sample_referral_flash_extraction()))
                 if "Doctor Observation Summary Authoring Scenario" in user_text:
                     return httpx.Response(200, json=_gemini_envelope(_sample_referral_pro_document()))

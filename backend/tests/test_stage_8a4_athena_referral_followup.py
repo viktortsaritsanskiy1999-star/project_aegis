@@ -221,7 +221,10 @@ class Stage8A4MockHarness:
                 )
 
             # 2. Referral Document Cascade (Flash -> Pro)
-            if "[Internal Clinical History Extraction Scenario" in full_text:
+            if (
+                "[Internal Clinical History Extraction Scenario" in full_text
+                or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in full_text
+            ):
                 if self.fail_doc_generation:
                     return httpx.Response(
                         503, json={"error": {"message": "Simulated Flash doc timeout"}}

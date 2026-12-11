@@ -610,7 +610,11 @@ async def test_c5_04_consilium_cascades_route_to_carbon_neon_hydrogen_and_flash_
                 payload = _sample_weekly_flash_output()
             elif "DETERMINISTIC LABORATORY DIFF" in prompt_text:
                 payload = _sample_lab_revision_flash_output()
-            elif "Referral Document Cascade Step 1 of 2" in prompt_text or "Clinical History Extraction" in prompt_text:
+            elif (
+                "Referral Document Cascade Step 1 of 2" in prompt_text
+                or "Clinical History Extraction" in prompt_text
+                or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
+            ):
                 payload = _sample_referral_flash_extraction()
             else:
                 payload = {
@@ -791,7 +795,10 @@ async def test_c5_06_neo_lab_revision_and_referral_carbon_ab_comparison(
         else:
             if "DETERMINISTIC LABORATORY DIFF" in prompt_text:
                 payload = _sample_lab_revision_flash_output()
-            elif "Referral Document Cascade Step 1 of 2" in prompt_text:
+            elif (
+                "Referral Document Cascade Step 1 of 2" in prompt_text
+                or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
+            ):
                 payload = _sample_referral_flash_extraction()
             else:
                 payload = {
@@ -1464,7 +1471,10 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
             payload = _sample_weekly_pro_output()
         elif "DETERMINISTIC LABORATORY DIFF" in prompt_text and "flash_general_shelf" in prompt_text:
             payload = _sample_lab_revision_flash_output()
-        elif "Referral Document Cascade Step 1 of 2" in prompt_text:
+        elif (
+            "Referral Document Cascade Step 1 of 2" in prompt_text
+            or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
+        ):
             payload = _sample_referral_flash_extraction()
         elif "[Doctor Observation Summary Authoring Scenario" in prompt_text:
             payload = _sample_referral_pro_document()

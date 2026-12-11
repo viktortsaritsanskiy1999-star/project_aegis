@@ -369,7 +369,10 @@ def _build_prompt_aware_mock_gateway(
         )
 
         scenario = "unknown"
-        if "[Internal Clinical History Extraction Scenario" in prompt_text:
+        if (
+            "[Internal Clinical History Extraction Scenario" in prompt_text
+            or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
+        ):
             scenario = "doc_flash"
         elif "[Doctor Observation Summary Authoring Scenario" in prompt_text:
             scenario = "doc_pro"

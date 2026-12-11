@@ -345,7 +345,13 @@ class Stage1DeterministicMockTransport(httpx.AsyncBaseTransport):
                 return "LAB_OCR_STAGE1"
 
             # 2. Referral document pipeline (100% unambiguous step markers)
-            if "referral document cascade step 1 of 2" in primary or "referral document cascade step 1 of 2" in low or "clinical history extractor" in low:
+            if (
+                "referral document cascade step 1 of 2" in primary
+                or "referral document cascade step 1 of 2" in low
+                or "clinical history extractor" in low
+                or "health observation history extractor" in primary
+                or "<referral_clinical_snapshot_data>" in low
+            ):
                 return "REFERRAL_EXTRACTOR"
             if "referral document cascade step 2 of 2" in primary or "referral document cascade step 2 of 2" in low or "informational_disclaimer" in primary or "questions_and_examinations_for_clinician" in primary:
                 return "REFERRAL_CHIEF"

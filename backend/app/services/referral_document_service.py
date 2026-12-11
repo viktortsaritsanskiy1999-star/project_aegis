@@ -26,6 +26,7 @@ Key Architectural & Safety Invariants:
 """
 
 from datetime import datetime, timezone
+import inspect
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
@@ -50,6 +51,7 @@ from app.services.athena_daily_journal_service import (
 )
 from app.services.consilium_prompts import (
     build_referral_flash_extractor_prompt,
+    build_referral_flash_extractor_prompt_parts,
     build_referral_pro_document_prompt,
 )
 from app.services.ecg_context_service import (
@@ -82,6 +84,7 @@ logger = logging.getLogger("aegis.referral_document")
 
 REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE: str = "referral_doctor_document"
 REFERRAL_DOCTOR_DOCUMENT_RAW_REPORT_TYPE: str = "referral_doctor_document_raw"
+REFERRAL_EXTRACTOR_MAX_OUTPUT_TOKENS: int = 32768
 
 # Bounded context limits to prevent prompt window bloat over 120+ day cycles
 MAX_SNAPSHOT_LAB_HISTORY: int = 60
@@ -165,6 +168,17 @@ class ReferralDocumentService:
         if dt.tzinfo is None:
             return dt.replace(tzinfo=timezone.utc).isoformat()
         return dt.astimezone(timezone.utc).isoformat()
+
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (ValueError, TypeError):
+            return True
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
 
     def _find_existing_document_for_sprint(
         self,
@@ -933,12 +947,35 @@ class ReferralDocumentService:
             prompt_builder="consilium_prompts.build_referral_flash_extractor_prompt",
             audit_service=getattr(self.gateway, "audit_service", None),
         ) as ref_audit_ctx:
-            # STEP 1: Gemini Flash — Clinical History Extractor (NEVER Flash-Lite)
-            flash_prompt = build_referral_flash_extractor_prompt(snapshot)
-            flash_extraction: ReferralClinicalHistoryExtraction = await self.gateway.generate_structured(
-                prompt=flash_prompt,
-                response_schema=ReferralClinicalHistoryExtraction,
-                model=GeminiModelRole.FLASH,
+            # STEP 1: Gemini Flash — Referral Health Observation History Extractor (P-34; NEVER Flash-Lite)
+            flash_system_instruction, flash_contents_prompt = (
+                build_referral_flash_extractor_prompt_parts(snapshot)
+            )
+            extractor_kwargs: Dict[str, Any] = {}
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "system_instruction"
+            ):
+                extractor_prompt = flash_contents_prompt
+                extractor_kwargs["system_instruction"] = flash_system_instruction
+            else:
+                extractor_prompt = build_referral_flash_extractor_prompt(snapshot)
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "max_output_tokens"
+            ):
+                extractor_kwargs["max_output_tokens"] = (
+                    REFERRAL_EXTRACTOR_MAX_OUTPUT_TOKENS
+                )
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "clinical_task"
+            ):
+                extractor_kwargs["clinical_task"] = GeminiClinicalTask.REFERRAL_EXTRACTOR
+            flash_extraction: ReferralClinicalHistoryExtraction = (
+                await self.gateway.generate_structured(
+                    prompt=extractor_prompt,
+                    response_schema=ReferralClinicalHistoryExtraction,
+                    model=GeminiModelRole.FLASH,
+                    **extractor_kwargs,
+                )
             )
             extractor_call_id = getattr(self.gateway, "last_call_id", None)
 
