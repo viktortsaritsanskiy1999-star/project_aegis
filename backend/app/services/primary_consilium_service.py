@@ -2827,6 +2827,7 @@ class PrimaryConsiliumService:
         system_outputs: Dict[str, SystemAgentOutput],
         laboratory_history: Optional[List[Dict[str, Any]]] = None,
         ecg_context: Optional[Any] = None,
+        assessment_date: Optional[str] = None,
     ) -> str:
         """
         Mirrors VaultService.getAggregatedContextForMaster() from Flutter, extended with
@@ -2838,6 +2839,8 @@ class PrimaryConsiliumService:
             "training_sandbox": anamnesis.training_sandbox.model_dump(),
             "shared_labs_shelf": shared_labs_table,
         }
+        if assessment_date:
+            payload["assessment_date"] = assessment_date
         if laboratory_history is not None:
             payload["laboratory_history"] = laboratory_history
         if ecg_context is not None:
@@ -3478,6 +3481,7 @@ class PrimaryConsiliumService:
                         system_outputs=system_outputs,
                         laboratory_history=laboratory_history,
                         ecg_context=ecg_context,
+                        assessment_date=resolved_date,
                     )
                     flash_system_instruction, flash_user_prompt = build_primary_deputy_prompt_parts(
                         initial_master_context

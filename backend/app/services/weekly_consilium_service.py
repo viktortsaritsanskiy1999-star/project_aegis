@@ -100,6 +100,7 @@ CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE: str = "cycle_consilium_coordinati
 ATHENA_SCHEDULE_ANCHOR_REPORT_TYPE: str = "athena_schedule_anchor"
 WEEKLY_SPRINT_HOURS: int = 168
 WEEKLY_DEPUTY_MAX_OUTPUT_TOKENS: int = 65536
+WEEKLY_CHIEF_MAX_OUTPUT_TOKENS: int = 32768
 
 
 class ConsiliumSprintConflictError(ConsiliumConcurrencyConflictError):
@@ -3969,21 +3970,27 @@ class WeeklyConsiliumService:
         # Full chronological observations history is always provided so no dated studies are lost
         laboratory_history = latest_lab_ctx.laboratory_history
 
+        initial_context_payload: Dict[str, Any] = {
+            "cycle_id": cycle_id,
+            "anamnesis_user_view": anamnesis_summary,
+            "shared_labs_shelf": shared_labs_shelf,
+            "evaluated_ledger_version": last_evaluated_ver,
+            "latest_ledger_version": latest_lab_ctx.ledger_version,
+            "has_unreviewed_lab_changes": has_unreviewed_lab_changes,
+            "unreviewed_pending_labs": unreviewed_pending_labs,
+            "pending_removed_marker_keys": pending_removed_marker_keys,
+            "laboratory_history": laboratory_history,
+            "ecg_context": ecg_ctx.to_dict(),
+        }
+        if as_of is not None:
+            eff_window_end = as_of.replace(tzinfo=timezone.utc) if as_of.tzinfo is None else as_of.astimezone(timezone.utc)
+            initial_context_payload["observation_window_end_date"] = eff_window_end.strftime("%Y-%m-%d")
+            initial_context_payload["observation_window_end_utc"] = eff_window_end.isoformat()
+
         initial_context_lines = [
             "=== ANAMNESIS AND INPUT DATA ===",
             json.dumps(
-                {
-                    "cycle_id": cycle_id,
-                    "anamnesis_user_view": anamnesis_summary,
-                    "shared_labs_shelf": shared_labs_shelf,
-                    "evaluated_ledger_version": last_evaluated_ver,
-                    "latest_ledger_version": latest_lab_ctx.ledger_version,
-                    "has_unreviewed_lab_changes": has_unreviewed_lab_changes,
-                    "unreviewed_pending_labs": unreviewed_pending_labs,
-                    "pending_removed_marker_keys": pending_removed_marker_keys,
-                    "laboratory_history": laboratory_history,
-                    "ecg_context": ecg_ctx.to_dict(),
-                },
+                initial_context_payload,
                 ensure_ascii=False,
             ),
             "",
@@ -4313,6 +4320,7 @@ class WeeklyConsiliumService:
                         prompt=pro_prompt,
                         response_schema=WeeklyProMasterOutput,
                         model=GeminiModelRole.PRO,
+                        max_output_tokens=WEEKLY_CHIEF_MAX_OUTPUT_TOKENS,
                     ),
                 )
                 weekly_chief_call_id = getattr(self.gateway, "last_call_id", None)

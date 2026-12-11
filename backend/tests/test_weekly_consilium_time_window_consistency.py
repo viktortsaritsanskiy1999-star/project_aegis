@@ -328,8 +328,15 @@ async def test_delayed_execution_excludes_future_weeks(db_session):
     assert res.sprint_number == 1
 
     # Verify Gemini prompts sent to Flash Deputy and Pro Chief
-    flash_call = next(c for c in recorded_calls if "head of department" in c["prompt"].lower())
-    pro_call = next(c for c in recorded_calls if "chief physician" in c["prompt"].lower())
+    flash_call = next(
+        c for c in recorded_calls
+        if "you are the deputy chief physician" in c["prompt"].lower()
+        or "head of department" in c["prompt"].lower()
+    )
+    pro_call = next(
+        c for c in recorded_calls
+        if "you are the chief physician" in c["prompt"].lower()
+    )
 
     assert "W1_WEEKDAY_OBSERVATION" in flash_call["prompt"]
     assert "W2_DAY8_OBSERVATION_MUST_NOT_LEAK" not in flash_call["prompt"]

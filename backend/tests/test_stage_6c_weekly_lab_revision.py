@@ -291,7 +291,11 @@ def _build_stage_6c_mock_gateway(
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_flash_output()))
 
         # 4. Weekly Consilium: Chief Pro
-        if "You are the Chief Physician of the Aegis expert system." in prompt_text or "update the working strategy for the NEXT WEEK" in prompt_text:
+        if (
+            "You are the Chief Physician of the AEGIS expert medical system." in prompt_text
+            or "You are the Chief Physician of the Aegis expert system." in prompt_text
+            or "update the working strategy for the NEXT WEEK" in prompt_text
+        ):
             return httpx.Response(
                 200,
                 json=_gemini_envelope(
@@ -536,7 +540,7 @@ async def test_01_completed_lab_revision_flows_into_weekly(db_session: Session):
 
     # Check prompts received by Weekly Flash and Weekly Pro
     flash_call = next(c for c in recorded_calls if "You are the Deputy Chief Physician and senior clinical analyst" in c["prompt"])
-    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the Aegis expert system." in c["prompt"])
+    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the AEGIS expert medical system." in c["prompt"])
 
     assert "PARALLEL LAB REVISION INPUT & LABORATORY STATUS" in flash_call["prompt"]
     assert "PARALLEL LAB REVISION INPUT & LABORATORY STATUS" in pro_call["prompt"]
@@ -633,7 +637,7 @@ async def test_03_main_pro_weekly_receives_lab_revision_and_own_main_history(db_
     weekly_svc = WeeklyConsiliumService(db=db_session, gateway=gw, now_provider=clock.now)
     await weekly_svc.run_weekly_consilium(cycle_id=cycle_id, sprint_id=sprint_id)
 
-    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the Aegis expert system." in c["prompt"])
+    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the AEGIS expert medical system." in c["prompt"])
     prompt = pro_call["prompt"]
 
     # 1. Received Lab Revision Analytical Summary & Questions
@@ -644,7 +648,7 @@ async def test_03_main_pro_weekly_receives_lab_revision_and_own_main_history(db_
     assert "Current Active Strategy:" in prompt
 
     # 3. Received Athena 7-day diary
-    assert "ATHENA'S DIARY:" in prompt
+    assert "ATHENA'S WEEKLY DIARY AND OBSERVATIONS:" in prompt
 
 
 @pytest.mark.anyio
@@ -829,7 +833,7 @@ async def test_07_new_labs_during_72h_cooldown_available_to_weekly(db_session: S
 
     # Check prompts
     flash_call = next(c for c in recorded_calls if "You are the Deputy Chief Physician and senior clinical analyst" in c["prompt"])
-    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the Aegis expert system." in c["prompt"])
+    pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the AEGIS expert medical system." in c["prompt"])
 
     assert "NEW LABORATORY MARKERS PENDING REVISION IN 72-HOUR COOLDOWN" in flash_call["prompt"]
     assert "ferritin" in flash_call["prompt"]
@@ -1159,7 +1163,7 @@ async def test_15_eight_flash_lite_not_called_inside_weekly(db_session: Session)
     # Verify no Flash-Lite specialist prompts
     assert not any("the '" in c["prompt"] for c in recorded_calls)
     assert "You are the Deputy Chief Physician and senior clinical analyst" in recorded_calls[0]["prompt"]
-    assert "You are the Chief Physician of the Aegis expert system." in recorded_calls[1]["prompt"]
+    assert "You are the Chief Physician of the AEGIS expert medical system." in recorded_calls[1]["prompt"]
 
 
 @pytest.mark.anyio

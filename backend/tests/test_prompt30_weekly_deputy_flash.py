@@ -225,6 +225,13 @@ def test_p30_01_prompt_contract_verbatim_sections_dynamic_context_and_json_examp
         "Do not treat non-adherence or missing information as independent evidence of deteriorating health.",
         "### 5. LABORATORY DYNAMICS",
         "Background Lab Revision reports are advisory analytical inputs and do not replace independent assessment.",
+        "### LABORATORY RECENCY AND PREVENTIVE UPDATES",
+        "Assess the clinical recency of each relevant laboratory result using its specimen collection date, not the document upload date.",
+        "- Under 4 months: interpret results according to their clinical relevance and the user's current condition.",
+        "- From 4 to under 6 months: pay increased attention to laboratory recency. Consider repeat investigations or specialist consultation if justified by symptoms, objective trends, anamnesis, or other clinical evidence.",
+        "- From 6 to 12 months: consider routine renewal of clinically relevant outdated laboratory results. If the user's condition is stable and no additional clinical concerns are identified, recommend non-urgent renewal without automatically initiating an in-person referral.",
+        "- Over 12 months: recommend routine renewal of clinically relevant outdated laboratory results and consider a preventive medical document supporting the required investigations.",
+        "Provide the Chief Physician with evidence-based proposals for laboratory renewal, identifying the relevant outdated results, clinical justification, and appropriate urgency. When results are over 12 months old, propose routine preventive documentation for clinically relevant investigations. Do not activate the referral mechanism yourself.",
         "### 6. ANALYTICAL PROPOSALS FOR THE CHIEF PHYSICIAN",
         "Do not assume that the strategy must change after every completed week.",
         "### 7. ADDITIONAL INVESTIGATIONS AND SPECIALIST CONSULTATIONS",
@@ -261,15 +268,15 @@ def test_p30_02_token_budget_constant_and_gateway_default_unchanged():
 
 
 @pytest.mark.anyio
-async def test_p30_03_weekly_consilium_http_runtime_65536_for_p30_and_16384_unchanged_for_p31(
+async def test_p30_03_weekly_consilium_http_runtime_65536_for_p30_and_32768_for_p31(
     tmp_path: Path,
 ):
     """
     End-to-end HTTP mock verification of Weekly Consilium:
     - P-30 (WEEKLY_DEPUTY): gemini-4-neon, HIGH, application/json, maxOutputTokens=65536,
       API default temperature (omitted), SERVER_ONLY weekly_deputy_internal persisted.
-    - P-31 (WEEKLY_CHIEF): gemini-4-argon, HIGH, application/json, maxOutputTokens=16384
-      (unchanged), receives P-30 weekly_deputy_analysis and all 8 draft Atlas reports.
+    - P-31 (WEEKLY_CHIEF): gemini-4-argon, HIGH, application/json, maxOutputTokens=32768
+      (WEEKLY_CHIEF_MAX_OUTPUT_TOKENS), receives P-30 weekly_deputy_analysis and all 8 draft Atlas reports.
     """
     db_file = tmp_path / "p30_runtime.db"
     engine, SessionFactory = _create_file_db(db_file)
@@ -282,7 +289,7 @@ async def test_p30_03_weekly_consilium_http_runtime_65536_for_p30_and_16384_unch
         prompt_text = "\n".join(
             p.get("text", "") for p in body["contents"][0]["parts"] if isinstance(p, dict)
         )
-        if "You are the Chief Physician of the Aegis expert system." in prompt_text:
+        if "You are the Chief Physician of the AEGIS expert medical system." in prompt_text:
             payload = _sample_weekly_pro_dict()
         else:
             payload = _sample_weekly_flash_dict()
@@ -349,7 +356,7 @@ async def test_p30_03_weekly_consilium_http_runtime_65536_for_p30_and_16384_unch
         assert "gemini-4-argon" in p31_req["url"]
         p31_cfg = p31_req["body"]["generationConfig"]
         assert p31_cfg["responseMimeType"] == "application/json"
-        assert p31_cfg["maxOutputTokens"] == 16384
+        assert p31_cfg["maxOutputTokens"] == 32768
         assert "temperature" not in p31_cfg
         assert p31_cfg["thinkingConfig"]["thinkingLevel"].lower() == "high"
         p31_text = "\n".join(p.get("text", "") for p in p31_req["body"]["contents"][0]["parts"])
