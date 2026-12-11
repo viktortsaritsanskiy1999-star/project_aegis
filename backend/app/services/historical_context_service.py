@@ -1,17 +1,23 @@
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+import logging
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
 from sqlalchemy.orm import Session
 
 from app.models.medical_cycle import MedicalCycle
+from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.report_repository import ModelReportRepository
+from app.schemas.consilium import AegisAgentRole, SYSTEM_KEYS
 from app.schemas.privacy import PrivacyLevel
+
+logger = logging.getLogger("aegis.historical_context")
 
 # Canonical report types
 PRIMARY_OVERALL_CLIENT_REPORT_TYPE = "user_overall_report"
 PRIMARY_CHIEF_INTERNAL_REPORT_TYPE = "chief_physician_internal"
+PRIMARY_DEPUTY_INTERNAL_REPORT_TYPE = "deputy_chief_physician_internal"
 WEEKLY_OVERALL_CLIENT_REPORT_TYPE = "weekly_user_overall_report"
 WEEKLY_CHIEF_INTERNAL_REPORT_TYPE = "weekly_chief_physician_internal"
 WEEKLY_DEPUTY_INTERNAL_REPORT_TYPE = "weekly_deputy_internal"
@@ -19,10 +25,19 @@ ATHENA_ACTIVE_STRATEGY_REPORT_TYPE = "athena_active_strategy"
 PREPARATORY_ECG_REPORT_TYPE = "preparatory_vision_ecg"
 LEGACY_ECG_REPORT_TYPE = "preparatory_ecg_intake"
 LABORATORY_LEDGER_REPORT_TYPE = "laboratory_ledger"
+PREPARATORY_VISION_OCR_REPORT_TYPE = "preparatory_vision_ocr"
 REFERRAL_LIFECYCLE_STATE_REPORT_TYPE = "referral_lifecycle_state"
 REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE = "referral_doctor_document"
 ATHENA_CLINICAL_LOG_REPORT_TYPE = "athena_clinical_log"
 ATHENA_DAILY_JOURNAL_REPORT_TYPE = "athena_daily_journal"
+WELLNESS_DAILY_REPORT_TYPE = "wellness_daily_report"
+ATHENA_MODE2_EPISODE_REPORT_TYPE = "athena_mode2_episode"
+
+# Diagnostic size monitoring threshold (NOT a truncation limit and NOT a blocking error).
+# Authoritative input token capacity enforcement (1,048,576 input tokens across Flash-Lite, Neon,
+# and Argon) remains with the Gemini provider; character counts are diagnostic only and are never
+# equated to verified provider token counts.
+HISTORICAL_CONTEXT_DIAGNOSTIC_THRESHOLD_CHARS: int = 256_000
 
 CLINICAL_GOVERNANCE_NOTICE = (
     "> **[CLINICAL NOTICE]**:\n"
@@ -35,8 +50,9 @@ CLINICAL_GOVERNANCE_NOTICE = (
 
 class HistoricalContextSummary(BaseModel):
     """
-    Deterministic bounded historical context summary compiled across prior clinical cycles.
-    Zero Gemini calls. Distinguishes algorithmic observations from confirmed clinical diagnoses.
+    Deterministic longitudinal historical context summary compiled across prior clinical cycles.
+    Zero Gemini calls. Preserves complete historical medical evidence without mechanical truncation,
+    clearly distinguishing objective observations, patient self-reports, and AI interpretations.
     """
     patient_id: str
     assembled_at_utc: str
@@ -47,18 +63,145 @@ class HistoricalContextSummary(BaseModel):
     is_condensed: bool = False
     abnormal_labs_count: int = 0
     referrals_count: int = 0
+    # Extended NEO-HISTORY-01 fields (all backward-compatible with defaults)
+    total_labs_count: int = 0
+    source_report_ids: List[str] = Field(default_factory=list)
+    shared_source_report_ids: List[str] = Field(default_factory=list)
+    organ_specialist_source_report_ids: Dict[str, List[str]] = Field(default_factory=dict)
+    shared_general_markdown: str = ""
+    organ_specialist_history: Dict[str, List[Dict[str, Any]]] = Field(default_factory=dict)
+    shared_structured_history: Dict[str, Any] = Field(default_factory=dict)
+    exceeds_diagnostic_threshold: bool = False
+    diagnostic_threshold_chars: int = HISTORICAL_CONTEXT_DIAGNOSTIC_THRESHOLD_CHARS
+
+    def get_specialist_source_report_ids(self, system_key: str) -> List[str]:
+        """
+        Returns strictly the historical source_report_ids actually included in the context
+        for organ specialist `system_key`:
+        - shared historical source_report_ids (Primary, Weekly, Labs, ECG, Journals, Logs,
+          Wellness, Mode 2, Referrals, Active Strategy);
+        - historical organ-specialist source_report_ids for `system_key` ONLY (never the other 7).
+        """
+        result: List[str] = []
+        seen: Set[str] = set()
+        for rid in self.shared_source_report_ids:
+            if rid and rid not in seen:
+                seen.add(rid)
+                result.append(rid)
+        for rid in (self.organ_specialist_source_report_ids.get(system_key) or []):
+            if rid and rid not in seen:
+                seen.add(rid)
+                result.append(rid)
+        return result
+
+    def build_specialist_historical_payload(self, system_key: str) -> Dict[str, Any]:
+        """
+        Returns structured historical context tailored for a single P-38 organ specialist:
+        - Shared general historical medical context across all prior cycles;
+        - Previous organ-specialist conclusions strictly for `system_key` (never dumping
+          the other 7 organ specialists' full archives into this specialist's request).
+        """
+        return {
+            "clinical_governance_notice": CLINICAL_GOVERNANCE_NOTICE,
+            "patient_id": self.patient_id,
+            "assembled_at_utc": self.assembled_at_utc,
+            "prior_cycles_count": self.prior_cycles_count,
+            "prior_cycle_ids": list(self.prior_cycle_ids),
+            "shared_historical_medical_context": dict(self.shared_structured_history),
+            "previous_organ_specialist_conclusions": {
+                "system_key": system_key,
+                "attribution": "historical_ai_specialist_interpretation",
+                "entries": list(self.organ_specialist_history.get(system_key) or []),
+            },
+        }
+
+    def get_specialist_markdown(self, system_key: str) -> str:
+        """
+        Returns markdown containing shared general historical context plus previous
+        organ-specialist conclusions for `system_key` only.
+        """
+        base = self.shared_general_markdown or self.formatted_markdown
+        entries = self.organ_specialist_history.get(system_key) or []
+        if not entries:
+            return base
+        spec_lines = [f"## 9. Previous Organ Specialist Conclusions (`{system_key}` — Historical AI Interpretations)"]
+        for entry in entries:
+            spec_lines.append(_format_organ_specialist_markdown_line(entry))
+        return base.rstrip() + "\n\n" + "\n".join(spec_lines) + "\n"
+
+
+def _fmt_iso_date(dt: Optional[datetime]) -> str:
+    if dt is None:
+        return "unknown"
+    return dt.strftime("%Y-%m-%d")
+
+
+def _fmt_iso_utc(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _format_organ_specialist_markdown_line(entry: Dict[str, Any]) -> str:
+    cid = entry.get("cycle_id") or "unknown"
+    skey = entry.get("system_key") or "unknown"
+    gen_date = entry.get("report_generated_at_utc") or "unknown"
+    stage = entry.get("consilium_stage") or "unknown"
+    rid = entry.get("report_id") or "unknown"
+    general = entry.get("system_general_shelf") or "not recorded"
+    training = entry.get("system_training_shelf") or "not recorded"
+    return (
+        f"- **Cycle `{cid}` | System `{skey}` ({stage}, generated {gen_date}, report `{rid}`, "
+        f"AI historical interpretation — NOT confirmed diagnosis):**\n"
+        f"  - Historical System Conclusion: {general}\n"
+        f"  - Historical AI Hypotheses / Training Notes: {training}"
+    )
+
+
+def build_lab_observation_fingerprint(
+    obs: Dict[str, Any],
+    *,
+    cycle_id: Optional[str] = None,
+    source_report_id: Optional[str] = None,
+    observation_index: Optional[int] = None,
+) -> Tuple[Any, ...]:
+    """
+    Produces a strict provenance-based identity key for a concrete laboratory observation.
+
+    Deduplication rules (FIX-01F):
+    - Deduplicate ONLY when an authoritative `observation_id` proves two records refer to the
+      same concrete observation.
+    - Equal numerical values, units, reference ranges, or even equal sample dates do NOT prove
+      observation identity.
+    - Unknown sample dates remain unknown and are NEVER collapsed across cycles, reports, or
+      separate entries within the same source report.
+    - When `observation_id` is absent, returns a source-scoped discriminator combining
+      `(cycle_id, source_report_id, observation_index)` so every distinct observation survives.
+    """
+    obs_id = str(obs.get("observation_id") or "").strip()
+    if obs_id:
+        return ("obs_id", obs_id)
+    eff_cycle = cycle_id or obs.get("_cycle_id") or obs.get("cycle_id")
+    eff_report = source_report_id or obs.get("_source_report_id") or obs.get("source_report_id")
+    eff_index = observation_index if observation_index is not None else obs.get("_obs_index")
+    return ("source_scoped_obs", eff_cycle, eff_report, eff_index)
 
 
 class HistoricalContextService:
     """
-    Service responsible for assembling a deterministic bounded longitudinal summary
-    from all historical cycles of a patient prior to Neo Consilium (Stage 8B.1).
+    Deterministic longitudinal historical medical context service for NEO Consilium (NEO-HISTORY-01).
     Invariants:
-    1. Zero Gemini calls: deterministic DB extraction and markdown generation.
+    1. Zero Gemini calls: deterministic patient-isolated DB extraction and structured/markdown formatting.
     2. Prominent clinical governance notice differentiating AI hypotheses from confirmed diagnoses.
-    3. Strictly bounded character limit (~8,000 characters) with deterministic condensation.
-    4. Extracts Primary Consilia, latest Weekly Consilia, lab abnormal ledger entries, ECG conclusions,
-       referral records with visit confirmation, and symptom trajectory.
+    3. Zero mechanical truncation (no 8000-char cap, no 150/75-char slicing, no 8-symptom or 10-lab cap).
+    4. 256,000 characters is a diagnostic monitoring threshold only (logs PHI-free warning, keeps all data).
+    5. No artificial character-count blocking cap; authoritative token capacity enforcement remains with
+       the Gemini provider (1,048,576 input tokens) under existing controlled failure handling.
+    6. Extracts Primary Consilia, all meaningful Weekly Consilia, 8 Organ Specialist archives, complete
+       normal+abnormal Laboratory History, ECG, canonical P-24 Daily Journals & Clinical Logs, Wellness
+       aggregates, Mode 2 episodes, and Referral History with exact attribution and zero fabricated defaults.
     """
 
     def __init__(
@@ -77,40 +220,83 @@ class HistoricalContextService:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
 
+    def _list_daily_journals_for_cycle(self, cycle_id: str) -> List[ModelReport]:
+        """
+        Fetches BOTH canonical per-day journals (`athena_daily_journal_w{week}_d{day}`)
+        and legacy (`athena_daily_journal`) SERVER_ONLY reports for `cycle_id`.
+        """
+        rows = (
+            self.db.query(ModelReport)
+            .filter(
+                ModelReport.cycle_id == cycle_id,
+                ModelReport.privacy_level == PrivacyLevel.SERVER_ONLY.value,
+                ModelReport.report_type.like(f"{ATHENA_DAILY_JOURNAL_REPORT_TYPE}%"),
+            )
+            .order_by(ModelReport.created_at.asc(), ModelReport.version.asc())
+            .all()
+        )
+        # Keep strictly the latest version per distinct report_type (e.g. w1_d1), while retaining
+        # distinct legacy versions if they carry distinct day/window content.
+        latest_by_type_and_window: Dict[Tuple[str, str], ModelReport] = {}
+        ordered_keys: List[Tuple[str, str]] = []
+        for r in rows:
+            c = r.content or {}
+            win_key = (
+                str(c.get("journal_id") or "")
+                or f"w{c.get('calendar_week')}_d{c.get('calendar_day')}_{c.get('window_start_utc') or ''}"
+                if r.report_type == ATHENA_DAILY_JOURNAL_REPORT_TYPE
+                else ""
+            )
+            key = (r.report_type, win_key)
+            if key not in latest_by_type_and_window:
+                ordered_keys.append(key)
+            latest_by_type_and_window[key] = r
+        return [latest_by_type_and_window[k] for k in ordered_keys]
+
     def build_historical_context(
         self,
         patient_id: str,
         exclude_cycle_id: Optional[str] = None,
-        max_characters: int = 8000,
+        max_characters: Optional[int] = None,
+        *,
+        diagnostic_threshold_chars: int = HISTORICAL_CONTEXT_DIAGNOSTIC_THRESHOLD_CHARS,
+        current_cycle_lab_fingerprints: Optional[Set[Tuple[Any, ...]]] = None,
     ) -> HistoricalContextSummary:
         """
-        Gathers and deterministically formats bounded longitudinal context across all
+        Gathers and deterministically formats complete longitudinal medical context across all
         prior cycles for `patient_id`.
+
+        Note: `max_characters` is accepted solely for backward signature compatibility and NEVER
+        mechanically truncates medical history. `diagnostic_threshold_chars` (default 256,000) logs
+        a PHI-free diagnostic warning without dropping data or raising a blocking error.
+        Authoritative input token capacity enforcement remains with the Gemini provider.
         """
+        _ = max_characters  # Retained solely for backward-compatible caller signatures; never truncates.
         clean_patient = (patient_id or "").strip()
         now_dt = self._now_utc()
         now_iso = now_dt.isoformat()
 
         if not clean_patient:
+            empty_md = "# Historical Health Context Summary\n\nNo patient specified.\n"
             return HistoricalContextSummary(
                 patient_id="",
                 assembled_at_utc=now_iso,
                 prior_cycles_count=0,
                 prior_cycle_ids=[],
-                formatted_markdown="# Historical Health Context Summary\n\nNo patient specified.\n",
-                character_count=len("# Historical Health Context Summary\n\nNo patient specified.\n"),
+                formatted_markdown=empty_md,
+                shared_general_markdown=empty_md,
+                character_count=len(empty_md),
                 is_condensed=False,
+                diagnostic_threshold_chars=diagnostic_threshold_chars,
             )
 
-        # 1. Resolve all cycles for patient, excluding the currently pending or requested cycle
+        # 1. Resolve all prior cycles for this patient only, strictly excluding current/pending cycle
         all_cycles = self.cycle_repo.list_by_patient(clean_patient)
         prior_cycles = [
             c for c in all_cycles
             if c.cycle_id != exclude_cycle_id and c.status != "pending_reassessment"
         ]
-        # Order prior cycles chronologically (oldest to newest)
         prior_cycles.sort(key=lambda c: c.started_at or datetime.min.replace(tzinfo=timezone.utc))
-
         prior_cycle_ids = [c.cycle_id for c in prior_cycles]
 
         if not prior_cycles:
@@ -127,228 +313,1382 @@ class HistoricalContextService:
                 prior_cycles_count=0,
                 prior_cycle_ids=[],
                 formatted_markdown=empty_md,
+                shared_general_markdown=empty_md,
                 character_count=len(empty_md),
                 is_condensed=False,
+                organ_specialist_history={k: [] for k in SYSTEM_KEYS},
+                organ_specialist_source_report_ids={k: [] for k in SYSTEM_KEYS},
+                shared_structured_history={
+                    "primary_consilia": [],
+                    "weekly_consilia": [],
+                    "laboratory_history": [],
+                    "ecg_history": [],
+                    "daily_journals_and_clinical_logs": [],
+                    "wellness_history": [],
+                    "mode2_episodes": [],
+                    "referral_history": [],
+                },
+                diagnostic_threshold_chars=diagnostic_threshold_chars,
             )
 
-        # 2. Extract sections per cycle
+        from app.services.lab_context_service import (
+            LabReferenceStatus,
+            _sanitize_observation,
+            _sanitize_shared_marker,
+            compute_lab_reference_status,
+        )
+
+        # Track unique source report IDs separately for shared general context vs per-organ specialist archives
+        # so each P-38 specialist's audit lineage matches strictly the reports supplied to it, while P-39/P-40
+        # retain complete historical lineage across all 8 systems.
+        source_report_ids: List[str] = []
+        seen_report_ids: Set[str] = set()
+        shared_source_report_ids: List[str] = []
+        seen_shared_report_ids: Set[str] = set()
+        organ_specialist_source_report_ids: Dict[str, List[str]] = {k: [] for k in SYSTEM_KEYS}
+        seen_spec_report_ids: Dict[str, Set[str]] = {k: set() for k in SYSTEM_KEYS}
+
+        def _track_rid(rep: Optional[ModelReport]) -> Optional[str]:
+            """Tracks a shared historical report_id (included in shared context + full lineage)."""
+            if rep is None or not getattr(rep, "report_id", None):
+                return None
+            rid = str(rep.report_id)
+            if rid not in seen_shared_report_ids:
+                seen_shared_report_ids.add(rid)
+                shared_source_report_ids.append(rid)
+            if rid not in seen_report_ids:
+                seen_report_ids.add(rid)
+                source_report_ids.append(rid)
+            return rid
+
+        def _track_specialist_rid(sys_key: str, rep: Optional[ModelReport]) -> Optional[str]:
+            """Tracks an organ-specialist report_id strictly for `sys_key` + full P-39/P-40 lineage."""
+            if rep is None or not getattr(rep, "report_id", None):
+                return None
+            rid = str(rep.report_id)
+            if rid not in seen_spec_report_ids[sys_key]:
+                seen_spec_report_ids[sys_key].add(rid)
+                organ_specialist_source_report_ids[sys_key].append(rid)
+            if rid not in seen_report_ids:
+                seen_report_ids.add(rid)
+                source_report_ids.append(rid)
+            return rid
+
+        # Structured collections across all prior cycles (oldest -> newest)
+        primary_entries: List[Dict[str, Any]] = []
+        weekly_entries: List[Dict[str, Any]] = []
+        organ_specialist_history: Dict[str, List[Dict[str, Any]]] = {k: [] for k in SYSTEM_KEYS}
+        lab_entries: List[Dict[str, Any]] = []
+        ecg_entries: List[Dict[str, Any]] = []
+        referral_entries: List[Dict[str, Any]] = []
+        journal_and_log_entries: List[Dict[str, Any]] = []
+        wellness_entries: List[Dict[str, Any]] = []
+        mode2_entries: List[Dict[str, Any]] = []
+
         sections_primary: List[str] = []
         sections_weekly: List[str] = []
-        abnormal_labs_lines: List[str] = []
+        lab_table_lines: List[str] = []
         ecg_lines: List[str] = []
         referral_lines: List[str] = []
-        symptom_set: set[str] = set()
+        journal_lines: List[str] = []
+        wellness_lines: List[str] = []
+        mode2_lines: List[str] = []
+        all_specialist_lines: List[str] = []
 
         total_abnormal_labs = 0
+        total_labs = 0
         total_referrals = 0
+
+        # Deduplication set strictly for proven identical observation_id provenance (FIX-01F)
+        seen_lab_fps: Set[Tuple[Any, ...]] = {
+            fp
+            for fp in (current_cycle_lab_fingerprints or set())
+            if isinstance(fp, tuple) and len(fp) >= 2 and fp[0] == "obs_id" and fp[1]
+        }
 
         for cyc in prior_cycles:
             cid = cyc.cycle_id
-            start_str = cyc.started_at.strftime("%Y-%m-%d") if cyc.started_at else "unknown"
-            close_str = cyc.closed_at.strftime("%Y-%m-%d") if cyc.closed_at else "completed"
+            start_str = _fmt_iso_date(cyc.started_at)
+            close_str = _fmt_iso_date(cyc.closed_at) if cyc.closed_at else (cyc.status or "unknown")
+            cycle_period = f"{start_str} to {close_str}"
 
-            # Primary Consilium
-            p_client = self.report_repo.list_client_facing(cycle_id=cid, report_type=PRIMARY_OVERALL_CLIENT_REPORT_TYPE)
-            p_internal = self.report_repo.list_server_only(cycle_id=cid, report_type=PRIMARY_CHIEF_INTERNAL_REPORT_TYPE)
-            if p_client or p_internal:
-                p_text = ""
-                if p_client:
-                    c = p_client[0].content or {}
-                    p_text = f"- **Cycle `{cid}` ({start_str} to {close_str}):** {c.get('title', 'Primary Consilium')}: {c.get('summary', 'No summary available.')}"
-                elif p_internal:
-                    c = p_internal[0].content or {}
-                    p_text = f"- **Cycle `{cid}` ({start_str} to {close_str}):** [Internal Pro Baseline]: {c.get('pro_training_summary', 'Baseline established.')}"
-                sections_primary.append(p_text)
+            # ------------------------------------------------------------------
+            # A. Previous Primary Consilia (full substantive conclusions, AI vs factual separated)
+            # ------------------------------------------------------------------
+            p_client_list = self.report_repo.list_client_facing(
+                cycle_id=cid, report_type=PRIMARY_OVERALL_CLIENT_REPORT_TYPE
+            )
+            p_chief_list = self.report_repo.list_server_only(
+                cycle_id=cid, report_type=PRIMARY_CHIEF_INTERNAL_REPORT_TYPE
+            )
+            p_deputy_list = self.report_repo.list_server_only(
+                cycle_id=cid, report_type=PRIMARY_DEPUTY_INTERNAL_REPORT_TYPE
+            )
+            if p_client_list or p_chief_list or p_deputy_list:
+                p_client = p_client_list[0] if p_client_list else None
+                p_chief = p_chief_list[0] if p_chief_list else None
+                p_deputy = p_deputy_list[0] if p_deputy_list else None
+                client_rid = _track_rid(p_client)
+                chief_rid = _track_rid(p_chief)
+                deputy_rid = _track_rid(p_deputy)
 
-            # Latest Weekly Consilium
-            w_client = self.report_repo.list_client_facing(cycle_id=cid, report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE)
-            w_internal = self.report_repo.list_server_only(cycle_id=cid, report_type=WEEKLY_CHIEF_INTERNAL_REPORT_TYPE)
-            w_strategy = self.report_repo.list_server_only(cycle_id=cid, report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE)
+                c_cli = (p_client.content or {}) if p_client else {}
+                c_chf = (p_chief.content or {}) if p_chief else {}
+                c_dep = (p_deputy.content or {}) if p_deputy else {}
 
-            if w_client or w_internal:
-                w_text = f"- **Cycle `{cid}` Latest Weekly:** "
-                if w_client:
-                    wc = w_client[0].content or {}
-                    metrics = wc.get("metrics") or {}
-                    sprint_num = metrics.get("sprint_number", 1)
-                    w_text += f"Sprint {sprint_num} Summary: {wc.get('summary', 'Weekly review concluded.')}"
-                elif w_internal:
-                    wc = w_internal[0].content or {}
-                    w_text += f"Chief Pro Strategy: {wc.get('updated_weekly_strategy', 'Maintained observation.')[:300]}"
-                if w_strategy:
-                    strat_ver = (w_strategy[0].content or {}).get("strategy_version", 1)
-                    w_text += f" (Strategy Version: v{strat_ver})"
-                sections_weekly.append(w_text)
+                p_entry: Dict[str, Any] = {
+                    "cycle_id": cid,
+                    "cycle_period": cycle_period,
+                    "source_type": "historical_ai_primary_consilium",
+                    "report_ids": [r for r in (client_rid, chief_rid, deputy_rid) if r],
+                    "report_generated_at_utc": _fmt_iso_utc(
+                        (p_chief or p_client or p_deputy).created_at
+                    ),
+                    "user_overall_title": c_cli.get("title"),
+                    "user_overall_summary": c_cli.get("summary"),
+                    "user_overall_highlights": list(c_cli.get("highlights") or []),
+                    "chief_pro_general_shelf": c_chf.get("pro_general_shelf"),
+                    "chief_pro_training_shelf": c_chf.get("pro_training_shelf") or c_chf.get("pro_training_summary"),
+                    "deputy_flash_general_shelf": c_dep.get("flash_general_shelf"),
+                    "deputy_flash_training_shelf": c_dep.get("flash_training_shelf"),
+                    "system_statuses": c_chf.get("system_statuses"),
+                }
+                primary_entries.append(p_entry)
 
-            # Laboratory Ledger Abnormal Markers
+                p_parts = [f"- **Cycle `{cid}` ({cycle_period}) — Primary Consilium (AI Historical Assessment):**"]
+                if p_entry["user_overall_summary"]:
+                    title = p_entry["user_overall_title"] or "Primary Consilium"
+                    p_parts.append(f"  - User Overall Summary ({title}): {p_entry['user_overall_summary']}")
+                if p_entry["chief_pro_general_shelf"]:
+                    p_parts.append(f"  - Chief Physician Internal Assessment (`{chief_rid}`): {p_entry['chief_pro_general_shelf']}")
+                if p_entry["chief_pro_training_shelf"]:
+                    p_parts.append(f"  - Chief Physician Analytical Hypotheses (`{chief_rid}`): {p_entry['chief_pro_training_shelf']}")
+                if p_entry["deputy_flash_general_shelf"]:
+                    p_parts.append(f"  - Deputy Chief Physician Synthesis (`{deputy_rid}`): {p_entry['deputy_flash_general_shelf']}")
+                sections_primary.append("\n".join(p_parts))
+
+            # ------------------------------------------------------------------
+            # B. Previous Weekly Consilia (ALL sprints across cycle, deduplicated by sprint/content)
+            # ------------------------------------------------------------------
+            w_client_all = list(reversed(self.report_repo.list_client_facing(
+                cycle_id=cid, report_type=WEEKLY_OVERALL_CLIENT_REPORT_TYPE
+            )))
+            w_chief_all = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=WEEKLY_CHIEF_INTERNAL_REPORT_TYPE
+            )))
+            w_deputy_all = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=WEEKLY_DEPUTY_INTERNAL_REPORT_TYPE
+            )))
+            w_strat_all = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=ATHENA_ACTIVE_STRATEGY_REPORT_TYPE
+            )))
+
+            # Group weekly reports by sprint_id (or version index) keeping latest version per sprint
+            sprint_buckets: Dict[str, Dict[str, Optional[ModelReport]]] = {}
+            sprint_order: List[str] = []
+
+            def _put_weekly(bucket_key: str, slot: str, rep: ModelReport) -> None:
+                if bucket_key not in sprint_buckets:
+                    sprint_buckets[bucket_key] = {"client": None, "chief": None, "deputy": None}
+                    sprint_order.append(bucket_key)
+                sprint_buckets[bucket_key][slot] = rep
+
+            for r in w_client_all:
+                wc = r.content or {}
+                m = wc.get("metrics") or {}
+                skey = str(r.sprint_id or (f"sprint_{m.get('sprint_number')}" if m.get("sprint_number") is not None else f"ver_{r.version}"))
+                _put_weekly(skey, "client", r)
+            for r in w_chief_all:
+                wc = r.content or {}
+                skey = str(r.sprint_id or (f"sprint_{wc.get('sprint_number')}" if wc.get("sprint_number") is not None else f"ver_{r.version}"))
+                _put_weekly(skey, "chief", r)
+            for r in w_deputy_all:
+                wc = r.content or {}
+                skey = str(r.sprint_id or (f"sprint_{wc.get('sprint_number')}" if wc.get("sprint_number") is not None else f"ver_{r.version}"))
+                _put_weekly(skey, "deputy", r)
+
+            latest_strat_ver: Optional[int] = None
+            if w_strat_all:
+                _track_rid(w_strat_all[-1])
+                latest_strat_ver = (w_strat_all[-1].content or {}).get("strategy_version")
+
+            seen_weekly_digests: Set[Tuple[Any, ...]] = set()
+            for idx_w, skey in enumerate(sprint_order):
+                bucket = sprint_buckets[skey]
+                rc_row = bucket["client"]
+                ch_row = bucket["chief"]
+                dp_row = bucket["deputy"]
+                rc_id = _track_rid(rc_row)
+                ch_id = _track_rid(ch_row)
+                dp_id = _track_rid(dp_row)
+
+                rc_c = (rc_row.content or {}) if rc_row else {}
+                ch_c = (ch_row.content or {}) if ch_row else {}
+                dp_c = (dp_row.content or {}) if dp_row else {}
+                metrics = rc_c.get("metrics") or {}
+                sprint_num = metrics.get("sprint_number") or ch_c.get("sprint_number") or (idx_w + 1)
+                summary_txt = rc_c.get("summary")
+                chief_strat = ch_c.get("updated_weekly_strategy") or ch_c.get("pro_general_shelf")
+                chief_train = ch_c.get("pro_training_shelf") or ch_c.get("clinical_analysis")
+                deputy_gen = (
+                    dp_c.get("weekly_deputy_analysis")
+                    or dp_c.get("flash_general_shelf")
+                    or dp_c.get("weekly_synthesis")
+                )
+                obs_end = ch_c.get("observation_window_end_date") or dp_c.get("observation_window_end_date")
+
+                digest = (cid, sprint_num, summary_txt, chief_strat, chief_train, deputy_gen)
+                if digest in seen_weekly_digests:
+                    continue
+                seen_weekly_digests.add(digest)
+
+                rep_dt = _fmt_iso_utc((ch_row or rc_row or dp_row).created_at) if (ch_row or rc_row or dp_row) else None
+                w_entry = {
+                    "cycle_id": cid,
+                    "sprint_key": skey,
+                    "sprint_number": sprint_num,
+                    "observation_window_end_date": obs_end,
+                    "report_generated_at_utc": rep_dt,
+                    "source_type": "historical_ai_weekly_consilium",
+                    "report_ids": [x for x in (rc_id, ch_id, dp_id) if x],
+                    "user_weekly_summary": summary_txt,
+                    "user_weekly_highlights": list(rc_c.get("highlights") or []),
+                    "chief_weekly_assessment": chief_strat,
+                    "chief_weekly_hypotheses": chief_train,
+                    "deputy_weekly_synthesis": deputy_gen,
+                    "strategy_version": latest_strat_ver if idx_w == len(sprint_order) - 1 else None,
+                }
+                weekly_entries.append(w_entry)
+
+                strat_suffix = (
+                    f" (Strategy Version: v{latest_strat_ver})"
+                    if (latest_strat_ver is not None and idx_w == len(sprint_order) - 1)
+                    else ""
+                )
+                period_note = f", window end {obs_end}" if obs_end else (f", generated {rep_dt[:10]}" if rep_dt else "")
+                w_parts = [f"- **Cycle `{cid}` Sprint {sprint_num}{period_note}{strat_suffix} (AI Historical Weekly Assessment):**"]
+                if summary_txt:
+                    w_parts.append(f"  - Sprint {sprint_num} Summary: {summary_txt}")
+                if chief_strat:
+                    w_parts.append(f"  - Chief Pro Assessment (`{ch_id}`): {chief_strat}")
+                if chief_train:
+                    w_parts.append(f"  - Chief Pro Hypotheses (`{ch_id}`): {chief_train}")
+                if deputy_gen:
+                    w_parts.append(f"  - Deputy Weekly Synthesis (`{dp_id}`): {deputy_gen}")
+                sections_weekly.append("\n".join(w_parts))
+
+            # ------------------------------------------------------------------
+            # C. Previous Organ Specialist Conclusions (all 8 systems)
+            # ------------------------------------------------------------------
+            for sys_key in SYSTEM_KEYS:
+                role_type = AegisAgentRole.for_system_key(sys_key).value
+                spec_reps = self.report_repo.list_server_only(cycle_id=cid, report_type=role_type)
+                if not spec_reps:
+                    continue
+                # Retain latest version per cycle for this organ system
+                latest_spec = spec_reps[0]
+                spec_rid = _track_specialist_rid(sys_key, latest_spec)
+                sc = latest_spec.content or {}
+                s_logic = sc.get("system_logic") if isinstance(sc.get("system_logic"), dict) else {}
+                s_train = sc.get("training_sandbox") if isinstance(sc.get("training_sandbox"), dict) else {}
+                s_view = sc.get("system_view") if isinstance(sc.get("system_view"), dict) else {}
+
+                spec_entry = {
+                    "cycle_id": cid,
+                    "cycle_period": cycle_period,
+                    "system_key": sys_key,
+                    "report_id": spec_rid,
+                    "consilium_stage": sc.get("consilium_stage") or "primary_consilium",
+                    "author_model": sc.get("author_model") or latest_spec.model,
+                    "report_generated_at_utc": _fmt_iso_utc(latest_spec.created_at),
+                    "attribution": "historical_ai_specialist_interpretation",
+                    "isolated_labs": s_view.get("isolated_labs") or {},
+                    "system_general_shelf": s_logic.get("system_general_shelf"),
+                    "system_training_shelf": s_train.get("system_training_shelf"),
+                }
+                organ_specialist_history[sys_key].append(spec_entry)
+                all_specialist_lines.append(_format_organ_specialist_markdown_line(spec_entry))
+
+            # ------------------------------------------------------------------
+            # D. Laboratory History (ALL normal & abnormal observations, exact dates, no fabrication)
+            # ------------------------------------------------------------------
             ledgers = self.report_repo.list_server_only(cycle_id=cid, report_type=LABORATORY_LEDGER_REPORT_TYPE)
+            cycle_obs_list: List[Dict[str, Any]] = []
+            verified_alert_ids: Set[str] = set()
+            lab_source_rid: Optional[str] = None
+            lab_source_kind = "laboratory_ledger"
+
             if ledgers:
                 latest_ledger = ledgers[0]
+                lab_source_rid = _track_rid(latest_ledger)
                 l_content = latest_ledger.content or {}
-                active_markers = l_content.get("active_markers") or {}
-                from app.services.lab_context_service import (
-                    LabReferenceStatus,
-                    compute_lab_reference_status,
+                verified_alert_ids = set(l_content.get("source_lab_alert_observation_ids") or [])
+                raw_history = l_content.get("observations_history") or []
+                raw_active = l_content.get("active_markers") or {}
+
+                seen_in_cycle_ids: Set[str] = set()
+                obs_idx_counter = 0
+                if isinstance(raw_history, list):
+                    for obs in raw_history:
+                        if isinstance(obs, dict):
+                            obs_copy = dict(obs)
+                            obs_copy["_source_report_id"] = lab_source_rid
+                            obs_copy["_cycle_id"] = cid
+                            obs_copy["_obs_index"] = obs_idx_counter
+                            obs_idx_counter += 1
+                            cycle_obs_list.append(obs_copy)
+                            oid = str(obs.get("observation_id") or "").strip()
+                            if oid:
+                                seen_in_cycle_ids.add(oid)
+                if isinstance(raw_active, dict):
+                    for m_key, m_val in raw_active.items():
+                        if isinstance(m_val, dict):
+                            oid = str(m_val.get("observation_id") or "").strip()
+                            if oid and oid in seen_in_cycle_ids:
+                                continue
+                            entry_copy = dict(m_val)
+                            entry_copy.setdefault("marker_key", m_key)
+                            entry_copy["_source_report_id"] = lab_source_rid
+                            entry_copy["_cycle_id"] = cid
+                            entry_copy["_obs_index"] = obs_idx_counter
+                            obs_idx_counter += 1
+                            cycle_obs_list.append(entry_copy)
+            else:
+                # Fallback to preparatory_vision_ocr following canonical lab_context_service.py rules:
+                # 1) confirmed_observations (canonical list)
+                # 2) shared_labs_table (canonical dict)
+                # 3) markers / extracted_markers (secondary legacy compatibility)
+                ocr_reps = list(reversed(self.report_repo.list_server_only(
+                    cycle_id=cid, report_type=PREPARATORY_VISION_OCR_REPORT_TYPE
+                )))
+                lab_source_kind = "preparatory_vision_ocr"
+                for ocr_rep in ocr_reps:
+                    ocr_rid = _track_rid(ocr_rep)
+                    oc = ocr_rep.content or {}
+                    has_verified_prov = oc.get("critical_flag_provenance") == "source_only_v1"
+                    ocr_idx_counter = 0
+
+                    confirmed_obs = oc.get("confirmed_observations")
+                    shared_table = oc.get("shared_labs_table")
+                    legacy_markers = oc.get("markers") or oc.get("extracted_markers")
+
+                    if isinstance(confirmed_obs, list) and confirmed_obs:
+                        for marker in confirmed_obs:
+                            if not isinstance(marker, dict):
+                                continue
+                            mk = str(marker.get("marker_key") or marker.get("name") or "").strip()
+                            if not mk:
+                                continue
+                            verified_alert = bool(
+                                has_verified_prov
+                                and (
+                                    marker.get("is_critical_flag")
+                                    or marker.get("source_lab_alert_flag")
+                                )
+                            )
+                            sanitized = _sanitize_observation({
+                                **marker,
+                                "marker_key": mk,
+                                "display_name": marker.get("display_name") or marker.get("name") or mk,
+                                "source_lab_alert_flag": verified_alert,
+                            })
+                            sanitized["_source_report_id"] = ocr_rid
+                            sanitized["_cycle_id"] = cid
+                            sanitized["_obs_index"] = ocr_idx_counter
+                            sanitized["_verified_source_lab_alert"] = verified_alert
+                            ocr_idx_counter += 1
+                            cycle_obs_list.append(sanitized)
+                    elif isinstance(shared_table, dict) and shared_table:
+                        for raw_key, raw_val in shared_table.items():
+                            mk = str(raw_key).strip()
+                            if not mk:
+                                continue
+                            if isinstance(raw_val, dict):
+                                verified_alert = bool(
+                                    has_verified_prov
+                                    and (
+                                        raw_val.get("is_critical_flag")
+                                        or raw_val.get("source_lab_alert_flag")
+                                    )
+                                )
+                                sanitized = _sanitize_shared_marker(
+                                    mk,
+                                    {**raw_val, "source_lab_alert_flag": verified_alert},
+                                )
+                            else:
+                                verified_alert = False
+                                sanitized = _sanitize_shared_marker(mk, raw_val)
+                            sanitized["_source_report_id"] = ocr_rid
+                            sanitized["_cycle_id"] = cid
+                            sanitized["_obs_index"] = ocr_idx_counter
+                            sanitized["_verified_source_lab_alert"] = verified_alert
+                            ocr_idx_counter += 1
+                            cycle_obs_list.append(sanitized)
+                    elif isinstance(legacy_markers, list) and legacy_markers:
+                        for m in legacy_markers:
+                            if not isinstance(m, dict):
+                                continue
+                            verified_alert = bool(
+                                has_verified_prov
+                                and (
+                                    m.get("source_lab_alert_flag")
+                                    or m.get("is_critical_flag")
+                                )
+                            )
+                            m_copy = dict(m)
+                            m_copy["_source_report_id"] = ocr_rid
+                            m_copy["_cycle_id"] = cid
+                            m_copy["_obs_index"] = ocr_idx_counter
+                            m_copy["_verified_source_lab_alert"] = verified_alert
+                            ocr_idx_counter += 1
+                            cycle_obs_list.append(m_copy)
+
+            for m_val in cycle_obs_list:
+                src_rid = m_val.get("_source_report_id") or lab_source_rid
+                fp = build_lab_observation_fingerprint(
+                    m_val,
+                    cycle_id=cid,
+                    source_report_id=src_rid,
+                    observation_index=m_val.get("_obs_index"),
+                )
+                if fp in seen_lab_fps:
+                    continue
+                seen_lab_fps.add(fp)
+
+                obs_id = m_val.get("observation_id")
+                if lab_source_kind == "laboratory_ledger":
+                    source_lab_alert = bool(obs_id and obs_id in verified_alert_ids)
+                else:
+                    source_lab_alert = bool(m_val.get("_verified_source_lab_alert", False))
+                val = m_val.get("value")
+                num_val = m_val.get("numeric_value")
+                unit = (m_val.get("unit") or "").strip()
+                # NEVER substitute cycle start date for an unknown sample collection date!
+                raw_sdate = m_val.get("sample_date")
+                sample_date_clean = str(raw_sdate).strip() if (raw_sdate is not None and str(raw_sdate).strip()) else None
+                sample_date_display = sample_date_clean or "unknown"
+                m_key = str(m_val.get("marker_key") or m_val.get("name") or "unknown_marker")
+                disp_name = str(m_val.get("display_name") or m_val.get("name") or m_key)
+                ref_r = m_val.get("reference_range") if isinstance(m_val.get("reference_range"), dict) else {}
+                ref_low = ref_r.get("low")
+                ref_high = ref_r.get("high")
+                ref_str = (
+                    f"{ref_low}-{ref_high}"
+                    if (ref_low is not None and ref_high is not None)
+                    else (ref_r.get("text") or ref_r.get("text_range") or "not recorded")
+                )
+                is_uncertain = bool(m_val.get("is_uncertain", False))
+                is_ambiguous = bool(m_val.get("is_recognition_ambiguous", False))
+                uncertainty_note = m_val.get("uncertainty_note")
+
+                ref_status = compute_lab_reference_status(
+                    raw_value=val,
+                    numeric_value=num_val,
+                    reference_range=ref_r if ref_r else None,
+                    is_recognition_ambiguous=is_ambiguous,
+                )
+                is_outside_ref = ref_status in (
+                    LabReferenceStatus.BORDERLINE.value,
+                    LabReferenceStatus.OUT_OF_RANGE.value,
                 )
 
-                verified_alert_ids = set(l_content.get("source_lab_alert_observation_ids") or [])
+                if is_outside_ref:
+                    if num_val is not None and ref_high is not None and num_val > ref_high:
+                        flag_desc = f"{ref_status} (ABOVE_REF)"
+                    elif num_val is not None and ref_low is not None and num_val < ref_low:
+                        flag_desc = f"{ref_status} (BELOW_REF)"
+                    else:
+                        flag_desc = ref_status
+                else:
+                    flag_desc = ref_status
 
-                for m_key, m_val in active_markers.items():
-                    if isinstance(m_val, dict):
-                        obs_id = m_val.get("observation_id")
-                        # Only treat as a factual laboratory alert when observation provenance is verified.
-                        # Legacy Backend-computed `is_critical_flag` values are never promoted to source alerts.
-                        source_lab_alert = bool(obs_id and obs_id in verified_alert_ids)
-                        val = m_val.get("value")
-                        num_val = m_val.get("numeric_value")
-                        unit = m_val.get("unit") or ""
-                        sdate = m_val.get("sample_date") or start_str
-                        disp_name = m_val.get("display_name") or m_key
-                        ref_r = m_val.get("reference_range") or {}
-                        ref_low = ref_r.get("low")
-                        ref_high = ref_r.get("high")
-                        ref_str = (
-                            f"{ref_low}-{ref_high}"
-                            if (ref_low is not None and ref_high is not None)
-                            else (ref_r.get("text") or ref_r.get("text_range") or "n/a")
-                        )
+                if source_lab_alert:
+                    flag_desc = f"{flag_desc}; source_lab_alert"
+                if is_uncertain or is_ambiguous:
+                    unc_tag = f"uncertain ({uncertainty_note})" if uncertainty_note else "recognition_uncertainty"
+                    flag_desc = f"{flag_desc}; {unc_tag}"
 
-                        ref_status = compute_lab_reference_status(
-                            raw_value=val,
-                            numeric_value=num_val,
-                            reference_range=ref_r if ref_r else None,
-                            is_recognition_ambiguous=bool(m_val.get("is_recognition_ambiguous", False)),
-                        )
-                        is_outside_ref = ref_status in (
-                            LabReferenceStatus.BORDERLINE.value,
-                            LabReferenceStatus.OUT_OF_RANGE.value,
-                        )
+                if source_lab_alert or is_outside_ref:
+                    total_abnormal_labs += 1
+                total_labs += 1
 
-                        if source_lab_alert or is_outside_ref:
-                            if is_outside_ref:
-                                direction = (
-                                    "ABOVE_REF"
-                                    if (num_val is not None and ref_high is not None and num_val > ref_high)
-                                    else "BELOW_REF"
-                                )
-                                flag_desc = f"{ref_status} ({direction})"
-                            else:
-                                flag_desc = ref_status
-                            if source_lab_alert:
-                                flag_desc = f"{flag_desc}; source_lab_alert"
-                            abnormal_labs_lines.append(
-                                f"| `{cid}` | {sdate} | {disp_name} | **{val} {unit}** | {ref_str} {unit} | {flag_desc} |"
-                            )
-                            total_abnormal_labs += 1
+                lab_entry = {
+                    "cycle_id": cid,
+                    "observation_id": obs_id,
+                    "source_report_id": src_rid,
+                    "source_type": lab_source_kind,
+                    "marker_key": m_key,
+                    "display_name": disp_name,
+                    "sample_date": sample_date_clean,
+                    "value": val,
+                    "numeric_value": num_val,
+                    "unit": unit or None,
+                    "reference_range": ref_r or None,
+                    "reference_status": ref_status,
+                    "source_lab_alert_flag": source_lab_alert,
+                    "is_uncertain": is_uncertain,
+                    "is_recognition_ambiguous": is_ambiguous,
+                    "uncertainty_note": uncertainty_note,
+                }
+                lab_entries.append(lab_entry)
+                val_fmt = f"{val} {unit}".strip()
+                ref_fmt = f"{ref_str} {unit}".strip() if ref_str != "not recorded" else "not recorded"
+                lab_table_lines.append(
+                    f"| `{cid}` | {sample_date_display} | {disp_name} | {val_fmt} | {ref_fmt} | {flag_desc} |"
+                )
 
-            # ECG Findings (supports canonical preparatory_vision_ecg and legacy preparatory_ecg_intake)
-            ecg_reps = self.report_repo.list_server_only(cycle_id=cid, report_type=PREPARATORY_ECG_REPORT_TYPE)
+            # ------------------------------------------------------------------
+            # E. Historical ECG (exact canonical fields, zero fabricated rhythm/quality/date)
+            # ------------------------------------------------------------------
+            ecg_reps = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=PREPARATORY_ECG_REPORT_TYPE
+            )))
             if not ecg_reps:
-                ecg_reps = self.report_repo.list_server_only(cycle_id=cid, report_type=LEGACY_ECG_REPORT_TYPE)
+                ecg_reps = list(reversed(self.report_repo.list_server_only(
+                    cycle_id=cid, report_type=LEGACY_ECG_REPORT_TYPE
+                )))
             for ecg in ecg_reps:
+                ecg_rid = _track_rid(ecg)
                 ec = ecg.content or {}
-                ecg_date = ec.get("record_date") or (ecg.created_at.strftime("%Y-%m-%d") if ecg.created_at else start_str)
-                rtype = ec.get("recording_type", "ECG")
-                qual = ec.get("recording_quality", "moderate")
+                raw_ecg_date = ec.get("record_date") or ec.get("recorded_at")
+                ecg_date = str(raw_ecg_date).strip() if (raw_ecg_date is not None and str(raw_ecg_date).strip()) else None
+                rep_gen_dt = _fmt_iso_utc(ecg.created_at)
+                rtype = str(ec.get("recording_type") or "").strip() or "not recorded"
+                qual = str(ec.get("recording_quality") or "").strip() or "not recorded"
                 hr = ec.get("heart_rate_bpm")
-                hr_part = f", HR: {hr} bpm" if hr is not None else ""
-                rhythm = (
+                rhythm_type_val = str(ec.get("rhythm_type") or "").strip() or None
+                rhythm_reg_val = str(ec.get("rhythm_regularity") or "").strip() or None
+                lead_name_val = str(ec.get("lead_name") or "").strip() or None
+                electrical_axis_val = str(ec.get("electrical_axis") or "").strip() or None
+                st_findings_val = str(ec.get("st_segment_findings") or "").strip() or None
+                t_findings_val = str(ec.get("t_wave_findings") or "").strip() or None
+                raw_unresolved_val = ec.get("raw_unresolved_metrics") if isinstance(ec.get("raw_unresolved_metrics"), dict) and ec.get("raw_unresolved_metrics") else None
+                rhythm_raw = (
                     ec.get("ecg_summary")
                     or ec.get("rhythm_type")
                     or ec.get("rhythm_classification")
                     or ec.get("conclusions")
-                    or "Sinus rhythm evaluated"
                 )
+                rhythm = str(rhythm_raw).strip() if (rhythm_raw is not None and str(rhythm_raw).strip()) else "not recorded"
                 urgent = ec.get("potential_urgent_warning")
-                urg_part = f" [WARNING: {urgent}]" if urgent else ""
-                ecg_lines.append(f"- **Cycle `{cid}` ({ecg_date}):** {rtype} (Quality: {qual}{hr_part}) — {rhythm}{urg_part}")
 
-            # Referral Records & Visit Confirmation (deduplicated by referral_id, retaining latest lifecycle state)
-            ref_states = self.report_repo.list_server_only(cycle_id=cid, report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE)
-            latest_ref_states: Dict[str, Dict[str, Any]] = {}
+                # Preserve BOTH limitations and uncertainties independently (never short-circuit)
+                def _normalize_notes(val_in: Any) -> List[str]:
+                    if isinstance(val_in, list):
+                        return [str(x).strip() for x in val_in if str(x).strip()]
+                    if isinstance(val_in, str) and val_in.strip():
+                        return [val_in.strip()]
+                    return []
+
+                limitations_list = _normalize_notes(ec.get("limitations"))
+                uncertainties_list = _normalize_notes(ec.get("uncertainties"))
+                quality_notes_list = _normalize_notes(ec.get("quality_notes"))
+                combined_lim_unc: List[str] = []
+                for item in (*limitations_list, *uncertainties_list, *quality_notes_list):
+                    if item not in combined_lim_unc:
+                        combined_lim_unc.append(item)
+
+                # Read canonical nested `intervals` dict first (pr/qrs/qt/qtc_interval_ms), with
+                # legacy top-level and `qtc_ms` fallback only when nested field is absent.
+                nested_intervals = ec.get("intervals") if isinstance(ec.get("intervals"), dict) else {}
+                intervals: Dict[str, Any] = {}
+                for k in ("pr_interval_ms", "qrs_duration_ms", "qt_interval_ms", "qtc_interval_ms"):
+                    val_iv = nested_intervals.get(k)
+                    if val_iv is None:
+                        val_iv = ec.get(k)
+                    if val_iv is not None:
+                        intervals[k] = val_iv
+                if "qtc_interval_ms" not in intervals:
+                    legacy_qtc = nested_intervals.get("qtc_ms")
+                    if legacy_qtc is None:
+                        legacy_qtc = ec.get("qtc_ms")
+                    if legacy_qtc is not None:
+                        intervals["qtc_interval_ms"] = legacy_qtc
+
+                ecg_entry: Dict[str, Any] = {
+                    "cycle_id": cid,
+                    "report_id": ecg_rid,
+                    "source_type": "historical_ecg_vision_ai_interpretation",
+                    "record_date": ecg_date,
+                    "report_generated_at_utc": rep_gen_dt,
+                    "recording_type": rtype,
+                    "recording_quality": qual,
+                    "lead_name": lead_name_val,
+                    "heart_rate_bpm": hr,
+                    "rhythm_type": rhythm_type_val,
+                    "rhythm_regularity": rhythm_reg_val,
+                    "intervals": intervals or None,
+                    "electrical_axis": electrical_axis_val,
+                    "st_segment_findings": st_findings_val,
+                    "t_wave_findings": t_findings_val,
+                    "raw_unresolved_metrics": raw_unresolved_val,
+                    "findings_summary": rhythm,
+                    "potential_urgent_warning": urgent,
+                    "limitations": limitations_list,
+                    "uncertainties": uncertainties_list,
+                    "limitations_or_uncertainty": combined_lim_unc or None,
+                }
+                ecg_entries.append(ecg_entry)
+
+                hr_part = f", HR: {hr} bpm" if hr is not None else ""
+                iv_part = ""
+                if intervals:
+                    iv_bits = [f"{k}={v} ms" for k, v in intervals.items()]
+                    iv_part = f", Intervals: {', '.join(iv_bits)}"
+                urg_part = f" [WARNING: {urgent}]" if urgent else ""
+                lim_bits: List[str] = []
+                if limitations_list:
+                    lim_bits.append(f"Limitations: {'; '.join(limitations_list)}")
+                if uncertainties_list:
+                    lim_bits.append(f"Uncertainties: {'; '.join(uncertainties_list)}")
+                if quality_notes_list:
+                    lim_bits.append(f"Quality notes: {'; '.join(quality_notes_list)}")
+                lim_part = f" ({' | '.join(lim_bits)})" if lim_bits else ""
+                date_label = ecg_date or "unknown"
+                ecg_lines.append(
+                    f"- **Cycle `{cid}` (Record Date: {date_label}, Report `{ecg_rid}`):** "
+                    f"{rtype} (Quality: {qual}{hr_part}{iv_part}) — {rhythm}{urg_part}{lim_part}"
+                )
+
+            # ------------------------------------------------------------------
+            # F. Athena Daily Journals (canonical P-24 + legacy) & Clinical Logs
+            # ------------------------------------------------------------------
+            journals = self._list_daily_journals_for_cycle(cid)
+            for j in journals:
+                j_rid = _track_rid(j)
+                jc = j.content or {}
+                cal_w = jc.get("calendar_week")
+                cal_d = jc.get("calendar_day")
+                win_start = jc.get("window_start_utc")
+                win_end = jc.get("window_end_utc")
+                day_label = (
+                    f"W{cal_w}D{cal_d}"
+                    if (cal_w is not None and cal_d is not None)
+                    else (j.report_type or "daily_journal")
+                )
+
+                patient_msgs: List[Dict[str, Any]] = []
+                pre = jc.get("patient_reported_evidence")
+                if isinstance(pre, dict):
+                    for ans in pre.get("patient_answers") or []:
+                        if isinstance(ans, dict) and str(ans.get("text") or "").strip():
+                            patient_msgs.append({
+                                "kind": "patient_routine_answer",
+                                "timestamp_utc": ans.get("timestamp_utc"),
+                                "text": str(ans.get("text")).strip(),
+                            })
+                    for oot in pre.get("out_of_turn_messages") or []:
+                        if isinstance(oot, dict) and str(oot.get("text") or "").strip():
+                            patient_msgs.append({
+                                "kind": "patient_out_of_turn_message",
+                                "timestamp_utc": oot.get("timestamp_utc"),
+                                "text": str(oot.get("text")).strip(),
+                            })
+
+                exc_events: List[Dict[str, Any]] = []
+                for ev in jc.get("exceptional_events") or []:
+                    if isinstance(ev, dict) and str(ev.get("description") or "").strip():
+                        exc_events.append({
+                            "event_type": ev.get("event_type"),
+                            "timestamp_utc": ev.get("timestamp_utc"),
+                            "source": ev.get("source"),
+                            "description": str(ev.get("description")).strip(),
+                        })
+
+                # Legacy layer1_evidence.symptoms_reported support
+                legacy_symptoms: List[str] = []
+                layer1 = jc.get("layer1_evidence")
+                if isinstance(layer1, dict):
+                    for s in layer1.get("symptoms_reported") or []:
+                        if isinstance(s, str) and s.strip():
+                            legacy_symptoms.append(s.strip())
+
+                # Canonical P-24 AI assessment (strictly separated and labeled as AI interpretation)
+                ai_assess_raw = jc.get("athena_clinical_assessment")
+                ai_assess: Optional[Dict[str, Any]] = None
+                if isinstance(ai_assess_raw, dict) and ai_assess_raw.get("is_available"):
+                    ai_assess = {
+                        "attribution": "ATHENA_GENERATED_INTERPRETATION_NOT_RAW_EVIDENCE",
+                        "status": ai_assess_raw.get("status"),
+                        "red_flags": ai_assess_raw.get("red_flags"),
+                        "interpretation": ai_assess_raw.get("interpretation"),
+                        "observations": list(ai_assess_raw.get("observations") or []),
+                        "relevant_changes": list(ai_assess_raw.get("relevant_changes") or []),
+                        "contradictions": list(ai_assess_raw.get("contradictions") or []),
+                        "uncertainties": list(ai_assess_raw.get("uncertainties") or []),
+                    }
+
+                if patient_msgs or exc_events or legacy_symptoms or ai_assess:
+                    j_entry = {
+                        "cycle_id": cid,
+                        "report_id": j_rid,
+                        "source_type": "athena_daily_journal",
+                        "day_label": day_label,
+                        "window_start_utc": win_start,
+                        "window_end_utc": win_end,
+                        "patient_reported_messages": patient_msgs,
+                        "exceptional_events": exc_events,
+                        "legacy_symptoms_reported": legacy_symptoms,
+                        "ai_assessment": ai_assess,
+                    }
+                    journal_and_log_entries.append(j_entry)
+
+                    period_str = f" ({win_start[:10]} to {win_end[:10]})" if (isinstance(win_start, str) and isinstance(win_end, str) and len(win_start) >= 10 and len(win_end) >= 10) else ""
+                    j_parts = [f"- **Cycle `{cid}` Daily Journal {day_label}{period_str} (`{j_rid}`):**"]
+                    for pm in patient_msgs:
+                        ts = pm.get("timestamp_utc") or "date not recorded"
+                        j_parts.append(f"  - [Patient Self-Report | {ts}]: {pm['text']}")
+                    for ls in legacy_symptoms:
+                        j_parts.append(f"  - [Patient Self-Report (Legacy Journal)]: {ls}")
+                    for ee in exc_events:
+                        ts = ee.get("timestamp_utc") or "date not recorded"
+                        j_parts.append(f"  - [Exceptional Event ({ee.get('event_type')}) | {ts}]: {ee['description']}")
+                    if ai_assess:
+                        j_parts.append(
+                            f"  - [Athena AI Daily Assessment — NOT raw evidence | status={ai_assess.get('status')}, "
+                            f"red_flags={ai_assess.get('red_flags')}]: {ai_assess.get('interpretation') or 'not recorded'}"
+                        )
+                        if ai_assess["relevant_changes"]:
+                            j_parts.append(f"    - AI-noted changes: {'; '.join(ai_assess['relevant_changes'])}")
+                        if ai_assess["uncertainties"]:
+                            j_parts.append(f"    - AI-noted uncertainties: {'; '.join(ai_assess['uncertainties'])}")
+                    journal_lines.append("\n".join(j_parts))
+
+            # Clinical logs: support canonical AthenaClinicalLogEntry (summary_for_master,
+            # symptoms_mentioned, status, adherence_to_plan, red_flags, timestamp, referral_visit_event,
+            # referral_visit_context_note, subjective_wellbeing_score) AND backward-compatible legacy fields.
+            clogs = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=ATHENA_CLINICAL_LOG_REPORT_TYPE
+            )))
+            seen_clogs: Set[Tuple[Any, ...]] = set()
+            for cl in clogs:
+                cc = cl.content or {}
+                summary_for_master = (
+                    str(cc.get("summary_for_master")).strip()
+                    if isinstance(cc.get("summary_for_master"), str) and cc.get("summary_for_master").strip()
+                    else None
+                )
+                symptoms_mentioned = [
+                    str(s).strip()
+                    for s in (cc.get("symptoms_mentioned") or [])
+                    if isinstance(s, str) and s.strip()
+                ]
+                legacy_stmt_raw = cc.get("statement_text") or cc.get("patient_statement") or cc.get("summary")
+                legacy_stmt = (
+                    str(legacy_stmt_raw).strip()
+                    if isinstance(legacy_stmt_raw, str) and legacy_stmt_raw.strip()
+                    else None
+                )
+                ref_visit_event = (
+                    str(cc.get("referral_visit_event")).strip()
+                    if isinstance(cc.get("referral_visit_event"), str) and cc.get("referral_visit_event").strip()
+                    else None
+                )
+                ref_visit_note = (
+                    str(cc.get("referral_visit_context_note")).strip()
+                    if isinstance(cc.get("referral_visit_context_note"), str) and cc.get("referral_visit_context_note").strip()
+                    else None
+                )
+                if not any((summary_for_master, symptoms_mentioned, legacy_stmt, ref_visit_event, ref_visit_note)):
+                    continue
+
+                cls_val = str(
+                    cc.get("event_type") or cc.get("classification") or "clinical_log"
+                ).strip()
+                ts_val = (
+                    cc.get("timestamp")
+                    or cc.get("timestamp_utc")
+                    or cc.get("recorded_at")
+                    or _fmt_iso_utc(cl.created_at)
+                )
+                status_val = str(cc.get("status")).strip() if cc.get("status") else None
+                adherence_val = str(cc.get("adherence_to_plan")).strip() if cc.get("adherence_to_plan") else None
+                red_flags_val = cc.get("red_flags") if isinstance(cc.get("red_flags"), bool) else None
+                wellbeing_val = cc.get("subjective_wellbeing_score")
+                dedup_k = (
+                    cid,
+                    cls_val,
+                    ts_val,
+                    summary_for_master,
+                    tuple(symptoms_mentioned),
+                    legacy_stmt,
+                    ref_visit_event,
+                    ref_visit_note,
+                )
+                if dedup_k in seen_clogs:
+                    continue
+                seen_clogs.add(dedup_k)
+                cl_rid = _track_rid(cl)
+                cl_entry: Dict[str, Any] = {
+                    "cycle_id": cid,
+                    "report_id": cl_rid,
+                    "source_type": "athena_clinical_log",
+                    "event_type": cls_val,
+                    "timestamp_utc": ts_val,
+                    "status": status_val,
+                    "adherence_to_plan": adherence_val,
+                    "red_flags": red_flags_val,
+                    "subjective_wellbeing_score": wellbeing_val,
+                    "symptoms_mentioned": symptoms_mentioned,
+                    "symptoms_attribution": (
+                        "patient_reported_symptom_mentions_not_confirmed_diagnosis"
+                        if symptoms_mentioned
+                        else None
+                    ),
+                    "athena_summary_for_master": summary_for_master,
+                    "summary_attribution": (
+                        "athena_generated_summary_not_verbatim_patient_statement"
+                        if summary_for_master
+                        else None
+                    ),
+                    "referral_visit_event": ref_visit_event,
+                    "referral_visit_context_note": ref_visit_note,
+                    "legacy_statement_text": legacy_stmt,
+                    "week_number": cc.get("week_number"),
+                    "calendar_day": cc.get("calendar_day") or cc.get("sprint_day"),
+                    "chat_type": cc.get("chat_type"),
+                    "episode_id": cc.get("episode_id"),
+                }
+                journal_and_log_entries.append(cl_entry)
+
+                cl_parts = [f"- **Cycle `{cid}` Clinical Log ({cls_val}, {ts_val or 'date not recorded'}, `{cl_rid}`):**"]
+                meta_bits: List[str] = []
+                if status_val:
+                    meta_bits.append(f"status={status_val}")
+                if adherence_val:
+                    meta_bits.append(f"adherence={adherence_val}")
+                if red_flags_val is not None:
+                    meta_bits.append(f"red_flags={red_flags_val}")
+                if wellbeing_val is not None:
+                    meta_bits.append(f"wellbeing={wellbeing_val}/10")
+                if meta_bits:
+                    cl_parts.append(f"  - Log Metadata: {', '.join(meta_bits)}")
+                if symptoms_mentioned:
+                    cl_parts.append(
+                        f"  - [Patient-Reported Symptom Mentions — not confirmed diagnosis]: {', '.join(symptoms_mentioned)}"
+                    )
+                if summary_for_master:
+                    cl_parts.append(
+                        f"  - [Athena AI Summary — NOT verbatim patient statement]: {summary_for_master}"
+                    )
+                if ref_visit_event or ref_visit_note:
+                    rv_txt = ref_visit_event or "recorded"
+                    if ref_visit_note:
+                        rv_txt = f"{rv_txt} ({ref_visit_note})"
+                    cl_parts.append(f"  - [Referral Visit Context]: {rv_txt}")
+                if legacy_stmt:
+                    cl_parts.append(f"  - [Legacy Clinical Log Text]: {legacy_stmt}")
+                journal_lines.append("\n".join(cl_parts))
+
+            # ------------------------------------------------------------------
+            # G. Historical Wellness (canonical WellnessDailyReport factual aggregates & observations)
+            # ------------------------------------------------------------------
+            wellness_reps = list(reversed(self.report_repo.list_server_only(
+                cycle_id=cid, report_type=WELLNESS_DAILY_REPORT_TYPE
+            )))
+            latest_wellness_by_day: Dict[Tuple[Any, Any, Any], ModelReport] = {}
+            wellness_day_order: List[Tuple[Any, Any, Any]] = []
+            for wr in wellness_reps:
+                wc = wr.content or {}
+                dk = (wc.get("calendar_week"), wc.get("calendar_day"), (wc.get("window") or {}).get("start_utc"))
+                if dk not in latest_wellness_by_day:
+                    wellness_day_order.append(dk)
+                latest_wellness_by_day[dk] = wr
+
+            def _extract_hr_ctx(ctx_obj: Any) -> Optional[Dict[str, Any]]:
+                if not isinstance(ctx_obj, dict):
+                    return None
+                out = {
+                    k: ctx_obj.get(k)
+                    for k in ("min_bpm", "median_bpm", "avg_bpm", "max_bpm", "sample_count")
+                    if ctx_obj.get(k) is not None
+                }
+                return out or None
+
+            for dk in wellness_day_order:
+                wr = latest_wellness_by_day[dk]
+                wr_rid = _track_rid(wr)
+                wc = wr.content or {}
+                win = wc.get("window") if isinstance(wc.get("window"), dict) else {}
+                fact = wc.get("factual_summary") if isinstance(wc.get("factual_summary"), dict) else {}
+                interp = wc.get("interpretation") if isinstance(wc.get("interpretation"), dict) else {}
+
+                # Extract compact factual aggregates ONLY from canonical WellnessBiometricsSummary
+                # (never bulk raw wearable sample arrays; never fabricate unavailable measurements)
+                hr_agg = fact.get("heart_rate") if isinstance(fact.get("heart_rate"), dict) else None
+                spo2_agg = fact.get("spo2") if isinstance(fact.get("spo2"), dict) else None
+                bp_agg = fact.get("blood_pressure") if isinstance(fact.get("blood_pressure"), dict) else None
+                sleep_agg = fact.get("sleep") if isinstance(fact.get("sleep"), dict) else None
+                activity_agg = fact.get("activity") if isinstance(fact.get("activity"), dict) else None
+                legacy_steps_agg = fact.get("steps") if isinstance(fact.get("steps"), dict) else None
+                other_agg = fact.get("other_metrics") if isinstance(fact.get("other_metrics"), dict) else None
+                cov_agg = fact.get("coverage") if isinstance(fact.get("coverage"), dict) else None
+
+                # Combine canonical coverage.missing_categories + any legacy factual_summary.missing_data_declarations
+                missing_decl: List[str] = []
+                if isinstance(cov_agg, dict):
+                    for mc_item in (cov_agg.get("missing_categories") or []):
+                        s_item = str(mc_item).strip()
+                        if s_item and s_item not in missing_decl:
+                            missing_decl.append(s_item)
+                for md_item in (fact.get("missing_data_declarations") or []):
+                    s_item = str(md_item).strip()
+                    if s_item and s_item not in missing_decl:
+                        missing_decl.append(s_item)
+
+                w_fact_summary: Dict[str, Any] = {}
+                if hr_agg:
+                    hr_out: Dict[str, Any] = {
+                        k: hr_agg.get(k)
+                        for k in (
+                            "min_bpm",
+                            "median_bpm",
+                            "avg_bpm",
+                            "max_bpm",
+                            "iqr_bpm",
+                            "sample_count",
+                            "valid_min_bpm",
+                            "valid_median_bpm",
+                            "valid_avg_bpm",
+                            "valid_max_bpm",
+                            "valid_sample_count",
+                            "isolated_artifact_count",
+                        )
+                        if hr_agg.get(k) is not None
+                    }
+                    # Nested HeartRateContextStats (canonical)
+                    for ctx_name in ("resting", "daytime", "nighttime", "sleep", "active", "workout"):
+                        ctx_val = _extract_hr_ctx(hr_agg.get(ctx_name))
+                        if ctx_val:
+                            hr_out[ctx_name] = ctx_val
+                    # Legacy flat resting_bpm fallback only if canonical nested resting absent
+                    if "resting" not in hr_out and hr_agg.get("resting_bpm") is not None:
+                        hr_out["resting_bpm"] = hr_agg.get("resting_bpm")
+                    pwr = hr_agg.get("post_workout_recovery")
+                    if isinstance(pwr, dict):
+                        pwr_clean = {k: v for k, v in pwr.items() if v is not None}
+                        if pwr_clean:
+                            hr_out["post_workout_recovery"] = pwr_clean
+                    if hr_agg.get("elevated_rate_episodes"):
+                        hr_out["elevated_rate_episodes_count"] = len(hr_agg["elevated_rate_episodes"])
+                    if hr_agg.get("low_rate_episodes"):
+                        hr_out["low_rate_episodes_count"] = len(hr_agg["low_rate_episodes"])
+                    if hr_out:
+                        w_fact_summary["heart_rate_bpm"] = hr_out
+
+                if spo2_agg:
+                    spo2_out: Dict[str, Any] = {
+                        k: spo2_agg.get(k)
+                        for k in (
+                            "min_spo2",
+                            "median_spo2",
+                            "avg_spo2",
+                            "max_spo2",
+                            "sample_count",
+                            "monitoring_mode",
+                            "valid_min_spo2",
+                            "valid_median_spo2",
+                            "valid_avg_spo2",
+                            "valid_max_spo2",
+                            "valid_sample_count",
+                            "isolated_low_artifacts",
+                        )
+                        if spo2_agg.get(k) is not None
+                    }
+                    # Secondary legacy key compatibility (min_pct/median_pct/max_pct)
+                    for legacy_k, canon_k in (("min_pct", "min_spo2"), ("median_pct", "median_spo2"), ("max_pct", "max_spo2")):
+                        if canon_k not in spo2_out and spo2_agg.get(legacy_k) is not None:
+                            spo2_out[canon_k] = spo2_agg.get(legacy_k)
+                    for ctx_name in ("daytime", "nighttime"):
+                        s_ctx = spo2_agg.get(ctx_name)
+                        if isinstance(s_ctx, dict):
+                            s_clean = {
+                                k: s_ctx.get(k)
+                                for k in ("min_spo2", "median_spo2", "avg_spo2", "max_spo2", "sample_count")
+                                if s_ctx.get(k) is not None
+                            }
+                            if s_clean:
+                                spo2_out[ctx_name] = s_clean
+                    if spo2_agg.get("low_reading_episodes"):
+                        spo2_out["low_reading_episodes_count"] = len(spo2_agg["low_reading_episodes"])
+                    if spo2_agg.get("sensor_uncertainty_notes"):
+                        spo2_out["sensor_uncertainty_notes"] = list(spo2_agg["sensor_uncertainty_notes"])
+                    if spo2_out:
+                        w_fact_summary["spo2_pct"] = spo2_out
+
+                if bp_agg:
+                    bp_out: Dict[str, Any] = {
+                        k: bp_agg.get(k)
+                        for k in (
+                            "min_systolic",
+                            "avg_systolic",
+                            "max_systolic",
+                            "median_systolic",
+                            "min_diastolic",
+                            "avg_diastolic",
+                            "max_diastolic",
+                            "median_diastolic",
+                            "sample_count",
+                        )
+                        if bp_agg.get(k) is not None
+                    }
+                    if "sample_count" not in bp_out and bp_agg.get("readings_count") is not None:
+                        bp_out["sample_count"] = bp_agg.get("readings_count")
+                    if bp_out:
+                        w_fact_summary["blood_pressure_mmhg"] = bp_out
+
+                if sleep_agg:
+                    sleep_out: Dict[str, Any] = {
+                        k: sleep_agg.get(k)
+                        for k in (
+                            "sleep_hours",
+                            "sleep_start_utc",
+                            "sleep_end_utc",
+                            "quality",
+                            "sleep_score",
+                            "is_confirmed_wake_up",
+                            "awakenings_count",
+                            "sleep_hr_median_bpm",
+                            "sleep_hr_min_bpm",
+                            "sleep_spo2_median",
+                            "sleep_spo2_min",
+                            "quality_is_device_estimate",
+                        )
+                        if sleep_agg.get(k) is not None
+                    }
+                    if isinstance(sleep_agg.get("phases"), dict):
+                        phases_clean = {k: v for k, v in sleep_agg["phases"].items() if v is not None}
+                        if phases_clean:
+                            sleep_out["phases"] = phases_clean
+                    # Secondary legacy compatibility
+                    for legacy_k in ("total_sleep_minutes", "duration_minutes", "efficiency_pct"):
+                        if sleep_agg.get(legacy_k) is not None:
+                            sleep_out[legacy_k] = sleep_agg.get(legacy_k)
+                    if sleep_out:
+                        w_fact_summary["sleep"] = sleep_out
+
+                if activity_agg:
+                    act_out: Dict[str, Any] = {
+                        k: activity_agg.get(k)
+                        for k in (
+                            "step_count",
+                            "activity_minutes",
+                            "workout_type",
+                            "workout_avg_bpm",
+                            "workout_max_bpm",
+                            "recovery_min_bpm",
+                            "sedentary_minutes",
+                            "distance_meters",
+                            "floors_climbed",
+                            "active_calories_kcal",
+                            "total_calories_kcal",
+                        )
+                        if activity_agg.get(k) is not None
+                    }
+                    raw_workouts = activity_agg.get("workouts")
+                    if isinstance(raw_workouts, list) and raw_workouts:
+                        act_out["workouts"] = [
+                            {
+                                k: wk_item.get(k)
+                                for k in (
+                                    "workout_type",
+                                    "start_utc",
+                                    "end_utc",
+                                    "duration_minutes",
+                                    "avg_bpm",
+                                    "max_bpm",
+                                    "recovery_min_bpm",
+                                    "sample_count",
+                                    "source_confirmed",
+                                )
+                                if wk_item.get(k) is not None
+                            }
+                            for wk_item in raw_workouts
+                            if isinstance(wk_item, dict)
+                        ]
+                    if act_out:
+                        w_fact_summary["activity"] = act_out
+                elif legacy_steps_agg:
+                    steps_out = {
+                        k: legacy_steps_agg.get(k)
+                        for k in ("total_steps", "active_minutes")
+                        if legacy_steps_agg.get(k) is not None
+                    }
+                    if steps_out:
+                        w_fact_summary["activity"] = {
+                            **({"step_count": steps_out["total_steps"]} if "total_steps" in steps_out else {}),
+                            **({"activity_minutes": steps_out["active_minutes"]} if "active_minutes" in steps_out else {}),
+                        }
+
+                if other_agg:
+                    other_clean: Dict[str, Any] = {}
+                    for om_k in ("hrv_rmssd_ms", "respiratory_rate_rpm", "skin_temperature_c", "stress_score"):
+                        if isinstance(other_agg.get(om_k), dict):
+                            other_clean[om_k] = {k: v for k, v in other_agg[om_k].items() if v is not None}
+                    if other_clean:
+                        w_fact_summary["other_metrics"] = other_clean
+
+                ai_note = interp.get("summary_for_athena") or wc.get("summary") or wc.get("assessment")
+                ai_lims = list(interp.get("limitations_and_uncertainties") or interp.get("limitations_and_gaps") or [])
+                w_rec = {
+                    "cycle_id": cid,
+                    "report_id": wr_rid,
+                    "source_type": "wellness_daily_report",
+                    "calendar_week": wc.get("calendar_week"),
+                    "calendar_day": wc.get("calendar_day"),
+                    "window_start_utc": win.get("start_utc"),
+                    "window_end_utc": win.get("end_utc"),
+                    "status": wc.get("status"),
+                    "is_partial_day": wc.get("is_partial_day"),
+                    "sources_present": list(fact.get("sources_present") or []),
+                    "total_measurements": fact.get("total_measurements"),
+                    "factual_aggregates": w_fact_summary,
+                    "coverage": cov_agg,
+                    "missing_data_declarations": missing_decl,
+                    "ai_wellness_interpretation": (
+                        {
+                            "attribution": "historical_ai_wellness_interpretation",
+                            "summary": ai_note,
+                            "limitations_and_uncertainties": ai_lims,
+                        }
+                        if (ai_note or ai_lims)
+                        else None
+                    ),
+                }
+                wellness_entries.append(w_rec)
+
+                period_lbl = (
+                    f"{win.get('start_utc', '')[:10]} to {win.get('end_utc', '')[:10]}"
+                    if (win.get("start_utc") and win.get("end_utc"))
+                    else f"W{wc.get('calendar_week')}D{wc.get('calendar_day')}"
+                )
+                metric_bits: List[str] = []
+                if w_fact_summary.get("heart_rate_bpm"):
+                    metric_bits.append(f"HR (bpm)={w_fact_summary['heart_rate_bpm']}")
+                if w_fact_summary.get("spo2_pct"):
+                    metric_bits.append(f"SpO2 (%)={w_fact_summary['spo2_pct']}")
+                if w_fact_summary.get("blood_pressure_mmhg"):
+                    metric_bits.append(f"BP (mmHg)={w_fact_summary['blood_pressure_mmhg']}")
+                if w_fact_summary.get("sleep"):
+                    metric_bits.append(f"Sleep={w_fact_summary['sleep']}")
+                if w_fact_summary.get("activity"):
+                    metric_bits.append(f"Activity={w_fact_summary['activity']}")
+                if w_fact_summary.get("other_metrics"):
+                    metric_bits.append(f"Other={w_fact_summary['other_metrics']}")
+                metrics_text = "; ".join(metric_bits) if metric_bits else "no biometric aggregates recorded"
+                cov_bits: List[str] = []
+                if isinstance(cov_agg, dict) and cov_agg.get("coverage_ratio") is not None:
+                    cov_bits.append(f"coverage_ratio={cov_agg.get('coverage_ratio')}")
+                if missing_decl:
+                    cov_bits.append(f"missing={', '.join(missing_decl)}")
+                cov_text = f" | Coverage: {'; '.join(cov_bits)}" if cov_bits else ""
+                ai_text = f" | AI Summary (non-diagnostic): {ai_note}" if ai_note else ""
+                wellness_lines.append(
+                    f"- **Cycle `{cid}` Wellness ({period_lbl}, status={wc.get('status') or 'unknown'}, `{wr_rid}`):** "
+                    f"{metrics_text}{cov_text}{ai_text}"
+                )
+
+            # ------------------------------------------------------------------
+            # H. Historical Mode 2 Episodes (deduplicated by episode_id, latest version)
+            # ------------------------------------------------------------------
+            m2_reps = self.report_repo.list_server_only(
+                cycle_id=cid, report_type=ATHENA_MODE2_EPISODE_REPORT_TYPE
+            )
+            latest_m2_by_id: Dict[str, Tuple[ModelReport, Dict[str, Any]]] = {}
+            for m2r in m2_reps:
+                mc = m2r.content or {}
+                ep_id = str(mc.get("episode_id") or m2r.report_id)
+                if ep_id not in latest_m2_by_id:
+                    latest_m2_by_id[ep_id] = (m2r, mc)
+
+            ordered_m2 = sorted(
+                latest_m2_by_id.values(),
+                key=lambda pair: str(pair[1].get("started_at_utc") or ""),
+            )
+            for m2r, mc in ordered_m2:
+                m2_rid = _track_rid(m2r)
+                user_stmts = [
+                    {
+                        "timestamp_utc": s.get("timestamp_utc"),
+                        "text": s.get("text"),
+                        "symptoms": s.get("symptoms"),
+                    }
+                    for s in (mc.get("user_statements") or [])
+                    if isinstance(s, dict) and (s.get("text") or s.get("symptoms"))
+                ]
+                m2_entry = {
+                    "cycle_id": cid,
+                    "report_id": m2_rid,
+                    "episode_id": mc.get("episode_id"),
+                    "source_type": "athena_mode2_episode",
+                    "trigger_kind": mc.get("trigger_kind") or "unknown",
+                    "started_at_utc": mc.get("started_at_utc"),
+                    "closed_at_utc": mc.get("closed_at_utc"),
+                    "trigger_source": mc.get("trigger_source") or "unknown",
+                    "trigger_reason": mc.get("trigger_reason") or "not recorded",
+                    "objective_vitals": {
+                        "baseline_pulse_bpm": mc.get("baseline_pulse"),
+                        "trigger_pulse_bpm": mc.get("trigger_pulse"),
+                        "min_pulse_bpm": mc.get("min_pulse"),
+                        "max_pulse_bpm": mc.get("max_pulse"),
+                        "latest_pulse_bpm": mc.get("latest_pulse"),
+                        "trigger_spo2_pct": mc.get("trigger_spo2"),
+                        "latest_spo2_pct": mc.get("latest_spo2"),
+                        "workout_context": mc.get("workout_context"),
+                    },
+                    "patient_statements": user_stmts,
+                    "episode_status": mc.get("status") or "unknown",
+                    "closure_reason": mc.get("closure_reason"),
+                    "closure_initiator": mc.get("closure_initiator"),
+                    "medical_resolution_status": mc.get("medical_resolution_status") or "unknown",
+                    "danger_signs_at_closure": mc.get("danger_signs_at_closure"),
+                    "clinical_note": "Episode closure does not by itself establish medical recovery.",
+                }
+                mode2_entries.append(m2_entry)
+
+                stmts_preview = "; ".join(
+                    str(s.get("text") or s.get("symptoms") or "") for s in user_stmts
+                )
+                stmts_part = f" | Patient statements: {stmts_preview}" if stmts_preview else ""
+                mode2_lines.append(
+                    f"- **Cycle `{cid}` Mode 2 Episode `{mc.get('episode_id')}` "
+                    f"({mc.get('started_at_utc') or 'unknown'} to {mc.get('closed_at_utc') or 'open/unknown'}, "
+                    f"`{m2_rid}`):** Kind: {m2_entry['trigger_kind']}. Trigger: {m2_entry['trigger_reason']}. "
+                    f"Pulse (bpm): trigger={mc.get('trigger_pulse')}, min={mc.get('min_pulse')}, "
+                    f"max={mc.get('max_pulse')}, latest={mc.get('latest_pulse')}. "
+                    f"Status: {m2_entry['episode_status']} (resolution={m2_entry['medical_resolution_status']}; "
+                    f"closure does not establish medical recovery).{stmts_part}"
+                )
+
+            # ------------------------------------------------------------------
+            # I. Referral History (deduplicated by referral_id, exact attribution, no fabricated defaults)
+            # ------------------------------------------------------------------
+            ref_states = self.report_repo.list_server_only(
+                cycle_id=cid, report_type=REFERRAL_LIFECYCLE_STATE_REPORT_TYPE
+            )
+            latest_ref_states: Dict[str, Tuple[ModelReport, Dict[str, Any]]] = {}
             for rs in ref_states:
                 rc = rs.content or {}
                 ref_id = str(rc.get("referral_id") or rs.report_id or "REF-OBSERVATION")
                 if ref_id not in latest_ref_states:
-                    latest_ref_states[ref_id] = rc
+                    latest_ref_states[ref_id] = (rs, rc)
 
-            for ref_id, rc in latest_ref_states.items():
-                ref_stat = rc.get("status", "none")
-                specs = ", ".join(rc.get("target_specialties") or []) or "General Practitioner"
-                urg = rc.get("urgency", "routine")
-                reason = rc.get("clinical_reason_for_referral") or "Outpatient clinical verification"
-                visit_conf = (
-                    "CONFIRMED (Patient self-reported in-person doctor visit)"
-                    if ref_stat == "visit_confirmed"
-                    else "NOT CONFIRMED (No verified visit reported)"
+            for ref_id, (rs, rc) in latest_ref_states.items():
+                ref_rid = _track_rid(rs)
+                ref_stat = str(rc.get("status") or "unknown").strip()
+                raw_specs = rc.get("target_specialties")
+                specs_list = (
+                    [str(s).strip() for s in raw_specs if str(s).strip()]
+                    if isinstance(raw_specs, list)
+                    else []
                 )
+                specs_display = ", ".join(specs_list) if specs_list else "none specified"
+                raw_urg = rc.get("urgency")
+                urg_clean = str(raw_urg).strip() if (raw_urg is not None and str(raw_urg).strip()) else None
+                urg_display = urg_clean.upper() if urg_clean else "UNKNOWN"
+                raw_reason = rc.get("clinical_reason_for_referral")
+                reason_clean = str(raw_reason).strip() if (raw_reason is not None and str(raw_reason).strip()) else None
+                reason_display = reason_clean or "not recorded"
+                workup_list = [
+                    str(w).strip()
+                    for w in (rc.get("recommended_workup_for_doctor_discussion") or [])
+                    if str(w).strip()
+                ]
+                decision_date = rc.get("decision_date_utc") or rc.get("created_at_utc") or _fmt_iso_utc(rs.created_at)
+                visit_confirmed_at = rc.get("visit_confirmed_at_utc")
+                visit_note = rc.get("visit_confirmation_note")
+
+                if ref_stat == "visit_confirmed":
+                    visit_conf = (
+                        "CONFIRMED (Patient self-reported in-person doctor visit) — "
+                        "does not independently establish confirmed diagnosis or prescribed treatment"
+                    )
+                else:
+                    visit_conf = f"NOT CONFIRMED (lifecycle status: {ref_stat})"
+
+                ref_entry = {
+                    "cycle_id": cid,
+                    "report_id": ref_rid,
+                    "referral_id": ref_id,
+                    "source_type": "referral_lifecycle_state",
+                    "decision_date_utc": decision_date,
+                    "urgency": urg_clean,
+                    "target_specialties": specs_list,
+                    "clinical_reason_for_referral": reason_clean,
+                    "recommended_workup_for_doctor_discussion": workup_list,
+                    "lifecycle_status": ref_stat,
+                    "visit_confirmed_by_patient": ref_stat == "visit_confirmed",
+                    "visit_confirmed_at_utc": visit_confirmed_at,
+                    "visit_confirmation_note": visit_note,
+                    "attribution_note": (
+                        "Recommendation originated from historical AI Consilium; "
+                        "visit confirmation is patient-reported and does not confirm a medical diagnosis."
+                    ),
+                }
+                referral_entries.append(ref_entry)
+
+                workup_part = f" Proposed discussion workup: {', '.join(workup_list)}." if workup_list else ""
+                date_part = f", Date: {decision_date[:10]}" if isinstance(decision_date, str) and len(decision_date) >= 10 else ""
+                note_part = f" Patient note: {visit_note}." if visit_note else ""
                 referral_lines.append(
-                    f"- **Referral `{ref_id}` (Cycle `{cid}`, Urgency: {urg.upper()}):** Specialty: {specs}. Reason: {reason}. Status: **{visit_conf}**."
+                    f"- **Referral `{ref_id}` (Cycle `{cid}`{date_part}, Urgency: {urg_display}, `{ref_rid}`):** "
+                    f"Specialty: {specs_display}. Reason: {reason_display}.{workup_part} "
+                    f"Status: **{visit_conf}**.{note_part}"
                 )
                 total_referrals += 1
 
-            # Symptoms & Daily Journals
-            journals = self.report_repo.list_server_only(cycle_id=cid, report_type=ATHENA_DAILY_JOURNAL_REPORT_TYPE)
-            for j in journals:
-                jc = j.content or {}
-                layer1 = jc.get("layer1_evidence") or {}
-                symptoms = layer1.get("symptoms_reported") or []
-                for s in symptoms:
-                    if isinstance(s, str) and s.strip():
-                        symptom_set.add(s.strip())
-
-            clogs = self.report_repo.list_server_only(cycle_id=cid, report_type=ATHENA_CLINICAL_LOG_REPORT_TYPE)
-            for cl in clogs:
-                cc = cl.content or {}
-                stmt = cc.get("statement_text")
-                if stmt and isinstance(stmt, str) and cc.get("classification") in ("symptom", "complaint"):
-                    symptom_set.add(stmt.strip())
-
-        # 3. Assemble Markdown sections
+        # 3. Assemble Shared General Markdown (without 8 specialist archives) + Full Markdown (with all 8)
         cycles_header = f"**Prior Cycles Count:** {len(prior_cycles)} (`{', '.join(prior_cycle_ids)}`)\n"
 
         p_sec = "## 1. Prior Cycles Overview & Primary Consilia\n"
-        if sections_primary:
-            p_sec += "\n".join(sections_primary) + "\n\n"
-        else:
-            p_sec += "_No previous primary consilia found._\n\n"
+        p_sec += ("\n".join(sections_primary) + "\n\n") if sections_primary else "_No previous primary consilia found._\n\n"
 
         w_sec = "## 2. Longitudinal Weekly Sprint Conclusions\n"
-        if sections_weekly:
-            w_sec += "\n".join(sections_weekly) + "\n\n"
-        else:
-            w_sec += "_No previous weekly consilia found._\n\n"
+        w_sec += ("\n".join(sections_weekly) + "\n\n") if sections_weekly else "_No previous weekly consilia found._\n\n"
 
-        l_sec = "## 3. Laboratory Ledger (Abnormal & Significant Markers)\n"
-        if abnormal_labs_lines:
-            l_sec += "| Cycle | Sample Date | Marker | Observed Value | Reference Interval | Flag |\n"
+        l_sec = "## 3. Laboratory History (All Recorded Observations)\n"
+        if lab_table_lines:
+            l_sec += "| Cycle | Sample Date | Marker | Observed Value | Reference Interval | Status / Flags |\n"
             l_sec += "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
-            l_sec += "\n".join(abnormal_labs_lines) + "\n\n"
+            l_sec += "\n".join(lab_table_lines) + "\n\n"
         else:
-            l_sec += "_All previously recorded laboratory parameters were within reference intervals._\n\n"
+            l_sec += "_No historical laboratory observations found._\n\n"
 
         e_sec = "## 4. Electrocardiogram (ECG) Historical Findings\n"
-        if ecg_lines:
-            e_sec += "\n".join(ecg_lines) + "\n\n"
-        else:
-            e_sec += "_No historical ECG recordings found._\n\n"
+        e_sec += ("\n".join(ecg_lines) + "\n\n") if ecg_lines else "_No historical ECG recordings found._\n\n"
 
         r_sec = "## 5. Referral History & Visit Confirmation Status\n"
-        if referral_lines:
-            r_sec += "\n".join(referral_lines) + "\n\n"
-        else:
-            r_sec += "_No physician referrals were issued in prior cycles._\n\n"
+        r_sec += ("\n".join(referral_lines) + "\n\n") if referral_lines else "_No historical referral records found._\n\n"
 
-        s_sec = "## 6. Longitudinal Symptom Trajectory\n"
-        if symptom_set:
-            s_sec += "Reported historical symptoms and focus areas:\n"
-            for sym in sorted(symptom_set):
-                s_sec += f"- {sym}\n"
-            s_sec += "\n"
-        else:
-            s_sec += "_No persistent subjective symptoms recorded._\n\n"
+        s_sec = "## 6. Athena Daily Journals & Clinical Logs (Chronological)\n"
+        s_sec += (
+            ("\n".join(journal_lines) + "\n\n")
+            if journal_lines
+            else "_No corresponding historical daily journal or clinical log observations found._\n\n"
+        )
 
-        full_md = (
+        wl_sec = "## 7. Historical Wellness Observation Aggregates\n"
+        wl_sec += (
+            ("\n".join(wellness_lines) + "\n\n")
+            if wellness_lines
+            else "_No historical wellness daily reports found._\n\n"
+        )
+
+        m2_sec = "## 8. Historical Mode 2 / Emergency Episodes\n"
+        m2_sec += (
+            ("\n".join(mode2_lines) + "\n\n")
+            if mode2_lines
+            else "_No historical Mode 2 episodes found._\n\n"
+        )
+
+        spec_sec = "## 9. Previous Organ Specialist Conclusions (All 8 Systems — Historical AI Interpretations)\n"
+        spec_sec += (
+            ("\n".join(all_specialist_lines) + "\n\n")
+            if all_specialist_lines
+            else "_No previous organ specialist conclusions found._\n\n"
+        )
+
+        shared_general_md = (
             f"# Historical Health Context Summary (Prior Cycles)\n"
             f"**Patient ID:** {clean_patient}\n"
             f"**Assembled at (UTC):** {now_iso}\n"
@@ -360,74 +1700,35 @@ class HistoricalContextService:
             f"{e_sec}"
             f"{r_sec}"
             f"{s_sec}"
+            f"{wl_sec}"
+            f"{m2_sec}"
         )
 
-        is_condensed = False
-        # 4. Strict bounding to max_characters (~8,000 chars)
-        if len(full_md) > max_characters:
-            is_condensed = True
-            # Step A: Condense narrative sections (p_sec and w_sec)
-            p_truncated = [line[:150] + " [...]" if len(line) > 150 else line for line in sections_primary]
-            w_truncated = [line[:150] + " [...]" if len(line) > 150 else line for line in sections_weekly]
-            p_sec = "## 1. Prior Cycles Overview & Primary Consilia (Condensed)\n" + "\n".join(p_truncated) + "\n\n"
-            w_sec = "## 2. Longitudinal Weekly Sprint Conclusions (Condensed)\n" + "\n".join(w_truncated) + "\n\n"
+        full_md = shared_general_md + spec_sec
+        char_count = len(full_md)
 
-            # Step B: Condense symptoms if lengthy
-            if len(symptom_set) > 8:
-                sym_list = sorted(list(symptom_set))[:8]
-                s_sec = "## 6. Cumulative Reported Symptoms & Complaints (Condensed)\n" + "\n".join(
-                    [f"- {s}" for s in sym_list]
-                ) + f"\n- *... and {len(symptom_set) - 8} additional reported symptoms condensed for brevity.*\n\n"
-
-            full_md = (
-                f"# Historical Health Context Summary (Prior Cycles - Condensed)\n"
-                f"**Patient ID:** {clean_patient}\n"
-                f"**Assembled at (UTC):** {now_iso}\n"
-                f"{cycles_header}\n"
-                f"{CLINICAL_GOVERNANCE_NOTICE}\n\n"
-                f"{p_sec}"
-                f"{w_sec}"
-                f"{l_sec}"
-                f"{e_sec}"
-                f"{r_sec}"
-                f"{s_sec}"
+        # Diagnostic threshold check (256,000 chars): NEVER truncates and NEVER blocks; logs PHI-free warning only.
+        # Authoritative input token enforcement (1,048,576 input tokens) remains with the Gemini provider.
+        exceeds_diag = char_count > diagnostic_threshold_chars
+        if exceeds_diag:
+            logger.warning(
+                "HistoricalContextService diagnostic size threshold exceeded "
+                "(prior_cycles=%d, chars=%d, threshold=%d); retaining full context without truncation.",
+                len(prior_cycles),
+                char_count,
+                diagnostic_threshold_chars,
             )
 
-            # Step C: If still over limit, heavily condense narratives and excess lab rows while strictly preserving notices, ECG, and referrals
-            if len(full_md) > max_characters:
-                p_truncated = [line[:75] + " [...]" if len(line) > 75 else line for line in sections_primary]
-                w_truncated = [line[:75] + " [...]" if len(line) > 75 else line for line in sections_weekly]
-                p_sec = "## 1. Prior Cycles Overview & Primary Consilia (Condensed)\n" + "\n".join(p_truncated) + "\n\n"
-                w_sec = "## 2. Longitudinal Weekly Sprint Conclusions (Condensed)\n" + "\n".join(w_truncated) + "\n\n"
-
-                if len(abnormal_labs_lines) > 10:
-                    condensed_lab_lines = abnormal_labs_lines[:10] + [
-                        f"| ... | ... | *[{len(abnormal_labs_lines) - 10} additional abnormal lab markers condensed]* | ... | ... | ... |"
-                    ]
-                    l_sec = (
-                        "## 3. Laboratory Ledger (Cumulative Abnormal Markers - Condensed)\n"
-                        "| Cycle | Sample Date | Marker | Value | Reference Range | Flag |\n"
-                        "|---|---|---|---|---|---|\n"
-                        + "\n".join(condensed_lab_lines)
-                        + "\n\n"
-                    )
-
-                full_md = (
-                    f"# Historical Health Context Summary (Prior Cycles - Condensed)\n"
-                    f"**Patient ID:** {clean_patient}\n"
-                    f"**Assembled at (UTC):** {now_iso}\n"
-                    f"{cycles_header}\n"
-                    f"{CLINICAL_GOVERNANCE_NOTICE}\n\n"
-                    f"{p_sec}"
-                    f"{w_sec}"
-                    f"{l_sec}"
-                    f"{e_sec}"
-                    f"{r_sec}"
-                    f"{s_sec}"
-                )
-
-                if len(full_md) > max_characters:
-                    full_md = full_md[: max_characters - 80] + "\n\n[... Historical summary safely bounded to character limit ...]\n"
+        shared_structured: Dict[str, Any] = {
+            "primary_consilia": primary_entries,
+            "weekly_consilia": weekly_entries,
+            "laboratory_history": lab_entries,
+            "ecg_history": ecg_entries,
+            "daily_journals_and_clinical_logs": journal_and_log_entries,
+            "wellness_history": wellness_entries,
+            "mode2_episodes": mode2_entries,
+            "referral_history": referral_entries,
+        }
 
         return HistoricalContextSummary(
             patient_id=clean_patient,
@@ -435,8 +1736,17 @@ class HistoricalContextService:
             prior_cycles_count=len(prior_cycles),
             prior_cycle_ids=prior_cycle_ids,
             formatted_markdown=full_md,
-            character_count=len(full_md),
-            is_condensed=is_condensed,
+            character_count=char_count,
+            is_condensed=False,
             abnormal_labs_count=total_abnormal_labs,
             referrals_count=total_referrals,
+            total_labs_count=total_labs,
+            source_report_ids=source_report_ids,
+            shared_source_report_ids=shared_source_report_ids,
+            organ_specialist_source_report_ids=organ_specialist_source_report_ids,
+            shared_general_markdown=shared_general_md,
+            organ_specialist_history=organ_specialist_history,
+            shared_structured_history=shared_structured,
+            exceeds_diagnostic_threshold=exceeds_diag,
+            diagnostic_threshold_chars=diagnostic_threshold_chars,
         )

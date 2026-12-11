@@ -1004,15 +1004,14 @@ def test_15_historical_context_bounded_size_and_disclaimer(db_session: Session):
     assert "HR: 102 bpm" in md
     assert "CONFIRMED (Patient self-reported in-person doctor visit)" in md
 
-    # 3. Size bound
-    assert summary.character_count <= 8000
+    # 3. Complete non-truncated historical context (NEO-HISTORY-01 removes mechanical truncation)
     assert summary.is_condensed is False
 
-    # 4. Condensation test: force low character limit and verify condensation flag
-    condensed_summary = hist_svc.build_historical_context(patient_id, max_characters=1500)
-    assert condensed_summary.is_condensed is True
-    assert condensed_summary.character_count <= 1500
-    assert CLINICAL_GOVERNANCE_NOTICE in condensed_summary.formatted_markdown
+    # 4. Backward-compatible max_characters argument never mechanically truncates medical data
+    no_trunc_summary = hist_svc.build_historical_context(patient_id, max_characters=1500)
+    assert no_trunc_summary.is_condensed is False
+    assert no_trunc_summary.character_count == summary.character_count
+    assert CLINICAL_GOVERNANCE_NOTICE in no_trunc_summary.formatted_markdown
 
 
 # ==============================================================================

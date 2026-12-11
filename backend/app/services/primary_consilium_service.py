@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 import uuid
@@ -46,6 +47,7 @@ from app.services.consilium_prompts import (
     build_flash_master_prompt,
     build_pro_master_prompt,
     build_neo_system_agent_prompt,
+    build_neo_system_agent_prompt_parts,
     build_neo_flash_master_prompt,
     build_neo_pro_master_prompt,
 )
@@ -78,6 +80,7 @@ PRIMARY_CONSILIUM_LOCK_TTL_SECONDS = 300
 PRIMARY_CONSILIUM_LOCK_HEARTBEAT_SECONDS = 2.0
 PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS = 65536
 PRIMARY_CHIEF_MAX_OUTPUT_TOKENS = 32768
+NEO_ORGAN_SPECIALIST_MAX_OUTPUT_TOKENS = 32768
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lock"
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
@@ -2962,11 +2965,28 @@ class PrimaryConsiliumService:
 
         return ConsiliumMode.INITIAL
 
+    @staticmethod
+    def _callable_accepts_kwarg(func: Any, kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(func)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if param.name == kwarg_name:
+                return True
+        return False
+
     def get_historical_context_for_cycle(
-        self, cycle_id: str, max_characters: int = 8000
+        self,
+        cycle_id: str,
+        max_characters: Optional[int] = None,
+        *,
+        current_cycle_lab_fingerprints: Optional[set] = None,
     ) -> Any:
         """
-        Assembles bounded longitudinal historical context across all prior completed cycles
+        Assembles complete longitudinal historical context across all prior completed cycles
         for the cycle's patient, excluding cycle_id.
         """
         cycle = self.cycle_repo.get(cycle_id)
@@ -2980,6 +3000,7 @@ class PrimaryConsiliumService:
             patient_id=cycle.patient_id,
             exclude_cycle_id=cycle_id,
             max_characters=max_characters,
+            current_cycle_lab_fingerprints=current_cycle_lab_fingerprints,
         )
 
     def build_neo_system_prompt(
@@ -3029,6 +3050,9 @@ class PrimaryConsiliumService:
         vitals_stream: Dict[str, Any],
         ecg_context_dict: Dict[str, Any],
         historical_markdown: Optional[str] = None,
+        historical_summary: Optional[Any] = None,
+        assessment_date: Optional[str] = None,
+        current_prep_source_report_ids: Optional[List[str]] = None,
     ) -> tuple[Dict[str, Any], Dict[str, str], Dict[str, str]]:
         """
         Executes all 8 Organ Specialists (Gemini Flash-Lite) in parallel with bounded concurrency
@@ -3038,7 +3062,9 @@ class PrimaryConsiliumService:
         Shared orchestration mechanism for both ConsiliumMode.INITIAL and ConsiliumMode.NEO_REASSESSMENT,
         preserving each mode's distinct prompt builder and Pydantic response schema:
         - INITIAL (P-05): `build_primary_system_agent_prompt_parts` (`systemInstruction` + `contents`) -> `SystemAgentOutput`
-        - NEO_REASSESSMENT (P-38): `self.build_neo_system_prompt` -> `NeoSystemAgentOutput`
+        - NEO_REASSESSMENT (P-38): `build_neo_system_agent_prompt_parts` (`systemInstruction` + escaped
+          `<NEO_CURRENT_CLINICAL_DATA>` & `<NEO_HISTORICAL_CLINICAL_DATA>` `contents`, `max_output_tokens=32768`,
+          `clinical_task=GeminiClinicalTask.ORGAN_SPECIALIST`) -> `NeoSystemAgentOutput`
 
         Guarantees:
         - Deterministic mapping of responses to `system_key` regardless of task completion order.
@@ -3071,11 +3097,19 @@ class PrimaryConsiliumService:
                 "ecg_context": dict(ecg_context_dict),
             }
             if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
-                system_instruction: Optional[str] = None
-                user_prompt = self.build_neo_system_prompt(
+                specialist_hist_ctx: Any = (
+                    historical_summary.build_specialist_historical_payload(system_key)
+                    if (
+                        historical_summary is not None
+                        and hasattr(historical_summary, "build_specialist_historical_payload")
+                    )
+                    else historical_markdown
+                )
+                system_instruction, user_prompt = build_neo_system_agent_prompt_parts(
                     system_key=system_key,
                     input_package=input_package,
-                    historical_context=historical_markdown,
+                    historical_context=specialist_hist_ctx,
+                    assessment_date=assessment_date,
                 )
             else:
                 system_instruction, user_prompt = build_primary_system_agent_prompt_parts(
@@ -3091,18 +3125,48 @@ class PrimaryConsiliumService:
                 parent_ctx = get_current_audit_context()
                 assigned_call_id = allocate_task_call_id()
                 organ_prompt_builder = (
-                    "consilium_prompts.build_neo_system_agent_prompt"
+                    "consilium_prompts.build_neo_system_agent_prompt_parts"
                     if consilium_mode == ConsiliumMode.NEO_REASSESSMENT
                     else "consilium_prompts.build_primary_system_agent_prompt_parts"
                 )
+                neo_extra_kwargs: Dict[str, Any] = {}
+                if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "system_instruction"):
+                        neo_extra_kwargs["system_instruction"] = system_instruction
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+                        neo_extra_kwargs["clinical_task"] = GeminiClinicalTask.ORGAN_SPECIALIST
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "max_output_tokens"):
+                        neo_extra_kwargs["max_output_tokens"] = NEO_ORGAN_SPECIALIST_MAX_OUTPUT_TOKENS
+
                 if parent_ctx is not None:
+                    # FIX-01H: For NEO P-38 specialists, record strictly the current preparatory reports
+                    # plus shared historical sources and ONLY this specialist's own organ historical reports
+                    # (never the 7 withheld unrelated organ specialist archives).
+                    if (
+                        consilium_mode == ConsiliumMode.NEO_REASSESSMENT
+                        and historical_summary is not None
+                        and hasattr(historical_summary, "get_specialist_source_report_ids")
+                    ):
+                        spec_source_ids: List[str] = []
+                        seen_spec_src = set()
+                        for rid in (current_prep_source_report_ids or []):
+                            if isinstance(rid, str) and rid and rid not in seen_spec_src:
+                                seen_spec_src.add(rid)
+                                spec_source_ids.append(rid)
+                        for rid in historical_summary.get_specialist_source_report_ids(system_key):
+                            if isinstance(rid, str) and rid and rid not in seen_spec_src:
+                                seen_spec_src.add(rid)
+                                spec_source_ids.append(rid)
+                    else:
+                        spec_source_ids = list(parent_ctx.source_report_ids or [])
+
                     with audit_scope(
                         patient_id=parent_ctx.patient_id,
                         cycle_id=parent_ctx.cycle_id,
                         sprint_id=parent_ctx.sprint_id,
                         stage=f"{parent_ctx.stage}_organ_{system_key}",
                         prompt_builder=organ_prompt_builder,
-                        source_report_ids=list(parent_ctx.source_report_ids or []),
+                        source_report_ids=spec_source_ids,
                         audit_service=parent_ctx.audit_service or getattr(self.gateway, "audit_service", None),
                     ):
                         if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
@@ -3110,6 +3174,7 @@ class PrimaryConsiliumService:
                                 prompt=user_prompt,
                                 response_schema=response_schema,
                                 model=GeminiModelRole.FLASH_LITE,
+                                **neo_extra_kwargs,
                             )
                         else:
                             res = await self.gateway.generate_structured(
@@ -3125,6 +3190,7 @@ class PrimaryConsiliumService:
                             prompt=user_prompt,
                             response_schema=response_schema,
                             model=GeminiModelRole.FLASH_LITE,
+                            **neo_extra_kwargs,
                         )
                     else:
                         res = await self.gateway.generate_structured(
@@ -3329,9 +3395,49 @@ class PrimaryConsiliumService:
                 chief_call_id: Optional[str] = None
 
                 if consilium_mode == ConsiliumMode.NEO_REASSESSMENT:
-                    # Neo Reassessment Path: Fresh + Longitudinal Historical Context
-                    historical_summary = self.get_historical_context_for_cycle(cycle_id)
-                    # Record historical cycle report lineage for NEO reassessment
+                    from app.services.historical_context_service import (
+                        build_lab_observation_fingerprint,
+                    )
+
+                    # Snapshot current-cycle preparatory report IDs BEFORE appending full historical IDs
+                    # so each P-38 specialist's audit lineage records only its supplied context (FIX-01H),
+                    # while primary_audit_ctx retains complete historical lineage for P-39 Neon and P-40 Argon.
+                    current_prep_source_rids = list(prep_source_rids)
+
+                    # FIX-01F: Collect strictly authoritative `observation_id` fingerprints from the
+                    # current cycle so genuinely identical observations are not duplicated, while NEVER
+                    # removing distinct historical observations merely because values/dates match.
+                    current_lab_fps = set()
+                    if isinstance(laboratory_history, list):
+                        for obs in laboratory_history:
+                            if isinstance(obs, dict) and str(obs.get("observation_id") or "").strip():
+                                current_lab_fps.add(build_lab_observation_fingerprint(obs))
+                    if isinstance(shared_labs_table, dict):
+                        for mk, mv in shared_labs_table.items():
+                            if isinstance(mv, dict) and str(mv.get("observation_id") or "").strip():
+                                mv_copy = dict(mv)
+                                mv_copy.setdefault("marker_key", mk)
+                                current_lab_fps.add(build_lab_observation_fingerprint(mv_copy))
+
+                    # Neo Reassessment Path: Fresh + Complete Longitudinal Historical Context
+                    historical_summary = self.get_historical_context_for_cycle(
+                        cycle_id,
+                        current_cycle_lab_fingerprints=current_lab_fps or None,
+                    )
+                    if isinstance(primary_audit_ctx.input_context_summary, dict):
+                        primary_audit_ctx.input_context_summary.update({
+                            "historical_prior_cycles_count": historical_summary.prior_cycles_count,
+                            "historical_character_count": historical_summary.character_count,
+                            "historical_exceeds_diagnostic_threshold": bool(
+                                getattr(historical_summary, "exceeds_diagnostic_threshold", False)
+                            ),
+                        })
+
+                    # Record complete historical source report IDs in parent audit lineage (for P-39/P-40)
+                    for h_rid in getattr(historical_summary, "source_report_ids", None) or []:
+                        if isinstance(h_rid, str) and h_rid and h_rid not in primary_audit_ctx.source_report_ids:
+                            primary_audit_ctx.source_report_ids.append(h_rid)
+                    # Backward-compatible fallback for any mock exposing `.cycles`
                     for hist_cycle in getattr(historical_summary, "cycles", None) or []:
                         for h_rid in getattr(hist_cycle, "source_report_ids", None) or []:
                             if isinstance(h_rid, str) and h_rid and h_rid not in primary_audit_ctx.source_report_ids:
@@ -3362,6 +3468,9 @@ class PrimaryConsiliumService:
                         vitals_stream=vitals_stream,
                         ecg_context_dict=ecg_context_dict,
                         historical_markdown=historical_summary.formatted_markdown,
+                        historical_summary=historical_summary,
+                        assessment_date=resolved_date,
+                        current_prep_source_report_ids=current_prep_source_rids,
                     )
 
                     await self._update_live_progress_async(
@@ -3370,7 +3479,7 @@ class PrimaryConsiliumService:
                         stage=PRIMARY_CONSILIUM_STAGE_DEPUTY,
                     )
 
-                    # Step 3: Deputy Chief Physician (Gemini Flash) with Neo prompt
+                    # Step 3: Deputy Chief Physician (Gemini Flash / Neon) receives FULL historical context directly
                     initial_master_context = self._assemble_context_for_flash(
                         anamnesis=anamnesis_m1,
                         shared_labs_table=shared_labs_table,
@@ -3415,7 +3524,7 @@ class PrimaryConsiliumService:
                         deputy_completed=True,
                     )
 
-                    # Step 4: Chief Physician (Gemini Pro) with Neo prompt
+                    # Step 4: Chief Physician (Gemini Pro / Argon) receives FULL historical context directly
                     full_master_context = self._assemble_context_for_pro(
                         initial_master_context=initial_master_context,
                         flash_output=flash_output,

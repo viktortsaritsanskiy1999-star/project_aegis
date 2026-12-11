@@ -576,11 +576,13 @@ def test_p25_lab_revision_and_p38_neo_remain_completely_unchanged():
     assert "COMPARATIVE LAB-REVISION ADDENDUM" in p25_prompt
     assert "### ROLE AND OBJECTIVE" not in p25_prompt
 
-    # P-38 NEO still uses _NEO_SYSTEM_SPECIFIC_INSTRUCTIONS untouched
+    # P-38 NEO now uses its own approved P-38 prompt with separated envelopes while P-25 stays untouched
     p38_prompt = build_neo_system_agent_prompt(
         system_key="cvs",
         input_package=pkg,
         historical_context="Cycle 1 summary.",
     )
-    assert "NEO REASSESSMENT" in p38_prompt.upper() or "LONGITUDINAL" in p38_prompt.upper()
-    assert "### ROLE AND OBJECTIVE" not in p38_prompt
+    assert "NEO REASSESSMENT" in p38_prompt.upper()
+    assert "### ROLE AND OBJECTIVE" in p38_prompt
+    assert "<NEO_CURRENT_CLINICAL_DATA>" in p38_prompt
+    assert "<NEO_HISTORICAL_CLINICAL_DATA>" in p38_prompt

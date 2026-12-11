@@ -448,7 +448,7 @@ async def test_03_eight_distinct_neo_system_prompts(sqlite_db_session: Session):
 
     await service.run_primary_consilium(cycle_id=cycle_2_id)
 
-    specialist_prompts = [c["prompt"] for c in recorded_calls[:8]]
+    specialist_calls = recorded_calls[:8]
     specializations_found = set()
 
     spec_markers = {
@@ -462,10 +462,14 @@ async def test_03_eight_distinct_neo_system_prompts(sqlite_db_session: Session):
         "musculoskeletal": "Orthopedics",
     }
 
-    for p in specialist_prompts:
-        assert "NEO REASSESSMENT mode" in p
+    for call in specialist_calls:
+        sys_inst = call.get("system_instruction") or ""
+        p = call["prompt"]
+        assert "NEO REASSESSMENT mode" in sys_inst
+        assert "<NEO_CURRENT_CLINICAL_DATA>" in p
+        assert "<NEO_HISTORICAL_CLINICAL_DATA>" in p
         for key, marker in spec_markers.items():
-            if marker in p:
+            if marker in sys_inst:
                 specializations_found.add(key)
 
     assert specializations_found == set(SYSTEM_KEYS), "All 8 unique organ specializations must be represented"

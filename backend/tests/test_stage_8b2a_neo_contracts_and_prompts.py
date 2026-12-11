@@ -192,13 +192,13 @@ def test_03_eight_distinct_neo_system_specializations():
     assert len(set(instruction_texts)) == 8, "Each organ system must have distinct clinical instructions"
 
     expected_clinical_roles = {
-        "cvs": ("Cardiology and Angiology", "cardiovascular"),
-        "gi_tract": ("Gastroenterology and Hepatology", "gastroenterological"),
+        "cvs": ("Cardiology and Angiology", "heart, blood vessels, and circulation"),
+        "gi_tract": ("Gastroenterology and Hepatology", "digestive and hepatobiliary"),
         "respiratory": ("Pulmonology", "respiratory"),
-        "nervous": ("Neurology and Neurobiology", "neurological"),
+        "nervous": ("Neurology", "nervous"),
         "kidneys": ("Nephrology", "renal"),
-        "endocrine": ("Endocrinology and Metabolism", "metabolic"),
-        "immune": ("Immunology and Hematology", "immunological"),
+        "endocrine": ("Endocrinology and Metabolism", "metabolism"),
+        "immune": ("Immunology and Hematology", "immune and hematological"),
         "musculoskeletal": ("Orthopedics and Rheumatology", "musculoskeletal"),
     }
 
@@ -208,8 +208,8 @@ def test_03_eight_distinct_neo_system_specializations():
         assert role_name in prompt
         assert domain in prompt.lower()
         assert "NEO REASSESSMENT mode" in prompt
-        assert "HISTORICAL REFERENCE CONTEXT" in prompt
-        assert "FRESH CLINICAL INPUT" in prompt
+        assert "<NEO_CURRENT_CLINICAL_DATA>" in prompt
+        assert "<NEO_HISTORICAL_CLINICAL_DATA>" in prompt
 
 
 # ==============================================================================
@@ -226,12 +226,12 @@ def test_04_separation_of_fresh_and_historical_data():
 
     # 1. System specialist prompt
     sys_prompt = build_neo_system_agent_prompt("endocrine", fresh_package, historical_context=history_md)
-    assert "=== HISTORICAL REFERENCE CONTEXT (PRIOR CYCLES — FOR LONGITUDINAL REFERENCE ONLY) ===" in sys_prompt
-    assert "=== FRESH CLINICAL INPUT (NEW CYCLE) ===" in sys_prompt
+    assert "<NEO_CURRENT_CLINICAL_DATA>" in sys_prompt
+    assert "<NEO_HISTORICAL_CLINICAL_DATA>" in sys_prompt
     assert "Glucose was 6.8 mmol/L" in sys_prompt
     assert "5.1" in sys_prompt
-    assert "Ground your conclusions primarily on FRESH CLINICAL INPUT" in sys_prompt
-    assert "Use HISTORICAL REFERENCE CONTEXT solely to evaluate longitudinal trajectories" in sys_prompt
+    assert "Distinguish current-cycle observations from observations originating in previous cycles." in sys_prompt
+    assert "Compare the available current evidence against relevant documented historical observations." in sys_prompt
 
     # 2. Neo Deputy Flash prompt
     flash_prompt = build_neo_flash_master_prompt("FRESH DEPUTY INPUT", history_md)
@@ -374,9 +374,9 @@ def test_07_preservation_of_clinical_uncertainty():
     # 1. Specialists must contain strict anti-fabrication mandate
     for key in SYSTEM_KEYS:
         prompt = build_neo_system_agent_prompt(key, {"empty": True})
-        assert "PRESERVATION OF CLINICAL UNCERTAINTY" in prompt
-        assert "explicitly state the diagnostic gap" in prompt.lower()
-        assert "Never fabricate, hallucinate, or assume normal values" in prompt or "do not guess" in prompt.lower() or "document the missing evidence explicitly" in prompt.lower() or "state the diagnostic limits clearly" in prompt.lower() or "clearly record the diagnostic deficit" in prompt.lower() or "document the data gap plainly" in prompt.lower() or "explicitly report this gap" in prompt.lower() or "explicitly highlight this diagnostic deficit" in prompt.lower() or "explicitly document the absence of objective verification" in prompt.lower()
+        assert "### UNCERTAINTY AND ADDITIONAL INVESTIGATIONS" in prompt
+        assert "Do not assume normal or abnormal values when data is absent." in prompt
+        assert "Never invent missing data." in prompt
 
     # 2. Deputy Flash prompt mandates anti-hallucination & reporting data gaps
     flash_prompt = build_neo_flash_master_prompt("context", "history")
