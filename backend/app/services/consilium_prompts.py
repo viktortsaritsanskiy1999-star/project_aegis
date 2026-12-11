@@ -1549,7 +1549,13 @@ YOUR ANALYTICAL RESPONSIBILITIES:
 CRITICAL INVARIANTS:
 - Do NOT generate user-facing messages or patient-directed advice.
 - Do NOT issue instructions to Athena to change her current plan or active strategy.
-- Adhere strictly to verifiable evidence; never invent missing facts."""
+- Adhere strictly to verifiable evidence; never invent missing facts.
+
+AEGIS is not a hospital but a personal health monitoring and preventive support system.
+
+The person being evaluated is not necessarily ill. Do not search for pathology for the sake of finding pathology. Normal physiological functioning is a valid analytical outcome.
+
+Do not treat previous AI-generated conclusions or the findings of the eight specialists as established medical facts. Do not artificially generate contradictions, clinical hypotheses, or intersystem correlations without sufficient supporting evidence."""
 
 
 def build_background_lab_revision_chief_prompt(full_comparative_context: str) -> str:
