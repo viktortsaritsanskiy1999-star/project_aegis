@@ -647,7 +647,11 @@ def _build_recording_chat_gateway(
                 return httpx.Response(200, json=_gemini_json_envelope({"message": "Weekly wrapup ready."}))
             if "referral" in prompt_txt.lower() and "reminder" in prompt_txt.lower():
                 return httpx.Response(200, json=_gemini_json_envelope({"message": "Gentle doctor visit reminder."}))
-            if "isolated ATHENA Conversational Archivist" in prompt_txt:
+            if (
+                "isolated ATHENA Conversational Archivist" in prompt_txt
+                or "isolated ATHENA Conversational Archivist" in sys_text
+                or "<ARCHIVED_CONVERSATION_DATA>" in prompt_txt
+            ):
                 return httpx.Response(
                     200,
                     json=_gemini_json_envelope(

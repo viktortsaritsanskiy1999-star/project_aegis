@@ -504,7 +504,10 @@ def _build_full_weekly_mock_gateway(
         }
 
         # 1) Isolated ATHENA Archivist (Hydrogen Medium)
-        if "isolated ATHENA Conversational Archivist" in parts_text:
+        if (
+            "isolated ATHENA Conversational Archivist" in sys_inst
+            or "isolated ATHENA Conversational Archivist" in parts_text
+        ):
             call_rec["scenario"] = "athena_archivist"
             recorded_calls.append(call_rec)
             if weekly_barrier is not None:

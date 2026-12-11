@@ -59,7 +59,7 @@ from app.services.weekly_consilium_service import (
 
 ATHENA_CONSOLIDATED_MEMORY_REPORT_TYPE = "athena_consolidated_memory"
 ATHENA_CONSOLIDATED_MEMORY_SCHEMA_VERSION = "1.1.0"
-ARCHIVIST_PROMPT_REVISION = "athena_archivist_v2"
+ARCHIVIST_PROMPT_REVISION = "athena_archivist_v3"
 
 # Fail-closed technical API / context-window protection ceiling (NOT an artificial
 # memory budget and NEVER used to mechanically truncate or delete significant facts).
@@ -283,6 +283,9 @@ class ArchivistLlmResult:
     prompt_revision: str
     prompt_chars: int
     provider_token_usage: Optional[Dict[str, Optional[int]]] = None
+    system_instruction_hash: Optional[str] = None
+    system_instruction_chars: Optional[int] = None
+    contents_chars: Optional[int] = None
 
 
 # ==============================================================================
@@ -337,22 +340,7 @@ def build_athena_archivist_input_payload(snapshot: ArchivistSprintSnapshot) -> D
     }
 
 
-def build_athena_archivist_prompt(snapshot: ArchivistSprintSnapshot) -> Tuple[str, str, Dict[str, Any]]:
-    """
-    Builds the dedicated ATHENA Archivist prompt and returns `(prompt_text, prompt_hash, input_payload)`.
-    Never modifies or depends on `consilium_prompts.py`.
-    """
-    input_payload = build_athena_archivist_input_payload(snapshot)
-    # Escape `<` and `>` as JSON Unicode escapes (\u003c / \u003e) so untrusted chat text
-    # containing `</ARCHIVED_CONVERSATION_DATA>` can NEVER break out of the XML data envelope
-    # while remaining 100% valid JSON decoded identically by `json.loads()`.
-    serialized_input = (
-        json.dumps(input_payload, ensure_ascii=False, separators=(",", ":"))
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-    )
-
-    prompt = f"""You are the isolated ATHENA Conversational Archivist for Project Aegis.
+ATHENA_ARCHIVIST_SYSTEM_PROMPT: str = """You are the isolated ATHENA Conversational Archivist for Project Aegis.
 Your SOLE responsibility is consolidating completed weekly communication between the patient and ATHENA into compact, accurate, structured conversational memory.
 You are NOT a medical consilium, NOT a physician, and NOT a clinical decision-maker.
 
@@ -370,7 +358,7 @@ MANDATORY ARCHIVIST GOVERNANCE RULES:
    - NEVER upgrade an assumption, symptom, or ATHENA hypothesis into an established medical diagnosis.
 3. FACT UPDATES, CONTRADICTIONS & RETENTION:
    - Update existing `fact_id` entries when new information refines them, updating `last_updated_date_utc` and appending new `source_message_ids`.
-   - When new statements CONTRADICT earlier facts, do NOT silently erase the old information: record the shift in `significant_changes` and/or `contradictions_and_uncertainty` with `status: "contradicted"` or `"uncertain"` and explain both prior and newer statements in `change_note`.
+   - Distinguish genuine unresolved contradictions from natural changes over time in a habit, symptom, preference, or circumstance, and from explicit corrections of earlier errors. Do NOT automatically classify a natural change over time as a contradiction: record meaningful real-world transitions in `significant_changes` (or update the canonical item with `status: "updated"` or `"resolved"` and clear `change_note`). When new statements genuinely CONTRADICT earlier facts without resolution, do NOT silently erase the old information: record the conflict in `contradictions_and_uncertainty` (and `significant_changes` when relevant) with `status: "contradicted"` or `"uncertain"` and explain both prior and newer statements in `change_note`.
    - NEVER mechanically discard significant long-term facts purely because they originated in an earlier week; keep memory concise by merging redundant phrasings and retiring only obsolete resolved logistics.
 4. CLINICAL NON-INTERFERENCE (STRICTLY FORBIDDEN):
    - NEVER make medical decisions, diagnoses, or clinical risk determinations.
@@ -385,9 +373,19 @@ MANDATORY ARCHIVIST GOVERNANCE RULES:
    - Preserve the full meaning, clinical/personal relevance, and dynamics of significant events (including past Emergency conversations, recurring symptom history, enduring lifestyle facts, communication preferences, contradictions, and active commitments).
    - Strive for conciseness by eliminating semantic duplicates, low-value casual chit-chat, and obsolete routine logistical details WITHOUT losing essential context or truncating important nuances.
    - Preserve the patient's communication language for natural facts/preferences where helpful, while keeping JSON keys and enum values strictly in English.
+7. MEMORY CONTINUITY AND ACCURACY:
+
+- Preserve significant information about the user regardless of when it was originally communicated.
+- Preserve both affirmative statements and explicit negative answers. Distinguish missing information, explicit denial, uncertainty, and confirmed conversational facts.
+- Distinguish genuine changes over time from corrections of previously reported information and unresolved contradictions. Do not classify natural changes in habits, symptoms, preferences, or circumstances as contradictions merely because earlier information was different.
+- Preserve the chronology of meaningful changes, relevant dates, circumstances, quantitative values, and important clarifications.
+- Do not present historical symptoms, habits, circumstances, or hypotheses as current without supporting evidence.
+- The absence of a new mention is not a reason to discard a significant fact, assume resolution, or change its status.
+- Every retained statement must be supported by the supplied conversations or previous consolidated memory. Do not introduce assumptions, inferred facts, or invented information.
+- Preserve the original attribution, uncertainty, and relevant source_message_ids when consolidating or updating existing facts. Never invent source references.
 
 REQUIRED JSON OUTPUT SCHEMA (return ONLY valid JSON matching these 8 arrays):
-{{
+{
   "patient_reported_significant_facts": [ArchivistMemoryItem],
   "preferences_and_communication_patterns": [ArchivistMemoryItem],
   "reported_symptoms_and_concerns": [ArchivistMemoryItem],
@@ -396,7 +394,7 @@ REQUIRED JSON OUTPUT SCHEMA (return ONLY valid JSON matching these 8 arrays):
   "unresolved_discussions": [ArchivistMemoryItem],
   "relevant_emergency_conversations": [ArchivistMemoryItem],
   "contradictions_and_uncertainty": [ArchivistMemoryItem]
-}}
+}
 
 Each `ArchivistMemoryItem` object MUST have:
 - `fact_id`: short stable identifier (e.g. `"fact_caffeine_evening"`, `"pref_morning_checkin"`, `"emg_ep01_palpitations"`)
@@ -406,14 +404,61 @@ Each `ArchivistMemoryItem` object MUST have:
 - `first_seen_date_utc`: ISO date or timestamp when first mentioned (e.g. `"2026-11-02"`)
 - `last_updated_date_utc`: ISO date or timestamp of most recent mention
 - `source_message_ids`: array of exact `message_id` strings from the input
-- `change_note`: optional brief note explaining updates or contradictions (or `null`)
+- `change_note`: optional brief note explaining updates or contradictions (or `null`)"""
 
-<ARCHIVED_CONVERSATION_DATA>
-{serialized_input}
-</ARCHIVED_CONVERSATION_DATA>
-"""
-    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    return prompt, prompt_hash, input_payload
+
+def build_athena_archivist_system_prompt() -> str:
+    """
+    Returns the static trusted `systemInstruction` for P-33 ATHENA Weekly Archivist.
+    Contains strictly trusted governance rules and JSON schema documentation with ZERO
+    untrusted user messages or previous consolidated memory.
+    """
+    return ATHENA_ARCHIVIST_SYSTEM_PROMPT
+
+
+def build_athena_archivist_prompt_parts(
+    snapshot: ArchivistSprintSnapshot,
+) -> Tuple[str, str, str, Dict[str, Any]]:
+    """
+    Builds strictly separated `(system_instruction, contents_prompt, prompt_hash, input_payload)`
+    for the isolated ATHENA Archivist (P-33):
+    - `system_instruction`: static trusted governance rules & JSON schema (`ATHENA_ARCHIVIST_SYSTEM_PROMPT`).
+    - `contents_prompt`: dynamic `<ARCHIVED_CONVERSATION_DATA>` JSON envelope with `<` and `>`
+      escaped as `\\u003c` / `\\u003e` so untrusted chat text can never break out of the envelope.
+    - `prompt_hash`: SHA-256 over both `system_instruction` and `contents_prompt` so audit/lineage
+      hashes deterministically reflect the exact instructions and dynamic data sent to the model.
+    Never modifies or depends on `consilium_prompts.py`.
+    """
+    input_payload = build_athena_archivist_input_payload(snapshot)
+    # Escape `<` and `>` as JSON Unicode escapes (\u003c / \u003e) so untrusted chat text
+    # containing `</ARCHIVED_CONVERSATION_DATA>` can NEVER break out of the XML data envelope
+    # while remaining 100% valid JSON decoded identically by `json.loads()`.
+    serialized_input = (
+        json.dumps(input_payload, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    contents_prompt = (
+        "<ARCHIVED_CONVERSATION_DATA>\n"
+        f"{serialized_input}\n"
+        "</ARCHIVED_CONVERSATION_DATA>\n"
+    )
+    combined_for_hash = f"{ATHENA_ARCHIVIST_SYSTEM_PROMPT}\n\n{contents_prompt}"
+    prompt_hash = hashlib.sha256(combined_for_hash.encode("utf-8")).hexdigest()
+    return ATHENA_ARCHIVIST_SYSTEM_PROMPT, contents_prompt, prompt_hash, input_payload
+
+
+def build_athena_archivist_prompt(snapshot: ArchivistSprintSnapshot) -> Tuple[str, str, Dict[str, Any]]:
+    """
+    Backward-compatible combined string wrapper around `build_athena_archivist_prompt_parts()`.
+    Returns `(combined_prompt_text, prompt_hash, input_payload)` with the exact same `prompt_hash`.
+    Production `AthenaArchivistService.execute_archivist_llm()` uses `build_athena_archivist_prompt_parts()`
+    directly to pass static instructions via `system_instruction` and dynamic data via `contents`.
+    """
+    system_instruction, contents_prompt, prompt_hash, input_payload = (
+        build_athena_archivist_prompt_parts(snapshot)
+    )
+    return f"{system_instruction}\n\n{contents_prompt}", prompt_hash, input_payload
 
 
 # ==============================================================================
@@ -1118,7 +1163,13 @@ class AthenaArchivistService:
         if snapshot.total_new_messages == 0:
             return None
 
-        prompt, prompt_hash, input_payload = build_athena_archivist_prompt(snapshot)
+        system_instruction, contents_prompt, prompt_hash, input_payload = (
+            build_athena_archivist_prompt_parts(snapshot)
+        )
+        system_instruction_hash = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
+        system_instruction_chars = len(system_instruction)
+        contents_chars = len(contents_prompt)
+        total_prompt_chars = system_instruction_chars + contents_chars
         audit_input_snapshot = {
             "cycle_id": snapshot.cycle_id,
             "sprint_id": snapshot.sprint_id,
@@ -1134,8 +1185,11 @@ class AthenaArchivistService:
             "emergency_message_ids": [m["message_id"] for m in snapshot.emergency_messages],
             "prompt_revision": ARCHIVIST_PROMPT_REVISION,
             "prompt_hash": prompt_hash,
-            "prompt_chars": len(prompt),
-            "estimated_prompt_tokens_heuristic": estimate_heuristic_tokens(len(prompt)),
+            "prompt_chars": total_prompt_chars,
+            "system_instruction_hash": system_instruction_hash,
+            "system_instruction_chars": system_instruction_chars,
+            "contents_chars": contents_chars,
+            "estimated_prompt_tokens_heuristic": estimate_heuristic_tokens(total_prompt_chars),
             "input_payload_keys": sorted(input_payload.keys()),
         }
 
@@ -1150,9 +1204,10 @@ class AthenaArchivistService:
             audit_service=getattr(self.gateway, "audit_service", None),
         ) as arch_audit_ctx:
             parsed = await self.gateway.generate_structured(
-                prompt=prompt,
+                prompt=contents_prompt,
                 response_schema=AthenaArchivistModelOutput,
                 model=GeminiModelRole.FLASH,
+                system_instruction=system_instruction,
                 clinical_task=GeminiClinicalTask.ATHENA_ARCHIVIST,
             )
             call_id = arch_audit_ctx.last_call_id or getattr(self.gateway, "last_call_id", None)
@@ -1178,8 +1233,11 @@ class AthenaArchivistService:
             thinking_level=thinking_level,
             prompt_hash=prompt_hash,
             prompt_revision=ARCHIVIST_PROMPT_REVISION,
-            prompt_chars=len(prompt),
+            prompt_chars=total_prompt_chars,
             provider_token_usage=provider_token_usage,
+            system_instruction_hash=system_instruction_hash,
+            system_instruction_chars=system_instruction_chars,
+            contents_chars=contents_chars,
         )
 
     def persist_archivist_memory(
@@ -1293,6 +1351,15 @@ class AthenaArchivistService:
                 "prompt_revision": llm_result.prompt_revision,
                 "prompt_hash": llm_result.prompt_hash,
                 "prompt_chars": llm_result.prompt_chars,
+                **(
+                    {
+                        "system_instruction_hash": llm_result.system_instruction_hash,
+                        "system_instruction_chars": llm_result.system_instruction_chars,
+                        "contents_chars": llm_result.contents_chars,
+                    }
+                    if llm_result.system_instruction_hash is not None
+                    else {}
+                ),
                 "estimated_prompt_tokens_heuristic": estimate_heuristic_tokens(llm_result.prompt_chars),
                 "provider_token_usage": llm_result.provider_token_usage,
                 "source_chat_report_ids": list(snapshot.source_chat_report_ids),
