@@ -691,7 +691,7 @@ async def test_p15_emergency_transition_vs_banner_non_acute_and_failsafe(db_sess
                 "generation_config": dict(body.get("generationConfig") or {}),
             }
         )
-        if "EMERGENCY ATHENA — ACTIVE EPISODE" in prompt_text:
+        if "ACTIVE EMERGENCY EPISODE:" in prompt_text:
             return httpx.Response(
                 200,
                 json=_gemini_text_envelope(

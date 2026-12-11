@@ -1135,7 +1135,7 @@ async def test_emergency_boundary_p14_p15_p16_and_protected_mechanisms(db_sessio
             )
         # Emergency Athena active episode / Manual SOS / Wearable Emergency (HIGH)
         if (
-            "EMERGENCY ATHENA — ACTIVE EPISODE" in prompt_text
+            "ACTIVE EMERGENCY EPISODE:" in prompt_text
             or "MANUAL SOS" in prompt_text
             or "SERVICE EVENT: WEARABLE BIOMETRIC EVENT" in prompt_text
         ):

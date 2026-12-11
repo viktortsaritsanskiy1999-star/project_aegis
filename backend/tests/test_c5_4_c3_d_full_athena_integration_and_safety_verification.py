@@ -283,17 +283,20 @@ class UnifiedC3DMockGeminiGateway(GeminiGateway):
 
         # Extract patient's verbatim message from prompt wrapper so server instructions are not confused with user words
         user_replied_part = last_text
-        for prefix_marker in (
-            'User replied to routine observation question: "',
-            'Patient sent message in Emergency Chat: "',
-            'User replied: "',
-            '- Patient\'s current answer: "',
-            'User sent an out-of-turn inquiry / note: "',
-            'User sent an out-of-turn message / question: "',
-        ):
-            if prefix_marker in last_text:
-                user_replied_part = last_text.split(prefix_marker, 1)[1].split('"\n', 1)[0]
-                break
+        if last_text.startswith("User reported:\n\n") and "\n\nACTIVE EMERGENCY EPISODE:" in last_text:
+            user_replied_part = last_text.split("User reported:\n\n", 1)[1].split("\n\nACTIVE EMERGENCY EPISODE:", 1)[0]
+        else:
+            for prefix_marker in (
+                'User replied to routine observation question: "',
+                'Patient sent message in Emergency Chat: "',
+                'User replied: "',
+                '- Patient\'s current answer: "',
+                'User sent an out-of-turn inquiry / note: "',
+                'User sent an out-of-turn message / question: "',
+            ):
+                if prefix_marker in last_text:
+                    user_replied_part = last_text.split(prefix_marker, 1)[1].split('"\n', 1)[0]
+                    break
         user_replied_part = user_replied_part[:1000]
 
         # 3. Emergency Athena turn (ATHENA_MODE2_ALERT)
