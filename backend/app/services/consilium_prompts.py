@@ -2905,7 +2905,10 @@ def build_wellness_daily_analysis_prompt(
         "- Gaps, missing segments, artifacts and unreliable observations\n"
         "- Sensor measurements versus manual inputs versus device-derived estimates\n"
         "Distinguish 'not measured', 'insufficient coverage', 'measured without notable change' "
-        "and 'a significant verified observation'.\n\n"
+        "and 'a significant verified observation'.\n"
+        "If the observation window is incomplete, analyze only the data actually available within "
+        "the supplied observation window. Do not draw conclusions about a completed day or classify "
+        "measurements belonging to the remaining, not-yet-observed portion of the day as missing data.\n\n"
         "### B. Heart-rate analysis\n"
         "Evaluate:\n"
         "- Minimum, maximum, mean and median heart rate\n"
@@ -2956,10 +2959,17 @@ def build_wellness_daily_analysis_prompt(
         "3. Provide exact evidence references, timestamps and values for meaningful findings.\n"
         "4. In 'summary_for_athena', clearly separate VERIFIED MEASUREMENTS, CONTEXTUAL INTERPRETATIONS, "
         "UNCONFIRMED HYPOTHESES, and MISSING INFORMATION so ATHENA understands the physiological day "
-        "without needing raw sensor streams.\n"
+        "without needing raw sensor streams. In summary_for_athena, prioritize medically relevant changes, "
+        "trends relative to previous comparable observations, sleep and recovery findings, significant "
+        "individual Mode 2 episodes, and relevant data limitations. Do not unnecessarily repeat the entire "
+        "input evidence package. If no meaningful changes are identified within the available evidence, "
+        "state this without artificially generating medical concerns.\n"
         "5. Wellness must NOT autonomously prescribe treatment, diagnose conditions, change thresholds, "
         "modify ATHENA's clinical strategy or issue new emergency rules.\n"
-        "6. Return strictly valid JSON conforming to the requested schema, with no markdown fences or extra text."
+        "6. Use Backend-generated deterministic statistics as the primary source of numerical evidence. "
+        "Do not replace supplied values with assumptions or unsupported calculations. A technically admissible "
+        "wearable measurement does not automatically constitute a clinically confirmed medical finding.\n"
+        "7. Return strictly valid JSON conforming to the requested schema, with no markdown fences or extra text."
     )
 
     payload_envelope: Dict[str, Any] = {
@@ -2973,7 +2983,7 @@ def build_wellness_daily_analysis_prompt(
         f"DAILY INTERNAL WELLNESS ANALYSIS REQUEST (PROMPT A, SERVER_ONLY) — WEEK {calendar_week}, DAY {calendar_day}\n"
         f"VERIFIED DETERMINISTIC EVIDENCE PACKAGE:\n"
         f"{json.dumps(payload_envelope, ensure_ascii=False, indent=2)}\n\n"
-        "Analyze every available metric and output strictly valid JSON with ALL 13 ATHENA handoff sections:\n"
+        "Analyze every available metric and output strictly valid JSON with all specified output fields:\n"
         "{\n"
         '  "coverage_and_data_quality": "Exact window, timezone, sensors present, coverage ratio, gaps, artifacts, sensor vs manual vs estimates",\n'
         '  "cardiovascular_findings": "HR min/median/avg/max, resting/daytime/nighttime/sleep/workout breakdown, baseline comparison, BP if measured",\n'
