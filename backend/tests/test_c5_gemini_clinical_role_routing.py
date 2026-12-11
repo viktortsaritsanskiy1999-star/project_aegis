@@ -581,7 +581,10 @@ async def test_c5_04_consilium_cascades_route_to_carbon_neon_hydrogen_and_flash_
         elif "gemini-4-argon" in url_path:
             payload = _sample_referral_pro_document()
         elif "gemini-4-carbon" in url_path:
-            if "[Doctor Observation Summary Authoring Scenario" in prompt_text:
+            if (
+                "[Doctor Observation Summary Authoring Scenario" in prompt_text
+                or "<REFERRAL_DOCUMENT_INPUT_DATA>" in prompt_text
+            ):
                 payload = _sample_referral_pro_document()
             else:
                 payload = {
@@ -769,7 +772,10 @@ async def test_c5_06_neo_lab_revision_and_referral_carbon_ab_comparison(
                 "training_sandbox": {"system_training_shelf": "Specialist sandbox."},
             }
         elif "gemini-4-carbon" in url_path:
-            if "[Doctor Observation Summary Authoring Scenario" in prompt_text:
+            if (
+                "[Doctor Observation Summary Authoring Scenario" in prompt_text
+                or "<REFERRAL_DOCUMENT_INPUT_DATA>" in prompt_text
+            ):
                 payload = _sample_referral_pro_document()
             else:
                 payload = {
@@ -1476,7 +1482,10 @@ async def test_c5_3b_mock_http_verifications_a_through_k_and_model_report_attrib
             or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
         ):
             payload = _sample_referral_flash_extraction()
-        elif "[Doctor Observation Summary Authoring Scenario" in prompt_text:
+        elif (
+            "[Doctor Observation Summary Authoring Scenario" in prompt_text
+            or "<REFERRAL_DOCUMENT_INPUT_DATA>" in prompt_text
+        ):
             payload = _sample_referral_pro_document()
         elif "flash_general_shelf" in (sys_text + prompt_text):
             payload = {

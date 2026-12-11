@@ -374,7 +374,10 @@ def _build_prompt_aware_mock_gateway(
             or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in prompt_text
         ):
             scenario = "doc_flash"
-        elif "[Doctor Observation Summary Authoring Scenario" in prompt_text:
+        elif (
+            "[Doctor Observation Summary Authoring Scenario" in prompt_text
+            or "<REFERRAL_DOCUMENT_INPUT_DATA>" in prompt_text
+        ):
             scenario = "doc_pro"
         elif "[Internal Weekly Plan Formulation Scenario]" in prompt_text:
             scenario = "weekly_plan"

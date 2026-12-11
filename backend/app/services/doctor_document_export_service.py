@@ -36,6 +36,7 @@ from app.models.model_report import ModelReport
 from app.repositories.cycle_repository import MedicalCycleRepository
 from app.repositories.report_repository import ModelReportRepository
 from app.schemas.consilium import (
+    REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER,
     REFERRAL_DOCUMENT_CANONICAL_TITLE,
     ReferralDoctorDocumentOutput,
 )
@@ -238,6 +239,22 @@ class DoctorDocumentExportService:
         if pro_doc is None:
             pro_doc = self._parse_from_client_doc(client_doc)
 
+        obs_start = str(metrics.get("observation_period_start_utc") or "").strip()
+        obs_end = str(metrics.get("observation_period_end_utc") or "").strip()
+        if (not obs_start or not obs_end) and raw_doc is not None:
+            raw_ext = (raw_doc.content or {}).get("flash_clinical_history_extraction") or {}
+            if not obs_start:
+                obs_start = str(raw_ext.get("observation_period_start") or "").strip()
+            if not obs_end:
+                obs_end = str(raw_ext.get("observation_period_end") or "").strip()
+        obs_start_date = obs_start[:10] if len(obs_start) >= 10 and obs_start != "Date not recorded" else ""
+        obs_end_date = obs_end[:10] if len(obs_end) >= 10 and obs_end != "Date not recorded" else ""
+        observation_period_label = (
+            f"{obs_start_date} to {obs_end_date}"
+            if (obs_start_date and obs_end_date)
+            else (obs_start_date or obs_end_date or "")
+        )
+
         metadata: Dict[str, Any] = {
             "report_id": client_doc.report_id,
             "cycle_id": client_doc.cycle_id,
@@ -247,6 +264,9 @@ class DoctorDocumentExportService:
             "version": client_doc.version,
             "report_date": content.get("report_date") or client_doc.created_at.strftime("%Y-%m-%d"),
             "created_at_utc": metrics.get("created_at_utc") or client_doc.created_at.isoformat(),
+            "observation_period_start_utc": obs_start or None,
+            "observation_period_end_utc": obs_end or None,
+            "observation_period_label": observation_period_label or None,
             "patient_id": metrics.get("patient_id", ""),
             "urgency": pro_doc.consultation_urgency,
             "target_specialties": pro_doc.recommended_specialties,
@@ -316,20 +336,52 @@ class DoctorDocumentExportService:
         warn_head.font.size = Pt(9)
         warn_head.font.color.rgb = RGBColor(180, 40, 40)
 
-        warn_body = notice_p.add_run(
-            f"{pro_doc.informational_disclaimer}\n\n"
-            "(This document is an AI-generated health observation summary prepared solely to facilitate "
-            "discussion with a licensed healthcare professional. It is NOT an official medical discharge "
-            "summary and does NOT represent a confirmed clinical diagnosis.)"
-        )
+        if pro_doc.informational_disclaimer == REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER:
+            disclaimer_body_text = pro_doc.informational_disclaimer
+        else:
+            disclaimer_body_text = (
+                f"{pro_doc.informational_disclaimer}\n\n"
+                "(This document is an AI-generated health observation summary prepared solely to facilitate "
+                "discussion with a licensed healthcare professional. It is NOT an official medical discharge "
+                "summary and does NOT represent a confirmed clinical diagnosis.)"
+            )
+        warn_body = notice_p.add_run(disclaimer_body_text)
         warn_body.font.size = Pt(8.5)
         warn_body.font.italic = True
         warn_body.font.color.rgb = DOCX_DARK
 
         doc.add_paragraph().paragraph_format.space_after = Pt(4)
 
-        # Metadata Table
-        meta_table = doc.add_table(rows=3, cols=2)
+        # Metadata Table (omits Recommended Specialties when empty; includes Observation Period when available)
+        has_specialties = bool(pro_doc.recommended_specialties)
+        specs_str = ", ".join(pro_doc.recommended_specialties)
+        if has_specialties:
+            urgency_label = (
+                f"Priority evaluation ({pro_doc.consultation_urgency.upper()})"
+                if pro_doc.consultation_urgency == "priority"
+                else f"Routine planned evaluation ({pro_doc.consultation_urgency.upper()})"
+            )
+        else:
+            urgency_label = (
+                f"Priority follow-up ({pro_doc.consultation_urgency.upper()})"
+                if pro_doc.consultation_urgency == "priority"
+                else f"Routine planned follow-up / preventive review ({pro_doc.consultation_urgency.upper()})"
+            )
+
+        meta_pairs: List[Tuple[str, str]] = [
+            ("Report Date", str(metadata.get("report_date", "N/A"))),
+            ("Consultation Urgency" if has_specialties else "Recommended Timing", urgency_label),
+            ("Patient Reference", str(metadata.get("patient_id", "Aegis Patient"))),
+            ("Cycle / Sprint", f"{metadata.get('cycle_id', 'N/A')} / {metadata.get('sprint_id', 'Sprint-1')}"),
+        ]
+        if metadata.get("observation_period_label"):
+            meta_pairs.append(("Observation Period", str(metadata["observation_period_label"])))
+        if has_specialties:
+            meta_pairs.append(("Recommended Specialties", specs_str))
+        meta_pairs.append(("Referral ID", str(metadata.get("referral_id", "REF-N/A"))))
+
+        meta_rows = (len(meta_pairs) + 1) // 2
+        meta_table = doc.add_table(rows=meta_rows, cols=2)
         meta_table.alignment = WD_TABLE_ALIGNMENT.CENTER
 
         def _format_cell(cell, label: str, value: str):
@@ -344,39 +396,18 @@ class DoctorDocumentExportService:
             val_run.font.size = Pt(9)
             val_run.font.color.rgb = DOCX_DARK
 
-        specs_str = ", ".join(pro_doc.recommended_specialties)
-        urgency_label = (
-            f"Priority evaluation ({pro_doc.consultation_urgency.upper()})"
-            if pro_doc.consultation_urgency == "priority"
-            else f"Routine planned evaluation ({pro_doc.consultation_urgency.upper()})"
-        )
-
-        _format_cell(meta_table.rows[0].cells[0], "Report Date", metadata.get("report_date", "N/A"))
-        _format_cell(meta_table.rows[0].cells[1], "Consultation Urgency", urgency_label)
-        _format_cell(meta_table.rows[1].cells[0], "Patient Reference", metadata.get("patient_id", "Aegis Patient"))
-        _format_cell(meta_table.rows[1].cells[1], "Cycle / Sprint", f"{metadata.get('cycle_id', 'N/A')} / {metadata.get('sprint_id', 'Sprint-1')}")
-        _format_cell(meta_table.rows[2].cells[0], "Recommended Specialties", specs_str)
-        _format_cell(meta_table.rows[2].cells[1], "Referral ID", metadata.get("referral_id", "REF-N/A"))
+        for idx, (lbl, val) in enumerate(meta_pairs):
+            _format_cell(meta_table.rows[idx // 2].cells[idx % 2], lbl, val)
 
         doc.add_paragraph().paragraph_format.space_after = Pt(8)
 
-        # 7 Clinical Observation Sections
-        sections_data = [
-            ("1. Patient and Observation Period", pro_doc.patient_and_observation_period, False),
-            ("2. Reason for Recommending an In-Person Consultation", pro_doc.reason_for_in_person_consultation, False),
-            ("3. Objective Health Measurements and Examination Results", pro_doc.objective_measurements_and_examination_results, True),
-            ("4. Timeline of Reported Symptoms and Observed Changes", pro_doc.timeline_of_reported_symptoms_and_changes, True),
-            ("5. Important Patterns and Unresolved Concerns", pro_doc.important_patterns_and_unresolved_concerns, True),
-            ("6. AI-Generated Observations Requiring Professional Verification", pro_doc.ai_observations_requiring_verification, True),
-            ("7. Questions and Possible Examinations to Discuss with a Licensed Clinician", pro_doc.questions_and_examinations_for_clinician, True),
-        ]
-
-        for sec_title, sec_content, is_bullets in sections_data:
+        # Render mandatory sections and non-empty optional sections only
+        for sec_num, sec_title, sec_content, is_bullets in pro_doc.get_rendered_sections():
             h = doc.add_paragraph()
             h.paragraph_format.space_before = Pt(12)
             h.paragraph_format.space_after = Pt(4)
             h.paragraph_format.keep_with_next = True
-            hrun = h.add_run(sec_title)
+            hrun = h.add_run(f"{sec_num}. {sec_title}")
             hrun.font.bold = True
             hrun.font.size = Pt(11.5)
             hrun.font.color.rgb = DOCX_NAVY
@@ -461,13 +492,19 @@ class DoctorDocumentExportService:
         pdf.ln(3)
 
         # Callout Disclaimer Box
-        disclaimer_text = (
-            "IMPORTANT INFORMATIONAL NOTICE FOR CLINICIAN & PATIENT:\n"
-            f"{pro_doc.informational_disclaimer}\n\n"
-            "(This document is an AI-generated health observation summary prepared solely to facilitate "
-            "discussion with a licensed healthcare professional. It is NOT an official medical discharge "
-            "summary and does NOT represent a confirmed clinical diagnosis.)"
-        )
+        if pro_doc.informational_disclaimer == REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER:
+            disclaimer_text = (
+                "IMPORTANT INFORMATIONAL NOTICE FOR CLINICIAN & PATIENT:\n"
+                f"{pro_doc.informational_disclaimer}"
+            )
+        else:
+            disclaimer_text = (
+                "IMPORTANT INFORMATIONAL NOTICE FOR CLINICIAN & PATIENT:\n"
+                f"{pro_doc.informational_disclaimer}\n\n"
+                "(This document is an AI-generated health observation summary prepared solely to facilitate "
+                "discussion with a licensed healthcare professional. It is NOT an official medical discharge "
+                "summary and does NOT represent a confirmed clinical diagnosis.)"
+            )
         clean_disclaimer = pdf.clean_text(disclaimer_text)
 
         pdf.set_fill_color(*PDF_BOX_BG)
@@ -484,6 +521,7 @@ class DoctorDocumentExportService:
         pdf.set_font(f_fam, "B", 8)
         pdf.set_text_color(*PDF_SLATE)
 
+        has_specialties = bool(pro_doc.recommended_specialties)
         specs_str = ", ".join(pro_doc.recommended_specialties)
         urgency_label = (
             f"PRIORITY ({pro_doc.consultation_urgency.upper()})"
@@ -491,34 +529,34 @@ class DoctorDocumentExportService:
             else f"ROUTINE ({pro_doc.consultation_urgency.upper()})"
         )
 
+        obs_label = metadata.get("observation_period_label")
         meta_lines = [
             f"Patient Reference: {metadata.get('patient_id', 'Authenticated Patient')}   |   Cycle / Sprint: {metadata.get('cycle_id', 'N/A')} / {metadata.get('sprint_id', 'Sprint-1')}",
-            f"Urgency: {urgency_label}   |   Recommended Specialties: {specs_str}",
-            f"Referral ID: {metadata.get('referral_id', 'REF-N/A')}   |   Created: {metadata.get('created_at_utc', 'N/A')}",
         ]
+        if has_specialties:
+            meta_lines.append(f"Urgency: {urgency_label}   |   Recommended Specialties: {specs_str}")
+        else:
+            timing_line = f"Recommended Timing: {urgency_label}"
+            if obs_label:
+                timing_line += f"   |   Observation Period: {obs_label}"
+            meta_lines.append(timing_line)
+        if obs_label and has_specialties:
+            meta_lines.append(f"Observation Period: {obs_label}   |   Referral ID: {metadata.get('referral_id', 'REF-N/A')}   |   Created: {metadata.get('created_at_utc', 'N/A')}")
+        else:
+            meta_lines.append(f"Referral ID: {metadata.get('referral_id', 'REF-N/A')}   |   Created: {metadata.get('created_at_utc', 'N/A')}")
         meta_block = "\n".join(meta_lines)
         pdf.multi_cell(0, 4.5, pdf.clean_text(meta_block), border=1, fill=True)
         pdf.ln(5)
 
-        # 7 Clinical Observation Sections
-        sections_data = [
-            ("1. Patient and Observation Period", pro_doc.patient_and_observation_period, False),
-            ("2. Reason for Recommending an In-Person Consultation", pro_doc.reason_for_in_person_consultation, False),
-            ("3. Objective Health Measurements and Examination Results", pro_doc.objective_measurements_and_examination_results, True),
-            ("4. Timeline of Reported Symptoms and Observed Changes", pro_doc.timeline_of_reported_symptoms_and_changes, True),
-            ("5. Important Patterns and Unresolved Concerns", pro_doc.important_patterns_and_unresolved_concerns, True),
-            ("6. AI-Generated Observations Requiring Professional Verification", pro_doc.ai_observations_requiring_verification, True),
-            ("7. Questions and Possible Examinations to Discuss with a Licensed Clinician", pro_doc.questions_and_examinations_for_clinician, True),
-        ]
-
-        for sec_title, sec_content, is_bullets in sections_data:
+        # Render mandatory sections and non-empty optional sections only
+        for sec_num, sec_title, sec_content, is_bullets in pro_doc.get_rendered_sections():
             # Check for page space to avoid orphaned headers
             if pdf.get_y() > 245:
                 pdf.add_page()
 
             pdf.set_font(f_fam, "B", 10.5)
             pdf.set_text_color(*PDF_NAVY)
-            pdf.cell(0, 6, pdf.clean_text(sec_title), new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(0, 6, pdf.clean_text(f"{sec_num}. {sec_title}"), new_x="LMARGIN", new_y="NEXT")
             pdf.ln(1)
 
             if is_bullets and isinstance(sec_content, list):
@@ -539,40 +577,65 @@ class DoctorDocumentExportService:
 
     def _parse_from_client_doc(self, client_doc: ModelReport) -> ReferralDoctorDocumentOutput:
         """
-        Robust fallback parser converting stored ClientReportContent into
+        Heading-aware fallback parser converting stored ClientReportContent into
         ReferralDoctorDocumentOutput when raw_doc is not present.
+        Supports both legacy 7-section documents and compact documents with omitted
+        optional sections without cross-section misalignment or fabricated defaults.
         """
         content = client_doc.content or {}
         metrics = content.get("metrics") or {}
         markdown_text = str(content.get("summary") or "")
 
-        # Extract disclaimer
+        # Extract disclaimer (canonical fallback only; never fabricates clinical prose)
         disc_match = re.search(r">\s*\*\*Informational Observation Notice:\*\*\s*(.+)", markdown_text)
         disclaimer = (
             disc_match.group(1).strip()
             if disc_match
-            else "This document is an informational health observation summary prepared solely for clinician discussion."
+            else REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER
         )
 
-        # Extract urgency and specialties
-        urgency = metrics.get("urgency") or "routine"
-        raw_specs = metrics.get("target_specialties") or "General Practice"
+        # Extract urgency and specialties (preserve empty list [] — NEVER inject General Practice)
+        urgency = str(metrics.get("urgency") or "routine").strip().lower()
+        raw_specs = metrics.get("target_specialties")
         if isinstance(raw_specs, str):
             specs = [s.strip() for s in raw_specs.split(",") if s.strip()]
         elif isinstance(raw_specs, list):
             specs = [str(s).strip() for s in raw_specs if str(s).strip()]
         else:
-            specs = ["General Practice"]
+            specs = []
 
-        # Extract sections using section headers
-        def _extract_section_text(sec_num: int, next_sec_num: Optional[int]) -> str:
-            start_pat = rf"##\s*{sec_num}\.\s*[^\n]+\n"
-            end_pat = rf"##\s*{next_sec_num}\.\s*[^\n]+" if next_sec_num else r"\Z"
-            pattern = rf"{start_pat}(.*?)(?:{end_pat})"
-            m = re.search(pattern, markdown_text, re.DOTALL)
-            return m.group(1).strip() if m else ""
+        # Parse markdown sections by heading title rather than brittle sequential numbers
+        heading_matches = list(re.finditer(r"(?m)^##\s+(?:\d+\.\s*)?([^\n]+)$", markdown_text))
+        parsed_sections: Dict[str, str] = {}
+        for idx, match in enumerate(heading_matches):
+            title_raw = match.group(1).strip().lower()
+            body_start = match.end()
+            body_end = heading_matches[idx + 1].start() if idx + 1 < len(heading_matches) else len(markdown_text)
+            body_text = markdown_text[body_start:body_end].strip()
+
+            if "patient" in title_raw or "observation period" in title_raw:
+                parsed_sections["patient_and_observation_period"] = body_text
+            elif "reason" in title_raw:
+                parsed_sections["reason_for_in_person_consultation"] = body_text
+            elif "objective" in title_raw or "measurement" in title_raw or "examination result" in title_raw:
+                parsed_sections["objective_measurements_and_examination_results"] = body_text
+            elif "timeline" in title_raw or "symptom" in title_raw:
+                parsed_sections["timeline_of_reported_symptoms_and_changes"] = body_text
+            elif "pattern" in title_raw or "unresolved" in title_raw or "concern" in title_raw:
+                parsed_sections["important_patterns_and_unresolved_concerns"] = body_text
+            elif "ai-generated" in title_raw or "ai observation" in title_raw or "verification" in title_raw:
+                parsed_sections["ai_observations_requiring_verification"] = body_text
+            elif (
+                "question" in title_raw
+                or "next step" in title_raw
+                or "topic" in title_raw
+                or "possible examination" in title_raw
+            ):
+                parsed_sections["questions_and_examinations_for_clinician"] = body_text
 
         def _extract_bullets(sec_text: str) -> List[str]:
+            if not sec_text:
+                return []
             bullets: List[str] = []
             for line in sec_text.splitlines():
                 line = line.strip()
@@ -582,30 +645,41 @@ class DoctorDocumentExportService:
                         bullets.append(item)
                 elif line and not line.startswith("#"):
                     bullets.append(line)
-            return bullets or ["No specific findings noted in this category (NOT_RECORDED)."]
-
-        sec1 = _extract_section_text(1, 2) or "Patient observed under Aegis medical cycle."
-        sec2 = _extract_section_text(2, 3) or "Outpatient medical evaluation recommended for clinical correlation."
-        sec3 = _extract_bullets(_extract_section_text(3, 4))
-        sec4 = _extract_bullets(_extract_section_text(4, 5))
-        sec5 = _extract_bullets(_extract_section_text(5, 6))
-        sec6 = _extract_bullets(_extract_section_text(6, 7))
-        sec7 = _extract_bullets(_extract_section_text(7, None))
+            return bullets
 
         exec_summary = ""
         entries = content.get("entries") or []
         if entries and isinstance(entries, list) and entries[0].get("summary"):
-            exec_summary = str(entries[0]["summary"])
+            exec_summary = str(entries[0]["summary"]).strip()
         elif content.get("highlights"):
-            exec_summary = str(content["highlights"][0])
+            exec_summary = str(content["highlights"][0]).strip()
         else:
-            exec_summary = "Outpatient medical consultation recommended."
+            exec_summary = "Health observation summary prepared for discussion with a healthcare professional."
+
+        report_date = content.get("report_date") or (
+            client_doc.created_at.strftime("%Y-%m-%d") if client_doc.created_at else "Date not recorded"
+        )
+        sec1 = (
+            parsed_sections.get("patient_and_observation_period")
+            or f"Observation summary prepared on {report_date} (cycle {client_doc.cycle_id})."
+        )
+        sec2 = (
+            parsed_sections.get("reason_for_in_person_consultation")
+            or exec_summary
+        )
+        sec3 = _extract_bullets(parsed_sections.get("objective_measurements_and_examination_results", ""))
+        sec4 = _extract_bullets(parsed_sections.get("timeline_of_reported_symptoms_and_changes", ""))
+        sec5 = _extract_bullets(parsed_sections.get("important_patterns_and_unresolved_concerns", ""))
+        sec6 = _extract_bullets(parsed_sections.get("ai_observations_requiring_verification", ""))
+        sec7 = _extract_bullets(parsed_sections.get("questions_and_examinations_for_clinician", ""))
+        if not sec7:
+            sec7 = [f"Discuss this health observation summary with a qualified healthcare professional: {exec_summary}"]
 
         return ReferralDoctorDocumentOutput(
             document_title=REFERRAL_DOCUMENT_CANONICAL_TITLE,
             informational_disclaimer=disclaimer,
-            recommended_specialties=specs or ["General Practice"],
-            consultation_urgency="priority" if str(urgency).lower() == "priority" else "routine",
+            recommended_specialties=specs,
+            consultation_urgency="priority" if urgency == "priority" else "routine",
             executive_summary_for_patient=exec_summary,
             patient_and_observation_period=sec1,
             reason_for_in_person_consultation=sec2,

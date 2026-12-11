@@ -217,47 +217,12 @@ def get_client_referral_document_detail(
 
     sections = [
         ClientReferralDocumentSection(
-            section_number=1,
-            section_title="Patient and Observation Period",
-            content=pro_doc.patient_and_observation_period,
-            is_bullet_list=False,
-        ),
-        ClientReferralDocumentSection(
-            section_number=2,
-            section_title="Reason for Recommending an In-Person Consultation",
-            content=pro_doc.reason_for_in_person_consultation,
-            is_bullet_list=False,
-        ),
-        ClientReferralDocumentSection(
-            section_number=3,
-            section_title="Objective Health Measurements and Examination Results",
-            content=pro_doc.objective_measurements_and_examination_results,
-            is_bullet_list=True,
-        ),
-        ClientReferralDocumentSection(
-            section_number=4,
-            section_title="Timeline of Reported Symptoms and Observed Changes",
-            content=pro_doc.timeline_of_reported_symptoms_and_changes,
-            is_bullet_list=True,
-        ),
-        ClientReferralDocumentSection(
-            section_number=5,
-            section_title="Important Patterns and Unresolved Concerns",
-            content=pro_doc.important_patterns_and_unresolved_concerns,
-            is_bullet_list=True,
-        ),
-        ClientReferralDocumentSection(
-            section_number=6,
-            section_title="AI-Generated Observations Requiring Professional Verification",
-            content=pro_doc.ai_observations_requiring_verification,
-            is_bullet_list=True,
-        ),
-        ClientReferralDocumentSection(
-            section_number=7,
-            section_title="Questions and Possible Examinations to Discuss with a Licensed Clinician",
-            content=pro_doc.questions_and_examinations_for_clinician,
-            is_bullet_list=True,
-        ),
+            section_number=sec_num,
+            section_title=sec_title,
+            content=sec_content,
+            is_bullet_list=is_bullets,
+        )
+        for sec_num, sec_title, sec_content, is_bullets in pro_doc.get_rendered_sections()
     ]
 
     return ClientReferralDocumentDetailResponse(

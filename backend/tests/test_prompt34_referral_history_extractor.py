@@ -168,6 +168,10 @@ You are not a physician, a medical decision-maker, or an independent diagnostic 
 - Distinguish historical observations from current findings. Do not imply that an earlier symptom remains present without supporting evidence.
 - Preserve meaningful changes over time, genuine discrepancies between sources, and unresolved uncertainty.
 - Distinguish explicit negative findings from missing information. Missing data does not establish the absence or presence of a health condition.
+- Whenever a relevant fact, symptom, event, measurement or observation has an explicit date, timestamp or documented period in the supplied sources, preserve that temporal information in the extracted output.
+- Preserve dates and observation periods contained within prior Consilium conclusions, including narrative summaries and descriptions of recurring patterns.
+- Distinguish the date of an event from the date it was reported and from the date the AI assessment was generated.
+- If an exact date is unavailable, preserve the documented period. If neither is available, explicitly indicate that the timing was not recorded. Never substitute the report date or the overall observation window for an unknown event date.
 
 5. PREVENTIVE LABORATORY DATA RENEWAL
 
@@ -398,7 +402,10 @@ def _build_recording_gateway(
                 200,
                 json=_gemini_envelope(extraction_payload or _sample_extraction()),
             )
-        if "[Doctor Observation Summary Authoring Scenario" in contents_text:
+        if (
+            "[Doctor Observation Summary Authoring Scenario" in contents_text
+            or "<REFERRAL_DOCUMENT_INPUT_DATA>" in contents_text
+        ):
             return httpx.Response(
                 200,
                 json=_gemini_envelope(pro_payload or _sample_pro_doc()),
@@ -1215,8 +1222,8 @@ def test_p34_schema_contract_gateway_defaults_and_adjacent_prompts_unchanged():
         referral_decision={"urgency": "routine"},
         cycle_metadata={"cycle_id": "cyc_1"},
     )
-    assert "[Doctor Observation Summary Authoring Scenario — Referral Document Cascade Step 2 of 2]:" in p35
-    assert "AEGIS — HEALTH OBSERVATION SUMMARY FOR YOUR DOCTOR" in p35
+    assert "Health Observation Document Author" in p35
+    assert "<REFERRAL_DOCUMENT_INPUT_DATA>" in p35
 
     p36 = build_athena_referral_followup_reminder_prompt(
         referral_state={
@@ -1234,3 +1241,169 @@ def test_p34_schema_contract_gateway_defaults_and_adjacent_prompts_unchanged():
         historical_context="prior",
     )
     assert "NEO REASSESSMENT" in p40 and "vitals_thresholds" in p40
+
+
+# ==============================================================================
+# TEST 6: P-34 CHRONOLOGY ADDENDUM & TEMPORAL HANDOFF TO P-35 / DOCUMENT EXPORT
+# (Covers all 8 Chronology Addendum scenarios — mock-only, 0 real Gemini calls)
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_p34_chronology_addendum_and_p35_temporal_handoff(tmp_path: Path):
+    # 1. Verify all 4 approved Chronology Addendum clauses verbatim in P-34 system prompt
+    for clause in (
+        "Whenever a relevant fact, symptom, event, measurement or observation has an explicit date, timestamp or documented period in the supplied sources, preserve that temporal information in the extracted output.",
+        "Preserve dates and observation periods contained within prior Consilium conclusions, including narrative summaries and descriptions of recurring patterns.",
+        "Distinguish the date of an event from the date it was reported and from the date the AI assessment was generated.",
+        "If an exact date is unavailable, preserve the documented period. If neither is available, explicitly indicate that the timing was not recorded. Never substitute the report date or the overall observation window for an unknown event date.",
+    ):
+        assert clause in REFERRAL_HISTORY_EXTRACTOR_SYSTEM_PROMPT
+
+    engine, db = _create_isolated_session(tmp_path, "p34_chronology")
+    try:
+        patient_id = "pat_p34_chrono"
+        cycle_id = "cyc_p34_chrono"
+        db.add(Patient(patient_id=patient_id, status="active"))
+        db.commit()
+
+        t_now = datetime(2026, 10, 28, 10, 0, tzinfo=timezone.utc)
+        MedicalCycleRepository(db).create(
+            cycle_id=cycle_id,
+            patient_id=patient_id,
+            status="active",
+        )
+        report_repo = ModelReportRepository(db)
+
+        # Prior Argon conclusion with explicit dates & recurring-pattern period
+        report_repo.create_next_version(
+            cycle_id=cycle_id,
+            model="gemini-4-argon",
+            report_type="chief_physician_internal",
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "pro_general_shelf": (
+                    "AI assessment generated 2026-10-25: recurring evening pulse spikes observed "
+                    "between 2026-10-19 and 2026-10-24, with distinct episode on 2026-10-21."
+                )
+            },
+            created_at=datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc),
+        )
+
+        weekly_svc = WeeklyConsiliumService(db=db, now_provider=lambda: t_now)
+        weekly_svc.save_referral_lifecycle_state(
+            cycle_id=cycle_id,
+            patient_id=patient_id,
+            sprint_id="sprint_chrono_w1",
+            sprint_number=1,
+            decision=ProReferralDecision(
+                recommended=True,
+                urgency="priority",
+                target_specialties=["Cardiologist"],
+                clinical_reason_for_referral="Evaluate dated palpitation episodes and resting HR pattern.",
+                recommended_workup_for_doctor_discussion=["24-hour Holter ECG"],
+            ),
+        )
+
+        # Structured P-34 mock output covering all 8 chronology scenarios:
+        # 1) exact onset date, 2) documented period without exact date,
+        # 3) distinct event date vs report date vs AI assessment date,
+        # 4) dates inside prior Argon narrative, 5) dates inside recurring patterns,
+        # 6) unknown timing marked explicitly without substituting report date (2026-10-28),
+        # 7) date_or_period preserved in ReferralClinicalFactItem contract
+        chronology_extraction = {
+            "observation_period_start": "2026-10-18T10:00:00+00:00",
+            "observation_period_end": "2026-10-28T10:00:00+00:00",
+            "observation_period_summary": "Observation window 2026-10-18 to 2026-10-28.",
+            "patient_reported_complaints": [
+                {
+                    "date_or_period": "2026-10-21",
+                    "category": "patient_reported_symptom",
+                    "finding": (
+                        "Palpitations occurred on 2026-10-21 at rest (reported by patient on 2026-10-22; "
+                        "AI assessment generated 2026-10-25)."
+                    ),
+                    "value_and_unit": None,
+                    "source_attribution": "athena_daily_journal",
+                    "is_patient_self_reported": True,
+                },
+                {
+                    "date_or_period": "2026-10-19 to 2026-10-24",
+                    "category": "patient_reported_symptom",
+                    "finding": "Intermittent evening fatigue documented over period 2026-10-19 to 2026-10-24 (no single onset date recorded).",
+                    "value_and_unit": None,
+                    "source_attribution": "athena_daily_journal",
+                    "is_patient_self_reported": True,
+                },
+                {
+                    "date_or_period": "Timing not recorded",
+                    "category": "patient_reported_symptom",
+                    "finding": "Prior transient dizziness mentioned in baseline intake; exact onset date and period were not recorded.",
+                    "value_and_unit": None,
+                    "source_attribution": "preparatory_anamnesis_m1 (v1)",
+                    "is_patient_self_reported": True,
+                },
+            ],
+            "observed_changes_and_recurring_patterns": [
+                "Evening resting HR spikes documented on 2026-10-19, 2026-10-21, and 2026-10-24 (2026-10-19 to 2026-10-24)."
+            ],
+            "prior_chief_physician_conclusions": [
+                "chief_physician_internal v1 (generated 2026-10-25): AI observation noted evening pulse spikes between 2026-10-19 and 2026-10-24, including 2026-10-21."
+            ],
+            "approved_referral_reason_summary": "Evaluate dated palpitation episodes and resting HR pattern.",
+            "data_gaps_and_uncertainties": [
+                "Onset date for baseline transient dizziness was not recorded."
+            ],
+        }
+
+        pro_chrono_doc = _sample_pro_doc(urgency="priority", specialties=["Cardiologist"])
+        pro_chrono_doc["timeline_of_reported_symptoms_and_changes"] = [
+            "2026-10-21 (reported 2026-10-22): Patient reported palpitations at rest.",
+            "2026-10-19 to 2026-10-24: Patient reported intermittent evening fatigue (exact onset date not recorded).",
+            "Timing not recorded: Prior transient dizziness noted in baseline history.",
+        ]
+        pro_chrono_doc["important_patterns_and_unresolved_concerns"] = [
+            "Evening resting HR spikes documented on 2026-10-19, 2026-10-21, and 2026-10-24."
+        ]
+        pro_chrono_doc["ai_observations_requiring_verification"] = [
+            "Prior AI assessment (generated 2026-10-25): review evening HR pattern across 2026-10-19 to 2026-10-24."
+        ]
+
+        recorded_http: List[Dict[str, Any]] = []
+        gateway = _build_recording_gateway(
+            recorded_http,
+            extraction_payload=chronology_extraction,
+            pro_payload=pro_chrono_doc,
+        )
+        ref_svc = ReferralDocumentService(db=db, gateway=gateway, now_provider=lambda: t_now)
+        res = await ref_svc.generate_referral_document(cycle_id=cycle_id, patient_id=patient_id)
+        assert res.status == "document_ready"
+        assert len(recorded_http) == 2
+
+        # Verify P-34 extraction schema preserved all date_or_period values faithfully
+        raw_rep = report_repo.list_server_only(cycle_id, REFERRAL_DOCTOR_DOCUMENT_RAW_REPORT_TYPE)[0]
+        ext_dict = raw_rep.content["flash_clinical_history_extraction"]
+        ext_model = ReferralClinicalHistoryExtraction.model_validate(ext_dict)
+        periods = [item.date_or_period for item in ext_model.patient_reported_complaints]
+        assert periods == ["2026-10-21", "2026-10-19 to 2026-10-24", "Timing not recorded"]
+        assert "2026-10-28" not in periods  # Report date NOT substituted for unknown event date
+
+        # Verify chronology handed off intact to P-35 dynamic <REFERRAL_DOCUMENT_INPUT_DATA>
+        p35_contents = recorded_http[1]["contents_text"]
+        assert "<REFERRAL_DOCUMENT_INPUT_DATA>" in p35_contents
+        assert "2026-10-21" in p35_contents
+        assert "2026-10-22" in p35_contents
+        assert "2026-10-25" in p35_contents
+        assert "2026-10-19 to 2026-10-24" in p35_contents
+        assert "Timing not recorded" in p35_contents
+
+        # Verify final rendered Markdown document preserves distinct event/report/AI dates & unknown timing
+        client_rep = report_repo.list_client_facing(cycle_id, REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE)[0]
+        rendered_md = client_rep.content["summary"]
+        assert "2026-10-21 (reported 2026-10-22)" in rendered_md
+        assert "2026-10-19 to 2026-10-24" in rendered_md
+        assert "Timing not recorded" in rendered_md
+        assert "generated 2026-10-25" in rendered_md
+    finally:
+        db.close()
+        engine.dispose()

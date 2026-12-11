@@ -233,7 +233,10 @@ class Stage8A4MockHarness:
                     200, json=_gemini_envelope(_sample_referral_flash_extraction())
                 )
 
-            if "[Doctor Observation Summary Authoring Scenario" in full_text:
+            if (
+                "[Doctor Observation Summary Authoring Scenario" in full_text
+                or "<REFERRAL_DOCUMENT_INPUT_DATA>" in full_text
+            ):
                 if self.fail_doc_generation:
                     return httpx.Response(
                         503, json={"error": {"message": "Simulated Pro doc timeout"}}

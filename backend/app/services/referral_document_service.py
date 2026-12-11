@@ -28,7 +28,7 @@ Key Architectural & Safety Invariants:
 from datetime import datetime, timezone
 import inspect
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.orm import Session
@@ -39,8 +39,10 @@ from app.repositories.measurement_repository import HealthMeasurementRepository
 from app.repositories.report_repository import ModelReportRepository
 from app.repositories.sprint_repository import WeeklySprintRepository
 from app.schemas.consilium import (
+    REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER,
     REFERRAL_DOCUMENT_CANONICAL_TITLE,
     ReferralClinicalHistoryExtraction,
+    ReferralDoctorDocumentIntake,
     ReferralDoctorDocumentOutput,
 )
 from app.schemas.privacy import PrivacyLevel
@@ -53,6 +55,7 @@ from app.services.consilium_prompts import (
     build_referral_flash_extractor_prompt,
     build_referral_flash_extractor_prompt_parts,
     build_referral_pro_document_prompt,
+    build_referral_pro_document_prompt_parts,
 )
 from app.services.ecg_context_service import (
     assemble_consilium_ecg_context,
@@ -85,6 +88,7 @@ logger = logging.getLogger("aegis.referral_document")
 REFERRAL_DOCTOR_DOCUMENT_REPORT_TYPE: str = "referral_doctor_document"
 REFERRAL_DOCTOR_DOCUMENT_RAW_REPORT_TYPE: str = "referral_doctor_document_raw"
 REFERRAL_EXTRACTOR_MAX_OUTPUT_TOKENS: int = 32768
+REFERRAL_DOCUMENT_AUTHOR_MAX_OUTPUT_TOKENS: int = 16384
 
 # Bounded context limits to prevent prompt window bloat over 120+ day cycles
 MAX_SNAPSHOT_LAB_HISTORY: int = 60
@@ -205,6 +209,102 @@ class ReferralDocumentService:
                 return doc
         return None
 
+    @staticmethod
+    def _validate_authoritative_referral_decision(
+        approved_decision: Dict[str, Any],
+    ) -> Tuple[str, List[str], str, List[str]]:
+        """
+        Validates that the server-authoritative referral decision contains the minimum
+        required facts to author a trustworthy document without fabricating urgency or rationale.
+        Returns `(urgency, specialties, reason, approved_workup)`.
+        """
+        raw_urgency = str(approved_decision.get("urgency") or "").strip().lower()
+        if raw_urgency not in ("routine", "priority"):
+            raise ReferralDocumentError(
+                f"Cannot generate referral document: authoritative referral decision has invalid "
+                f"or missing urgency '{approved_decision.get('urgency')}'."
+            )
+        reason = str(approved_decision.get("clinical_reason_for_referral") or "").strip()
+        if not reason:
+            raise ReferralDocumentError(
+                "Cannot generate referral document: authoritative referral decision is missing "
+                "'clinical_reason_for_referral'."
+            )
+        specialties = [
+            s.strip()
+            for s in (approved_decision.get("target_specialties") or [])
+            if isinstance(s, str) and s.strip()
+        ]
+        approved_workup = [
+            str(w).strip()
+            for w in (approved_decision.get("recommended_workup_for_doctor_discussion") or [])
+            if w is not None and str(w).strip()
+        ]
+        return raw_urgency, specialties, reason, approved_workup
+
+    @classmethod
+    def _reconcile_authoritative_document(
+        cls,
+        *,
+        pro_doc: Union[ReferralDoctorDocumentIntake, ReferralDoctorDocumentOutput],
+        approved_decision: Dict[str, Any],
+        cycle_context: Dict[str, Any],
+    ) -> ReferralDoctorDocumentOutput:
+        """
+        Deterministically enforces authoritative server invariants on the validated
+        P-35 model output before publication:
+        - canonical title and canonical informational disclaimer;
+        - exact approved specialties (preserving `[]` and discarding any model-added specialties);
+        - exact approved urgency;
+        - authoritative observation period dates from cycle metadata;
+        - authoritative further actions / workup topics derived strictly from the approved
+          recommendation (never publishing unapproved examinations invented by the model).
+        Raw unedited LLM output remains preserved separately in encrypted `AuditRecord`.
+        """
+        approved_urgency, approved_specs, approved_reason, approved_workup = (
+            cls._validate_authoritative_referral_decision(approved_decision)
+        )
+
+        # Ensure authoritative observation period dates from cycle_context are present
+        start_raw = str(cycle_context.get("observation_period_start_utc") or "").strip()
+        end_raw = str(cycle_context.get("observation_period_end_utc") or "").strip()
+        start_date = start_raw[:10] if len(start_raw) >= 10 and start_raw != "Date not recorded" else ""
+        end_date = end_raw[:10] if len(end_raw) >= 10 and end_raw != "Date not recorded" else ""
+        period_text = pro_doc.patient_and_observation_period
+        if start_date and end_date:
+            if start_date not in period_text or end_date not in period_text:
+                period_text = f"Observation period: {start_date} to {end_date}. {period_text}"
+        elif start_date and start_date not in period_text:
+            period_text = f"Observation start date: {start_date}. {period_text}"
+
+        # Build authoritative next steps / workup strictly from approved decision
+        authoritative_actions: List[str] = []
+        for workup_item in approved_workup:
+            authoritative_actions.append(
+                f"For discussion with a qualified healthcare professional: {workup_item}"
+            )
+        if approved_specs:
+            authoritative_actions.append(
+                f"Discuss these health observations during an in-person consultation with: {', '.join(approved_specs)}."
+            )
+        if not authoritative_actions:
+            authoritative_actions.append(
+                f"Review the approved recommendation with a qualified healthcare professional: {approved_reason}"
+            )
+
+        reconciled_payload: Dict[str, Any] = pro_doc.model_dump()
+        reconciled_payload.update(
+            {
+                "document_title": REFERRAL_DOCUMENT_CANONICAL_TITLE,
+                "informational_disclaimer": REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER,
+                "recommended_specialties": approved_specs,
+                "consultation_urgency": approved_urgency,
+                "patient_and_observation_period": period_text,
+                "questions_and_examinations_for_clinician": authoritative_actions,
+            }
+        )
+        return ReferralDoctorDocumentOutput.model_validate(reconciled_payload)
+
     def build_client_document_content(
         self,
         *,
@@ -218,6 +318,8 @@ class ReferralDocumentService:
         created_at_utc: str,
         report_date: str,
         raw_document_report_id: Optional[str] = None,
+        observation_period_start_utc: Optional[str] = None,
+        observation_period_end_utc: Optional[str] = None,
         extra_client_overrides: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
@@ -228,13 +330,40 @@ class ReferralDocumentService:
         rendered_markdown = pro_doc.render_english_markdown()
         specs_csv = ", ".join(pro_doc.recommended_specialties)
 
+        if pro_doc.recommended_specialties:
+            lead_highlight = (
+                f"Recommended consultation: {specs_csv} ({pro_doc.consultation_urgency})"
+            )
+        else:
+            lead_highlight = (
+                f"Health observation summary ({pro_doc.consultation_urgency})"
+            )
+
         highlights: List[str] = [
-            f"Recommended consultation: {specs_csv} ({pro_doc.consultation_urgency})",
+            lead_highlight,
             pro_doc.executive_summary_for_patient,
         ]
         for item in pro_doc.questions_and_examinations_for_clinician[:3]:
             if item and item not in highlights:
                 highlights.append(item)
+
+        metrics_dict: Dict[str, Any] = {
+            "patient_id": patient_id,
+            "cycle_id": cycle_id,
+            "sprint_id": sprint_id,
+            "sprint_number": int(sprint_number),
+            "referral_id": referral_id,
+            "created_at_utc": created_at_utc,
+            "referral_source": referral_source,
+            "urgency": pro_doc.consultation_urgency,
+            "target_specialties": specs_csv,
+            "raw_document_report_id": raw_document_report_id,
+            "is_informational_observation_summary": True,
+        }
+        if observation_period_start_utc:
+            metrics_dict["observation_period_start_utc"] = observation_period_start_utc
+        if observation_period_end_utc:
+            metrics_dict["observation_period_end_utc"] = observation_period_end_utc
 
         payload: Dict[str, Any] = {
             "title": REFERRAL_DOCUMENT_CANONICAL_TITLE,
@@ -243,19 +372,7 @@ class ReferralDocumentService:
             "system_key": None,
             "has_changes": True,
             "highlights": highlights,
-            "metrics": {
-                "patient_id": patient_id,
-                "cycle_id": cycle_id,
-                "sprint_id": sprint_id,
-                "sprint_number": int(sprint_number),
-                "referral_id": referral_id,
-                "created_at_utc": created_at_utc,
-                "referral_source": referral_source,
-                "urgency": pro_doc.consultation_urgency,
-                "target_specialties": specs_csv,
-                "raw_document_report_id": raw_document_report_id,
-                "is_informational_observation_summary": True,
-            },
+            "metrics": metrics_dict,
             "entries": [
                 ClientDatedSystemEntry(
                     date=report_date,
@@ -938,6 +1055,8 @@ class ReferralDocumentService:
             cycle_created_at=cycle.created_at,
             referral_state=ref_state,
         )
+        # Fail closed before any LLM call if authoritative referral decision lacks required metadata
+        self._validate_authoritative_referral_decision(snapshot["approved_referral_decision"])
 
         with audit_scope(
             patient_id=effective_patient_id,
@@ -979,22 +1098,61 @@ class ReferralDocumentService:
             )
             extractor_call_id = getattr(self.gateway, "last_call_id", None)
 
-            # STEP 2: Gemini Pro — Doctor Observation Document Author (NEVER Flash-Lite)
+            # STEP 2: Gemini Pro — Referral Health Observation Document Author (P-35; NEVER Flash-Lite)
             ref_audit_ctx.stage = "referral_document_chief"
             ref_audit_ctx.prompt_builder = "consilium_prompts.build_referral_pro_document_prompt"
             ref_audit_ctx.source_call_ids = [extractor_call_id] if extractor_call_id else []
-            pro_prompt = build_referral_pro_document_prompt(
-                flash_extraction=flash_extraction.model_dump(),
-                referral_decision=snapshot["approved_referral_decision"],
-                cycle_metadata=snapshot["cycle_context"],
+            pro_system_instruction, pro_contents_prompt = (
+                build_referral_pro_document_prompt_parts(
+                    flash_extraction=flash_extraction.model_dump(),
+                    referral_decision=snapshot["approved_referral_decision"],
+                    cycle_metadata=snapshot["cycle_context"],
+                )
             )
-            pro_document: ReferralDoctorDocumentOutput = await self.gateway.generate_structured(
-                prompt=pro_prompt,
-                response_schema=ReferralDoctorDocumentOutput,
-                model=GeminiModelRole.PRO,
+            author_kwargs: Dict[str, Any] = {}
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "system_instruction"
+            ):
+                author_prompt = pro_contents_prompt
+                author_kwargs["system_instruction"] = pro_system_instruction
+            else:
+                author_prompt = build_referral_pro_document_prompt(
+                    flash_extraction=flash_extraction.model_dump(),
+                    referral_decision=snapshot["approved_referral_decision"],
+                    cycle_metadata=snapshot["cycle_context"],
+                )
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "max_output_tokens"
+            ):
+                author_kwargs["max_output_tokens"] = (
+                    REFERRAL_DOCUMENT_AUTHOR_MAX_OUTPUT_TOKENS
+                )
+            if self._callable_accepts_kwarg(
+                self.gateway.generate_structured, "clinical_task"
+            ):
+                author_kwargs["clinical_task"] = GeminiClinicalTask.REFERRAL_CHIEF
+                step2_intake_schema: Any = ReferralDoctorDocumentIntake
+            else:
+                # Backward compatibility for legacy test mock gateways matching ReferralDoctorDocumentOutput directly
+                step2_intake_schema = ReferralDoctorDocumentOutput
+            raw_pro_document: Union[ReferralDoctorDocumentIntake, ReferralDoctorDocumentOutput] = (
+                await self.gateway.generate_structured(
+                    prompt=author_prompt,
+                    response_schema=step2_intake_schema,
+                    model=GeminiModelRole.PRO,
+                    **author_kwargs,
+                )
             )
             chief_call_id = getattr(self.gateway, "last_call_id", None)
             ref_audit_svc = ref_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
+
+        # Step 4 & Step 5: Deterministic authoritative server reconciliation followed by strict
+        # final ReferralDoctorDocumentOutput.model_validate() BEFORE any DB persistence/publication.
+        pro_document: ReferralDoctorDocumentOutput = self._reconcile_authoritative_document(
+            pro_doc=raw_pro_document,
+            approved_decision=snapshot["approved_referral_decision"],
+            cycle_context=snapshot["cycle_context"],
+        )
 
         now_dt = self._now_utc()
         now_iso = now_dt.isoformat()
@@ -1071,6 +1229,12 @@ class ReferralDocumentService:
                 created_at_utc=now_iso,
                 report_date=report_date,
                 raw_document_report_id=raw_report.report_id,
+                observation_period_start_utc=snapshot["cycle_context"].get(
+                    "observation_period_start_utc"
+                ),
+                observation_period_end_utc=snapshot["cycle_context"].get(
+                    "observation_period_end_utc"
+                ),
                 extra_client_overrides=extra_client_overrides,
             )
             client_report = self.report_repo.create_next_version(

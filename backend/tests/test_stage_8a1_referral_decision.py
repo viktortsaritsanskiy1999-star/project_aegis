@@ -116,11 +116,11 @@ def test_schema_pro_referral_decision_defaults_and_validation():
     assert dec.target_specialties == []
     assert dec.clinical_reason_for_referral == ""
 
-    # 2. Recommended=True with automatic urgency fallback
+    # 2. Recommended=True preserves empty target_specialties (no automatic General Practitioner fallback)
     dec_rec = ProReferralDecision(recommended=True)
     assert dec_rec.recommended is True
     assert dec_rec.urgency == "routine"
-    assert dec_rec.target_specialties == ["General Practitioner"]
+    assert dec_rec.target_specialties == []
 
     # 3. Urgency normalization
     dec_norm1 = ProReferralDecision(

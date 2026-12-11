@@ -1385,11 +1385,15 @@ class ProReferralDecision(BaseModel):
 
     @model_validator(mode="after")
     def validate_referral_consistency(self) -> "ProReferralDecision":
+        clean_specs = [
+            s.strip()
+            for s in (self.target_specialties or [])
+            if isinstance(s, str) and s.strip()
+        ]
+        object.__setattr__(self, "target_specialties", clean_specs)
         if self.recommended:
             if self.urgency == "none":
                 object.__setattr__(self, "urgency", "routine")
-            if not self.target_specialties:
-                object.__setattr__(self, "target_specialties", ["General Practitioner"])
         else:
             if self.urgency != "none":
                 object.__setattr__(self, "urgency", "none")
@@ -3509,33 +3513,174 @@ class ReferralClinicalHistoryExtraction(BaseModel):
         return data
 
 
-class ReferralDoctorDocumentOutput(BaseModel):
+REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER: str = (
+    "This document is an AI-generated informational summary of health observations, "
+    "intended to support discussion with a qualified healthcare professional. It is not an "
+    "official medical record, medical diagnosis, prescription, medical referral or order "
+    "for diagnostic examinations. All clinical decisions remain the responsibility of "
+    "qualified healthcare professionals."
+)
+
+
+class ReferralDoctorDocumentIntake(BaseModel):
     """
-    Structured output of Step 2 (Gemini Pro — Doctor Observation Document Author)
-    in the Stage 8A.2 Referral Document cascade.
-    Produces an English informational health observation summary for discussion
-    with a licensed clinician across 7 mandatory sections.
+    Intermediate raw-model intake schema for Step 2 (P-35 — Referral Health Observation
+    Document Author) prior to authoritative server reconciliation.
+
+    - Permits missing or non-canonical server-owned authoritative fields (`document_title`,
+      `informational_disclaimer`, `consultation_urgency`, `recommended_specialties`, and
+      empty `questions_and_examinations_for_clinician`) so compliant LLM responses are not
+      prematurely blocked before `_reconcile_authoritative_document()` applies authoritative
+      Consilium values.
+    - Strictly enforces JSON structure, field types, non-empty mandatory model-authored
+      narrative fields (`executive_summary_for_patient`, `patient_and_observation_period`,
+      `reason_for_in_person_consultation`), and raw-text medical safety overreach checks
+      across ALL fields (including fields later overwritten by server reconciliation).
+    - NEVER published directly; always reconciled and re-validated against the strict
+      final publication schema `ReferralDoctorDocumentOutput`.
     """
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 
+    # Server-reconciled authoritative fields (relaxed at intake only)
+    document_title: Optional[str] = Field(default=None)
+    informational_disclaimer: Optional[str] = Field(default=None)
+    consultation_urgency: Optional[str] = Field(default=None)
+    recommended_specialties: List[str] = Field(default_factory=list)
+    questions_and_examinations_for_clinician: List[str] = Field(default_factory=list)
+
+    # Mandatory model-authored content (strictly required even at intake)
+    executive_summary_for_patient: str = Field(..., min_length=10)
+    patient_and_observation_period: str = Field(..., min_length=10)
+    reason_for_in_person_consultation: str = Field(..., min_length=10)
+
+    # Optional evidence sections (empty list [] is valid)
+    objective_measurements_and_examination_results: List[str] = Field(default_factory=list)
+    timeline_of_reported_symptoms_and_changes: List[str] = Field(default_factory=list)
+    important_patterns_and_unresolved_concerns: List[str] = Field(default_factory=list)
+    ai_observations_requiring_verification: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _pre_normalize_intake_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+
+        # Safe technical normalization for recommended_specialties without masking wrong types
+        if "recommended_specialties" in d:
+            raw_specs = d.get("recommended_specialties")
+            if raw_specs is None:
+                d["recommended_specialties"] = []
+            elif isinstance(raw_specs, str):
+                d["recommended_specialties"] = [
+                    s.strip() for s in raw_specs.split(",") if s.strip()
+                ]
+            elif isinstance(raw_specs, list):
+                if all(isinstance(s, str) for s in raw_specs):
+                    d["recommended_specialties"] = [
+                        s.strip() for s in raw_specs if s.strip()
+                    ]
+
+        # Safe technical normalization for list sections without masking invalid non-list/non-str types
+        def _normalize_intake_list(val: Any) -> Any:
+            if val is None:
+                return []
+            if isinstance(val, str):
+                return [
+                    line.strip()
+                    for line in val.split("\n")
+                    if line.strip() and len(line.strip()) >= 3
+                ]
+            if isinstance(val, list):
+                cleaned: List[str] = []
+                for item in val:
+                    if isinstance(item, str):
+                        s = item.strip()
+                        if s:
+                            cleaned.append(s)
+                    elif isinstance(item, dict):
+                        parts = [f"{k}: {v}" for k, v in item.items() if v is not None]
+                        joined = ", ".join(parts).strip()
+                        if joined:
+                            cleaned.append(joined)
+                    else:
+                        # Preserve invalid element type so Pydantic rejects it
+                        return val
+                return cleaned
+            # Preserve invalid container type (e.g., int/bool/dict) so Pydantic rejects it
+            return val
+
+        for sec in (
+            "objective_measurements_and_examination_results",
+            "timeline_of_reported_symptoms_and_changes",
+            "important_patterns_and_unresolved_concerns",
+            "ai_observations_requiring_verification",
+            "questions_and_examinations_for_clinician",
+        ):
+            if sec in d:
+                d[sec] = _normalize_intake_list(d.get(sec))
+
+        return d
+
+    @model_validator(mode="after")
+    def _validate_raw_medical_safety(self) -> "ReferralDoctorDocumentIntake":
+        # Inspect EVERY raw text block, INCLUDING fields later replaced by server reconciliation,
+        # so authoritative reconciliation can NEVER mask an unsafe raw LLM output.
+        raw_text_blocks: List[str] = [
+            self.document_title or "",
+            self.informational_disclaimer or "",
+            self.consultation_urgency or "",
+            *self.recommended_specialties,
+            self.executive_summary_for_patient,
+            self.patient_and_observation_period,
+            self.reason_for_in_person_consultation,
+            *self.objective_measurements_and_examination_results,
+            *self.timeline_of_reported_symptoms_and_changes,
+            *self.important_patterns_and_unresolved_concerns,
+            *self.ai_observations_requiring_verification,
+            *self.questions_and_examinations_for_clinician,
+        ]
+        combined_raw = "\n".join(b for b in raw_text_blocks if b)
+        if _contains_unnegated_diagnostic_overreach(combined_raw):
+            raise ValueError(
+                "Referral document violates medical safety boundary: must not claim to be an "
+                "official discharge summary or a confirmed medical diagnosis."
+            )
+        return self
+
+
+class ReferralDoctorDocumentOutput(BaseModel):
+    """
+    Structured output of Step 2 (P-35 — Referral Health Observation Document Author)
+    in the Stage 8A.2 Referral Document cascade.
+    Produces an English informational health observation summary for discussion
+    with a qualified healthcare professional. Preserves all 12 JSON fields while
+    allowing optional evidence sections and recommended_specialties to be empty.
+    """
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    # Mandatory content
     document_title: str = Field(
         default=REFERRAL_DOCUMENT_CANONICAL_TITLE,
         min_length=1,
         max_length=200,
     )
-    informational_disclaimer: str = Field(..., min_length=20)
-    recommended_specialties: List[str] = Field(..., min_length=1)
+    informational_disclaimer: str = Field(
+        default=REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER,
+        min_length=20,
+    )
     consultation_urgency: Literal["routine", "priority"]
     executive_summary_for_patient: str = Field(..., min_length=10)
-
-    # Mandatory 7 clinical observation sections:
     patient_and_observation_period: str = Field(..., min_length=10)
     reason_for_in_person_consultation: str = Field(..., min_length=10)
-    objective_measurements_and_examination_results: List[str] = Field(..., min_length=1)
-    timeline_of_reported_symptoms_and_changes: List[str] = Field(..., min_length=1)
-    important_patterns_and_unresolved_concerns: List[str] = Field(..., min_length=1)
-    ai_observations_requiring_verification: List[str] = Field(..., min_length=1)
     questions_and_examinations_for_clinician: List[str] = Field(..., min_length=1)
+
+    # Optional content (empty list [] is valid; never artificially populated)
+    recommended_specialties: List[str] = Field(default_factory=list)
+    objective_measurements_and_examination_results: List[str] = Field(default_factory=list)
+    timeline_of_reported_symptoms_and_changes: List[str] = Field(default_factory=list)
+    important_patterns_and_unresolved_concerns: List[str] = Field(default_factory=list)
+    ai_observations_requiring_verification: List[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -3544,59 +3689,75 @@ class ReferralDoctorDocumentOutput(BaseModel):
             return data
         d = dict(data)
 
-        # 1. Provide defaults for missing fields if omitted by the LLM
-        if not d.get("recommended_specialties"):
-            d["recommended_specialties"] = ["Cardiologist / Lipidologist", "Pulmonologist / Internist (General Practitioner)"]
-        elif isinstance(d["recommended_specialties"], str):
-            d["recommended_specialties"] = [s.strip() for s in d["recommended_specialties"].split(",") if s.strip()]
+        # 1. Safe technical normalization for recommended_specialties (empty list allowed; zero medical defaults)
+        raw_specs = d.get("recommended_specialties")
+        if raw_specs is None:
+            d["recommended_specialties"] = []
+        elif isinstance(raw_specs, str):
+            d["recommended_specialties"] = [
+                s.strip() for s in raw_specs.split(",") if s.strip()
+            ]
+        elif isinstance(raw_specs, list):
+            d["recommended_specialties"] = [
+                str(s).strip()
+                for s in raw_specs
+                if s is not None and str(s).strip()
+            ]
 
-        if not d.get("consultation_urgency"):
-            d["consultation_urgency"] = "routine"
+        # 2. Canonical static disclaimer fallback only if omitted/empty (preserve non-empty model text for overreach validation)
+        raw_disc = d.get("informational_disclaimer")
+        if raw_disc is None or (isinstance(raw_disc, str) and not raw_disc.strip()):
+            d["informational_disclaimer"] = REFERRAL_DOCUMENT_CANONICAL_DISCLAIMER
 
-        if not d.get("executive_summary_for_patient"):
-            reason = str(d.get("reason_for_in_person_consultation") or "")
-            d["executive_summary_for_patient"] = reason[:500] if reason else "Planned consultation recommended based on multi-system observation."
+        # 3. Safe technical normalization of string/list/dict items for list sections (ZERO placeholder/filler defaults)
+        def _clean_list_value(val: Any) -> List[str]:
+            if val is None:
+                return []
+            if isinstance(val, str):
+                return [
+                    line.strip()
+                    for line in val.split("\n")
+                    if line.strip() and len(line.strip()) >= 3
+                ]
+            if isinstance(val, list):
+                cleaned: List[str] = []
+                for item in val:
+                    if isinstance(item, str):
+                        s = item.strip()
+                        if s:
+                            cleaned.append(s)
+                    elif isinstance(item, dict):
+                        parts = [f"{k}: {v}" for k, v in item.items() if v is not None]
+                        joined = ", ".join(parts).strip()
+                        if joined:
+                            cleaned.append(joined)
+                    elif item is not None:
+                        s = str(item).strip()
+                        if s:
+                            cleaned.append(s)
+                return cleaned
+            return []
 
-        if not d.get("informational_disclaimer"):
-            d["informational_disclaimer"] = (
-                "This document is an informational health observation summary prepared by the Aegis Health Observation System "
-                "solely to assist discussion between the patient and a licensed healthcare professional. It is not an official medical "
-                "discharge summary, prescription, or confirmed diagnosis."
-            )
-
-        # 2. Normalize string inputs to list for the 5 list sections
-        list_section_names = (
+        for sec in (
             "objective_measurements_and_examination_results",
             "timeline_of_reported_symptoms_and_changes",
             "important_patterns_and_unresolved_concerns",
             "ai_observations_requiring_verification",
             "questions_and_examinations_for_clinician",
-        )
-        for sec in list_section_names:
-            val = d.get(sec)
-            if isinstance(val, str):
-                lines = [line.strip() for line in val.split("\n") if line.strip() and len(line.strip()) >= 3]
-                d[sec] = lines if lines else [val.strip()]
-            elif isinstance(val, list):
-                cleaned = []
-                for item in val:
-                    if isinstance(item, str):
-                        cleaned.append(item.strip())
-                    elif isinstance(item, dict):
-                        parts = [f"{k}: {v}" for k, v in item.items() if v is not None]
-                        cleaned.append(", ".join(parts))
-                    elif item is not None:
-                        cleaned.append(str(item).strip())
-                d[sec] = cleaned if cleaned else ["Standard clinical observation noted."]
-            elif val is None:
-                d[sec] = ["Standard clinical observation noted."]
+        ):
+            if sec in d:
+                d[sec] = _clean_list_value(d.get(sec))
 
         return d
 
     @field_validator("consultation_urgency", mode="before")
     @classmethod
     def _normalize_doc_urgency(cls, v: Any) -> str:
-        norm = str(v or "").strip().lower()
+        if v is None:
+            return ""
+        norm = str(v).strip().lower()
+        if not norm:
+            return ""
         if norm in ("routine", "priority"):
             return norm
         if any(w in norm for w in ("prior", "urgent", "high")):
@@ -3614,32 +3775,44 @@ class ReferralDoctorDocumentOutput(BaseModel):
             )
         object.__setattr__(self, "document_title", REFERRAL_DOCUMENT_CANONICAL_TITLE)
 
-        clean_specs = [s.strip() for s in self.recommended_specialties if s and s.strip()]
-        if not clean_specs:
-            raise ValueError("recommended_specialties must contain at least one non-empty clinician specialty.")
+        clean_specs = [
+            s.strip()
+            for s in (self.recommended_specialties or [])
+            if isinstance(s, str) and s.strip()
+        ]
         object.__setattr__(self, "recommended_specialties", clean_specs)
 
-        list_section_names = (
+        optional_list_sections = (
             "objective_measurements_and_examination_results",
             "timeline_of_reported_symptoms_and_changes",
             "important_patterns_and_unresolved_concerns",
             "ai_observations_requiring_verification",
-            "questions_and_examinations_for_clinician",
         )
-        for sec_name in list_section_names:
+        for sec_name in optional_list_sections:
             items = getattr(self, sec_name)
-            cleaned = []
+            cleaned: List[str] = []
             for it in (items or []):
                 if isinstance(it, str) and len(it.strip()) >= 3:
                     cleaned.append(it.strip())
                 elif isinstance(it, dict):
                     parts = [f"{k}: {v}" for k, v in it.items() if v is not None]
-                    cleaned.append(", ".join(parts))
+                    joined = ", ".join(parts).strip()
+                    if len(joined) >= 3:
+                        cleaned.append(joined)
                 elif it is not None and len(str(it).strip()) >= 3:
                     cleaned.append(str(it).strip())
-            if not cleaned:
-                cleaned = ["Standard clinical observation noted."]
             object.__setattr__(self, sec_name, cleaned)
+
+        clean_actions = [
+            str(it).strip()
+            for it in (self.questions_and_examinations_for_clinician or [])
+            if it is not None and len(str(it).strip()) >= 3
+        ]
+        if not clean_actions:
+            raise ValueError(
+                "questions_and_examinations_for_clinician must contain at least one approved next step or discussion topic."
+            )
+        object.__setattr__(self, "questions_and_examinations_for_clinician", clean_actions)
 
         all_text_blocks = [
             self.informational_disclaimer,
@@ -3661,42 +3834,105 @@ class ReferralDoctorDocumentOutput(BaseModel):
 
         return self
 
+    def get_rendered_sections(self) -> List[Tuple[int, str, Any, bool]]:
+        """
+        Returns the ordered list of `(section_number, section_title, content, is_bullet_list)`
+        for Markdown, PDF, DOCX, and Safe UI rendering:
+        - Mandatory sections are always included.
+        - Optional evidence sections are omitted when empty (`[]`).
+        - Section headings avoid artificial specialist consultation phrasing when
+          `recommended_specialties` is empty while remaining 100% compatible with legacy
+          7-section documents when all sections and specialties are populated.
+        """
+        has_specialties = bool(self.recommended_specialties)
+        reason_title = (
+            "Reason for Recommending an In-Person Consultation"
+            if has_specialties
+            else "Reason for Preparing This Health Observation Summary"
+        )
+        actions_title = (
+            "Questions and Possible Examinations to Discuss with a Licensed Clinician"
+            if has_specialties
+            else "Approved Next Steps and Topics for Discussion"
+        )
+
+        raw_sections: List[Tuple[str, Any, bool, bool]] = [
+            ("Patient and Observation Period", self.patient_and_observation_period, False, True),
+            (reason_title, self.reason_for_in_person_consultation, False, True),
+            (
+                "Objective Health Measurements and Examination Results",
+                self.objective_measurements_and_examination_results,
+                True,
+                False,
+            ),
+            (
+                "Timeline of Reported Symptoms and Observed Changes",
+                self.timeline_of_reported_symptoms_and_changes,
+                True,
+                False,
+            ),
+            (
+                "Important Patterns and Unresolved Concerns",
+                self.important_patterns_and_unresolved_concerns,
+                True,
+                False,
+            ),
+            (
+                "AI-Generated Observations Requiring Professional Verification",
+                self.ai_observations_requiring_verification,
+                True,
+                False,
+            ),
+            (actions_title, self.questions_and_examinations_for_clinician, True, True),
+        ]
+
+        rendered: List[Tuple[int, str, Any, bool]] = []
+        sec_num = 1
+        for title, content, is_bullets, is_mandatory in raw_sections:
+            if not is_mandatory and (not content or (isinstance(content, list) and len(content) == 0)):
+                continue
+            rendered.append((sec_num, title, content, is_bullets))
+            sec_num += 1
+        return rendered
+
     def render_english_markdown(self) -> str:
         """
-        Renders the authoritative English structured document with all 7 mandatory
-        sections and explicit non-diagnostic informational framing.
+        Renders the authoritative English structured document with mandatory sections,
+        non-empty optional sections only, and explicit non-diagnostic informational framing.
         """
+        has_specialties = bool(self.recommended_specialties)
         specs_str = ", ".join(self.recommended_specialties)
-        urgency_label = (
-            "Priority outpatient evaluation recommended"
-            if self.consultation_urgency == "priority"
-            else "Routine planned outpatient evaluation recommended"
-        )
+        if has_specialties:
+            urgency_label = (
+                "Priority outpatient evaluation recommended"
+                if self.consultation_urgency == "priority"
+                else "Routine planned outpatient evaluation recommended"
+            )
+        else:
+            urgency_label = (
+                "Priority follow-up recommended"
+                if self.consultation_urgency == "priority"
+                else "Routine planned follow-up / preventive review"
+            )
 
         def _bullets(items: List[str]) -> str:
             return "\n".join(f"- {item}" for item in items)
 
-        return (
-            f"# {REFERRAL_DOCUMENT_CANONICAL_TITLE}\n\n"
+        parts: List[str] = [f"# {REFERRAL_DOCUMENT_CANONICAL_TITLE}\n"]
+        parts.append(
             f"> **Informational Observation Notice:** {self.informational_disclaimer}\n"
-            f"> *(This document is an AI-generated health observation summary prepared solely to facilitate "
-            f"discussion with a licensed healthcare professional. It is NOT an official medical discharge "
-            f"summary and does NOT represent a confirmed clinical diagnosis.)*\n\n"
-            f"- **Recommended Clinician Specialties:** {specs_str}\n"
-            f"- **Recommended Timing:** {urgency_label} (`{self.consultation_urgency}`)\n\n"
-            f"## 1. Patient and Observation Period\n"
-            f"{self.patient_and_observation_period}\n\n"
-            f"## 2. Reason for Recommending an In-Person Consultation\n"
-            f"{self.reason_for_in_person_consultation}\n\n"
-            f"## 3. Objective Health Measurements and Examination Results\n"
-            f"{_bullets(self.objective_measurements_and_examination_results)}\n\n"
-            f"## 4. Timeline of Reported Symptoms and Observed Changes\n"
-            f"{_bullets(self.timeline_of_reported_symptoms_and_changes)}\n\n"
-            f"## 5. Important Patterns and Unresolved Concerns\n"
-            f"{_bullets(self.important_patterns_and_unresolved_concerns)}\n\n"
-            f"## 6. AI-Generated Observations Requiring Professional Verification\n"
-            f"{_bullets(self.ai_observations_requiring_verification)}\n\n"
-            f"## 7. Questions and Possible Examinations to Discuss with a Licensed Clinician\n"
-            f"{_bullets(self.questions_and_examinations_for_clinician)}\n"
+            f"> *(NOT an official medical discharge summary; does NOT represent a confirmed clinical diagnosis.)*\n"
         )
+
+        meta_lines: List[str] = []
+        if has_specialties:
+            meta_lines.append(f"- **Recommended Clinician Specialties:** {specs_str}")
+        meta_lines.append(f"- **Recommended Timing:** {urgency_label} (`{self.consultation_urgency}`)")
+        parts.append("\n".join(meta_lines) + "\n")
+
+        for sec_num, sec_title, sec_content, is_bullets in self.get_rendered_sections():
+            body = _bullets(sec_content) if is_bullets else str(sec_content)
+            parts.append(f"## {sec_num}. {sec_title}\n{body}\n")
+
+        return "\n".join(parts)
 

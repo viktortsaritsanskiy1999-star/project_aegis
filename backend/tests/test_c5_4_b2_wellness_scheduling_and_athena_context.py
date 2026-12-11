@@ -348,7 +348,10 @@ async def test_c5_4_b2_checks_f_g_h_i_j_athena_live_chat_context_isolation_downs
                     or "<REFERRAL_CLINICAL_SNAPSHOT_DATA>" in user_text
                 ):
                     return httpx.Response(200, json=_gemini_envelope(_sample_referral_flash_extraction()))
-                if "Doctor Observation Summary Authoring Scenario" in user_text:
+                if (
+                    "Doctor Observation Summary Authoring Scenario" in user_text
+                    or "<REFERRAL_DOCUMENT_INPUT_DATA>" in user_text
+                ):
                     return httpx.Response(200, json=_gemini_envelope(_sample_referral_pro_document()))
                 if '"min_bpm": 99' in user_text or '"avg_bpm": 99' in user_text:
                     return httpx.Response(

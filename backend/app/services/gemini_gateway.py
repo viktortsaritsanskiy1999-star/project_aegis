@@ -1155,7 +1155,7 @@ class GeminiGateway:
             return GeminiClinicalTask.PRIMARY_CHIEF
         if sname == "WeeklyProMasterOutput":
             return GeminiClinicalTask.WEEKLY_CHIEF
-        if sname == "ReferralDoctorDocumentOutput":
+        if sname in ("ReferralDoctorDocumentOutput", "ReferralDoctorDocumentIntake"):
             return GeminiClinicalTask.REFERRAL_CHIEF
 
         # Fallback inference for text/plain Athena chat turns when explicit clinical_task is not passed.

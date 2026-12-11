@@ -353,7 +353,14 @@ class Stage1DeterministicMockTransport(httpx.AsyncBaseTransport):
                 or "<referral_clinical_snapshot_data>" in low
             ):
                 return "REFERRAL_EXTRACTOR"
-            if "referral document cascade step 2 of 2" in primary or "referral document cascade step 2 of 2" in low or "informational_disclaimer" in primary or "questions_and_examinations_for_clinician" in primary:
+            if (
+                "referral document cascade step 2 of 2" in primary
+                or "referral document cascade step 2 of 2" in low
+                or "health observation document author" in primary
+                or "<referral_document_input_data>" in low
+                or "informational_disclaimer" in primary
+                or "questions_and_examinations_for_clinician" in primary
+            ):
                 return "REFERRAL_CHIEF"
 
             # 3. Lab Reconciler (no inline image)
