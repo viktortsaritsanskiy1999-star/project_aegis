@@ -7897,18 +7897,47 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — ACTIVE EPISODE {active_episode_id or 'EME
                     detail="message must be provided and non-empty when event_type is 'out_of_turn_message'.",
                 )
             msg = self._sanitize_patient_message_input(raw_msg)
-            prompt = f"""User sent an out-of-turn inquiry / note: "{msg}"
+            prompt = f"""The user has independently initiated a conversation, asked a question, or shared information outside the planned observation:
 
-YOUR INSTRUCTION:
-1. Address the patient's specific question or statement directly, warmly, and empathetically.
-2. Note that this is an out-of-turn inquiry, separate from routine daily check-in questions.
-3. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
-   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
-   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
-   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
-4. Otherwise, fill in [CLINICAL_REPORT] with "NORMAL" status and answer the patient's inquiry supportively.
-"""
+{msg}
+
+INSTRUCTIONS:
+
+1. Continue the conversation naturally as the user's long-term personal AI health companion.
+
+2. Understand the user's actual intention and respond directly to their message, whether they are asking a question, sharing information, discussing their health, expressing concerns, or engaging in informal conversation.
+
+3. Personalize your response using the available anamnesis, established facts, objective health data, medical strategy, previous conversations, and accumulated knowledge about the user's lifestyle, interests, and habits.
+
+4. When answering health-related questions, use the available individual medical context whenever relevant. Distinguish established facts, user-reported information, general medical knowledge, and uncertainty.
+
+5. Provide clear, practical, and proportionate explanations. Do not make diagnoses, prescribe treatment, invent medical findings, or provide unsupported assurances.
+
+6. Ask natural follow-up questions when useful. Do not initiate artificial questionnaires, new planned observation goals, or unnecessary medical assessments.
+
+7. Respect the user's initiative. Do not force the conversation back to the current planned observation goal. Do not mention that the message is out of turn or expose internal system workflows.
+
+8. Do not automatically interpret an independent user question as an answer to a pending observation question. If the message genuinely contains an answer to a previously asked observation question, reflect this accurately in the appropriate clinical reporting fields.
+
+9. Do not assume that the user is ill. Support their well-being, healthy habits, interests, and long-term preventive health.
+
+10. Give precedence to more recent reliable information when information conflicts. Do not ask the user to repeat information they have already provided unless clarification or reassessment is necessary.
+
+11. Follow the established conversational emergency protocol. Distinguish current acute symptoms from historical, resolved, or hypothetical symptoms.
+
+When emergency assessment is required, initiate the server-controlled transition to Emergency Athena by setting emergency_transition_required = true and populating the appropriate CLINICAL_REPORT fields.
+
+Do not independently emit [EMERGENCY_TRIGGER]. Emergency Athena controls the red emergency assistance banner.
+
+If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+
+12. Generate the hidden [CLINICAL_REPORT] according to the established output contract. Determine clinical status from the user's actual condition. Accurately reflect the user's message intents and do not automatically assign NORMAL status merely because an emergency is absent.
+
+Keep your response natural, personal, supportive, and proportionate to the user's message.
+
+Do not repeatedly confirm data recording or automatically say goodbye until tomorrow.
+
+Write your response in English."""
             user_record = f"[Out-of-turn]: {msg}"
             self._last_selected_prompt_scenario = "P-16"
             return prompt, user_record

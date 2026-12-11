@@ -1246,7 +1246,7 @@ async def test_emergency_boundary_p14_p15_p16_and_protected_mechanisms(db_sessio
             idempotency_key="eb_p16_acute",
         ),
     )
-    assert "As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]" in recorded_http[-1]["prompt"]
+    assert "Do not independently emit [EMERGENCY_TRIGGER]. Emergency Athena controls the red emergency assistance banner." in recorded_http[-1]["prompt"]
     assert r_p16.emergency_transition_required is True
     assert r_p16.emergency_trigger is False
 
