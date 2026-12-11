@@ -1137,7 +1137,7 @@ async def test_emergency_boundary_p14_p15_p16_and_protected_mechanisms(db_sessio
         if (
             "EMERGENCY ATHENA — ACTIVE EPISODE" in prompt_text
             or "MANUAL SOS" in prompt_text
-            or "WEARABLE ALERT EVALUATION" in prompt_text
+            or "SERVICE EVENT: WEARABLE BIOMETRIC EVENT" in prompt_text
         ):
             return httpx.Response(
                 200,

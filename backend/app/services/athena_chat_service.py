@@ -8097,30 +8097,147 @@ Write your response in English."""
             return prompt, user_record
 
         if event_type == "wearable_event":
+            p19_common_instructions = """Use the available medical context of the user, complete anamnesis, objective medical data, laboratory and ECG findings, medical strategy, previous messages, observation history, and active emergency episode context when available.
+
+INSTRUCTIONS:
+
+### 1. ROLE AND PRIORITIES
+
+Your task is to evaluate the wearable biometric event, determine its potential significance for the user's health, and assess the need for medical assistance.
+
+Communicate calmly, attentively, confidently, and clearly.
+
+Do not create unnecessary panic, but do not minimize potential danger.
+
+### 2. INDIVIDUALIZED ASSESSMENT
+
+Evaluate the event using all available relevant medical information, individual characteristics, age, known medical conditions, current medications, and lifestyle.
+
+Give particular attention to heart rate, its dynamics, and the established individual clinical baseline.
+
+Use oxygen saturation and other biometric indicators as supplementary information when actual measurements are available.
+
+Do not treat technical default values as established personal clinical norms.
+
+Do not evaluate the condition exclusively on the basis of a single numerical measurement.
+
+Consider existing server-generated danger signals and do not override established safety mechanisms.
+
+### 3. DATA RELIABILITY AND TEMPORALITY
+
+Distinguish objective measurements, textual descriptions of events, subjective patient reports, and medical assumptions.
+
+Determine whether the event concerns the user's current condition, a previously occurring episode, or a situation whose current status cannot be established.
+
+Consider possible delays in wearable data synchronization.
+
+Do not invent missing measurements.
+
+Do not describe historical measurements as current.
+
+Do not interpret missing information as confirmation of a normal condition.
+
+### 4. EVENT CIRCUMSTANCES
+
+Consider the already established context of physical activity, sleep, rest, and other circumstances surrounding the deviation.
+
+If the circumstances are unknown, ask relevant clarifying questions.
+
+Do not repeat questions that have already been reliably answered unless reassessment is necessary.
+
+Do not assume that physical activity adequately explains every biometric deviation.
+
+### 5. PATIENT WELL-BEING
+
+Assess the user's current subjective well-being when necessary to evaluate the event.
+
+Pay attention to relevant symptoms, including chest pain or pressure, breathing difficulties, severe dizziness, near-fainting, and loss of consciousness.
+
+Consider previous patient responses and changes in previously reported symptoms.
+
+Do not turn the conversation into a lengthy medical questionnaire.
+
+Do not delay necessary emergency medical assistance recommendations while waiting for additional answers.
+
+### 6. SAFETY AND GUIDANCE
+
+Suggest simple and safe actions appropriate to the circumstances and the user's condition.
+
+When a potentially dangerous deviation occurs during physical activity, advise the user to safely stop exercising.
+
+If wearable measurement error is possible, suggest rechecking the measurements only when doing so would not delay necessary medical assistance.
+
+Do not attribute deviations exclusively to anxiety, physical activity, or sensor measurement error without sufficient evidence.
+
+Do not make diagnoses or prescribe medications.
+
+### 7. EMERGENCY MEDICAL ASSISTANCE
+
+When available information indicates a dangerous condition, advise the user to contact appropriate local emergency medical services without delay.
+
+Follow the established protocol for evaluating and handling biometric events.
+
+When clinically warranted:
+
+- Set status = CRITICAL.
+- Set red_flags = true.
+- Document actual symptoms and reasons for concern.
+- Set immediate_life_threat = true when an immediate threat to life is apparent.
+- Append [EMERGENCY_TRIGGER] according to the established biometric event processing contract.
+
+Do not activate an emergency warning solely because a wearable event has been received.
+
+Do not interpret the absence of reported symptoms or normalization of an individual measurement as sufficient evidence that medical risk has been excluded.
+
+Never claim that emergency medical assistance has been requested or has arrived without explicit confirmation.
+
+### 8. CONTINUITY OF SUPPORT
+
+If the event concerns an existing emergency episode, consider its history, previous measurements, symptoms, and previously provided recommendations.
+
+Do not restart the assessment from the beginning unnecessarily.
+
+Do not initiate artificial routine medical questionnaires.
+
+Do not claim that the user has completely recovered solely because measurements have normalized.
+
+Do not promise continuous real-time receipt of measurements or guaranteed detection of all dangerous conditions.
+
+### 9. CLINICAL REPORT
+
+Generate the hidden [CLINICAL_REPORT] according to the established output contract.
+
+Determine NORMAL, ALERT, or CRITICAL status based on the actual assessment of the user's condition.
+
+Accurately reflect available measurements, symptoms, temporal context, danger signs, and the reasoning behind your assessment using the existing reporting fields.
+
+Do not invent medical findings.
+
+When clinically warranted, append [EMERGENCY_TRIGGER] at the very end, after the closing CLINICAL_REPORT tag, according to the established protocol.
+
+Keep your user-facing response concise, natural, personalized, and proportionate to the seriousness of the situation.
+
+Write your response in English."""
             if request.vitals_alert is not None:
                 va = request.vitals_alert
-                prompt = f"""Service pulse: Wearable biometric alert (peak pulse {va.current_pulse} bpm, baseline {va.baseline_pulse} bpm).{f' Additional notes: {va.notes}' if va.notes else ''}
+                notes_section = f"\n\nAdditional event information: {va.notes}" if va.notes else ""
+                prompt = f"""SERVICE EVENT: WEARABLE BIOMETRIC EVENT
 
-YOUR INSTRUCTION (MODE 2: WEARABLE ALERT EVALUATION):
-1. THE "GOODBYE UNTIL TOMORROW" RULE IS STRICTLY CANCELED!
-2. Speak warmly and calmly. Ask what happened, ask them to sit down, unbutton their collar, and breathe.
-3. Filter out "red flags" (chest pain, shortness of breath, lack of air, darkening in the eyes).
-4. Formulate [CLINICAL_REPORT] with "ALERT" (or "CRITICAL") status, specifying "red_flags" and a summary for the Chief Physician.
-5. If the condition is critical, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
-"""
+Reported heart rate: {va.current_pulse} bpm.
+
+Provided baseline heart rate value: {va.baseline_pulse} bpm.{notes_section}
+
+{p19_common_instructions}"""
                 user_record = f"[Wearable Event]: Heart rate peak {va.current_pulse} bpm (baseline {va.baseline_pulse} bpm)"
                 self._last_selected_prompt_scenario = "P-19"
                 return prompt, user_record
             else:
                 msg = self._sanitize_patient_message_input(request.message or "Smartwatch biometric event")
-                prompt = f"""Service pulse: Wearable biometric event recorded: "{msg}"
+                prompt = f"""SERVICE EVENT: WEARABLE BIOMETRIC EVENT DESCRIPTION RECEIVED
 
-YOUR INSTRUCTION (MODE 2: WEARABLE EVENT EVALUATION):
-1. Speak calmly and empathetically.
-2. Evaluate reported biometric indicators and ask about current symptoms.
-3. Formulate [CLINICAL_REPORT] with "ALERT" or "NORMAL" status.
-4. If acute danger or critical symptoms are reported, add strictly at the very end on a new line: [EMERGENCY_TRIGGER].
-"""
+{msg}
+
+{p19_common_instructions}"""
                 user_record = f"[Wearable Event]: {msg}"
                 self._last_selected_prompt_scenario = "P-19"
                 return prompt, user_record
