@@ -292,12 +292,19 @@ class Stage8A4MockHarness:
                         503, json={"error": {"message": "Simulated Gemini reminder outage"}}
                     )
                 self.reminder_prompts.append(full_text)
-                if "DOCUMENT STATUS: READY IN SAFE" in full_text:
-                    doc_note = "Your Health Observation Summary is ready in the Safe whenever you need it for the visit."
-                elif "DOCUMENT STATUS: TEMPORARILY DELAYED (NOT READY)" in full_text:
-                    doc_note = "Your Health Observation Summary is still delayed and not ready yet, as preparation is being retried."
+                if (
+                    '"athena_document_state": "document_ready"' in full_text
+                    and '"accessible_document_confirmed": true' in full_text
+                ) or "DOCUMENT STATUS: READY IN SAFE" in full_text:
+                    doc_note = "Your Health Observation Summary is ready in the Documents section of Summary whenever you need it for the visit."
+                elif (
+                    '"athena_document_state": "generation_temporarily_failed"' in full_text
+                    or '"document_generation_delayed": true' in full_text
+                    or "DOCUMENT STATUS: TEMPORARILY DELAYED (NOT READY)" in full_text
+                ):
+                    doc_note = "Your Health Observation Summary is still delayed and not ready yet."
                 else:
-                    doc_note = "Your Health Observation Summary is still being prepared and will appear in the Safe once ready."
+                    doc_note = "Your Health Observation Summary is still being prepared and will appear in the Documents section of Summary once ready."
 
                 rem_msg = (
                     "Just checking in gently—have you had a chance to see the cardiologist or endocrinologist yet? "
@@ -685,7 +692,9 @@ async def test_02_athena_distinguishes_ready_generating_and_failed_document_with
         target_interval=1,
     )
     assert rem_failed_doc is not None
-    assert "DOCUMENT STATUS: TEMPORARILY DELAYED (NOT READY)" in harness.reminder_prompts[-1]
+    assert '"athena_document_state": "generation_temporarily_failed"' in harness.reminder_prompts[-1]
+    assert '"accessible_document_confirmed": false' in harness.reminder_prompts[-1]
+    assert '"document_generation_delayed": true' in harness.reminder_prompts[-1]
     assert "not ready" in rem_failed_doc.reply.lower()
 
     # State C: Mid-flight concurrency race — background document generation starts while active,
@@ -855,7 +864,7 @@ async def test_04_after_168_hours_one_reminder_and_idempotent_across_reruns_and_
     assert done_2.status == AutomationJobStatus.COMPLETED
     assert done_2.result_metadata["skipped"] is False
     assert len(harness.reminder_prompts) == 2
-    assert "Reminder #2" in harness.reminder_prompts[-1]
+    assert '"reminder_number": 2' in harness.reminder_prompts[-1]
     assert weekly_svc.get_referral_lifecycle_state(cycle_id)["reminder_count"] == 2
 
 

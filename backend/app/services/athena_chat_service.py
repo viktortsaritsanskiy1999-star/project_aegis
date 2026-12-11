@@ -62,6 +62,7 @@ from app.services.audit_trail_service import (
 from app.services.consilium_prompts import (
     build_athena_referral_context_block,
     build_athena_referral_followup_reminder_prompt,
+    build_athena_referral_followup_reminder_prompt_parts,
     build_athena_system_prompt,
     build_athena_turn_referral_addendum,
     build_athena_weekly_wrapup_prompt,
@@ -5837,16 +5838,36 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                     if not ref_state.get("has_active_referral"):
                         return None
 
+                    rem_cycle = self.cycle_repo.get(clean_cycle_id)
+                    # Authoritative server-side NEO Cycle availability (mirrors P-32 / NeoCycleUiStateStore.resolveOffer:
+                    # active non-pending source cycle + verified published CLIENT_FACING doctor document)
+                    neo_cycle_available = False
+                    if (
+                        isinstance(ref_state, dict)
+                        and rem_cycle is not None
+                        and rem_cycle.status == "active"
+                    ):
+                        ref_doc_id = str(ref_state.get("document_report_id") or "").strip()
+                        ref_doc_gen = str(ref_state.get("document_generation_state") or "").strip().lower()
+                        ref_lifecycle = str(ref_state.get("lifecycle_status") or "").strip().lower()
+                        neo_cycle_available = (
+                            bool(ref_doc_id)
+                            and ref_doc_gen in ("ready", "document_ready")
+                            and ref_lifecycle in ("document_ready", "visit_confirmed")
+                        )
+
                     reminder_number = int(ref_state.get("reminder_count") or 0) + 1
-                    prompt = build_athena_referral_followup_reminder_prompt(
+                    reminder_system_instruction, prompt = build_athena_referral_followup_reminder_prompt_parts(
                         referral_state=ref_state,
                         reminder_number=reminder_number,
+                        neo_cycle_available=neo_cycle_available,
                     )
 
                     reminder_kwargs: Dict[str, Any] = {}
                     if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
                         reminder_kwargs["clinical_task"] = GeminiClinicalTask.ATHENA_GREETING
-                    rem_cycle = self.cycle_repo.get(clean_cycle_id)
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "system_instruction"):
+                        reminder_kwargs["system_instruction"] = reminder_system_instruction
                     rem_patient_id = (
                         (rem_cycle.patient_id if rem_cycle is not None and rem_cycle.patient_id else None)
                         or "unassigned_patient"
@@ -5861,7 +5882,7 @@ YOUR INSTRUCTION (EMERGENCY ATHENA — MANUAL SOS INITIAL CONTACT):
                         sprint_id=f"sprint_{clean_cycle_id}_w{rem_week_pre}",
                         thread_id=rem_chat_id_pre,
                         stage="athena_referral_reminder",
-                        prompt_builder="consilium_prompts.build_athena_referral_followup_reminder_prompt",
+                        prompt_builder="consilium_prompts.build_athena_referral_followup_reminder_prompt_parts",
                         audit_service=getattr(self.gateway, "audit_service", None),
                     ) as rem_audit_ctx:
                         reminder_output: AthenaReferralReminderOutput = await self._execute_with_lease_renewal(

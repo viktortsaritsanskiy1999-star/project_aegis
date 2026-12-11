@@ -941,7 +941,8 @@ def test_p32_s12_adjacent_prompts_untouched_and_compat_wrapper_preserves_parts()
         },
         reminder_number=1,
     )
-    assert "DOCUMENT STATUS: READY IN SAFE" in p36
+    assert '"athena_document_state": "document_ready"' in p36
+    assert '"accessible_document_confirmed": true' in p36
     assert "DOCUMENT STATUS: READY IN SAFE" in _describe_athena_referral_document_status("document_ready")
 
     assert "### LABORATORY DATA RECENCY" in PRIMARY_DEPUTY_SYSTEM_PROMPT
