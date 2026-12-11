@@ -99,6 +99,7 @@ WEEKLY_CONSILIUM_EXECUTION_LOG_REPORT_TYPE: str = "weekly_consilium_execution_lo
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE: str = "cycle_consilium_coordination_lock"
 ATHENA_SCHEDULE_ANCHOR_REPORT_TYPE: str = "athena_schedule_anchor"
 WEEKLY_SPRINT_HOURS: int = 168
+WEEKLY_DEPUTY_MAX_OUTPUT_TOKENS: int = 65536
 
 
 class ConsiliumSprintConflictError(ConsiliumConcurrencyConflictError):
@@ -4279,6 +4280,7 @@ class WeeklyConsiliumService:
                         prompt=flash_prompt,
                         response_schema=WeeklyFlashMasterOutput,
                         model=GeminiModelRole.FLASH,
+                        max_output_tokens=WEEKLY_DEPUTY_MAX_OUTPUT_TOKENS,
                     ),
                 )
                 weekly_deputy_call_id = getattr(self.gateway, "last_call_id", None)

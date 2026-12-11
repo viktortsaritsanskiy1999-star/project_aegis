@@ -839,7 +839,10 @@ def test_p06_does_not_modify_other_consilium_prompts():
         athena_diary="athena week 1 diary",
     )
     assert "ROLE AND POSITION WITHIN THE SYSTEM" not in weekly_deputy
-    assert "You are the Head of Department (Aegis Clinical Analyst)." in weekly_deputy
+    assert (
+        "You are the Deputy Chief Physician and senior clinical analyst of the AEGIS expert medical system."
+        in weekly_deputy
+    )
 
     # Schema parity remains completely intact
     sample = _sample_long_flash_output()

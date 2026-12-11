@@ -283,7 +283,11 @@ def _build_stage_6c_mock_gateway(
             return httpx.Response(200, json=_gemini_envelope(_sample_lab_revision_chief_output()))
 
         # 3. Weekly Consilium: Deputy Flash
-        if "You are the Head of Department (Aegis Clinical Analyst)" in prompt_text or "1 week (7 days) of patient monitoring has passed" in prompt_text:
+        if (
+            "You are the Head of Department (Aegis Clinical Analyst)" in prompt_text
+            or "1 week (7 days) of patient monitoring has passed" in prompt_text
+            or "weekly_deputy_analysis" in prompt_text
+        ):
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_flash_output()))
 
         # 4. Weekly Consilium: Chief Pro
@@ -531,7 +535,7 @@ async def test_01_completed_lab_revision_flows_into_weekly(db_session: Session):
     assert result is not None
 
     # Check prompts received by Weekly Flash and Weekly Pro
-    flash_call = next(c for c in recorded_calls if "You are the Head of Department" in c["prompt"])
+    flash_call = next(c for c in recorded_calls if "You are the Deputy Chief Physician and senior clinical analyst" in c["prompt"])
     pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the Aegis expert system." in c["prompt"])
 
     assert "PARALLEL LAB REVISION INPUT & LABORATORY STATUS" in flash_call["prompt"]
@@ -585,7 +589,7 @@ async def test_02_main_flash_weekly_receives_parallel_cascade_conclusions(db_ses
     weekly_svc = WeeklyConsiliumService(db=db_session, gateway=gw, now_provider=clock.now)
     await weekly_svc.run_weekly_consilium(cycle_id=cycle_id, sprint_id=sprint_id)
 
-    flash_call = next(c for c in recorded_calls if "You are the Head of Department" in c["prompt"])
+    flash_call = next(c for c in recorded_calls if "You are the Deputy Chief Physician and senior clinical analyst" in c["prompt"])
     prompt = flash_call["prompt"]
     assert "Deputy Flash Synthesis: Lab Revision Deputy Synthesis" in prompt
     assert "No major intersystem conflicts observed" in prompt
@@ -824,7 +828,7 @@ async def test_07_new_labs_during_72h_cooldown_available_to_weekly(db_session: S
     await weekly_svc.run_weekly_consilium(cycle_id=cycle_id, sprint_id=sprint_id)
 
     # Check prompts
-    flash_call = next(c for c in recorded_calls if "You are the Head of Department" in c["prompt"])
+    flash_call = next(c for c in recorded_calls if "You are the Deputy Chief Physician and senior clinical analyst" in c["prompt"])
     pro_call = next(c for c in recorded_calls if "You are the Chief Physician of the Aegis expert system." in c["prompt"])
 
     assert "NEW LABORATORY MARKERS PENDING REVISION IN 72-HOUR COOLDOWN" in flash_call["prompt"]
@@ -1154,7 +1158,7 @@ async def test_15_eight_flash_lite_not_called_inside_weekly(db_session: Session)
     assert len(recorded_calls) == 2
     # Verify no Flash-Lite specialist prompts
     assert not any("the '" in c["prompt"] for c in recorded_calls)
-    assert "You are the Head of Department" in recorded_calls[0]["prompt"]
+    assert "You are the Deputy Chief Physician and senior clinical analyst" in recorded_calls[0]["prompt"]
     assert "You are the Chief Physician of the Aegis expert system." in recorded_calls[1]["prompt"]
 
 

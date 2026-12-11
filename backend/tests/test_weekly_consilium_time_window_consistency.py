@@ -85,7 +85,7 @@ def _build_test_gateway(
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_pro_output()))
 
         # Weekly Consilium Flash Deputy
-        if "you are the head of department" in prompt_text.lower():
+        if "you are the head of department" in prompt_text.lower() or "weekly_deputy_analysis" in prompt_text.lower():
             return httpx.Response(200, json=_gemini_envelope(_sample_weekly_flash_output()))
 
         # Athena chat turn
