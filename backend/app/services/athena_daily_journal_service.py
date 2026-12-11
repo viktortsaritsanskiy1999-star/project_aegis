@@ -64,52 +64,6 @@ ATHENA_DAILY_JOURNAL_REPORT_TYPE: str = "athena_daily_journal"
 ATHENA_DAILY_JOURNAL_MODEL: str = "aegis-athena-daily-journal"
 ATHENA_CLINICAL_LOG_REPORT_TYPE: str = "athena_clinical_log"
 
-# Contradiction keywords
-_POOR_SLEEP_KEYWORDS = {
-    "didn't sleep",
-    "bad sleep",
-    "sleepless",
-    "insomnia",
-    "poor sleep",
-    "woke up tired",
-    "trouble sleeping",
-    "couldn't sleep",
-    "не спал",
-    "плохо спал",
-    "бессонница",
-    "не мог уснуть",
-    "разбит",
-    "не выспался",
-}
-
-_FEELING_FINE_KEYWORDS = {
-    "feeling fine",
-    "feeling great",
-    "felt fine",
-    "felt great",
-    "no palpitations",
-    "no symptoms",
-    "all good",
-    "perfect",
-    "нет жалоб",
-    "чувствую себя отлично",
-    "чувствую себя хорошо",
-    "всё в порядке",
-    "хорошо",
-    "никаких жалоб",
-}
-
-_PALPITATIONS_KEYWORDS = {
-    "palpitations",
-    "heart pounding",
-    "racing heart",
-    "fluttering heart",
-    "тахикардия",
-    "колотилось сердце",
-    "сердцебиение",
-    "сильно бьется сердце",
-}
-
 
 class AthenaDailyJournalService:
     """
@@ -1025,60 +979,6 @@ class AthenaDailyJournalService:
         events.sort(key=lambda item: item.timestamp_utc)
         return events
 
-    def _detect_deterministic_contradictions(
-        self,
-        patient_evidence: PatientReportedEvidence,
-        wellness_evidence: WellnessEvidence,
-        exceptional_events: List[ExceptionalEventEntry],
-    ) -> List[str]:
-        contradictions: List[str] = []
-
-        patient_text_combined = " ".join(
-            [a.text.lower() for a in patient_evidence.patient_answers]
-            + [m.text.lower() for m in patient_evidence.out_of_turn_messages]
-        )
-
-        # Case 1: Sleep contradiction
-        has_poor_sleep_claim = any(kw in patient_text_combined for kw in _POOR_SLEEP_KEYWORDS)
-        sleep_meta = wellness_evidence.biometrics.sleep_summary or {}
-        sleep_hrs = sleep_meta.get("sleep_hours") or sleep_meta.get("duration_hours")
-        if has_poor_sleep_claim and sleep_hrs is not None:
-            try:
-                hrs_val = float(sleep_hrs)
-                if hrs_val >= 7.0:
-                    contradictions.append(
-                        f"Contradiction: Patient reported poor or inadequate sleep, but wearable/wellness data recorded {hrs_val} hours of sleep."
-                    )
-            except (ValueError, TypeError):
-                pass
-
-        # Case 2: Palpitations vs resting pulse
-        has_palpitations_claim = any(kw in patient_text_combined for kw in _PALPITATIONS_KEYWORDS)
-        hr_sum = wellness_evidence.biometrics.heart_rate_summary
-        if has_palpitations_claim and hr_sum is not None:
-            max_pulse = hr_sum.get("max_bpm", 0)
-            avg_pulse = hr_sum.get("avg_bpm", 0)
-            if max_pulse <= 75 and avg_pulse <= 70:
-                contradictions.append(
-                    f"Contradiction: Patient reported palpitations/tachycardia, but biometric monitoring recorded normal resting pulse (avg {avg_pulse} bpm, max {max_pulse} bpm)."
-                )
-
-        # Case 3: Feeling fine vs critical spike
-        has_feeling_fine_claim = any(kw in patient_text_combined for kw in _FEELING_FINE_KEYWORDS)
-        has_critical_spike = (
-            hr_sum is not None and hr_sum.get("max_bpm", 0) >= 130
-        ) or any(
-            e.event_type in ("vitals_alert", "wearable_alert", "wearable_event", "mode2_episode")
-            for e in exceptional_events
-        )
-
-        if has_feeling_fine_claim and has_critical_spike:
-            contradictions.append(
-                "Contradiction: Patient reported absence of symptoms / feeling well, but biometric alerts recorded tachycardia or critical vitals spike."
-            )
-
-        return contradictions
-
     def _get_clinical_logs_in_window(
         self,
         cycle_id: str,
@@ -1240,11 +1140,6 @@ class AthenaDailyJournalService:
             raw_status = "CRITICAL" if any_red_flags else "NORMAL"
 
         interpretation = str(latest_log.get("summary_for_master") or "").strip()
-        contradictions = self._detect_deterministic_contradictions(
-            patient_evidence=patient_evidence,
-            wellness_evidence=wellness_evidence,
-            exceptional_events=exceptional_events,
-        )
 
         uncertainties: List[str] = []
         if wellness_evidence.missing_data_declarations:
@@ -1261,7 +1156,7 @@ class AthenaDailyJournalService:
             interpretation=interpretation or "Curator recorded stable status.",
             observations=all_symptoms,
             relevant_changes=[],
-            contradictions=contradictions,
+            contradictions=[],
             uncertainties=uncertainties,
             red_flags=any_red_flags,
             source_references=[rep_id for rep_id, _ in logs_with_ids],
@@ -1407,16 +1302,8 @@ class AthenaDailyJournalService:
                 journal_audit_ctx.audit_service or getattr(self.gateway, "audit_service", None)
             )
 
-        # Merge deterministic contradiction guards with Gemini's detected contradictions
-        det_contradictions = self._detect_deterministic_contradictions(
-            patient_evidence=journal_record.patient_reported_evidence,
-            wellness_evidence=journal_record.wellness_evidence,
-            exceptional_events=journal_record.exceptional_events,
-        )
-        merged_contradictions: List[str] = list(model_out.contradictions or [])
-        for dc in det_contradictions:
-            if dc not in merged_contradictions:
-                merged_contradictions.append(dc)
+        # Preserve strictly ATHENA-generated contradictions without Backend heuristic additions
+        athena_contradictions: List[str] = list(model_out.contradictions or [])
 
         merged_uncertainties: List[str] = list(model_out.uncertainties or [])
         for decl in journal_record.wellness_evidence.missing_data_declarations:
@@ -1430,7 +1317,7 @@ class AthenaDailyJournalService:
             interpretation=model_out.interpretation,
             observations=list(model_out.observations or []),
             relevant_changes=list(model_out.relevant_changes or []),
-            contradictions=merged_contradictions,
+            contradictions=athena_contradictions,
             uncertainties=merged_uncertainties,
             red_flags=bool(model_out.red_flags),
             source_references=source_refs,
@@ -1636,11 +1523,7 @@ class AthenaDailyJournalService:
                 interpretation=None,
                 observations=[],
                 relevant_changes=[],
-                contradictions=self._detect_deterministic_contradictions(
-                    patient_evidence=journal.patient_reported_evidence,
-                    wellness_evidence=journal.wellness_evidence,
-                    exceptional_events=journal.exceptional_events,
-                ),
+                contradictions=[],
                 uncertainties=list(journal.wellness_evidence.missing_data_declarations),
                 red_flags=False,
                 source_references=self._collect_source_references(cycle_id, journal),
@@ -1671,11 +1554,7 @@ class AthenaDailyJournalService:
                 interpretation=None,
                 observations=[],
                 relevant_changes=[],
-                contradictions=self._detect_deterministic_contradictions(
-                    patient_evidence=journal.patient_reported_evidence,
-                    wellness_evidence=journal.wellness_evidence,
-                    exceptional_events=journal.exceptional_events,
-                ),
+                contradictions=[],
                 uncertainties=list(journal.wellness_evidence.missing_data_declarations),
                 red_flags=False,
                 source_references=self._collect_source_references(cycle_id, journal),

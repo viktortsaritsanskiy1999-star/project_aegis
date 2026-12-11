@@ -373,12 +373,11 @@ async def test_02_contradiction_between_patient_and_wellness_preserved(tmp_path:
         # 2. Wellness recorded actual 8.2 hours
         assert journal.wellness_evidence.biometrics.sleep_summary["sleep_hours"] == 8.2
 
-        # 3. Contradiction is explicitly highlighted in Athena clinical assessment
+        # 3. Deterministic build_daily_journal preserves both Layer 1 facts without
+        #    fabricating artificial Backend contradictions (ATHENA P-24 evaluates contradictions)
         aa = journal.athena_clinical_assessment
         assert aa.is_available is True
-        assert len(aa.contradictions) >= 1
-        assert "8.2 hours" in aa.contradictions[0]
-        assert "Contradiction" in aa.contradictions[0]
+        assert aa.contradictions == []
     engine.dispose()
 
 
