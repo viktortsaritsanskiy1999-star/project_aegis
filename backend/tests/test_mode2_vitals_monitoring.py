@@ -786,7 +786,8 @@ async def test_15_medical_safety_prompt_instructions(isolated_db: Session):
         is_workout=False,
         as_of=clock.now(),
     )
-    assert "NEVER claim help has arrived without explicit confirmation from the user." in captured_prompts[-1]
+    assert "Never claim that emergency medical assistance has been requested or has arrived without explicit confirmation." in captured_prompts[-1]
+    assert "Do not claim that the user has completely recovered, that the underlying medical problem has resolved, or that their cardiovascular system has fully recovered." in captured_prompts[-1]
 
     # 3. Two-minute summary
     clock.advance(seconds=120)

@@ -146,6 +146,21 @@ class ScriptedAthenaGateway(GeminiGateway):
                     "[/CLINICAL_REPORT]\n"
                     "[EMERGENCY_TRIGGER]"
                 )
+            if "стойкая нормализация показателей" in lower:
+                return (
+                    "Пульс стабильно вернулся в безопасный диапазон, биометрический эпизод завершается. "
+                    "Пожалуйста, продолжайте внимательно следить за своим самочувствием.\n\n"
+                    "[CLINICAL_REPORT]\n"
+                    "{\n"
+                    '  "status": "NORMAL",\n'
+                    '  "symptoms_mentioned": [],\n'
+                    '  "subjective_wellbeing_score": 7,\n'
+                    '  "adherence_to_plan": "HIGH",\n'
+                    '  "red_flags": false,\n'
+                    '  "summary_for_master": "Sustained biometric HR normalization without ongoing red flags."\n'
+                    "}\n"
+                    "[/CLINICAL_REPORT]"
+                )
             if "стало немного спокойнее" in lower or "симптомы чуть стихли" in lower:
                 return (
                     "Хорошо, что интенсивность симптомов немного снизилась, но мы продолжаем экстренное наблюдение. "

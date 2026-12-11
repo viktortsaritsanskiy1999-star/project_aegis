@@ -1640,6 +1640,73 @@ class Mode2VitalsMonitoringService:
         episodes.sort(key=lambda ep: ep.started_at_utc)
         return episodes
 
+    @staticmethod
+    def _has_prior_normalization_evaluation(ep: Mode2EpisodeRecord) -> bool:
+        """
+        EMERGENCY-CLOSURE-01: Returns True if this episode already underwent a biometric
+        normalization evaluation (`sustained_normalization` or `completed_critical_episode_assessment`)
+        whose automatic closure was deferred due to active danger. Prevents repeated P-18 calls
+        and duplicate events on subsequent normal HR readings.
+        """
+        return any(
+            ev.event_type in ("sustained_normalization", "completed_critical_episode_assessment")
+            for ev in (ep.athena_events or [])
+        )
+
+    def _athena_evaluation_confirms_active_danger(
+        self,
+        *,
+        cycle_id: str,
+        episode_id: str,
+        athena_resp: Any,
+    ) -> bool:
+        """
+        EMERGENCY-CLOSURE-01: Evaluates whether Emergency Athena's CURRENT turn response confirms
+        ongoing medical danger (strictly distinct from historical earlier turns in the episode).
+        Checks `athena_resp.emergency_trigger` (covering [EMERGENCY_TRIGGER] and server fail-safe)
+        AND the structured `athena_clinical_log` persisted for this specific curator message
+        (`status == 'CRITICAL'`, `red_flags`, `immediate_life_threat`, `danger_signs_persist`).
+        """
+        if bool(getattr(athena_resp, "emergency_trigger", False)):
+            return True
+
+        msg_id = str(getattr(athena_resp, "message_id", "") or "").strip()
+        log_content: Optional[Dict[str, Any]] = None
+
+        last_log_obj = getattr(self.athena_chat_service, "_last_clinical_log_report_obj", None)
+        if last_log_obj is not None and isinstance(getattr(last_log_obj, "content", None), dict):
+            cand = last_log_obj.content
+            cand_msg_id = str(cand.get("curator_message_id") or "").strip()
+            cand_ep_id = str(cand.get("episode_id") or "").strip()
+            if (not msg_id or cand_msg_id == msg_id) and (not cand_ep_id or cand_ep_id == episode_id):
+                log_content = cand
+
+        if log_content is None and msg_id:
+            logs = self.report_repo.list_server_only(
+                cycle_id=cycle_id,
+                report_type="athena_clinical_log",
+            )
+            for rep in logs:
+                if not isinstance(rep.content, dict):
+                    continue
+                if str(rep.content.get("curator_message_id") or "").strip() == msg_id:
+                    log_content = rep.content
+                    break
+
+        if not log_content:
+            return False
+
+        status_val = str(log_content.get("status") or "").strip().upper()
+        if status_val == "CRITICAL":
+            return True
+        if bool(log_content.get("red_flags")):
+            return True
+        if bool(log_content.get("immediate_life_threat")):
+            return True
+        if log_content.get("danger_signs_persist") is True:
+            return True
+        return False
+
     def save_episode(
         self,
         episode: Mode2EpisodeRecord,
@@ -2234,7 +2301,7 @@ class Mode2VitalsMonitoringService:
                 peak_iso: Optional[str],
                 nadir_iso: Optional[str],
                 during_workout: bool,
-            ) -> None:
+            ) -> Any:
                 if not ep.emergency_chat_id:
                     ep.emergency_chat_id = f"chat_{ep.cycle_id}_emg_{ep.episode_id}"[:128]
                 self.save_episode(ep, commit=True, lease_owner_id=lease_owner_id)
@@ -2304,6 +2371,7 @@ class Mode2VitalsMonitoringService:
                 ep.last_notified_at_utc = normalized_at_iso or ep.telemetry_samples[-1].timestamp_utc
                 ep.last_notified_pulse = ep.latest_pulse
                 ep.last_notified_spo2 = ep.latest_spo2
+                return athena_resp
 
             for pt_dt, rec in valid_items:
                 pt_iso = pt_dt.isoformat()
@@ -2517,17 +2585,19 @@ class Mode2VitalsMonitoringService:
                         active_ep.consecutive_normal_readings >= 2
                         and active_ep.trigger_kind == "biometric_mode2"
                     ):
+                        if self._has_prior_normalization_evaluation(active_ep):
+                            # EMERGENCY-CLOSURE-01: Normalization was already evaluated and closure was
+                            # safely deferred due to active danger. Do not trigger repeated AI calls.
+                            continue
+
                         # Confirmed normalization inside this scheduled batch!
-                        active_ep.closed_at_utc = pt_iso
-                        active_ep.closure_initiator = "system_biometric"
-                        active_ep.closure_reason = "biometric_sustained_normalization"
-                        active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+                        keep_episode_open = False
 
                         if ep_had_critical and (ep_needs_initial_athena or len(active_ep.athena_events) == 0):
                             # Give the completed critical episode its required medical assessment
                             # with accurate normalized state (never misrepresenting as ongoing!)
                             active_ep.status = Mode2EpisodeStatus.ACTIVE
-                            await _notify_athena_for_batch_episode(
+                            athena_batch_resp = await _notify_athena_for_batch_episode(
                                 active_ep,
                                 already_normalized=True,
                                 normalized_at_iso=pt_iso,
@@ -2535,6 +2605,13 @@ class Mode2VitalsMonitoringService:
                                 nadir_iso=ep_nadir_at_iso,
                                 during_workout=ep_is_confirmed_workout,
                             )
+                            keep_episode_open = self._athena_evaluation_confirms_active_danger(
+                                cycle_id=cycle_id,
+                                episode_id=active_ep.episode_id,
+                                athena_resp=athena_batch_resp,
+                            )
+                            if keep_episode_open and active_ep.athena_events:
+                                active_ep.athena_events[-1].emergency_trigger = True
                             workout_to_finish = ep_active_workout or self.get_active_workout_session(
                                 cycle_id, as_of=pt_dt
                             )
@@ -2572,32 +2649,60 @@ class Mode2VitalsMonitoringService:
                                     user_display_text=None,
                                 ),
                             )
+                            keep_episode_open = self._athena_evaluation_confirms_active_danger(
+                                cycle_id=cycle_id,
+                                episode_id=active_ep.episode_id,
+                                athena_resp=athena_resp,
+                            )
                             active_ep.athena_events.append(
                                 Mode2AthenaEvent(
                                     event_type="sustained_normalization",
                                     timestamp_utc=pt_iso,
                                     prompt_summary=f"Normalization to {p_int} bpm (min {active_ep.min_pulse}, max {active_ep.max_pulse})",
                                     athena_reply=athena_resp.reply,
-                                    emergency_trigger=athena_resp.emergency_trigger,
+                                    emergency_trigger=bool(athena_resp.emergency_trigger or keep_episode_open),
                                 )
                             )
+                            active_ep.last_notified_at_utc = pt_iso
+                            active_ep.last_notified_pulse = p_int
+                            active_ep.last_notified_spo2 = s_int
 
-                        active_ep.status = Mode2EpisodeStatus.CLOSED
-                        self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
-                        last_touched_ep = active_ep
-                        active_ep = None
-                        active_ep_existed_before_batch = False
-                        ep_had_critical = False
-                        ep_needs_initial_athena = False
-                        ep_peak_at_iso = None
-                        ep_nadir_at_iso = None
-                        ep_is_confirmed_workout = False
-                        ep_active_workout = None
-                        batch_hr_min_for_ep = None
-                        batch_hr_max_for_ep = None
-                        batch_spo2_min_for_ep = None
-                        last_ep_pt_dt = None
-                        last_ep_pt_iso = None
+                        if keep_episode_open:
+                            # EMERGENCY-CLOSURE-01: Keep episode ACTIVE & Emergency Chat open for clinical follow-up.
+                            active_ep.status = Mode2EpisodeStatus.ACTIVE
+                            active_ep.closed_at_utc = None
+                            active_ep.closure_initiator = None
+                            active_ep.closure_reason = None
+                            active_ep.medical_resolution_status = "unresolved_active"
+                            active_ep.initial_two_minute_update_sent = True
+                            ep_needs_initial_athena = False
+                            active_ep_existed_before_batch = True
+                            batch_hr_min_for_ep = p_int
+                            batch_hr_max_for_ep = p_int
+                            batch_spo2_min_for_ep = s_int
+                            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                            last_touched_ep = active_ep
+                        else:
+                            active_ep.closed_at_utc = pt_iso
+                            active_ep.closure_initiator = "system_biometric"
+                            active_ep.closure_reason = "biometric_sustained_normalization"
+                            active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+                            active_ep.status = Mode2EpisodeStatus.CLOSED
+                            self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                            last_touched_ep = active_ep
+                            active_ep = None
+                            active_ep_existed_before_batch = False
+                            ep_had_critical = False
+                            ep_needs_initial_athena = False
+                            ep_peak_at_iso = None
+                            ep_nadir_at_iso = None
+                            ep_is_confirmed_workout = False
+                            ep_active_workout = None
+                            batch_hr_min_for_ep = None
+                            batch_hr_max_for_ep = None
+                            batch_spo2_min_for_ep = None
+                            last_ep_pt_dt = None
+                            last_ep_pt_iso = None
                 else:
                     active_ep.consecutive_normal_readings = 0
                     # Check 10-min unanswered timeout for pre-existing PENDING_CONFIRMATION
@@ -3543,7 +3648,13 @@ class Mode2VitalsMonitoringService:
                 active_ep.consecutive_normal_readings >= 2
                 and active_ep.trigger_kind == "biometric_mode2"
             ):
-                # Sustained normalization -> Clean episode closure for biometric Mode 2
+                if self._has_prior_normalization_evaluation(active_ep):
+                    # EMERGENCY-CLOSURE-01: Normalization was already evaluated and closure was safely
+                    # deferred due to active danger. Do not trigger repeated P-18 calls or duplicate events.
+                    self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
+                    return active_ep
+
+                # Sustained normalization -> Evaluate with Emergency Athena before closing biometric Mode 2
                 norm_msg = (
                     f"Стойкая нормализация показателей:\n"
                     f"- Пульс стабилизировался на уровне {pulse} уд/мин (безопасный диапазон {thresholds['min_pessimum_bpm']}–{thresholds['max_pessimum_bpm']} уд/мин).\n"
@@ -3571,21 +3682,39 @@ class Mode2VitalsMonitoringService:
                     ),
                 )
 
+                keep_episode_open = self._athena_evaluation_confirms_active_danger(
+                    cycle_id=cycle_id,
+                    episode_id=active_ep.episode_id,
+                    athena_resp=athena_resp,
+                )
                 active_ep.athena_events.append(
                     Mode2AthenaEvent(
                         event_type="sustained_normalization",
                         timestamp_utc=now_iso,
                         prompt_summary=f"Normalization to {pulse} bpm",
                         athena_reply=athena_resp.reply,
-                        emergency_trigger=athena_resp.emergency_trigger,
+                        emergency_trigger=bool(athena_resp.emergency_trigger or keep_episode_open),
                     )
                 )
+                active_ep.last_notified_at_utc = now_iso
+                active_ep.last_notified_pulse = pulse
+                active_ep.last_notified_spo2 = spo2
 
-                active_ep.status = Mode2EpisodeStatus.CLOSED
-                active_ep.closed_at_utc = now_iso
-                active_ep.closure_initiator = "system_biometric"
-                active_ep.closure_reason = "biometric_sustained_normalization"
-                active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+                if keep_episode_open:
+                    # EMERGENCY-CLOSURE-01: Active danger confirmed by Emergency Athena despite HR normalization.
+                    # Keep episode ACTIVE, Emergency Chat writable, and Emergency Banner active.
+                    active_ep.status = Mode2EpisodeStatus.ACTIVE
+                    active_ep.closed_at_utc = None
+                    active_ep.closure_initiator = None
+                    active_ep.closure_reason = None
+                    active_ep.medical_resolution_status = "unresolved_active"
+                else:
+                    active_ep.status = Mode2EpisodeStatus.CLOSED
+                    active_ep.closed_at_utc = now_iso
+                    active_ep.closure_initiator = "system_biometric"
+                    active_ep.closure_reason = "biometric_sustained_normalization"
+                    active_ep.medical_resolution_status = "biometric_normalized_not_cured"
+
                 self.save_episode(active_ep, commit=True, lease_owner_id=lease_owner_id)
                 return active_ep
             else:
