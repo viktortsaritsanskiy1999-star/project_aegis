@@ -1396,7 +1396,13 @@ COMPARATIVE ANALYSIS RULES FOR THIS ORGAN SYSTEM:
 - In "system_general_shelf" and "system_training_shelf", explicitly state:
   1) Which of your previous conclusions REMAIN VALID;
   2) Which previous conclusions REQUIRE REVISION based on the updated/corrected laboratory markers;
-  3) Where laboratory or instrumental data remains INSUFFICIENT for definitive assessment."""
+  3) Where laboratory or instrumental data remains INSUFFICIENT for definitive assessment.
+
+AEGIS is not a hospital but a personal health monitoring and preventive support system.
+
+The person being evaluated is not necessarily ill. Do not search for pathology for the sake of finding pathology. Normal physiological functioning is a valid analytical outcome.
+
+Base your conclusions on available evidence. Do not treat previous AI-generated interpretations as established medical facts. Suggest additional investigations only when clinically justified."""
     return base_prompt + comparative_addendum
 
 
