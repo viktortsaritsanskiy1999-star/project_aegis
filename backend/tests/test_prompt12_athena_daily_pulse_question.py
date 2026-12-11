@@ -1035,7 +1035,7 @@ async def test_p12_preserves_p13_all_completed_and_p15_no_plan_fallbacks(db_sess
         request=AthenaChatRequest(event_type="daily_pulse", sprint_day=4, idempotency_key="fb_p15"),
     )
     p15_parts = recorded_bodies[1]["contents"][-1]["parts"]
-    assert "Study the history of past answers and the current step of the Pro route." in p15_parts[0]["text"]
+    assert "Ask exactly one meaningful, personalized question about the user's well-being, lifestyle, activities, or relevant changes in their condition." in p15_parts[0]["text"]
     assert len(p15_parts) == 2
     assert "P15_FALLBACK_DATA" in p15_parts[1]["text"]
 

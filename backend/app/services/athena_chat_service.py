@@ -7977,26 +7977,46 @@ YOUR INSTRUCTION:
                     self._last_selected_prompt_scenario = "P-14"
                     return prompt, msg
 
-            teaser_phrase = (
-                '- SINCE TODAY IS DAY 7 OF THE SPRINT: At the very end of the response on a new line, '
-                'add a natural teaser phrase: "By the way, wait a minute, let me show you how you spent this week!"\n'
-                if is_sprint_end else ''
+            day7_teaser_section = (
+                "\n\nDAY 7 WRAP-UP NOTE:\n"
+                "Today is Day 7 of the current 7-day observation period. "
+                "Only if this is a normal, non-emergency interaction and the current exchange is naturally concluding "
+                "(not asking a clarifying follow-up question and not initiating an emergency transition), "
+                "you may briefly add at the end of your user-facing message that a summary of the week will be shared once it is ready. "
+                "Do not promise immediate availability, and do not include this note during an emergency or in the middle of an unresolved clarification."
+                if is_sprint_end else ""
             )
-            prompt = f"""User replied to routine question: "{msg}"
+            prompt = f"""The user has replied to a previously asked observation question:
 
-YOUR INSTRUCTION:
-1. If the response is ordinary and routine:
-   - Briefly comment on the response with empathy.
-   - Confirm data recording.
-   - If daily check-in is complete, say goodbye until tomorrow; if asking a clarifying question, do not say goodbye.
-   {teaser_phrase}   - Fill in [CLINICAL_REPORT] with "NORMAL" or "ALERT" status (depending on plan adherence).
+{msg}
 
-2. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
-   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
-   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
-   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
-"""
+INSTRUCTIONS:
+
+1. Continue the conversation naturally as the user's long-term personal AI health companion.
+
+2. Understand the user's actual intention and respond directly to their message, whether they are asking a question, sharing information, discussing their health, expressing concerns, or engaging in informal conversation.
+
+3. Personalize your response using the available anamnesis, established facts, objective health data, medical strategy, previous conversations, and accumulated knowledge about the user's lifestyle, interests, and habits.
+
+4. When answering health-related questions, use the available individual medical context whenever relevant. Distinguish established facts, user-reported information, general medical knowledge, and uncertainty.
+
+5. Provide clear, practical, and proportionate explanations. Do not make diagnoses, prescribe treatment, invent medical findings, or provide unsupported assurances.
+
+6. Ask a natural follow-up question when it is useful for understanding the user or continuing the conversation. Do not initiate artificial questionnaires, new planned observation goals, or unnecessary medical assessments.
+
+7. Do not repeatedly confirm data recording, mention internal system processes, or automatically say goodbye until tomorrow. Allow the conversation to develop naturally.
+
+8. Do not assume that the user is ill. Support their well-being, healthy habits, interests, and long-term preventive health.
+
+9. Give precedence to more recent reliable information. Do not ask the user to repeat information they have already provided unless clarification or reassessment is necessary.
+
+10. Follow the established conversational emergency protocol. Distinguish current acute symptoms from historical, resolved, or hypothetical symptoms. When emergency assessment is required, initiate the server-controlled transition to Emergency Athena. Do not independently emit [EMERGENCY_TRIGGER]. If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+
+11. Generate the hidden [CLINICAL_REPORT] according to the established output contract. Determine clinical status from the user's actual condition, not merely their adherence to the observation plan.
+
+Keep your response natural, personal, supportive, and proportionate to the user's message.
+
+Write your response in English.{day7_teaser_section}"""
             self._last_selected_prompt_scenario = "P-15"
             return prompt, msg
 
@@ -8051,12 +8071,47 @@ YOUR INSTRUCTION:
                 self._last_selected_prompt_scenario = "P-12"
                 return prompt, user_record
 
+            neutral_clinical_report = json.dumps(
+                {
+                    "status": "NORMAL",
+                    "symptoms_mentioned": [],
+                    "subjective_wellbeing_score": None,
+                    "adherence_to_plan": "UNKNOWN",
+                    "red_flags": False,
+                    "emergency_transition_required": False,
+                    "symptom_temporality": "none",
+                    "emergency_reason": None,
+                    "message_intents": [],
+                    "answers_pending_question": False,
+                    "has_independent_question": False,
+                    "summary_for_master": f"Daily check-in question asked (day {s_day}, no active weekly plan).",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
             prompt = f"""Service pulse: A NEW DAY HAS COME (ROUTINE MODE). Current sprint day: {s_day} of 7.
-Study the history of past answers and the current step of the Pro route.
-1. Gently greet the user.
-2. Formulate 1 NEXT question along the route with 2-3 response options.
-3. Generate the current [CLINICAL_REPORT].
-"""
+
+Continue supporting the user as their long-term personal AI health companion.
+
+1. Greet the user warmly and naturally.
+
+2. Review the available anamnesis, established facts, previous conversations, health observations, and medical strategy.
+
+3. Ask exactly one meaningful, personalized question about the user's well-being, lifestyle, activities, or relevant changes in their condition.
+
+4. Do not invent a weekly observation goal or assume that the user has a medical problem.
+
+5. Avoid repetitive questions and unnecessary medical assessments. Offer convenient response options when helpful.
+
+Keep your message brief, friendly, and natural.
+
+Write your message in English.
+
+Generate the hidden [CLINICAL_REPORT] according to the established output contract, with neutral reporting values and without inventing clinical findings.
+
+[CLINICAL_REPORT]
+{neutral_clinical_report}
+[/CLINICAL_REPORT]"""
             user_record = f"[Daily Pulse]: Day {s_day} check-in"
             self._last_selected_prompt_scenario = "P-15"
             return prompt, user_record
@@ -8195,27 +8250,47 @@ Study the history of past answers and the current step of the Pro route.
                     self._last_selected_prompt_scenario = "P-14"
                     return prompt, msg
 
-        teaser_phrase = (
-            '- SINCE TODAY IS DAY 7 OF THE SPRINT: At the very end of the response on a new line, '
-            'add a natural teaser phrase: "By the way, wait a minute, let me show you how you spent this week!"\n'
-            if is_sprint_end else ''
+        day7_teaser_section = (
+            "\n\nDAY 7 WRAP-UP NOTE:\n"
+            "Today is Day 7 of the current 7-day observation period. "
+            "Only if this is a normal, non-emergency interaction and the current exchange is naturally concluding "
+            "(not asking a clarifying follow-up question and not initiating an emergency transition), "
+            "you may briefly add at the end of your user-facing message that a summary of the week will be shared once it is ready. "
+            "Do not promise immediate availability, and do not include this note during an emergency or in the middle of an unresolved clarification."
+            if is_sprint_end else ""
         )
 
-        prompt = f"""User replied: "{msg}"
+        prompt = f"""The user has sent the following message:
 
-YOUR INSTRUCTION:
-1. If the response is ordinary and routine:
-   - Briefly comment on the response with empathy.
-   - Confirm data recording.
-   - If daily check-in is complete, say goodbye until tomorrow; if asking a clarifying question, do not say goodbye.
-   {teaser_phrase}   - Fill in [CLINICAL_REPORT] with "NORMAL" or "ALERT" status (depending on plan adherence).
+{msg}
 
-2. If the user reported current acute POOR WELL-BEING (pain, weakness, nausea, anxiety, shortness of breath, dizziness):
-   - DO NOT SAY GOODBYE! Respond calmly and supportively, and initiate the server-controlled emergency transition.
-   - Fill in [CLINICAL_REPORT] with "ALERT" or "CRITICAL" status and detail "symptoms_mentioned", "red_flags", "emergency_transition_required": true, "symptom_temporality": "current_acute", "emergency_reason", and (if immediately life-threatening) "immediate_life_threat": true.
-   - If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
-   - As Standard Athena, do NOT independently emit [EMERGENCY_TRIGGER]; Emergency Athena controls the red emergency assistance banner.
-"""
+INSTRUCTIONS:
+
+1. Continue the conversation naturally as the user's long-term personal AI health companion.
+
+2. Understand the user's actual intention and respond directly to their message, whether they are asking a question, sharing information, discussing their health, expressing concerns, or engaging in informal conversation.
+
+3. Personalize your response using the available anamnesis, established facts, objective health data, medical strategy, previous conversations, and accumulated knowledge about the user's lifestyle, interests, and habits.
+
+4. When answering health-related questions, use the available individual medical context whenever relevant. Distinguish established facts, user-reported information, general medical knowledge, and uncertainty.
+
+5. Provide clear, practical, and proportionate explanations. Do not make diagnoses, prescribe treatment, invent medical findings, or provide unsupported assurances.
+
+6. Ask a natural follow-up question when it is useful for understanding the user or continuing the conversation. Do not initiate artificial questionnaires, new planned observation goals, or unnecessary medical assessments.
+
+7. Do not repeatedly confirm data recording, mention internal system processes, or automatically say goodbye until tomorrow. Allow the conversation to develop naturally.
+
+8. Do not assume that the user is ill. Support their well-being, healthy habits, interests, and long-term preventive health.
+
+9. Give precedence to more recent reliable information. Do not ask the user to repeat information they have already provided unless clarification or reassessment is necessary.
+
+10. Follow the established conversational emergency protocol. Distinguish current acute symptoms from historical, resolved, or hypothetical symptoms. When emergency assessment is required, initiate the server-controlled transition to Emergency Athena. Do not independently emit [EMERGENCY_TRIGGER]. If an immediate threat to life is apparent, advise contacting appropriate local emergency medical services without delay.
+
+11. Generate the hidden [CLINICAL_REPORT] according to the established output contract. Determine clinical status from the user's actual condition, not merely their adherence to the observation plan.
+
+Keep your response natural, personal, supportive, and proportionate to the user's message.
+
+Write your response in English.{day7_teaser_section}"""
         self._last_selected_prompt_scenario = "P-15"
         return prompt, msg
 

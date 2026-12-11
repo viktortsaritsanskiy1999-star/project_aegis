@@ -713,7 +713,7 @@ async def test_p13_completed_goals_informal_question_standard_chat_routing_quota
     assert len(recorded_http) == 2
     # Must use Standard Chat (P-15), NEVER Goal Progression (P-14)
     assert "The user has replied to a planned observation question:" not in recorded_http[1]["last_user_text"]
-    assert 'User replied: "Yes, really looking forward to the bike ride on Saturday!"' in recorded_http[1]["last_user_text"]
+    assert "The user has sent the following message:\n\nYes, really looking forward to the bike ride on Saturday!" in recorded_http[1]["last_user_text"]
     assert casual_resp.routine_question_status is None
     assert svc_reply.get_active_routine_question(cycle_id) is None
     # Standard chat quota behavior preserved (counts user message in regular chat)

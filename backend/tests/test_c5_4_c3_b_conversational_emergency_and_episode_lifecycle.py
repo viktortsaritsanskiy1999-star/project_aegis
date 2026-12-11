@@ -178,8 +178,12 @@ class ScriptedAthenaGateway(GeminiGateway):
                 "[EMERGENCY_TRIGGER]"
             )
 
-        # Regular ATHENA_CHAT_TURN: inspect only the patient's utterance line
-        first_line = lower.splitlines()[0] if lower else ""
+        # Regular ATHENA_CHAT_TURN: inspect only the patient's utterance block (supports multi-line P-15 header)
+        first_line = (
+            lower.split("\n\ninstructions:", 1)[0]
+            if "\n\ninstructions:" in lower
+            else (lower.splitlines()[0] if lower else "")
+        )
         if any(
             m in first_line
             for m in (
