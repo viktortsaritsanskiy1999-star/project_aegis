@@ -213,7 +213,7 @@ async def test_01_hr_spike_creates_episode_and_triggers_athena(isolated_db: Sess
 
     # Verify Gemini was invoked directly for Athena
     assert len(ai_calls) == 1
-    assert "Heart rate spike detected" in ai_calls[0]
+    assert "SERVICE EVENT: BIOMETRIC DEVIATION REQUIRING ASSESSMENT" in ai_calls[0]
 
 
 # ==============================================================================
@@ -775,7 +775,8 @@ async def test_15_medical_safety_prompt_instructions(isolated_db: Session):
     # 1. Initial alert (critical 142 bpm -> immediate ACTIVE Mode 2)
     await service.process_measurement(cycle_id=cycle.cycle_id, pulse=142, measured_at=clock.now())
     # Initial prompt forbids false recovery and phantom ambulance
-    assert any("ЗАПРЕЩЕНО заявлять о прибытии помощи без подтверждения" in p for p in captured_prompts)
+    assert any("Never claim that emergency medical assistance has been requested or has arrived without explicit confirmation." in p for p in captured_prompts)
+    assert any("Never claim that the user has completely recovered or that their cardiovascular system has fully recovered." in p for p in captured_prompts)
 
     # 2. User mentions calling ambulance
     clock.advance(seconds=30)
@@ -785,7 +786,7 @@ async def test_15_medical_safety_prompt_instructions(isolated_db: Session):
         is_workout=False,
         as_of=clock.now(),
     )
-    assert any("ЗАПРЕЩЕНО заявлять о прибытии помощи без подтверждения" in p for p in captured_prompts)
+    assert "NEVER claim help has arrived without explicit confirmation from the user." in captured_prompts[-1]
 
     # 3. Two-minute summary
     clock.advance(seconds=120)

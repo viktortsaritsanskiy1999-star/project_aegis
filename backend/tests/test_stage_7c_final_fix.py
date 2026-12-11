@@ -144,7 +144,7 @@ def _build_tracking_gateway(tracker: TurnTracker) -> GeminiGateway:
 
         is_emergency = "тревожный сигнал" in prompt_lower or "critical" in prompt_lower or "red_flag" in prompt_lower or "опасных симптомах" in prompt_lower
 
-        if "service pulse: heart rate spike detected" in prompt_lower:
+        if "service event: biometric deviation requiring assessment" in prompt_lower:
             tracker.record(prompt, "initial_vitals_alert")
             reply = "Зафиксирован скачок пульса. Вы тренируетесь или находитесь в покое? Как ваше самочувствие?"
             if is_emergency:

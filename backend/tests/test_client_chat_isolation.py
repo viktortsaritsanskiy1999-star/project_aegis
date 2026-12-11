@@ -544,8 +544,10 @@ def test_vitals_spike_alert_event_and_mode_2_prompt(isolated_chat_env):
     assert resp.status_code == 200
     assert len(ai_calls) == 1
     prompt_sent = ai_calls[0]["contents"][-1]["parts"][0]["text"]
-    assert "Heart rate spike detected (peak up to 138 bpm" in prompt_sent
-    assert "MODE 2: ATTENTION AND SUPPORT" in prompt_sent
+    assert "SERVICE EVENT: BIOMETRIC DEVIATION REQUIRING ASSESSMENT" in prompt_sent
+    assert "Latest recorded heart rate: 138 bpm." in prompt_sent
+    assert "Provided baseline heart rate value: 70 bpm." in prompt_sent
+    assert "Additional event information: Spike detected while resting" in prompt_sent
 
 
 def test_structured_emergency_trigger_detection(isolated_chat_env):
