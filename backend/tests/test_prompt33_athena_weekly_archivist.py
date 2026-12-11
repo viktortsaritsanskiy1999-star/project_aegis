@@ -987,5 +987,5 @@ async def test_p33_06_scenario_18_consumers_and_adjacent_prompts_unchanged(tmp_p
     assert "7. MEMORY CONTINUITY AND ACCURACY:" not in build_athena_weekly_plan_system_prompt()
     assert "7. MEMORY CONTINUITY AND ACCURACY:" not in build_athena_daily_assessment_prompt({})
     assert "Return only valid JSON conforming to AthenaWeeklyWrapupOutput." in ATHENA_WEEKLY_WRAPUP_SYSTEM_PROMPT
-    assert CYCLE_ARCHIVIST_PROMPT_REVISION == "athena_cycle_archivist_v2"
+    assert CYCLE_ARCHIVIST_PROMPT_REVISION == "athena_cycle_archivist_v3"
     engine.dispose()
