@@ -216,9 +216,15 @@ def build_lab_observation_fingerprint(
     """
     Produces a strict provenance-based identity key for a concrete laboratory observation.
 
-    Deduplication rules (FIX-01F):
-    - Deduplicate ONLY when an authoritative `observation_id` proves two records refer to the
-      same concrete observation.
+    Deduplication rules (FIX-01F + AFLC01-PD-01):
+    - `observation_id` is local to a medical cycle (e.g. `obs_{marker_key}_v1_{idx}`),
+      so deduplication requires BOTH confirmed cycle ownership (`eff_cycle`) AND matching
+      `observation_id`: `("obs_id", eff_cycle, obs_id)`.
+    - The same local `observation_id` appearing in two different medical cycles NEVER proves
+      duplication and both observations must survive.
+    - When `observation_id` is present without confirmed cycle ownership (`eff_cycle is None`),
+      returns a source-scoped non-deduplicating key `("unscoped_obs_id", eff_report, eff_index, obs_id)`
+      so independent sources are never collapsed and no cycle identifier is fabricated.
     - Equal numerical values, units, reference ranges, or even equal sample dates do NOT prove
       observation identity.
     - Unknown sample dates remain unknown and are NEVER collapsed across cycles, reports, or
@@ -226,12 +232,20 @@ def build_lab_observation_fingerprint(
     - When `observation_id` is absent, returns a source-scoped discriminator combining
       `(cycle_id, source_report_id, observation_index)` so every distinct observation survives.
     """
-    obs_id = str(obs.get("observation_id") or "").strip()
-    if obs_id:
-        return ("obs_id", obs_id)
-    eff_cycle = cycle_id or obs.get("_cycle_id") or obs.get("cycle_id")
+    eff_cycle: Optional[str] = None
+    for candidate_cycle in (cycle_id, obs.get("_cycle_id"), obs.get("cycle_id")):
+        if isinstance(candidate_cycle, str) and candidate_cycle.strip():
+            eff_cycle = candidate_cycle.strip()
+            break
+
     eff_report = source_report_id or obs.get("_source_report_id") or obs.get("source_report_id")
     eff_index = observation_index if observation_index is not None else obs.get("_obs_index")
+
+    obs_id = str(obs.get("observation_id") or "").strip()
+    if obs_id:
+        if eff_cycle is not None:
+            return ("obs_id", eff_cycle, obs_id)
+        return ("unscoped_obs_id", eff_report, eff_index, obs_id)
     return ("source_scoped_obs", eff_cycle, eff_report, eff_index)
 
 
@@ -445,11 +459,11 @@ class HistoricalContextService:
         total_labs = 0
         total_referrals = 0
 
-        # Deduplication set strictly for proven identical observation_id provenance (FIX-01F)
+        # Deduplication set strictly for proven same-cycle observation_id provenance (FIX-01F + AFLC01-PD-01)
         seen_lab_fps: Set[Tuple[Any, ...]] = {
             fp
             for fp in (current_cycle_lab_fingerprints or set())
-            if isinstance(fp, tuple) and len(fp) >= 2 and fp[0] == "obs_id" and fp[1]
+            if isinstance(fp, tuple) and len(fp) == 3 and fp[0] == "obs_id" and fp[1] and fp[2]
         }
 
         for cyc in prior_cycles:

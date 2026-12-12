@@ -3408,20 +3408,24 @@ class PrimaryConsiliumService:
                     # while primary_audit_ctx retains complete historical lineage for P-39 Neon and P-40 Argon.
                     current_prep_source_rids = list(prep_source_rids)
 
-                    # FIX-01F: Collect strictly authoritative `observation_id` fingerprints from the
-                    # current cycle so genuinely identical observations are not duplicated, while NEVER
-                    # removing distinct historical observations merely because values/dates match.
+                    # FIX-01F + AFLC01-PD-01: Collect strictly cycle-scoped authoritative `observation_id`
+                    # fingerprints from the current cycle so genuinely identical same-cycle observations are
+                    # not duplicated, while NEVER removing prior-cycle observations sharing a local obs_id.
                     current_lab_fps = set()
                     if isinstance(laboratory_history, list):
                         for obs in laboratory_history:
                             if isinstance(obs, dict) and str(obs.get("observation_id") or "").strip():
-                                current_lab_fps.add(build_lab_observation_fingerprint(obs))
+                                current_lab_fps.add(
+                                    build_lab_observation_fingerprint(obs, cycle_id=cycle_id)
+                                )
                     if isinstance(shared_labs_table, dict):
                         for mk, mv in shared_labs_table.items():
                             if isinstance(mv, dict) and str(mv.get("observation_id") or "").strip():
                                 mv_copy = dict(mv)
                                 mv_copy.setdefault("marker_key", mk)
-                                current_lab_fps.add(build_lab_observation_fingerprint(mv_copy))
+                                current_lab_fps.add(
+                                    build_lab_observation_fingerprint(mv_copy, cycle_id=cycle_id)
+                                )
 
                     # Neo Reassessment Path: Fresh + Complete Longitudinal Historical Context
                     historical_summary = self.get_historical_context_for_cycle(

@@ -1509,16 +1509,32 @@ def test_fix01f_lab_observation_identity_all_seven_cases(p38_db):
         },
     )
 
-    # Current-cycle fingerprints: authoritative obs_id (`obs_curr_same_id`) + non-authoritative ferritin (must be ignored for dedup!)
-    curr_fps = {
-        build_lab_observation_fingerprint({"observation_id": "obs_curr_same_id", "marker_key": "ldl", "value": "2.9"}),
-        build_lab_observation_fingerprint({"marker_key": "ferritin", "value": "60", "sample_date": "2026-02-12"}, cycle_id="cyc_f_curr", source_report_id="rep_curr", observation_index=0),
+    # Case 7 (AFLC01-PD-01 cycle-scoped identity):
+    # - Cross-cycle `obs_curr_same_id` in `cyc_f_curr` MUST NOT suppress `cyc_f1`'s LDL observation
+    #   because local observation_ids are cycle-scoped (`obs_{marker}_v1_{idx}`).
+    # - Unscoped `obs_curr_same_id` (missing cycle_id) MUST NOT suppress `cyc_f1`'s LDL observation.
+    # - Same-cycle `("obs_id", "cyc_f1", "obs_curr_same_id")` IS deduplicated (0 in history),
+    #   while `ferritin=60` without shared obs_id ALWAYS SURVIVES!
+    curr_fps_cross_cycle = {
+        build_lab_observation_fingerprint(
+            {"observation_id": "obs_curr_same_id", "marker_key": "ldl", "value": "2.9"},
+            cycle_id="cyc_f_curr",
+        ),
+        build_lab_observation_fingerprint(
+            {"observation_id": "obs_curr_same_id", "marker_key": "ldl", "value": "2.9"},
+        ),
+        build_lab_observation_fingerprint(
+            {"marker_key": "ferritin", "value": "60", "sample_date": "2026-02-12"},
+            cycle_id="cyc_f_curr",
+            source_report_id="rep_curr",
+            observation_index=0,
+        ),
     }
 
     summary = HistoricalContextService(p38_db).build_historical_context(
         "pat_fix01f",
         exclude_cycle_id="cyc_f_curr",
-        current_cycle_lab_fingerprints=curr_fps,
+        current_cycle_lab_fingerprints=curr_fps_cross_cycle,
     )
     labs = summary.shared_structured_history["laboratory_history"]
 
@@ -1540,13 +1556,36 @@ def test_fix01f_lab_observation_identity_all_seven_cases(p38_db):
     tsh_obs = [x for x in labs if x["marker_key"] == "tsh"]
     assert len(tsh_obs) == 2
 
-    # Case 6: Shared authoritative observation_id `obs_dup_shared` -> deduplicated to 1!
+    # Case 6: Shared authoritative observation_id `obs_dup_shared` within same cycle -> deduplicated to 1!
     crp_obs = [x for x in labs if x["marker_key"] == "crp"]
     assert len(crp_obs) == 1
 
-    # Case 7: Current-cycle `obs_curr_same_id` deduplicated (0 in history), while `ferritin=60` without shared obs_id SURVIVES!
-    assert len([x for x in labs if x["marker_key"] == "ldl"]) == 0
+    # Case 7a: Cross-cycle and unscoped fingerprints preserve cyc_f1's LDL (AFLC01-PD-01) and ferritin=60 survives!
+    assert len([x for x in labs if x["marker_key"] == "ldl"]) == 1
     assert len([x for x in labs if x["marker_key"] == "ferritin"]) == 1
+
+    # Case 7b: Same-cycle authoritative ("obs_id", "cyc_f1", "obs_curr_same_id") IS deduplicated (0 in history),
+    # while ferritin=60 without shared obs_id still survives!
+    curr_fps_same_cycle = {
+        build_lab_observation_fingerprint(
+            {"observation_id": "obs_curr_same_id", "marker_key": "ldl", "value": "2.9"},
+            cycle_id="cyc_f1",
+        ),
+        build_lab_observation_fingerprint(
+            {"marker_key": "ferritin", "value": "60", "sample_date": "2026-02-12"},
+            cycle_id="cyc_f1",
+            source_report_id="rep_curr",
+            observation_index=0,
+        ),
+    }
+    summary_same_cycle = HistoricalContextService(p38_db).build_historical_context(
+        "pat_fix01f",
+        exclude_cycle_id="cyc_f_curr",
+        current_cycle_lab_fingerprints=curr_fps_same_cycle,
+    )
+    labs_same_cycle = summary_same_cycle.shared_structured_history["laboratory_history"]
+    assert len([x for x in labs_same_cycle if x["marker_key"] == "ldl"]) == 0
+    assert len([x for x in labs_same_cycle if x["marker_key"] == "ferritin"]) == 1
 
 
 @pytest.mark.anyio
