@@ -642,7 +642,7 @@ def test_p39_exact_approved_system_prompt_philosophy_and_trust_boundary():
     assert p06_sys == PRIMARY_DEPUTY_SYSTEM_PROMPT
     assert "NEO REASSESSMENT mode" not in p06_sys
     assert "You are operating in NEO REASSESSMENT mode." in build_neo_system_agent_system_prompt("cvs")
-    assert "SUPREME CLINICAL REASSESSMENT MANDATE" in build_neo_pro_master_prompt("F", "H")
+    assert "<NEO_CHIEF_CURRENT_CLINICAL_DATA>" in build_neo_pro_master_prompt("F", "H")
 
 
 # ==============================================================================
@@ -680,7 +680,7 @@ async def test_p39_end_to_end_http_runtime_65536_assessment_date_parity_and_publ
                 "user_system_reports": {sk: f"P39_DRAFT_ATLAS_{sk.upper()}" for sk in SYSTEM_KEYS},
             }))
 
-        if "SUPREME CLINICAL REASSESSMENT MANDATE" in contents_text:
+        if contents_text.startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"):
             return httpx.Response(200, json=_gemini_envelope({
                 "vitals_thresholds": {"min_pessimum_bpm": 48, "max_pessimum_bpm": 118, "max_spike_delta_bpm": 35, "clinical_rationale": "Updated thresholds."},
                 "pro_general_shelf": "Argon strategy.",
@@ -705,7 +705,7 @@ async def test_p39_end_to_end_http_runtime_65536_assessment_date_parity_and_publ
 
     p38_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
     p39_req = next(r for r in captured_http if r["contents_text"].startswith("<NEO_DEPUTY_CURRENT_CLINICAL_DATA>\n"))
-    p40_req = next(r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"])
+    p40_req = next(r for r in captured_http if r["contents_text"].startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"))
     assert len(p38_reqs) == 8
 
     # 1. Exact P-39 HTTP runtime verification: gemini-4-neon / HIGH / NEO_DEPUTY / 65536 / JSON / omitted temperature
@@ -717,11 +717,11 @@ async def test_p39_end_to_end_http_runtime_65536_assessment_date_parity_and_publ
     assert "temperature" not in p39_cfg
     assert p39_req["system_text"] == EXPECTED_P39_SYSTEM_PROMPT
 
-    # 2. P-38 (32768) & P-40 (16384) runtimes unchanged
+    # 2. P-38 (32768) & P-40 (32768) runtimes
     for r38 in p38_reqs:
         assert r38["body"]["generationConfig"]["maxOutputTokens"] == 32768
     assert p40_req["url_path"] == "/v1beta/models/gemini-4-argon:generateContent"
-    assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
+    assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 32768
 
     # 3. Escaped current context includes authoritative assessment_date without overwriting unknown lab sample_date
     cur_match = re.search(
@@ -746,10 +746,7 @@ async def test_p39_end_to_end_http_runtime_65536_assessment_date_parity_and_publ
 
     # 4. Exact semantic parity of complete historical JSON between P-39 and P-40 + patient isolation + no duplicate Markdown
     p39_hist = _extract_envelope_json(p39_req["contents_text"], "NEO_DEPUTY_HISTORICAL_CLINICAL_DATA")
-    p40_hist_raw = p40_req["contents_text"].split(
-        "BOUNDED HISTORICAL LONGITUDINAL DOSSIER (PRIOR CYCLES):\n", 1
-    )[1].split("\n\nSUPREME CLINICAL REASSESSMENT MANDATE:", 1)[0]
-    p40_hist = json.loads(p40_hist_raw)
+    p40_hist = _extract_envelope_json(p40_req["contents_text"], "NEO_CHIEF_HISTORICAL_CLINICAL_DATA")
     assert p39_hist == p40_hist
     assert set(p39_hist["previous_organ_specialist_conclusions"]["systems"].keys()) == set(SYSTEM_KEYS)
     assert len(p39_hist["shared_historical_medical_context"]["primary_consilia"]) == 1
@@ -823,7 +820,7 @@ async def test_p39_argon_quality_rejection_aborts_atomic_publication(p39_db, tmp
                 "flash_training_shelf": "Deputy training.",
                 "user_system_reports": {sk: f"Unsafe draft {sk}." for sk in SYSTEM_KEYS},
             }))
-        if "SUPREME CLINICAL REASSESSMENT MANDATE" in contents_text:
+        if contents_text.startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"):
             return httpx.Response(200, json=_gemini_envelope({
                 "vitals_thresholds": {"min_pessimum_bpm": 48, "max_pessimum_bpm": 118, "max_spike_delta_bpm": 35, "clinical_rationale": "Baseline."},
                 "pro_general_shelf": "Argon strategy.",

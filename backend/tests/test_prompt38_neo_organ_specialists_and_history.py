@@ -399,7 +399,7 @@ def test_p38_verbatim_prompt_all_eight_specializations_and_escaping():
     p25 = build_lab_revision_system_agent_prompt("cvs", {"system_key": "cvs"}, {}, {}, {})
     assert "COMPARATIVE LAB-REVISION ADDENDUM" in p25
     assert "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in build_neo_flash_master_prompt("I", "H")
-    assert "SUPREME CLINICAL REASSESSMENT MANDATE" in build_neo_pro_master_prompt("F", "H")
+    assert "<NEO_CHIEF_CURRENT_CLINICAL_DATA>" in build_neo_pro_master_prompt("F", "H")
 
 
 # ==============================================================================
@@ -827,7 +827,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
                 "user_system_reports": {sk: f"Calm user report for {sk}." for sk in SYSTEM_KEYS},
             }))
 
-        if "SUPREME CLINICAL REASSESSMENT MANDATE" in contents_text:
+        if contents_text.startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"):
             return httpx.Response(200, json=_gemini_envelope({
                 "vitals_thresholds": {
                     "min_pessimum_bpm": 48,
@@ -874,7 +874,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
 
     spec_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
     deputy_reqs = [r for r in captured_http if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
-    chief_reqs = [r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"]]
+    chief_reqs = [r for r in captured_http if r["contents_text"].startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n")]
     assert len(spec_reqs) == 8 and len(deputy_reqs) == 1 and len(chief_reqs) == 1
 
     seen_spec_keys = set()
@@ -917,7 +917,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
     # P-40 (Argon) receives FULL historical medical context directly (ALL 8 organ sentinels + shared history!)
     chief_text = chief_reqs[0]["contents_text"]
     assert chief_reqs[0]["url_path"] == "/v1beta/models/gemini-4-argon:generateContent"
-    assert chief_reqs[0]["body"]["generationConfig"]["maxOutputTokens"] == 16384  # P-40 limit unchanged!
+    assert chief_reqs[0]["body"]["generationConfig"]["maxOutputTokens"] == 32768  # P-40 approved output budget
     assert "SHARED_HISTORY_SENTINEL_C1" in chief_text
     for sk, sentinel in sentinels_by_system.items():
         assert sentinel in chief_text, f"P-40 Argon missing full history sentinel for {sk}"
@@ -1954,7 +1954,7 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
                 "user_system_reports": {sk: f"Calm report {sk}." for sk in SYSTEM_KEYS},
             }))
 
-        if "SUPREME CLINICAL REASSESSMENT MANDATE" in contents_text:
+        if contents_text.startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"):
             return httpx.Response(200, json=_gemini_envelope({
                 "vitals_thresholds": {"min_pessimum_bpm": 48, "max_pessimum_bpm": 115, "max_spike_delta_bpm": 35, "clinical_rationale": "Baseline."},
                 "pro_general_shelf": "Refreshed strategy.",
@@ -1973,17 +1973,14 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
     assert len(captured_http) == 10
     p38_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
     p39_req = next(r for r in captured_http if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in r["contents_text"])
-    p40_req = next(r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"])
+    p40_req = next(r for r in captured_http if r["contents_text"].startswith("<NEO_CHIEF_CURRENT_CLINICAL_DATA>\n"))
     assert len(p38_reqs) == 8
 
-    # Extract and parse actual serialized historical JSON delivered to P-39 Neon (escaped envelope) and P-40 Argon
+    # Extract and parse actual serialized historical JSON delivered to P-39 Neon and P-40 Argon (escaped envelopes)
     p39_hist = _extract_envelope_json(p39_req["contents_text"], "NEO_DEPUTY_HISTORICAL_CLINICAL_DATA")
-    p40_hist_raw = p40_req["contents_text"].split(
-        "BOUNDED HISTORICAL LONGITUDINAL DOSSIER (PRIOR CYCLES):\n", 1
-    )[1].split("\n\nSUPREME CLINICAL REASSESSMENT MANDATE:", 1)[0]
+    p40_hist = _extract_envelope_json(p40_req["contents_text"], "NEO_CHIEF_HISTORICAL_CLINICAL_DATA")
 
     # Exact semantic JSON equality between P-39 Neon and P-40 Argon
-    p40_hist = json.loads(p40_hist_raw)
     assert p39_hist == p40_hist
 
     # No duplicate full Markdown + JSON history in P-39 or P-40
@@ -1992,9 +1989,9 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
     assert "# Historical Health Context Summary (Prior Cycles)" not in p40_req["contents_text"]
     assert "## 1. Prior Cycles Overview & Primary Consilia" not in p40_req["contents_text"]
 
-    # P-39 approved 65536 limit; P-40 existing 16384 limit untouched
+    # P-39 approved 65536 limit; P-40 approved 32768 limit
     assert p39_req["body"]["generationConfig"]["maxOutputTokens"] == 65536
-    assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
+    assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 32768
 
     # Field-by-field parity across ALL 8 P-38 specialists, P-39 Neon, and P-40 Argon
     p39_shared = p39_hist["shared_historical_medical_context"]

@@ -740,8 +740,9 @@ def test_p07_legacy_pro_builder_and_lab_revision_neo_weekly_prompts_unchanged():
         full_master_context="neo chief context",
         historical_context="prior cycle summary",
     )
-    assert "### ROLE AND PRINCIPLES" not in neo_pro
-    assert "NEO" in neo_pro
+    assert "NEO REASSESSMENT cascade." in neo_pro
+    assert "<NEO_CHIEF_HISTORICAL_CLINICAL_DATA>" in neo_pro
+    assert PRIMARY_CHIEF_SYSTEM_PROMPT not in neo_pro
 
     weekly_pro = build_weekly_pro_prompt(
         flash_analysis="weekly deputy synthesis",

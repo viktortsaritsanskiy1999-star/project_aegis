@@ -501,8 +501,9 @@ async def test_04_fresh_vs_historical_context_separation(sqlite_db_session: Sess
     assert "**NOT** confirmed medical diagnoses" in deputy_prompt
     assert "**NOT** confirmed medical diagnoses" in pro_prompt
 
-    # Pro contains explicit clean slate mandate
-    assert "DO NOT inertially copy-paste" in pro_prompt
+    # Pro wraps current and historical data in separated escaped envelopes
+    assert "<NEO_CHIEF_CURRENT_CLINICAL_DATA>" in pro_prompt
+    assert "<NEO_CHIEF_HISTORICAL_CLINICAL_DATA>" in pro_prompt
 
 
 # ==============================================================================

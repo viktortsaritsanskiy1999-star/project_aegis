@@ -50,6 +50,7 @@ from app.services.consilium_prompts import (
     build_neo_system_agent_prompt_parts,
     build_neo_deputy_prompt_parts,
     build_neo_flash_master_prompt,
+    build_neo_chief_prompt_parts,
     build_neo_pro_master_prompt,
 )
 from app.services.gemini_gateway import (
@@ -83,6 +84,7 @@ PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS = 65536
 PRIMARY_CHIEF_MAX_OUTPUT_TOKENS = 32768
 NEO_ORGAN_SPECIALIST_MAX_OUTPUT_TOKENS = 32768
 NEO_DEPUTY_MAX_OUTPUT_TOKENS = 65536
+NEO_CHIEF_MAX_OUTPUT_TOKENS = 32768
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lock"
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
@@ -3553,15 +3555,23 @@ class PrimaryConsiliumService:
                         deputy_completed=True,
                     )
 
-                    # Step 4: Chief Physician (Gemini Pro / Argon) receives FULL structured JSON historical context directly
+                    # Step 4: Chief Physician (Gemini Pro / Argon, P-40) receives FULL structured JSON historical context directly
                     full_master_context = self._assemble_context_for_pro(
                         initial_master_context=initial_master_context,
                         flash_output=flash_output,
                     )
-                    pro_prompt = self.build_neo_pro_prompt(
+                    pro_system_instruction, pro_user_prompt = build_neo_chief_prompt_parts(
                         full_master_context=full_master_context,
                         historical_context=full_historical_context_for_masters,
                     )
+
+                    neo_chief_extra_kwargs: Dict[str, Any] = {}
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "system_instruction"):
+                        neo_chief_extra_kwargs["system_instruction"] = pro_system_instruction
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+                        neo_chief_extra_kwargs["clinical_task"] = GeminiClinicalTask.NEO_CHIEF
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "max_output_tokens"):
+                        neo_chief_extra_kwargs["max_output_tokens"] = NEO_CHIEF_MAX_OUTPUT_TOKENS
 
                     async def _run_neo_chief() -> tuple[NeoProMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
@@ -3569,7 +3579,7 @@ class PrimaryConsiliumService:
                             patient_id=primary_audit_ctx.patient_id,
                             cycle_id=cycle_id,
                             stage="neo_consilium_chief",
-                            prompt_builder="consilium_prompts.build_neo_pro_master_prompt",
+                            prompt_builder="consilium_prompts.build_neo_chief_prompt_parts",
                             source_report_ids=list(primary_audit_ctx.source_report_ids or []),
                             source_call_ids=[
                                 *list(organ_call_ids.values()),
@@ -3578,9 +3588,10 @@ class PrimaryConsiliumService:
                             audit_service=primary_audit_ctx.audit_service,
                         ):
                             out: NeoProMasterOutput = await self.gateway.generate_structured(
-                                prompt=pro_prompt,
+                                prompt=pro_user_prompt,
                                 response_schema=NeoProMasterOutput,
                                 model=GeminiModelRole.PRO,
+                                **neo_chief_extra_kwargs,
                             )
                         return out, (get_current_task_call_id() or assigned_cid)
 

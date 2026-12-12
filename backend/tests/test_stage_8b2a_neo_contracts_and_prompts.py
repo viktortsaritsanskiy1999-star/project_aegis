@@ -240,11 +240,11 @@ def test_04_separation_of_fresh_and_historical_data():
     assert "### LONGITUDINAL REASSESSMENT" in flash_prompt
     assert "### INDEPENDENT MEDICAL ANALYSIS" in flash_prompt
 
-    # 3. Neo Chief Pro prompt
+    # 3. Neo Chief Pro prompt (P-40 separated envelopes + longitudinal reassessment)
     pro_prompt = build_neo_pro_master_prompt("FRESH PRO INPUT", history_md)
-    assert "CURRENT REASSESSMENT DOSSIER" in pro_prompt
-    assert "BOUNDED HISTORICAL LONGITUDINAL DOSSIER" in pro_prompt
-    assert "CLEAN SLATE CLINICAL VERDICT" in pro_prompt
+    assert "<NEO_CHIEF_CURRENT_CLINICAL_DATA>" in pro_prompt
+    assert "<NEO_CHIEF_HISTORICAL_CLINICAL_DATA>" in pro_prompt
+    assert "### LONGITUDINAL REASSESSMENT" in pro_prompt
 
 
 # ==============================================================================
@@ -313,10 +313,10 @@ def test_05_no_automatic_referral_carryover(db_session):
     )
     assert len(reports_in_new_c) == 0, "New cycle must not inherit active referral state"
 
-    # Verify Chief Pro Neo prompt explicitly directs clean slate on referrals
+    # Verify Chief Pro Neo prompt explicitly directs independent reassessment without mechanical referral carryover
     pro_prompt = build_neo_pro_master_prompt("context", "history")
-    assert "DO NOT inertially copy-paste the previous cycle's strategy, past questions, or previous referral decisions." in pro_prompt
-    assert "Past referral decisions and past active strategies belong to the historical archive" in pro_prompt
+    assert "Do not mechanically reactivate previous strategies, monitoring objectives, recommendations, or referral decisions." in pro_prompt
+    assert "Do not mechanically carry forward previous clinical strategies, risk labels, diagnoses, or recommendations." in pro_prompt
 
 
 # ==============================================================================
@@ -359,11 +359,11 @@ def test_06_no_strategy_carryover(db_session):
     summary = hist_service.build_historical_context("p_strat_test")
     assert "Strategy Version: v4" in summary.formatted_markdown
 
-    # Chief Pro prompt directs building a brand new strategy
+    # Chief Pro prompt directs independent new-cycle strategy development
     pro_prompt = build_neo_pro_master_prompt("master_ctx", summary.formatted_markdown)
-    assert "Formulate the NEW baseline clinical strategy for the Curator (Athena)" in pro_prompt
-    assert "REFRESHED SCREENING PLAN (WEEK 1)" in pro_prompt
-    assert "NEW CLINICAL STRATEGY FOR CURATOR (ATHENA)" in pro_prompt
+    assert "### 2. GENERAL SHELF — STRATEGY FOR ATHENA" in pro_prompt
+    assert "Develop the strategy for the new observation cycle based on an independent assessment of current evidence and relevant longitudinal findings." in pro_prompt
+    assert "Do not mechanically reactivate previous strategies, monitoring objectives, recommendations, or referral decisions." in pro_prompt
 
 
 # ==============================================================================
@@ -383,10 +383,10 @@ def test_07_preservation_of_clinical_uncertainty():
     assert "Do not disclose internal diagnostic hypotheses or present unconfirmed diagnoses." in flash_prompt
     assert "Mention assessment limitations when they materially affect the reliability of the conclusion." in flash_prompt
 
-    # 3. Chief Pro prompt mandates anti-hallucination
+    # 3. Chief Pro prompt mandates anti-hallucination and acknowledging material limitations
     pro_prompt = build_neo_pro_master_prompt("context", "history")
-    assert "Never fill data deficits with fabricated certainties" in pro_prompt
-    assert "PRESERVATION OF CLINICAL UNCERTAINTY" in pro_prompt
+    assert "Do not invent improvements, deterioration, or resolved concerns to make the updated report more informative." in pro_prompt
+    assert "Acknowledge material limitations when reliable longitudinal comparison is not possible." in pro_prompt
 
 
 # ==============================================================================
