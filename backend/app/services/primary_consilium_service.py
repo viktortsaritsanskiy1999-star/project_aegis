@@ -3424,10 +3424,27 @@ class PrimaryConsiliumService:
                         cycle_id,
                         current_cycle_lab_fingerprints=current_lab_fps or None,
                     )
+                    # NEO-HISTORY-02: Serialize the complete structured historical snapshot ONCE as UTF-8 JSON
+                    # (`ensure_ascii=False`) for direct delivery to P-39 Neon and P-40 Argon so higher-level
+                    # models receive full field-level parity with P-38 specialists plus all 8 specialist archives
+                    # without sending duplicate Markdown+JSON copies or truncating any records.
+                    full_historical_context_for_masters = (
+                        historical_summary.serialize_full_historical_payload()
+                        if hasattr(historical_summary, "serialize_full_historical_payload")
+                        else (
+                            json.dumps(
+                                historical_summary.build_full_historical_payload(),
+                                ensure_ascii=False,
+                            )
+                            if hasattr(historical_summary, "build_full_historical_payload")
+                            else historical_summary.formatted_markdown
+                        )
+                    )
                     if isinstance(primary_audit_ctx.input_context_summary, dict):
                         primary_audit_ctx.input_context_summary.update({
                             "historical_prior_cycles_count": historical_summary.prior_cycles_count,
                             "historical_character_count": historical_summary.character_count,
+                            "historical_full_json_character_count": len(full_historical_context_for_masters),
                             "historical_exceeds_diagnostic_threshold": bool(
                                 getattr(historical_summary, "exceeds_diagnostic_threshold", False)
                             ),
@@ -3479,7 +3496,7 @@ class PrimaryConsiliumService:
                         stage=PRIMARY_CONSILIUM_STAGE_DEPUTY,
                     )
 
-                    # Step 3: Deputy Chief Physician (Gemini Flash / Neon) receives FULL historical context directly
+                    # Step 3: Deputy Chief Physician (Gemini Flash / Neon) receives FULL structured JSON historical context directly
                     initial_master_context = self._assemble_context_for_flash(
                         anamnesis=anamnesis_m1,
                         shared_labs_table=shared_labs_table,
@@ -3490,7 +3507,7 @@ class PrimaryConsiliumService:
                     )
                     flash_prompt = self.build_neo_flash_prompt(
                         initial_context=initial_master_context,
-                        historical_context=historical_summary.formatted_markdown,
+                        historical_context=full_historical_context_for_masters,
                     )
 
                     async def _run_neo_deputy() -> tuple[NeoFlashMasterOutput, str]:
@@ -3524,14 +3541,14 @@ class PrimaryConsiliumService:
                         deputy_completed=True,
                     )
 
-                    # Step 4: Chief Physician (Gemini Pro / Argon) receives FULL historical context directly
+                    # Step 4: Chief Physician (Gemini Pro / Argon) receives FULL structured JSON historical context directly
                     full_master_context = self._assemble_context_for_pro(
                         initial_master_context=initial_master_context,
                         flash_output=flash_output,
                     )
                     pro_prompt = self.build_neo_pro_prompt(
                         full_master_context=full_master_context,
-                        historical_context=historical_summary.formatted_markdown,
+                        historical_context=full_historical_context_for_masters,
                     )
 
                     async def _run_neo_chief() -> tuple[NeoProMasterOutput, str]:

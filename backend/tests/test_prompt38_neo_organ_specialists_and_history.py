@@ -85,12 +85,21 @@ from app.schemas.consilium import (
     SystemAgentSandbox,
     SystemAgentView,
 )
+from app.schemas.mode2 import (
+    Mode2EpisodeRecord,
+    Mode2EpisodeStatus,
+    Mode2UserStatement,
+    Mode2WorkoutContext,
+)
 from app.schemas.privacy import PrivacyLevel
 from app.schemas.wellness import (
     ActivitySummary,
     BloodPressureSummary,
     HeartRateContextStats,
     HeartRateSummary,
+    OtherWatchMetricsSummary,
+    PostWorkoutRecoveryStats,
+    ScalarMetricDistribution,
     SleepPhasesSummary,
     SleepSummary,
     SpO2Summary,
@@ -1635,3 +1644,461 @@ async def test_fix01g_no_artificial_3m_cap_and_provider_context_rejection_fails_
     assert "_SENTINEL_3M_END" in (repo.get(prior_rep.report_id).content or {}).get("pro_general_shelf", "")
     # Execution lease cleaned up cleanly
     assert repo.list_server_only(cycle_id="cyc_g_neo2", report_type="primary_consilium_in_flight_lock") == []
+
+
+# ==============================================================================
+# 5. NEO-HISTORY-02 — FULL CANONICAL STRUCTURED JSON PARITY (P-38 / P-39 / P-40)
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p38_db, tmp_path):
+    """
+    Verifies NEO-HISTORY-02 end-to-end via real GeminiGateway + httpx.MockTransport:
+    - Seeds canonical production records across all 9 historical domains (Primary, Weekly,
+      all 8 Organ Specialists, Labs, ECG, WellnessDailyReport, Mode2EpisodeRecord,
+      Athena Daily Journal + AthenaClinicalLogEntry, Referral Lifecycle).
+    - Parses the actual historical JSON delivered over HTTP to all 8 P-38 specialists,
+      P-39 Neon Deputy, and P-40 Argon Chief.
+    - Asserts field-for-field equality of `shared_historical_medical_context` across all 10 models,
+      exact equality of the complete full payload between Neon and Argon, selective vs full
+      organ specialist archives, preservation of all previously Markdown-omitted canonical fields,
+      zero duplicate Markdown+JSON history, zero truncation, and exact audit lineage.
+    """
+    t1 = datetime(2026, 5, 1, 9, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 8, 1, 9, 0, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 12, 9, 0, 0, tzinfo=timezone.utc)
+
+    p38_db.add(Patient(patient_id="pat_nh02"))
+    p38_db.add_all([
+        MedicalCycle(cycle_id="cyc_nh02_1", patient_id="pat_nh02", status="completed", started_at=t1, closed_at=t1 + timedelta(days=28), created_at=t1),
+        MedicalCycle(cycle_id="cyc_nh02_2", patient_id="pat_nh02", status="completed", started_at=t2, closed_at=t2 + timedelta(days=28), created_at=t2),
+        MedicalCycle(cycle_id="cyc_nh02_neo3", patient_id="pat_nh02", status="pending_reassessment", started_at=t3, created_at=t3),
+    ])
+    p38_db.commit()
+    p38_db.add(WeeklySprint(sprint_id="sprint_nh02_c1_w1", cycle_id="cyc_nh02_1", sprint_number=1, status="completed"))
+    p38_db.commit()
+
+    repo = ModelReportRepository(p38_db)
+    shared_rids: List[str] = []
+    spec_rids_by_system: Dict[str, str] = {}
+
+    # 1. Previous Primary Consilium (user_overall + chief + deputy, incl. highlights & system_statuses)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-argon", report_type="user_overall_report",
+        privacy_level=PrivacyLevel.CLIENT_FACING,
+        content={"title": "Cycle 1 Summary", "summary": "Stable baseline health.", "highlights": ["Highlight A", "Highlight B"]},
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-argon", report_type="chief_physician_internal",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "pro_general_shelf": "Primary C1 Chief General Strategy.",
+            "pro_training_shelf": "Primary C1 Chief Hypotheses.",
+            "system_statuses": {"cardiovascular": "optimal", "endocrine": "attention"},
+        },
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-neon", report_type="deputy_chief_physician_internal",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={"flash_general_shelf": "Primary C1 Deputy General.", "flash_training_shelf": "Primary C1 Deputy Training."},
+    ).report_id)
+
+    # 2. Previous Weekly Consilium (canonical weekly_deputy_analysis + chief + client + active strategy)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", sprint_id="sprint_nh02_c1_w1", model="gemini-4-argon",
+        report_type="weekly_user_overall_report", privacy_level=PrivacyLevel.CLIENT_FACING,
+        content={"summary": "Weekly C1 S1 user summary.", "highlights": ["Weekly HL 1"], "metrics": {"sprint_number": 1}},
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", sprint_id="sprint_nh02_c1_w1", model="gemini-4-argon",
+        report_type="weekly_chief_physician_internal", privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={"sprint_number": 1, "observation_window_end_date": "2026-05-08", "updated_weekly_strategy": "Weekly C1 S1 Chief Strategy.", "pro_training_shelf": "Weekly C1 S1 Hypotheses."},
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", sprint_id="sprint_nh02_c1_w1", model="gemini-4-neon",
+        report_type="weekly_deputy_internal", privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={"sprint_number": 1, "weekly_deputy_analysis": "Canonical Weekly C1 S1 Deputy Analysis."},
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", sprint_id="sprint_nh02_c1_w1", model="gemini-4-argon",
+        report_type="athena_active_strategy", privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={"strategy_version": 2, "active_strategy_text": "Active strategy v2"},
+    ).report_id)
+
+    # 3. All 8 Previous Organ Specialist archives (incl. isolated_labs!)
+    for idx, sk in enumerate(SYSTEM_KEYS):
+        prior_cid = "cyc_nh02_1" if idx % 2 == 0 else "cyc_nh02_2"
+        r = repo.create_next_version(
+            cycle_id=prior_cid, model="gemini-3.5-flash-lite",
+            report_type=AegisAgentRole.for_system_key(sk).value,
+            privacy_level=PrivacyLevel.SERVER_ONLY,
+            content={
+                "system_key": sk,
+                "consilium_stage": "primary_consilium",
+                "system_view": {"isolated_labs": {f"{sk}_marker": f"{idx + 1}.0 units"}},
+                "system_logic": {"system_general_shelf": f"Historical {sk} general conclusion."},
+                "training_sandbox": {"system_training_shelf": f"Historical {sk} training notes."},
+            },
+        )
+        spec_rids_by_system[sk] = r.report_id
+
+    # 4. Canonical Laboratory Ledger (observation_id, source_report_id, units, ref range, uncertainty, alert)
+    lab_rep = repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="aegis-lab-ledger", report_type="laboratory_ledger",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "ledger_version": 1,
+            "source_lab_alert_observation_ids": ["obs_nh02_k_alert"],
+            "observations_history": [
+                {
+                    "observation_id": "obs_nh02_k_alert",
+                    "marker_key": "potassium",
+                    "display_name": "Potassium",
+                    "value": "5.8",
+                    "numeric_value": 5.8,
+                    "unit": "mmol/L",
+                    "sample_date": "2026-05-03",
+                    "reference_range": {"low": 3.5, "high": 5.1},
+                    "is_uncertain": True,
+                    "uncertainty_note": "Possible sample hemolysis",
+                },
+                {
+                    "observation_id": "obs_nh02_glu_norm",
+                    "marker_key": "glucose",
+                    "display_name": "Fasting Glucose",
+                    "value": "4.9",
+                    "numeric_value": 4.9,
+                    "unit": "mmol/L",
+                    "sample_date": None,
+                    "reference_range": {"low": 3.9, "high": 5.6},
+                },
+            ],
+        },
+    )
+    shared_rids.append(lab_rep.report_id)
+
+    # 5. Canonical ECG (electrical_axis, ST/T findings, rhythm metadata, 4 nested intervals, unresolved, limitations+uncertainties)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-hydrogen", report_type="preparatory_vision_ecg",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "ecg_summary": "Normal sinus rhythm 62 bpm on 12-lead ECG.",
+            "recording_type": "12-lead clinical",
+            "recording_quality": "good",
+            "lead_name": "12-lead",
+            "heart_rate_bpm": 62,
+            "rhythm_type": "sinus rhythm",
+            "rhythm_regularity": "regular",
+            "intervals": {"pr_interval_ms": 158.0, "qrs_duration_ms": 88.0, "qt_interval_ms": 392.0, "qtc_interval_ms": 398.0},
+            "electrical_axis": "normal (+45 deg)",
+            "st_segment_findings": "Isoelectric ST segments across leads",
+            "t_wave_findings": "Upright concordant T waves",
+            "limitations": ["Single resting snapshot without stress tracing."],
+            "uncertainties": ["Minor electrode artifact in lead III."],
+            "raw_unresolved_metrics": {"p_wave_amplitude_mv": "obscured_in_v1"},
+            "record_date": "2026-05-04",
+        },
+    ).report_id)
+
+    # 6. Canonical WellnessDailyReport (full nested contexts, recovery, other_metrics, coverage)
+    w_canon = WellnessDailyReport(
+        report_id="rep_w_nh02", cycle_id="cyc_nh02_1", patient_id="pat_nh02",
+        calendar_week=1, calendar_day=5,
+        status=WellnessStatus.READY, trigger=WellnessTriggerType.COMPLETED_DAY,
+        window=WellnessTimeWindow(start_utc="2026-05-05T00:00:00Z", end_utc="2026-05-06T00:00:00Z", calendar_week=1, calendar_day=5),
+        factual_summary=WellnessBiometricsSummary(
+            heart_rate=HeartRateSummary(
+                min_bpm=51, avg_bpm=67.0, max_bpm=146, sample_count=210, median_bpm=64.0,
+                resting=HeartRateContextStats(min_bpm=51, median_bpm=55.0, avg_bpm=55.5, max_bpm=60, sample_count=30),
+                post_workout_recovery=PostWorkoutRecoveryStats(workout_peak_bpm=146, recovery_min_bpm=92, bpm_drop_from_peak=54, recovery_duration_minutes=5.0, recovery_sample_count=5),
+            ),
+            spo2=SpO2Summary(min_spo2=96, avg_spo2=98.1, max_spo2=99, sample_count=44, median_spo2=98.0),
+            blood_pressure=BloodPressureSummary(min_systolic=114, avg_systolic=119.0, max_systolic=124, min_diastolic=70, avg_diastolic=75.0, max_diastolic=79, sample_count=2),
+            sleep=SleepSummary(sleep_hours=7.5, quality="good", sleep_score=85.0, awakenings_count=1, phases=SleepPhasesSummary(deep_hours=1.6, rem_hours=1.9, light_hours=4.0, awake_hours=0.1)),
+            activity=ActivitySummary(step_count=9800, activity_minutes=48, workouts=[WorkoutSessionDetail(workout_type="running", duration_minutes=30.0, avg_bpm=136.0, max_bpm=146, recovery_min_bpm=92, sample_count=30)]),
+            other_metrics=OtherWatchMetricsSummary(hrv_rmssd_ms=ScalarMetricDistribution(min_value=34.0, median_value=50.0, avg_value=49.5, max_value=66.0, sample_count=10, unit="ms")),
+            coverage=WellnessCoverageSummary(window_duration_hours=24.0, is_complete_24h_window=True, active_measurement_hours=23, coverage_ratio=0.96, longest_gap_hours=1.0, missing_categories=["skin_temperature"]),
+            sources_present=["watch_sensor", "manual_input"],
+            has_manual_input=True, has_sensor_data=True, total_measurements=260,
+        ),
+        interpretation=WellnessModelOutput(summary_for_athena="Balanced wellness day.", limitations_and_uncertainties=["No skin temp."]),
+        created_at_utc="2026-05-06T00:05:00Z",
+    )
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-hydrogen", report_type="wellness_daily_report",
+        privacy_level=PrivacyLevel.SERVER_ONLY, content=w_canon.model_dump(mode="json"),
+    ).report_id)
+
+    # 7. Canonical Mode2EpisodeRecord (baseline pulse, SpO2, workout_context, closure_reason, closure_initiator, danger_signs, timestamps)
+    m2_canon = Mode2EpisodeRecord(
+        episode_id="ep_nh02_m2_1", cycle_id="cyc_nh02_1", patient_id="pat_nh02",
+        status=Mode2EpisodeStatus.CLOSED, trigger_kind="biometric_mode2",
+        started_at_utc="2026-05-07T15:00:00Z", closed_at_utc="2026-05-07T15:25:00Z",
+        baseline_pulse=62, trigger_pulse=138, trigger_spo2=97, trigger_source="watch_sensor",
+        trigger_reason="Sustained HR > 130 bpm", min_pulse=74, max_pulse=142, latest_pulse=76, latest_spo2=98,
+        workout_context=Mode2WorkoutContext.NOT_WORKING_OUT,
+        closure_reason="Sustained pulse normalization for 10 min",
+        closure_initiator="system_biometric",
+        medical_resolution_status="biometric_normalized_not_cured",
+        danger_signs_at_closure=False,
+        user_statements=[Mode2UserStatement(text="Brief palpitations while climbing stairs.", timestamp_utc="2026-05-07T15:04:00Z", symptoms="palpitations")],
+    )
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="aegis-mode2", report_type="athena_mode2_episode",
+        privacy_level=PrivacyLevel.SERVER_ONLY, content=m2_canon.model_dump(mode="json"),
+    ).report_id)
+
+    # 8. Canonical P-24 Daily Journal (observations, relevant_changes, contradictions, uncertainties) + Clinical Log
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-hydrogen", report_type="athena_daily_journal_w1_d6",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "calendar_week": 1, "calendar_day": 6,
+            "window_start_utc": "2026-05-06T00:00:00Z", "window_end_utc": "2026-05-07T00:00:00Z",
+            "patient_reported_evidence": {
+                "patient_answers": [{"timestamp_utc": "2026-05-06T10:00:00Z", "text": "Slept deeply, no headaches."}],
+                "out_of_turn_messages": [],
+            },
+            "exceptional_events": [],
+            "athena_clinical_assessment": {
+                "is_available": True, "status": "NORMAL", "red_flags": False,
+                "interpretation": "Calm recovery day.",
+                "observations": ["Observed steady resting pulse"],
+                "relevant_changes": ["Headache resolved compared to Day 3"],
+                "contradictions": ["Self-reported fatigue despite 7.5h sleep noted on Day 4"],
+                "uncertainties": ["Hydration intake not quantified"],
+            },
+        },
+    ).report_id)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_1", model="gemini-4-hydrogen", report_type="athena_clinical_log",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content=AthenaClinicalLogEntry(
+            status="NORMAL", symptoms_mentioned=["mild ankle stiffness"],
+            subjective_wellbeing_score=8, adherence_to_plan="GOOD", red_flags=False,
+            summary_for_master="Athena summary: mild post-run ankle stiffness.",
+            timestamp="2026-05-06T18:00:00Z", event_type="out_of_turn_message",
+        ).model_dump(mode="json"),
+    ).report_id)
+
+    # 9. Canonical Referral Lifecycle (decision_date, visit_confirmed_at, patient note, attribution)
+    shared_rids.append(repo.create_next_version(
+        cycle_id="cyc_nh02_2", model="aegis-referral", report_type="referral_lifecycle_state",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "referral_id": "REF-NH02-C2",
+            "status": "visit_confirmed",
+            "target_specialties": ["Cardiology"],
+            "urgency": "routine",
+            "clinical_reason_for_referral": "Follow-up of Cycle 1 stair palpitation episode",
+            "recommended_workup_for_doctor_discussion": ["24h Holter ECG"],
+            "decision_date_utc": "2026-08-14T10:00:00Z",
+            "visit_confirmed_at_utc": "2026-08-21T16:30:00Z",
+            "visit_confirmation_note": "Patient reported attending cardiology visit; awaiting written report.",
+        },
+    ).report_id)
+
+    # Current NEO Cycle 3 preparatory inputs
+    repo.create_next_version(
+        cycle_id="cyc_nh02_neo3", model="aegis-neo-lifecycle", report_type="neo_cycle_lineage",
+        privacy_level=PrivacyLevel.SERVER_ONLY, content={"previous_cycle_id": "cyc_nh02_2", "new_cycle_id": "cyc_nh02_neo3"},
+    )
+    m1_c = AnamnesisModelOutput.model_validate({
+        "user_view": {"summary": "Returning healthy patient."},
+        "system_logic": {sk: {"data": f"Current C3 {sk}", "internal_comment": "ok"} for sk in SYSTEM_KEYS},
+        "training_sandbox": {"raw_diagnostic_hypothesis": "None", "data_gap_analysis": "None", "error_probability": "low"},
+    }).model_dump()
+    m1_c["agent_role"] = "anamnesis_m1"
+    m1_rep = repo.create_next_version(
+        cycle_id="cyc_nh02_neo3", model="gemini-4-hydrogen", report_type=PREPARATORY_ANAMNESIS_REPORT_TYPE,
+        privacy_level=PrivacyLevel.SERVER_ONLY, content=m1_c,
+    )
+    c3_lab_rep = repo.create_next_version(
+        cycle_id="cyc_nh02_neo3", model="aegis-lab-ledger", report_type="laboratory_ledger",
+        privacy_level=PrivacyLevel.SERVER_ONLY,
+        content={
+            "ledger_version": 1,
+            "shared_labs_table": {"glucose": {"observation_id": "obs_c3_new", "marker_key": "glucose", "display_name": "Glucose", "value": "5.0", "numeric_value": 5.0, "unit": "mmol/L", "sample_date": "2026-12-10"}},
+            "active_markers": {"glucose": {"observation_id": "obs_c3_new", "marker_key": "glucose", "display_name": "Glucose", "value": "5.0", "numeric_value": 5.0, "unit": "mmol/L", "sample_date": "2026-12-10"}},
+            "observations_history": [{"observation_id": "obs_c3_new", "marker_key": "glucose", "display_name": "Glucose", "value": "5.0", "numeric_value": 5.0, "unit": "mmol/L", "sample_date": "2026-12-10"}],
+        },
+    )
+    p38_db.add(HealthMeasurement(cycle_id="cyc_nh02_neo3", source="manual_input", systolic=118, diastolic=76, pulse=62, spo2=98, measured_at=t3))
+    p38_db.commit()
+
+    captured_http: List[Dict[str, Any]] = []
+
+    def _mock_http(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        contents_text = "\n".join(
+            str(p.get("text") or "")
+            for item in (body.get("contents") or [])
+            for p in (item.get("parts") or [])
+        )
+        captured_http.append({"url_path": request.url.path, "body": body, "contents_text": contents_text})
+
+        if "<NEO_CURRENT_CLINICAL_DATA>" in contents_text:
+            # Deliberately minimal P-38 outputs that omit ALL historical details — proves
+            # Neon & Argon receive historical medical evidence directly, independent of P-38!
+            return httpx.Response(200, json=_gemini_envelope(NeoSystemAgentOutput(
+                system_view=SystemAgentView(isolated_labs={}),
+                system_logic=SystemAgentLogic(system_general_shelf="Minimal P38 note."),
+                training_sandbox=SystemAgentSandbox(system_training_shelf="None."),
+            ).model_dump()))
+
+        if "Neo Synthesis and Longitudinal Audit" in contents_text:
+            return httpx.Response(200, json=_gemini_envelope({
+                "flash_general_shelf": "Deputy synthesis.",
+                "flash_training_shelf": "Deputy audit.",
+                "user_system_reports": {sk: f"Calm report {sk}." for sk in SYSTEM_KEYS},
+            }))
+
+        if "SUPREME CLINICAL REASSESSMENT MANDATE" in contents_text:
+            return httpx.Response(200, json=_gemini_envelope({
+                "vitals_thresholds": {"min_pessimum_bpm": 48, "max_pessimum_bpm": 115, "max_spike_delta_bpm": 35, "clinical_rationale": "Baseline."},
+                "pro_general_shelf": "Refreshed strategy.",
+                "pro_training_shelf": "Refreshed training.",
+                "user_overall_report": {"title": "Update", "summary": "Stable.", "highlights": ["Stable."]},
+                "flash_quality_review": {"approved_for_publication": True, "rejection_reason": None, "corrected_user_system_reports": {}},
+                "system_statuses": {k: "optimal" for k in ("nervous", "respiratory", "gi_tract", "immune_blood", "endocrine", "cardiovascular", "renal", "musculoskeletal")},
+            }))
+        raise AssertionError(f"Unexpected call: {request.url.path}")
+
+    audit_svc = AuditTrailService(storage_dir=tmp_path / "audit_nh02", enabled=True, strict_test_mode=True)
+    gw = GeminiGateway(api_key="test-key-nh02-zero-live", transport=httpx.MockTransport(_mock_http), audit_service=audit_svc)
+    svc = PrimaryConsiliumService(db=p38_db, gateway=gw, now_provider=lambda: t3)
+    await svc.run_primary_consilium(cycle_id="cyc_nh02_neo3", report_date="2026-12-12")
+
+    assert len(captured_http) == 10
+    p38_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
+    p39_req = next(r for r in captured_http if "Neo Synthesis and Longitudinal Audit" in r["contents_text"])
+    p40_req = next(r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"])
+    assert len(p38_reqs) == 8
+
+    # Extract and parse actual serialized historical JSON delivered to P-39 Neon and P-40 Argon
+    p39_hist_raw = p39_req["contents_text"].split(
+        "BOUNDED HISTORICAL LONGITUDINAL CONTEXT (PRIOR OBSERVATION CYCLES):\n", 1
+    )[1].split("\n\nYOUR CLINICAL REASSESSMENT MANDATE:", 1)[0]
+    p40_hist_raw = p40_req["contents_text"].split(
+        "BOUNDED HISTORICAL LONGITUDINAL DOSSIER (PRIOR CYCLES):\n", 1
+    )[1].split("\n\nSUPREME CLINICAL REASSESSMENT MANDATE:", 1)[0]
+
+    # Exact string & JSON equality between P-39 Neon and P-40 Argon
+    assert p39_hist_raw == p40_hist_raw
+    p39_hist = json.loads(p39_hist_raw)
+    p40_hist = json.loads(p40_hist_raw)
+    assert p39_hist == p40_hist
+
+    # No duplicate full Markdown + JSON history in P-39 or P-40
+    assert "# Historical Health Context Summary (Prior Cycles)" not in p39_req["contents_text"]
+    assert "## 1. Prior Cycles Overview & Primary Consilia" not in p39_req["contents_text"]
+    assert "# Historical Health Context Summary (Prior Cycles)" not in p40_req["contents_text"]
+    assert "## 1. Prior Cycles Overview & Primary Consilia" not in p40_req["contents_text"]
+
+    # P-39 / P-40 existing runtime parameters untouched
+    assert p39_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
+    assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
+
+    # Field-by-field parity across ALL 8 P-38 specialists, P-39 Neon, and P-40 Argon
+    p39_shared = p39_hist["shared_historical_medical_context"]
+    p40_shared = p40_hist["shared_historical_medical_context"]
+    assert p39_shared == p40_shared
+
+    p39_specs = p39_hist["previous_organ_specialist_conclusions"]["systems"]
+    assert set(p39_specs.keys()) == set(SYSTEM_KEYS)
+    assert p39_hist["previous_organ_specialist_conclusions"]["attribution"] == "historical_ai_specialist_interpretation"
+
+    for req in p38_reqs:
+        cur = _extract_envelope_json(req["contents_text"], "NEO_CURRENT_CLINICAL_DATA")
+        hist = _extract_envelope_json(req["contents_text"], "NEO_HISTORICAL_CLINICAL_DATA")
+        sk = cur["system_key"]
+        assert hist["shared_historical_medical_context"] == p39_shared
+        assert hist["shared_historical_medical_context"] == p40_shared
+        assert hist["previous_organ_specialist_conclusions"]["system_key"] == sk
+        assert hist["previous_organ_specialist_conclusions"]["entries"] == p39_specs[sk]
+        # Verify isolated_labs present inside each organ archive delivered to Neon/Argon
+        assert p39_specs[sk][0]["isolated_labs"] == {f"{sk}_marker": f"{SYSTEM_KEYS.index(sk) + 1}.0 units"}
+
+    # Explicitly assert EVERY Section 3 canonical field (previously omitted in Markdown!) reached Neon & Argon:
+    # Labs
+    labs_h = p39_shared["laboratory_history"]
+    assert len(labs_h) == 2
+    assert labs_h[0]["observation_id"] == "obs_nh02_k_alert"
+    assert labs_h[0]["source_report_id"] == lab_rep.report_id
+    assert labs_h[0]["value"] == "5.8" and labs_h[0]["unit"] == "mmol/L" and labs_h[0]["sample_date"] == "2026-05-03"
+    assert labs_h[0]["reference_range"] == {"low": 3.5, "high": 5.1}
+    assert labs_h[0]["source_lab_alert_flag"] is True and labs_h[0]["uncertainty_note"] == "Possible sample hemolysis"
+    assert labs_h[1]["observation_id"] == "obs_nh02_glu_norm" and labs_h[1]["sample_date"] is None
+
+    # ECG
+    ecg_h = p39_shared["ecg_history"][0]
+    assert ecg_h["electrical_axis"] == "normal (+45 deg)"
+    assert ecg_h["st_segment_findings"] == "Isoelectric ST segments across leads"
+    assert ecg_h["t_wave_findings"] == "Upright concordant T waves"
+    assert ecg_h["rhythm_type"] == "sinus rhythm" and ecg_h["rhythm_regularity"] == "regular"
+    assert ecg_h["intervals"] == {"pr_interval_ms": 158.0, "qrs_duration_ms": 88.0, "qt_interval_ms": 392.0, "qtc_interval_ms": 398.0}
+    assert ecg_h["raw_unresolved_metrics"] == {"p_wave_amplitude_mv": "obscured_in_v1"}
+    assert ecg_h["limitations"] == ["Single resting snapshot without stress tracing."]
+    assert ecg_h["uncertainties"] == ["Minor electrode artifact in lead III."]
+
+    # Wellness
+    well_h = p39_shared["wellness_history"][0]
+    assert well_h["factual_aggregates"]["heart_rate_bpm"]["post_workout_recovery"]["bpm_drop_from_peak"] == 54
+    assert well_h["factual_aggregates"]["other_metrics"]["hrv_rmssd_ms"]["median_value"] == 50.0
+    assert well_h["coverage"]["longest_gap_hours"] == 1.0 and well_h["coverage"]["window_duration_hours"] == 24.0
+    assert well_h["missing_data_declarations"] == ["skin_temperature"]
+
+    # Mode 2
+    m2_h = p39_shared["mode2_episodes"][0]
+    assert m2_h["objective_vitals"]["baseline_pulse_bpm"] == 62
+    assert m2_h["objective_vitals"]["trigger_spo2_pct"] == 97 and m2_h["objective_vitals"]["latest_spo2_pct"] == 98
+    assert m2_h["objective_vitals"]["workout_context"] == "not_working_out"
+    assert m2_h["closure_reason"] == "Sustained pulse normalization for 10 min"
+    assert m2_h["closure_initiator"] == "system_biometric"
+    assert m2_h["danger_signs_at_closure"] is False
+    assert m2_h["patient_statements"][0]["timestamp_utc"] == "2026-05-07T15:04:00Z"
+
+    # Daily Journal (observations, relevant_changes, contradictions, uncertainties)
+    dj_h = next(x for x in p39_shared["daily_journals_and_clinical_logs"] if x["source_type"] == "athena_daily_journal")
+    assert dj_h["ai_assessment"]["observations"] == ["Observed steady resting pulse"]
+    assert dj_h["ai_assessment"]["relevant_changes"] == ["Headache resolved compared to Day 3"]
+    assert dj_h["ai_assessment"]["contradictions"] == ["Self-reported fatigue despite 7.5h sleep noted on Day 4"]
+    assert dj_h["ai_assessment"]["uncertainties"] == ["Hydration intake not quantified"]
+
+    # Referral
+    ref_h = p39_shared["referral_history"][0]
+    assert ref_h["decision_date_utc"] == "2026-08-14T10:00:00Z"
+    assert ref_h["visit_confirmed_at_utc"] == "2026-08-21T16:30:00Z"
+    assert ref_h["visit_confirmation_note"] == "Patient reported attending cardiology visit; awaiting written report."
+    assert "does not confirm a medical diagnosis" in ref_h["attribution_note"]
+
+    # Primary & Weekly Consilium fields
+    prim_h = p39_shared["primary_consilia"][0]
+    assert prim_h["user_overall_highlights"] == ["Highlight A", "Highlight B"]
+    assert prim_h["system_statuses"] == {"cardiovascular": "optimal", "endocrine": "attention"}
+    assert prim_h["deputy_flash_training_shelf"] == "Primary C1 Deputy Training."
+    wk_h = p39_shared["weekly_consilia"][0]
+    assert wk_h["deputy_weekly_synthesis"] == "Canonical Weekly C1 S1 Deputy Analysis."
+    assert wk_h["user_weekly_highlights"] == ["Weekly HL 1"]
+
+    # Provenance block inside full payload + preserved per-specialist vs full audit lineage
+    expected_all_hist_rids = set(shared_rids) | set(spec_rids_by_system.values())
+    assert set(p39_hist["provenance"]["source_report_ids"]) == expected_all_hist_rids
+    assert set(p39_hist["provenance"]["shared_source_report_ids"]) == set(shared_rids)
+
+    audit_records_by_stage: Dict[str, Dict[str, Any]] = {}
+    for af in (tmp_path / "audit_nh02").rglob("*.json*"):
+        rec = json.loads(af.read_text(encoding="utf-8"))
+        if isinstance(rec, dict) and rec.get("stage"):
+            audit_records_by_stage[str(rec["stage"])] = rec
+
+    for sk in SYSTEM_KEYS:
+        spec_audit_rids = set(audit_records_by_stage[f"neo_consilium_organ_{sk}"]["source_report_ids"])
+        assert {m1_rep.report_id, c3_lab_rep.report_id, *shared_rids, spec_rids_by_system[sk]}.issubset(spec_audit_rids)
+        for other_sk, other_rid in spec_rids_by_system.items():
+            if other_sk != sk:
+                assert other_rid not in spec_audit_rids
+
+    assert expected_all_hist_rids.issubset(set(audit_records_by_stage["neo_consilium_deputy"]["source_report_ids"]))
+    assert expected_all_hist_rids.issubset(set(audit_records_by_stage["neo_consilium_chief"]["source_report_ids"]))

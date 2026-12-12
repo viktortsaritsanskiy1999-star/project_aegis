@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 import logging
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
@@ -114,6 +115,51 @@ class HistoricalContextSummary(BaseModel):
                 "entries": list(self.organ_specialist_history.get(system_key) or []),
             },
         }
+
+    def build_full_historical_payload(self) -> Dict[str, Any]:
+        """
+        Returns the complete structured historical context across all prior cycles for
+        higher-level NEO Consilium models (P-39 NEO Deputy / Neon and P-40 NEO Chief / Argon):
+        - Existing clinical governance notice;
+        - Patient and prior-cycle metadata;
+        - Complete `shared_historical_medical_context` (exact field-for-field parity with P-38);
+        - Complete `previous_organ_specialist_conclusions` across all eight organ systems;
+        - Historical provenance and source attribution (`source_report_ids`,
+          `shared_source_report_ids`, `organ_specialist_source_report_ids`).
+
+        Reuses the already assembled historical snapshot directly without re-querying the DB,
+        reconstructing fields selectively, summarizing, filtering, or truncating.
+        """
+        return {
+            "clinical_governance_notice": CLINICAL_GOVERNANCE_NOTICE,
+            "patient_id": self.patient_id,
+            "assembled_at_utc": self.assembled_at_utc,
+            "prior_cycles_count": self.prior_cycles_count,
+            "prior_cycle_ids": list(self.prior_cycle_ids),
+            "shared_historical_medical_context": dict(self.shared_structured_history),
+            "previous_organ_specialist_conclusions": {
+                "attribution": "historical_ai_specialist_interpretation",
+                "systems": {
+                    sk: list(self.organ_specialist_history.get(sk) or [])
+                    for sk in SYSTEM_KEYS
+                },
+            },
+            "provenance": {
+                "source_report_ids": list(self.source_report_ids),
+                "shared_source_report_ids": list(self.shared_source_report_ids),
+                "organ_specialist_source_report_ids": {
+                    sk: list(self.organ_specialist_source_report_ids.get(sk) or [])
+                    for sk in SYSTEM_KEYS
+                },
+            },
+        }
+
+    def serialize_full_historical_payload(self) -> str:
+        """
+        Serializes `build_full_historical_payload()` as complete UTF-8 JSON (`ensure_ascii=False`)
+        without truncation or filtering.
+        """
+        return json.dumps(self.build_full_historical_payload(), ensure_ascii=False)
 
     def get_specialist_markdown(self, system_key: str) -> str:
         """
@@ -1707,18 +1753,6 @@ class HistoricalContextService:
         full_md = shared_general_md + spec_sec
         char_count = len(full_md)
 
-        # Diagnostic threshold check (256,000 chars): NEVER truncates and NEVER blocks; logs PHI-free warning only.
-        # Authoritative input token enforcement (1,048,576 input tokens) remains with the Gemini provider.
-        exceeds_diag = char_count > diagnostic_threshold_chars
-        if exceeds_diag:
-            logger.warning(
-                "HistoricalContextService diagnostic size threshold exceeded "
-                "(prior_cycles=%d, chars=%d, threshold=%d); retaining full context without truncation.",
-                len(prior_cycles),
-                char_count,
-                diagnostic_threshold_chars,
-            )
-
         shared_structured: Dict[str, Any] = {
             "primary_consilia": primary_entries,
             "weekly_consilia": weekly_entries,
@@ -1730,7 +1764,7 @@ class HistoricalContextService:
             "referral_history": referral_entries,
         }
 
-        return HistoricalContextSummary(
+        summary = HistoricalContextSummary(
             patient_id=clean_patient,
             assembled_at_utc=now_iso,
             prior_cycles_count=len(prior_cycles),
@@ -1747,6 +1781,25 @@ class HistoricalContextService:
             shared_general_markdown=shared_general_md,
             organ_specialist_history=organ_specialist_history,
             shared_structured_history=shared_structured,
-            exceeds_diagnostic_threshold=exceeds_diag,
+            exceeds_diagnostic_threshold=False,
             diagnostic_threshold_chars=diagnostic_threshold_chars,
         )
+
+        # Diagnostic threshold check (256,000 chars): NEVER truncates and NEVER blocks; logs PHI-free warning only.
+        # Checks both formatted markdown and complete structured JSON payload sizes.
+        # Authoritative input token enforcement (1,048,576 input tokens) remains with the Gemini provider.
+        full_json_chars = len(summary.serialize_full_historical_payload())
+        exceeds_diag = max(char_count, full_json_chars) > diagnostic_threshold_chars
+        if exceeds_diag:
+            summary.exceeds_diagnostic_threshold = True
+            logger.warning(
+                "HistoricalContextService diagnostic size threshold exceeded "
+                "(prior_cycles=%d, markdown_chars=%d, full_json_chars=%d, threshold=%d); "
+                "retaining full context without truncation.",
+                len(prior_cycles),
+                char_count,
+                full_json_chars,
+                diagnostic_threshold_chars,
+            )
+
+        return summary
