@@ -95,8 +95,20 @@ class MockGeminiGateway(GeminiGateway):
         response_schema: Any,
         model: GeminiModelRole = GeminiModelRole.FLASH,
         temperature: float = 0.0,
+        system_instruction: Optional[str] = None,
+        clinical_task: Optional[Any] = None,
+        max_output_tokens: Optional[int] = None,
+        **kwargs: Any,
     ) -> Any:
-        self.recorded_calls.append({"prompt": prompt, "model": model})
+        self.recorded_calls.append(
+            {
+                "prompt": prompt,
+                "system_instruction": system_instruction,
+                "clinical_task": clinical_task,
+                "max_output_tokens": max_output_tokens,
+                "model": model,
+            }
+        )
         if getattr(response_schema, "__name__", "") == "AthenaWeeklyPlanRecord":
             return response_schema(
                 plan_id="plan_w1_01",
@@ -149,9 +161,20 @@ class MockGeminiGateway(GeminiGateway):
         system_instruction: Optional[str] = None,
         response_mime_type: Optional[str] = None,
         temperature: float = 0.2,
+        clinical_task: Optional[Any] = None,
+        max_output_tokens: Optional[int] = None,
+        **kwargs: Any,
     ) -> str:
         prompt_str = str(contents)
-        self.recorded_calls.append({"prompt": prompt_str, "system_prompt": system_instruction, "model": model})
+        self.recorded_calls.append(
+            {
+                "prompt": prompt_str,
+                "system_prompt": system_instruction,
+                "clinical_task": clinical_task,
+                "max_output_tokens": max_output_tokens,
+                "model": model,
+            }
+        )
         return (
             "Здравствуйте! С возвращением в Aegis. Рада снова быть на связи! "
             "Консилиум завершил повторную оценку здоровья, и мы продолжаем наше сопровождение.\n\n"
@@ -658,7 +681,8 @@ def test_06_athena_post_neo_greeting_and_post_primary_init(
     assert all(c["model"] == GeminiModelRole.FLASH for c in mock_gateway.recorded_calls)
     greeting_call = [c for c in mock_gateway.recorded_calls if "NEO REASSESSMENT INTRODUCTION" in c["prompt"]][0]
     assert "NEO REASSESSMENT INTRODUCTION" in greeting_call["prompt"]
-    assert "С возвращением" in greeting_call["prompt"] or "повторн" in greeting_call["prompt"]
+    assert "someone you already know" in greeting_call["prompt"]
+    assert "health reassessment is complete" in greeting_call["prompt"]
 
     # Verify first planned question is now enqueued at T0 + 30s
     q1_job = automation_service.get_job(

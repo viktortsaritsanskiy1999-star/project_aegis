@@ -308,7 +308,8 @@ def test_p10_prompt_matches_approved_text_and_validates_clinical_report_template
     assert "FIRST PLANNED QUESTION (T0 + 30 SECONDS)" in p11
     p41 = build_athena_neo_greeting_prompt()
     assert "NEO REASSESSMENT INTRODUCTION (T0)" in p41
-    assert "Вы — Афина (Athena)" in p41
+    assert "Do not introduce yourself again or repeat the explanation of your role." in p41
+    assert p41 != build_athena_initial_greeting_prompt()
 
 
 # ==============================================================================
