@@ -233,12 +233,12 @@ def test_04_separation_of_fresh_and_historical_data():
     assert "Distinguish current-cycle observations from observations originating in previous cycles." in sys_prompt
     assert "Compare the available current evidence against relevant documented historical observations." in sys_prompt
 
-    # 2. Neo Deputy Flash prompt
+    # 2. Neo Deputy Flash prompt (P-39 separated envelopes + longitudinal reassessment)
     flash_prompt = build_neo_flash_master_prompt("FRESH DEPUTY INPUT", history_md)
-    assert "INPUT DATA OF CURRENT REASSESSMENT" in flash_prompt
-    assert "BOUNDED HISTORICAL LONGITUDINAL CONTEXT" in flash_prompt
-    assert "LONGITUDINAL TRAJECTORY AUDIT" in flash_prompt
-    assert "STRICT EPISTEMIC INTEGRITY" in flash_prompt
+    assert "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in flash_prompt
+    assert "<NEO_DEPUTY_HISTORICAL_CLINICAL_DATA>" in flash_prompt
+    assert "### LONGITUDINAL REASSESSMENT" in flash_prompt
+    assert "### INDEPENDENT MEDICAL ANALYSIS" in flash_prompt
 
     # 3. Neo Chief Pro prompt
     pro_prompt = build_neo_pro_master_prompt("FRESH PRO INPUT", history_md)
@@ -380,8 +380,8 @@ def test_07_preservation_of_clinical_uncertainty():
 
     # 2. Deputy Flash prompt mandates anti-hallucination & reporting data gaps
     flash_prompt = build_neo_flash_master_prompt("context", "history")
-    assert "STRICTLY AVOID unverified medical diagnoses and false certainty" in flash_prompt
-    assert "Explicitly acknowledge if specific data or tests are currently pending or missing" in flash_prompt
+    assert "Do not disclose internal diagnostic hypotheses or present unconfirmed diagnoses." in flash_prompt
+    assert "Mention assessment limitations when they materially affect the reliability of the conclusion." in flash_prompt
 
     # 3. Chief Pro prompt mandates anti-hallucination
     pro_prompt = build_neo_pro_master_prompt("context", "history")

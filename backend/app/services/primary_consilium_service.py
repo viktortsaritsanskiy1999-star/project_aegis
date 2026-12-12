@@ -48,6 +48,7 @@ from app.services.consilium_prompts import (
     build_pro_master_prompt,
     build_neo_system_agent_prompt,
     build_neo_system_agent_prompt_parts,
+    build_neo_deputy_prompt_parts,
     build_neo_flash_master_prompt,
     build_neo_pro_master_prompt,
 )
@@ -81,6 +82,7 @@ PRIMARY_CONSILIUM_LOCK_HEARTBEAT_SECONDS = 2.0
 PRIMARY_DEPUTY_MAX_OUTPUT_TOKENS = 65536
 PRIMARY_CHIEF_MAX_OUTPUT_TOKENS = 32768
 NEO_ORGAN_SPECIALIST_MAX_OUTPUT_TOKENS = 32768
+NEO_DEPUTY_MAX_OUTPUT_TOKENS = 65536
 CYCLE_CONSILIUM_COORDINATION_LOCK_REPORT_TYPE = "cycle_consilium_coordination_lock"
 NEO_CYCLE_LINEAGE_REPORT_TYPE = "neo_cycle_lineage"
 NEO_CONSILIUM_EXECUTION_LOG_REPORT_TYPE = "neo_consilium_execution_log"
@@ -3496,7 +3498,7 @@ class PrimaryConsiliumService:
                         stage=PRIMARY_CONSILIUM_STAGE_DEPUTY,
                     )
 
-                    # Step 3: Deputy Chief Physician (Gemini Flash / Neon) receives FULL structured JSON historical context directly
+                    # Step 3: Deputy Chief Physician (Gemini Flash / Neon, P-39) receives FULL structured JSON historical context directly
                     initial_master_context = self._assemble_context_for_flash(
                         anamnesis=anamnesis_m1,
                         shared_labs_table=shared_labs_table,
@@ -3504,11 +3506,20 @@ class PrimaryConsiliumService:
                         system_outputs=system_outputs,
                         laboratory_history=laboratory_history,
                         ecg_context=ecg_context,
+                        assessment_date=resolved_date,
                     )
-                    flash_prompt = self.build_neo_flash_prompt(
+                    flash_system_instruction, flash_user_prompt = build_neo_deputy_prompt_parts(
                         initial_context=initial_master_context,
                         historical_context=full_historical_context_for_masters,
                     )
+
+                    neo_deputy_extra_kwargs: Dict[str, Any] = {}
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "system_instruction"):
+                        neo_deputy_extra_kwargs["system_instruction"] = flash_system_instruction
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "clinical_task"):
+                        neo_deputy_extra_kwargs["clinical_task"] = GeminiClinicalTask.NEO_DEPUTY
+                    if self._callable_accepts_kwarg(self.gateway.generate_structured, "max_output_tokens"):
+                        neo_deputy_extra_kwargs["max_output_tokens"] = NEO_DEPUTY_MAX_OUTPUT_TOKENS
 
                     async def _run_neo_deputy() -> tuple[NeoFlashMasterOutput, str]:
                         assigned_cid = allocate_task_call_id()
@@ -3516,15 +3527,16 @@ class PrimaryConsiliumService:
                             patient_id=primary_audit_ctx.patient_id,
                             cycle_id=cycle_id,
                             stage="neo_consilium_deputy",
-                            prompt_builder="consilium_prompts.build_neo_flash_master_prompt",
+                            prompt_builder="consilium_prompts.build_neo_deputy_prompt_parts",
                             source_report_ids=list(primary_audit_ctx.source_report_ids or []),
                             source_call_ids=list(organ_call_ids.values()),
                             audit_service=primary_audit_ctx.audit_service,
                         ):
                             out: NeoFlashMasterOutput = await self.gateway.generate_structured(
-                                prompt=flash_prompt,
+                                prompt=flash_user_prompt,
                                 response_schema=NeoFlashMasterOutput,
                                 model=GeminiModelRole.FLASH,
+                                **neo_deputy_extra_kwargs,
                             )
                         return out, (get_current_task_call_id() or assigned_cid)
 

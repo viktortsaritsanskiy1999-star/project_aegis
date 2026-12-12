@@ -393,12 +393,12 @@ def test_p38_verbatim_prompt_all_eight_specializations_and_escaping():
     )
     assert combined == f"{sys_c}\n\n{usr_c}"
 
-    # P-05, P-25, P-39, P-40 prompts completely untouched
+    # P-05, P-25, P-40 prompts completely untouched; P-39 uses its approved separated envelopes
     p05_sys, _ = build_primary_system_agent_prompt_parts("cvs", {"system_key": "cvs"})
     assert "NEO REASSESSMENT mode" not in p05_sys
     p25 = build_lab_revision_system_agent_prompt("cvs", {"system_key": "cvs"}, {}, {}, {})
     assert "COMPARATIVE LAB-REVISION ADDENDUM" in p25
-    assert "Neo Synthesis and Longitudinal Audit" in build_neo_flash_master_prompt("I", "H")
+    assert "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in build_neo_flash_master_prompt("I", "H")
     assert "SUPREME CLINICAL REASSESSMENT MANDATE" in build_neo_pro_master_prompt("F", "H")
 
 
@@ -820,7 +820,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
                 training_sandbox=SystemAgentSandbox(system_training_shelf="No additional investigations warranted."),
             ).model_dump()))
 
-        if "Neo Synthesis and Longitudinal Audit" in contents_text:
+        if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in contents_text:
             return httpx.Response(200, json=_gemini_envelope({
                 "flash_general_shelf": "NEO Deputy general synthesis.",
                 "flash_training_shelf": "NEO Deputy training audit.",
@@ -873,7 +873,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
     assert len(captured_http) == 10  # 8 specialists + 1 Neon Deputy + 1 Argon Chief
 
     spec_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
-    deputy_reqs = [r for r in captured_http if "Neo Synthesis and Longitudinal Audit" in r["contents_text"]]
+    deputy_reqs = [r for r in captured_http if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
     chief_reqs = [r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"]]
     assert len(spec_reqs) == 8 and len(deputy_reqs) == 1 and len(chief_reqs) == 1
 
@@ -909,7 +909,7 @@ async def test_p38_end_to_end_sentinel_delivery_http_runtime_32768_and_audit_lin
     # P-39 (Neon) receives FULL historical medical context directly (ALL 8 organ sentinels + shared history!)
     deputy_text = deputy_reqs[0]["contents_text"]
     assert deputy_reqs[0]["url_path"] == "/v1beta/models/gemini-4-neon:generateContent"
-    assert deputy_reqs[0]["body"]["generationConfig"]["maxOutputTokens"] == 16384  # P-39 limit unchanged!
+    assert deputy_reqs[0]["body"]["generationConfig"]["maxOutputTokens"] == 65536  # P-39 approved output budget
     assert "SHARED_HISTORY_SENTINEL_C1" in deputy_text
     for sk, sentinel in sentinels_by_system.items():
         assert sentinel in deputy_text, f"P-39 Neon missing full history sentinel for {sk}"
@@ -1947,7 +1947,7 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
                 training_sandbox=SystemAgentSandbox(system_training_shelf="None."),
             ).model_dump()))
 
-        if "Neo Synthesis and Longitudinal Audit" in contents_text:
+        if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in contents_text:
             return httpx.Response(200, json=_gemini_envelope({
                 "flash_general_shelf": "Deputy synthesis.",
                 "flash_training_shelf": "Deputy audit.",
@@ -1972,21 +1972,17 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
 
     assert len(captured_http) == 10
     p38_reqs = [r for r in captured_http if "<NEO_CURRENT_CLINICAL_DATA>" in r["contents_text"]]
-    p39_req = next(r for r in captured_http if "Neo Synthesis and Longitudinal Audit" in r["contents_text"])
+    p39_req = next(r for r in captured_http if "<NEO_DEPUTY_CURRENT_CLINICAL_DATA>" in r["contents_text"])
     p40_req = next(r for r in captured_http if "SUPREME CLINICAL REASSESSMENT MANDATE" in r["contents_text"])
     assert len(p38_reqs) == 8
 
-    # Extract and parse actual serialized historical JSON delivered to P-39 Neon and P-40 Argon
-    p39_hist_raw = p39_req["contents_text"].split(
-        "BOUNDED HISTORICAL LONGITUDINAL CONTEXT (PRIOR OBSERVATION CYCLES):\n", 1
-    )[1].split("\n\nYOUR CLINICAL REASSESSMENT MANDATE:", 1)[0]
+    # Extract and parse actual serialized historical JSON delivered to P-39 Neon (escaped envelope) and P-40 Argon
+    p39_hist = _extract_envelope_json(p39_req["contents_text"], "NEO_DEPUTY_HISTORICAL_CLINICAL_DATA")
     p40_hist_raw = p40_req["contents_text"].split(
         "BOUNDED HISTORICAL LONGITUDINAL DOSSIER (PRIOR CYCLES):\n", 1
     )[1].split("\n\nSUPREME CLINICAL REASSESSMENT MANDATE:", 1)[0]
 
-    # Exact string & JSON equality between P-39 Neon and P-40 Argon
-    assert p39_hist_raw == p40_hist_raw
-    p39_hist = json.loads(p39_hist_raw)
+    # Exact semantic JSON equality between P-39 Neon and P-40 Argon
     p40_hist = json.loads(p40_hist_raw)
     assert p39_hist == p40_hist
 
@@ -1996,8 +1992,8 @@ async def test_neo_history02_full_canonical_json_parity_across_p38_p39_and_p40(p
     assert "# Historical Health Context Summary (Prior Cycles)" not in p40_req["contents_text"]
     assert "## 1. Prior Cycles Overview & Primary Consilia" not in p40_req["contents_text"]
 
-    # P-39 / P-40 existing runtime parameters untouched
-    assert p39_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
+    # P-39 approved 65536 limit; P-40 existing 16384 limit untouched
+    assert p39_req["body"]["generationConfig"]["maxOutputTokens"] == 65536
     assert p40_req["body"]["generationConfig"]["maxOutputTokens"] == 16384
 
     # Field-by-field parity across ALL 8 P-38 specialists, P-39 Neon, and P-40 Argon

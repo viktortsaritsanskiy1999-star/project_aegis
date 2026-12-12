@@ -831,8 +831,9 @@ def test_p06_does_not_modify_other_consilium_prompts():
         initial_context="neo fresh context",
         historical_context="prior cycle summary",
     )
-    assert "Neo Synthesis and Longitudinal Audit" in neo_deputy
-    assert "ROLE AND POSITION WITHIN THE SYSTEM" not in neo_deputy
+    assert "operating in NEO REASSESSMENT mode." in neo_deputy
+    assert "<NEO_DEPUTY_HISTORICAL_CLINICAL_DATA>" in neo_deputy
+    assert PRIMARY_DEPUTY_SYSTEM_PROMPT not in neo_deputy
 
     lab_rev_deputy = build_lab_revision_flash_master_prompt("comparative lab context")
     assert "COMPARATIVE" in lab_rev_deputy
